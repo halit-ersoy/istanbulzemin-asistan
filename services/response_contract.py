@@ -205,6 +205,122 @@ def resolve_response_status(
     return STATUS_COMPLETED
 
 
+def build_structured_chat_sections(
+    *,
+    answer_text: str,
+    status: str,
+    citations: Sequence[dict[str, Any]],
+    calculations: Sequence[dict[str, Any]],
+    warnings: Sequence[str],
+    file_exports: Sequence[dict[str, Any]],
+    coverage: dict[str, Any],
+) -> dict[str, Any]:
+    """§12.4 Sohbet yanıtı için 5+1 bölümlü standart yapısal özeti oluşturur.
+
+    Sıra:
+    1. short_answer      — Kısa cevap
+    2. evidence          — Kanıtlar (kaynak bağlantıları)
+    3. calculation       — Hesaplama (işlem, satırlar, filtreler, birim)
+    4. scope_and_gaps    — Kapsam ve eksikler
+    5. actions           — İşlemler (yalnızca doğrulanmış çıktılar için indirme)
+    6. technical_details — İsteğe bağlı açılan teknik yürütme alanı
+    """
+    clean_answer = (answer_text or "").strip()
+    first_para = ""
+    for line in clean_answer.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("|"):
+            continue
+        first_para = stripped
+        break
+    if not first_para:
+        first_para = clean_answer[:240]
+    short_answer = first_para[:320] + ("..." if len(first_para) > 320 else "")
+
+    evidence_items: list[dict[str, Any]] = []
+    for c in citations:
+        if not isinstance(c, dict):
+            continue
+        evidence_items.append(
+            {
+                "doc_id": c.get("doc_id"),
+                "version_id": c.get("version_id"),
+                "sha256": c.get("sha256"),
+                "file_name": c.get("file_name") or c.get("title") or c.get("url") or "Kaynak",
+                "source_type": c.get("source_type") or "archive",
+                "page_number": c.get("page_number"),
+                "section_id": c.get("section_id"),
+                "cell_address": c.get("cell_address"),
+                "url": c.get("url"),
+                "accessed_at": c.get("accessed_at"),
+            }
+        )
+
+    calc_items: list[dict[str, Any]] = []
+    units: list[str] = []
+    for calc in calculations:
+        if not isinstance(calc, dict):
+            continue
+        if calc.get("unit") and str(calc["unit"]) not in units:
+            units.append(str(calc["unit"]))
+        calc_items.append(
+            {
+                "operation": calc.get("operation") or "HESAP",
+                "expression": calc.get("expression") or "",
+                "result": calc.get("result") or calc.get("formatted_result") or "",
+                "unit": calc.get("unit") or "",
+                "verified": bool(calc.get("verified", True)),
+            }
+        )
+
+    # §12.4 & §12.5: Başarısız/iptal durumundaki veya yapısal doğrulamadan kalmış dosyaları indirme eylemine koyma
+    norm_status = normalize_status(status)
+    verified_exports: list[dict[str, Any]] = []
+    if norm_status not in {STATUS_FAILED, STATUS_CANCELLED}:
+        for f in file_exports:
+            if not isinstance(f, dict) or not f.get("download_url"):
+                continue
+            val_obj = f.get("validation")
+            if isinstance(val_obj, dict) and val_obj.get("valid") is False:
+                continue
+            verified_exports.append(f)
+
+    return {
+        "order": [
+            "short_answer",
+            "evidence",
+            "calculation",
+            "scope_and_gaps",
+            "actions",
+        ],
+        "short_answer": short_answer,
+        "evidence": evidence_items,
+        "calculation": {
+            "count": len(calc_items),
+            "items": calc_items,
+            "units": units,
+        },
+        "scope_and_gaps": {
+            "knowledge_type": coverage.get("knowledge_type"),
+            "sources_count": int(coverage.get("sources_count") or 0),
+            "document_coverage": coverage.get("document_coverage"),
+            "truncated": bool(coverage.get("truncated")),
+            "missing_evidence": bool(coverage.get("missing_evidence")),
+            "warnings": list(warnings),
+        },
+        "actions": {
+            "can_open_source": any(bool(e.get("doc_id") or e.get("url")) for e in evidence_items),
+            "can_export_report": norm_status not in {STATUS_FAILED, STATUS_CANCELLED} and bool(clean_answer),
+            "verified_exports": verified_exports,
+        },
+        "technical_details": {
+            "collapsible": True,
+            "task_id": coverage.get("task_id"),
+            "task_progress": coverage.get("task_progress"),
+        },
+    }
+
+
 def finalize_contract_fields(
     *,
     mode: str,
@@ -259,6 +375,15 @@ def finalize_contract_fields(
         missing_evidence=missing_evidence,
         evidence_char_count=evidence_char_count,
         extra_coverage=extra_coverage,
+    )
+    coverage["response_sections"] = build_structured_chat_sections(
+        answer_text=answer_text,
+        status=status,
+        citations=enriched_cites,
+        calculations=clean_calcs,
+        warnings=clean_warnings,
+        file_exports=clean_exports,
+        coverage=coverage,
     )
     return {
         "status": status,

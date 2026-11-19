@@ -251,7 +251,10 @@ class ResearchService:
                     plan, steps_executed, sources_cited, unresolved, extra_coverage=extra_coverage
                 )
             elif strategy == ResearchStrategy.MULTI_DOCUMENT_COMPARE:
-                final_text = self._execute_multi_doc_compare(plan, steps_executed, sources_cited, unresolved)
+                self.task_registry.start_step(active_task_id, "calculate", input_data={"strategy": strategy.value})
+                final_text = self._execute_multi_doc_compare(
+                    plan, steps_executed, sources_cited, unresolved, calculations=calculations
+                )
             elif strategy == ResearchStrategy.SECTION_DEEP_READ:
                 final_text = self._execute_section_deep_read(
                     plan, steps_executed, sources_cited, unresolved, extra_coverage=extra_coverage
@@ -1092,14 +1095,113 @@ class ResearchService:
             "Ayrıntılar kaynak görünümünden doğrulanabilir.\n\n" + "\n\n".join(excerpts)
         )
 
+    @staticmethod
+    def _extract_compare_clause(
+        text: str,
+        keywords: tuple[str, ...],
+        *,
+        topic_name: str,
+        file_name: str,
+        version_id: Optional[int],
+    ) -> Optional[dict[str, Any]]:
+        """Belge tam metninden belirli bir karşılaştırma konusu için en alakalı hüküm/değer satırını çıkarır."""
+        if not text:
+            return None
+        lines = text.splitlines()
+        best: Optional[tuple[int, int, str]] = None
+        char_cursor = 0
+        for line in lines:
+            raw_line = line.strip()
+            line_start = char_cursor
+            char_cursor += len(line) + 1
+            if not raw_line or raw_line.startswith("#"):
+                continue
+            norm_line = normalize_turkish(raw_line.lower())
+            hits = sum(1 for kw in keywords if kw in norm_line)
+            if hits <= 0:
+                continue
+            # Sayı veya ":" içeren satırları (özellik/hüküm satırları) öne çıkar
+            bonus = (2 if ":" in raw_line else 0) + (2 if re.search(r"\d", raw_line) else 0)
+            score = hits * 3 + bonus
+            if best is None or score > best[0]:
+                best = (score, line_start, raw_line)
+
+        if best is None:
+            return None
+        _, pos, matched_text = best
+        snippet = re.sub(r"\s+", " ", matched_text).replace("|", "/").strip()
+        if len(snippet) > 130:
+            snippet = snippet[:127].rstrip() + "..."
+        ver_tag = f"v{version_id}" if version_id is not None else "aktif"
+        return {
+            "topic": topic_name,
+            "text": snippet,
+            "char_start": pos,
+            "char_end": pos + len(matched_text),
+            "source_loc": f"{file_name} ({ver_tag}, kr.{pos})",
+        }
+
+    @staticmethod
+    def _extract_numeric_metric(text: str) -> Optional[tuple[Any, str]]:
+        """Metinden karşılaştırılabilir sayı ve birim (TL, gün, %, ay, m, kPa vb.) çıkarır."""
+        from decimal import Decimal, InvalidOperation
+
+        if not text:
+            return None
+        metric_target = text.split(":", 1)[1].strip() if ":" in text and re.search(r"\d", text.split(":", 1)[1]) else text
+        m = re.search(
+            r"(-?\d{1,3}(?:[.,]\d{3})*(?:[.,]\d+)?|-?\d+(?:[.,]\d+)?)\s*"
+            r"(TL|TRY|USD|EUR|%|gün|gun|ay|yıl|yil|metre|m|kPa|ton|kg|adet)?",
+            metric_target,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        raw_num, unit = m.group(1), (m.group(2) or "").strip()
+        s = raw_num.strip()
+        if "," in s and "." in s:
+            if s.rfind(",") > s.rfind("."):
+                s = s.replace(".", "").replace(",", ".")
+            else:
+                s = s.replace(",", "")
+        elif "," in s:
+            parts = s.split(",")
+            if len(parts[-1]) in (1, 2):
+                s = "".join(parts[:-1]) + "." + parts[-1]
+            else:
+                s = s.replace(",", "")
+        elif s.count(".") > 1 or (s.count(".") == 1 and len(s.split(".")[1]) == 3):
+            s = s.replace(".", "")
+        try:
+            val = Decimal(s)
+        except InvalidOperation:
+            return None
+        norm_unit = {"gun": "gün", "yil": "yıl"}.get(normalize_turkish(unit.lower()), unit)
+        return val, norm_unit
+
+    @staticmethod
+    def _format_decimal_tr(val: Any) -> str:
+        from decimal import Decimal
+
+        d = Decimal(val)
+        sign = "+" if d > 0 else ""
+        abs_d = abs(d)
+        if abs_d == abs_d.to_integral_value():
+            int_str = f"{int(abs_d):,}".replace(",", ".")
+            return f"{sign}{'-' if d < 0 else ''}{int_str}"
+        parts = f"{abs_d:,.2f}".split(".")
+        int_part = parts[0].replace(",", ".")
+        return f"{sign}{'-' if d < 0 else ''}{int_part},{parts[1]}"
+
     def _execute_multi_doc_compare(
         self,
         plan: ResearchPlan,
         steps: list[ResearchStepResult],
         sources: list[dict[str, Any]],
         unresolved: list[str],
+        calculations: Optional[list[dict[str, Any]]] = None,
     ) -> str:
-        """Çoklu belge karşılaştırması: Birden fazla belgeyi paralel bularak maddelerini karşılaştırır."""
+        """Çoklu belge karşılaştırması (§12.3): Yapısal hüküm karşılaştırması ve deterministik fark hesabı."""
         target_codes = plan.target_documents
         found_docs: list[dict[str, Any]] = []
         target_doc_ids = list(getattr(plan, "target_doc_ids", None) or [])
@@ -1194,35 +1296,157 @@ class ResearchService:
             unresolved.append("Karşılaştırma için en az iki farklı belge tespit edilemedi.")
             return "Karşılaştırma yapmak için arşivde yeterli sayıda ilişkili belge bulunamadı."
 
+        # İki ana belgenin tam kanonik metnini (snapshot) al
+        doc_records: list[dict[str, Any]] = []
+        for d in found_docs:
+            hit = d["hit"]
+            canon = self.catalog.get_document_canonical_text(doc_id=hit.doc_id)
+            full_text = str((canon or {}).get("full_text") or hit.content or "")
+            ver_id = (canon or {}).get("version_id")
+            sha256 = (canon or {}).get("sha256")
+            doc_records.append(
+                {
+                    "hit": hit,
+                    "full_text": full_text,
+                    "version_id": ver_id,
+                    "sha256": sha256,
+                }
+            )
+            sources.append(
+                {
+                    "doc_id": hit.doc_id,
+                    "version_id": ver_id,
+                    "sha256": sha256,
+                    "file_name": hit.file_name,
+                    "file_path": hit.file_path,
+                    "page_number": hit.page_number,
+                    "level": hit.level,
+                }
+            )
+
         steps.append(
             ResearchStepResult(
                 step_index=2,
-                action="Belgelerin teknik ve mali parametreleri çıkarıldı.",
-                findings=f"{', '.join(d['hit'].file_name for d in found_docs)} incelendi.",
-                sources=[d["hit"].file_path for d in found_docs],
+                action="Belgelerin teknik, hukuki ve mali parametreleri tam metinden çıkarıldı.",
+                findings=f"{', '.join(r['hit'].file_name for r in doc_records)} incelendi.",
+                sources=[r["hit"].file_path for r in doc_records],
                 success=True,
             )
         )
 
-        evidence_blocks: list[dict[str, Any]] = []
-        for d in found_docs:
-            hit = d["hit"]
-            sources.append({
-                "doc_id": hit.doc_id,
-                "file_name": hit.file_name,
-                "file_path": hit.file_path,
-                "page_number": hit.page_number,
-                "level": hit.level,
-            })
-            evidence_blocks.append({
-                "doc_id": hit.doc_id,
-                "file_name": hit.file_name,
-                "file_path": hit.file_path,
-                "page_number": hit.page_number,
-                "section_id": hit.section_id or "",
-                "title": hit.title,
-                "content": hit.content,
-            })
+        doc_a = doc_records[0]
+        doc_b = doc_records[1]
+        hit_a = doc_a["hit"]
+        hit_b = doc_b["hit"]
+
+        topic_defs: list[tuple[str, tuple[str, ...], bool]] = [
+            ("Bedel / Tutar", ("bedel", "tutar", "teminat", "ucret", "maliyet", "fiyat", "butce"), True),
+            ("Süre", ("sure", "teslim suresi", "is suresi", "gun", "vade"), True),
+            ("Kapsam / İş Konusu", ("kapsam", "proje kodu", "konu", "is tanimi", "sondaj"), True),
+            ("Ödeme Şartları", ("odeme", "hakedis", "avans", "fatura", "taksit"), False),
+            ("Ceza / Gecikme", ("ceza", "gecikme", "kesinti", "yaptirim"), False),
+            ("İstisna Hükümleri", ("istisna", "muafiyet", "haric", "kapsam disi"), False),
+            ("Fesih Koşulları", ("fesih", "feshed", "iptal", "sona erme"), False),
+            ("Yetkili / Sorumlu", ("yetkili", "muhendis", "saha sefi", "yuklenici", "idare"), False),
+            ("Tarih / Yürürlük", ("tarih", "yururluk", "imza", "baslangic", "bitis"), False),
+        ]
+
+        not_found_lbl = "İncelenen kaynakta bulunamadı"
+        lines = [
+            "### ⚖️ Çoklu Belge Karşılaştırma Raporu\n",
+            f"- **Belge A:** `{hit_a.file_name}` (Sürüm: `v{doc_a['version_id'] or 'aktif'}`)",
+            f"- **Belge B:** `{hit_b.file_name}` (Sürüm: `v{doc_b['version_id'] or 'aktif'}`)\n",
+            f"| Konu | Belge A ({hit_a.file_name}) | Belge B ({hit_b.file_name}) | Fark | Kaynak | Doğrulama durumu |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+
+        for topic_name, kws, always_include in topic_defs:
+            ca = self._extract_compare_clause(
+                doc_a["full_text"],
+                kws,
+                topic_name=topic_name,
+                file_name=hit_a.file_name,
+                version_id=doc_a["version_id"],
+            )
+            cb = self._extract_compare_clause(
+                doc_b["full_text"],
+                kws,
+                topic_name=topic_name,
+                file_name=hit_b.file_name,
+                version_id=doc_b["version_id"],
+            )
+            if not always_include and ca is None and cb is None:
+                continue
+
+            val_a_str = ca["text"] if ca else not_found_lbl
+            val_b_str = cb["text"] if cb else not_found_lbl
+            src_locs = [x["source_loc"] for x in (ca, cb) if x is not None]
+            src_cell = "; ".join(src_locs) if src_locs else f"{hit_a.file_name}; {hit_b.file_name}"
+
+            diff_cell = "Karşılaştırılamadı (eksik taraf)"
+            ver_status = "İncelenen kaynaklarda bulunamadı"
+
+            if ca and cb:
+                num_a = self._extract_numeric_metric(ca["text"])
+                num_b = self._extract_numeric_metric(cb["text"])
+                if num_a and num_b and (not num_a[1] or not num_b[1] or num_a[1].lower() == num_b[1].lower()):
+                    va, ua = num_a
+                    vb, ub = num_b
+                    unit_eff = ub or ua
+                    diff_val = vb - va
+                    diff_fmt = self._format_decimal_tr(diff_val)
+                    unit_sfx = f" {unit_eff}" if unit_eff else ""
+                    if diff_val == 0:
+                        diff_cell = f"0{unit_sfx} (Eşit)"
+                    else:
+                        diff_cell = f"{diff_fmt}{unit_sfx} (B - A)"
+                    ver_status = "Kaynaklı · Aritmetik doğrulandı"
+                    if calculations is not None:
+                        calculations.append(
+                            {
+                                "operation": "DIFF",
+                                "topic": topic_name,
+                                "expression": f"{vb} - {va}",
+                                "operands": [str(vb), str(va)],
+                                "result": f"{diff_fmt}{unit_sfx}",
+                                "unit": unit_eff or "birim",
+                                "verified": True,
+                                "source_refs": [
+                                    {"doc_id": hit_a.doc_id, "file_name": hit_a.file_name, "version_id": doc_a["version_id"]},
+                                    {"doc_id": hit_b.doc_id, "file_name": hit_b.file_name, "version_id": doc_b["version_id"]},
+                                ],
+                            }
+                        )
+                elif ca["text"].strip().lower() == cb["text"].strip().lower():
+                    diff_cell = "Fark yok (aynı hüküm)"
+                    ver_status = "İki kaynaklı · Eşit hüküm doğrulandı"
+                else:
+                    diff_cell = "Niteliksel / metinsel farklılık"
+                    ver_status = "İki kaynaklı · Metin doğrulandı"
+            elif ca or cb:
+                diff_cell = "Tek taraflı hüküm (diğer belgede bulunamadı)"
+                ver_status = "Tek taraflı kaynak"
+
+            lines.append(
+                f"| **{topic_name}** | {val_a_str} | {val_b_str} | {diff_cell} | {src_cell} | {ver_status} |"
+            )
+
+        if len(doc_records) > 2:
+            extras = ", ".join(f"`{r['hit'].file_name}`" for r in doc_records[2:])
+            lines.append(f"\n*Ek incelenen belgeler:* {extras}")
+
+        evidence_blocks = [
+            {
+                "doc_id": r["hit"].doc_id,
+                "file_name": r["hit"].file_name,
+                "file_path": r["hit"].file_path,
+                "page_number": r["hit"].page_number,
+                "section_id": r["hit"].section_id or "",
+                "title": r["hit"].title,
+                "content": r["full_text"][:2400],
+            }
+            for r in doc_records
+        ]
 
         ai_text, provider_used, sec_notes = self._run_provider_synthesis(
             plan=plan,
@@ -1230,24 +1454,14 @@ class ResearchService:
             steps=steps,
             unresolved=unresolved,
             task_instruction=(
-                "Her belgenin kendi konusunu, tarihini, tutarlarını ve temel hükümlerini ayrı ayrı özetleyip "
-                "belgeler arasındaki temel farkları ve ortak noktaları karşılaştır; belgelerin farklı konulara "
-                "ait olması eksik kanıt değildir, eldeki belge içeriklerini karşılaştır."
+                "Yukarıdaki karşılaştırma tablosunda yer alan belge hükümlerini tekrar etmeden, "
+                "iki belge arasındaki temel operasyonel/mali farkları yorumla; belge hükmü ile "
+                "yorumu kesin olarak ayır ve kaynakta bulunmayan hükümleri uydurma."
             ),
         )
 
-        lines = [
-            "### ⚖️ Çoklu Belge Karşılaştırma Raporu\n",
-            "| Belge Adı | Seviye / Kapsam | Önemli Parametreler ve Hükümler |",
-            "| :--- | :--- | :--- |",
-        ]
-        for d in found_docs:
-            hit = d["hit"]
-            content_snippet = hit.content.replace("\n", " ")[:160]
-            lines.append(f"| `{hit.file_name}` | Seviye {hit.level} | {content_snippet}... |")
-
         if ai_text:
-            lines.append(f"\n#### Karşılaştırmalı Sentez ({provider_used})\n{ai_text}")
+            lines.append(f"\n#### Değerlendirme ve Model Yorumu (Belge Hükmünden Ayrı · {provider_used})\n{ai_text}")
 
         return "\n".join(lines) + self._security_badge(plan, provider_used, sec_notes)
 

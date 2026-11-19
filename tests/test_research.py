@@ -309,7 +309,8 @@ def test_faz5_07_research_agent_multi_document_comparison(research_env):
     assert result.strategy == ResearchStrategy.MULTI_DOCUMENT_COMPARE
     assert len(result.sources_cited) >= 2
     assert "Karşılaştırma Raporu" in result.final_synthesis
-    assert "| Belge Adı |" in result.final_synthesis
+    assert "| Konu | Belge A (" in result.final_synthesis
+    assert "| Fark | Kaynak | Doğrulama durumu |" in result.final_synthesis
 
 
 def test_faz5_08_research_agent_bounded_budget_enforced(research_env):

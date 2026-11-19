@@ -377,7 +377,21 @@ class QueryViewModel:
         warnings: Optional[list[str]] = None,
         coverage: Optional[dict[str, Any]] = None,
         calculations: Optional[list[dict[str, Any]]] = None,
+        *,
+        project_name: Optional[str] = None,
+        version_label: str = "v1.0",
+        task_id: Optional[str] = None,
+        citations: Optional[list[dict[str, Any]]] = None,
+        exec_summary: Optional[dict[str, Any]] = None,
+        methodology: Optional[str] = None,
+        filters: Optional[list[str]] = None,
+        units: Optional[list[str]] = None,
+        appendices: Optional[list[dict[str, Any]]] = None,
+        enforce_verified: bool = False,
     ) -> dict[str, Any]:
+        norm_st = str(status or "completed").strip().lower()
+        if enforce_verified and norm_st != "completed":
+            raise ValueError("Doğrulanmamış veya kısmi sonuç nihai kurumsal rapor olarak yayımlanamaz.")
         return self.assistant_service.pdf_export.export_markdown_to_pdf(
             title=title,
             markdown_text=markdown_text,
@@ -386,7 +400,118 @@ class QueryViewModel:
             warnings=warnings,
             coverage=coverage,
             calculations=calculations,
+            project_name=project_name,
+            version_label=version_label,
+            task_id=task_id,
+            citations=citations,
+            exec_summary=exec_summary,
+            methodology=methodology,
+            filters=filters,
+            units=units,
+            appendices=appendices,
         )
+
+    def export_excel(
+        self,
+        title: str,
+        *,
+        project_name: str = "İstanbulzemin Kurumsal Arşiv Analizi",
+        task_id: Optional[str] = None,
+        version_label: str = "v1.0",
+        status: str = "completed",
+        currency_or_unit: str = "TL",
+        scope_summary: str = "Aktif arşiv belgeleri ve doğrulanmış kaynak kayıtları",
+        filters: Optional[list[str]] = None,
+        data_rows: Optional[list[dict[str, Any]]] = None,
+        assumptions: Optional[list[dict[str, Any]]] = None,
+        calculation_specs: Optional[list[dict[str, Any]]] = None,
+        citations: Optional[list[dict[str, Any]]] = None,
+        calculations: Optional[list[dict[str, Any]]] = None,
+        warnings: Optional[list[str]] = None,
+        inconsistencies: Optional[list[str]] = None,
+        coverage: Optional[dict[str, Any]] = None,
+        save_to_desktop: bool = False,
+        enforce_verified: bool = False,
+    ) -> dict[str, Any]:
+        from datetime import datetime
+        import shutil
+        import uuid
+        from services.excel_formatter import build_corporate_excel_report
+        from services.pdf_export_service import sanitize_pdf_filename
+
+        norm_st = str(status or "completed").strip().lower()
+        if enforce_verified and norm_st != "completed":
+            raise ValueError("Doğrulanmamış veya kısmi sonuç nihai kurumsal Excel raporu olarak yayımlanamaz.")
+
+        # calculations verildiyse ve data_rows verilmediyse otomatik satırlar üret
+        eff_rows = list(data_rows or [])
+        if not eff_rows and calculations:
+            for idx, c in enumerate(calculations, start=1):
+                if not isinstance(c, dict):
+                    continue
+                raw_res = c.get("result")
+                num_val: Any = None
+                if isinstance(raw_res, (int, float)) and not isinstance(raw_res, bool):
+                    num_val = raw_res
+                elif isinstance(raw_res, str):
+                    cleaned = raw_res.replace("TL", "").replace("TRY", "").replace("gün", "").strip()
+                    cleaned = cleaned.replace(".", "").replace(",", ".") if "," in cleaned else cleaned
+                    try:
+                        num_val = float(cleaned)
+                    except ValueError:
+                        num_val = None
+                eff_rows.append(
+                    {
+                        "item": c.get("topic") or c.get("operation") or f"Hesap {idx}",
+                        "unit": c.get("unit") or currency_or_unit,
+                        "value": num_val,
+                        "kind": "Hesaplama Kaydı",
+                        "source_ref": f"K-{idx:02d}",
+                        "source_detail": str(c.get("expression") or "Doğrulanmış hesaplama"),
+                        "note": "Doğrulandı" if c.get("verified", True) else "Doğrulanmadı",
+                    }
+                )
+
+        clean_title = (title or "İstanbulzemin AI Kurumsal Excel Raporu").strip()
+        slug = sanitize_pdf_filename(clean_title, default="istanbulzemin_rapor")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        export_id = f"{slug}_{stamp}_{uuid.uuid4().hex[:6]}.xlsx"
+        export_dir = self.assistant_service.python_executor.export_dir
+        export_dir.mkdir(parents=True, exist_ok=True)
+        out_path = export_dir / export_id
+
+        res = build_corporate_excel_report(
+            out_path,
+            report_title=clean_title,
+            project_name=project_name,
+            task_id=task_id or (coverage.get("task_id") if isinstance(coverage, dict) else None),
+            version_label=version_label,
+            status=norm_st,
+            currency_or_unit=currency_or_unit,
+            scope_summary=scope_summary,
+            filters=filters,
+            data_rows=eff_rows or None,
+            assumptions=assumptions,
+            calculation_specs=calculation_specs,
+            citations=citations,
+            warnings=warnings,
+            inconsistencies=inconsistencies,
+            coverage=coverage,
+        )
+
+        desktop_path_str: Optional[str] = None
+        if save_to_desktop and res.get("validation", {}).get("valid"):
+            dest = self.assistant_service.python_executor._unique_desktop_destination(
+                self.assistant_service.python_executor.desktop_dir,
+                f"{slug}.xlsx",
+            )
+            shutil.copy2(out_path, dest)
+            desktop_path_str = str(dest)
+
+        res["export_id"] = export_id
+        res["download_url"] = f"/api/export/file/{export_id}"
+        res["desktop_path"] = desktop_path_str
+        return res
 
     def resolve_pdf_export_path(self, export_id: str) -> Optional[Path]:
         return self.assistant_service.pdf_export.resolve_export_path(export_id)

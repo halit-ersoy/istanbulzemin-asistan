@@ -142,6 +142,7 @@ def test_research_agent_offline_fallback_remains_honest_and_deterministic(faz5_e
     # Under conftest.py, call_ollama_api returns None -> deterministic extractive output
     res_compare = faz5_engine.plan_and_research("İki sözleşmeyi karşılaştır", max_steps=4)
     assert res_compare.strategy == ResearchStrategy.MULTI_DOCUMENT_COMPARE
-    assert "| Belge Adı |" in res_compare.final_synthesis
+    assert "| Konu | Belge A (" in res_compare.final_synthesis
+    assert "| Fark | Kaynak | Doğrulama durumu |" in res_compare.final_synthesis
     assert res_compare.total_steps <= 4
     assert not res_compare.is_budget_exceeded

@@ -394,6 +394,9 @@ async function deleteChatSession(sessionId){
 function renderCompletedAnswer({question,answer,meta,sources,notes,thinking,executedScripts,pdfExport,fileExports,status='completed',coverage={},calculations=[],warnings=[],createdAt,target,updateSources=true}){
  const host=target||$('answer');
  const frag=document.createDocumentFragment();
+ const normStatus=String(status||'completed').toLowerCase();
+ const canExport=normStatus!=='failed'&&normStatus!=='cancelled';
+ const taskId=(coverage&&coverage.task_id)||null;
  const head=document.createElement('div');head.className='chat-turn-head';
  const who=document.createElement('span');who.textContent=createdAt?`İstanbulzemin AI · ${formatShortTime(createdAt)}`:'İstanbulzemin AI';
  head.append(who);
@@ -404,8 +407,7 @@ function renderCompletedAnswer({question,answer,meta,sources,notes,thinking,exec
   head.append(srcBtn);
  }
  frag.append(head);
- const normStatus=String(status||'completed').toLowerCase();
- const statusMap={completed:'Doğrulandı',partial:'Kısmi / Eksik',failed:'Başarısız / Hata',needs_clarification:'Açıklama Gerekli'};
+ const statusMap={completed:'Doğrulandı',partial:'Kısmi / Eksik',failed:'Başarısız / Hata',cancelled:'İptal Edildi',needs_clarification:'Açıklama Gerekli'};
  const scopeMap={archive:'Arşiv Kanıtlı',general:'Genel Bilgi',web:'Web Kaynaklı',mixed:'Arşiv + Web'};
  const label=document.createElement('div');label.className='meta';
  const left=document.createElement('span');left.textContent=meta||'Yanıt özeti';
@@ -418,12 +420,72 @@ function renderCompletedAnswer({question,answer,meta,sources,notes,thinking,exec
  }
  label.append(left,badges);
  frag.append(label);
+
+ // 1. Kısa Cevap / Ana Yanıt
+ const shortSec=document.createElement('section');shortSec.className='answer-section answer-section-primary';
+ shortSec.append(renderAnswer(answer||'Yanıt içeriği boş.'));
+ frag.append(shortSec);
+
+ // 2. Kanıtlar (İddialarla eşleşen kaynak bağlantıları)
+ if(Array.isArray(sources)&&sources.length){
+  const evSec=document.createElement('section');evSec.className='answer-section answer-evidence-bar';
+  const evTitle=document.createElement('strong');evTitle.className='section-mini-title';evTitle.textContent=`Kanıtlar (${sources.length})`;
+  const evList=document.createElement('div');evList.className='evidence-chips';
+  sources.slice(0,6).forEach(s=>{
+   const name=s.file_name||s.title||s.url||'Kaynak';
+   const loc=[s.page_number?`s.${s.page_number}`:'',s.version_id!=null?`v${s.version_id}`:'',s.cell_address?s.cell_address:''].filter(Boolean).join(' · ');
+   const chipLabel=loc?`${name} (${loc})`:name;
+   if(s.doc_id){
+    const btn=document.createElement('button');btn.type='button';btn.className='evidence-chip';btn.textContent=`${chipLabel} ↗`;
+    btn.addEventListener('click',()=>openSource(s.doc_id,s.version_id!=null?s.version_id:null));
+    evList.append(btn);
+   }else if(s.url&&/^https?:\/\//i.test(s.url)){
+    const a=document.createElement('a');a.className='evidence-chip';a.href=s.url;a.target='_blank';a.rel='noopener noreferrer';a.textContent=`${chipLabel} ↗`;
+    evList.append(a);
+   }else{
+    const span=document.createElement('span');span.className='evidence-chip is-static';span.textContent=chipLabel;
+    evList.append(span);
+   }
+  });
+  evSec.append(evTitle,evList);
+  frag.append(evSec);
+ }
+
+ // 3. Hesaplama (İşlem, kullanılan satırlar, filtreler ve birim)
+ if(Array.isArray(calculations)&&calculations.length){
+  const calcSec=document.createElement('section');calcSec.className='answer-section answer-calc-bar';
+  const calcTitle=document.createElement('strong');calcTitle.className='section-mini-title';calcTitle.textContent=`Hesaplama (${calculations.length})`;
+  const ul=document.createElement('ul');ul.className='section-mini-list';
+  calculations.slice(0,8).forEach(c=>{
+   const li=document.createElement('li');
+   const unitStr=c.unit?` (${c.unit})`:'';
+   const vStr=c.verified===false?' — doğrulanmadı':'';
+   li.textContent=`${c.operation||'HESAP'}: ${c.expression||''} = ${c.result||c.formatted_result||''}${unitStr}${vStr}`;
+   ul.append(li);
+  });
+  calcSec.append(calcTitle,ul);
+  frag.append(calcSec);
+ }
+
+ // 4. Kapsam ve Eksikler
  const cleanWarnings=Array.isArray(warnings)?warnings.filter(w=>String(w||'').trim()):[];
- if(cleanWarnings.length||normStatus!=='completed'){
-  const warnBox=document.createElement('div');warnBox.className='warning-banner'+(normStatus==='failed'?' is-failed':'');
+ const scopeParts=[];
+ if(coverage&&coverage.knowledge_type)scopeParts.push(`Bilgi türü: ${scopeMap[coverage.knowledge_type]||coverage.knowledge_type}`);
+ if(coverage&&coverage.sources_count!=null)scopeParts.push(`Kaynak: ${coverage.sources_count}`);
+ if(coverage&&Array.isArray(coverage.document_coverage)&&coverage.document_coverage.length){
+  const dc=coverage.document_coverage[0];
+  if(dc&&dc.total_chars)scopeParts.push(`Belge kapsamı: %${Math.round((dc.coverage_ratio||0)*100)} (${dc.covered_chars}/${dc.total_chars} kr.)`);
+ }
+ if(coverage&&coverage.missing_evidence)scopeParts.push('Eksik kanıt bildirildi');
+ if(coverage&&coverage.truncated)scopeParts.push('Akış kesildi');
+ if(cleanWarnings.length||normStatus!=='completed'||scopeParts.length){
+  const warnBox=document.createElement('div');warnBox.className='warning-banner'+(normStatus==='failed'||normStatus==='cancelled'?' is-failed':(normStatus==='completed'&&!cleanWarnings.length?' is-ok':''));
   const strong=document.createElement('strong');
-  strong.textContent=normStatus==='failed'?'Doğrulama veya akış hatası:':(normStatus==='needs_clarification'?'Netleştirme gerekli:':'Kısmi yanıt / doğrulama uyarısı:');
+  strong.textContent=normStatus==='failed'?'Kapsam ve Eksikler — Doğrulama/akış hatası:':(normStatus==='cancelled'?'Kapsam ve Eksikler — Görev iptal edildi:':(normStatus==='needs_clarification'?'Kapsam ve Eksikler — Netleştirme gerekli:':(cleanWarnings.length||normStatus!=='completed'?'Kapsam ve Eksikler:':'Kapsam Özeti:')));
   warnBox.append(strong);
+  if(scopeParts.length){
+   const sp=document.createElement('p');sp.className='small muted';sp.textContent=scopeParts.join(' · ');warnBox.append(sp);
+  }
   if(cleanWarnings.length){
    const ul=document.createElement('ul');
    cleanWarnings.forEach(w=>{const li=document.createElement('li');li.textContent=String(w);ul.append(li);});
@@ -431,41 +493,65 @@ function renderCompletedAnswer({question,answer,meta,sources,notes,thinking,exec
   }
   frag.append(warnBox);
  }
- frag.append(renderAnswer(answer||'Yanıt içeriği boş.'));
+
+ // 5. İşlemler (Yalnızca doğrulanmış / başarısız olmayan çıktılar için)
  const pdfHolder=document.createElement('div');
- const exportsList=Array.isArray(fileExports)&&fileExports.length?fileExports:(pdfExport&&pdfExport.download_url?[pdfExport]:[]);
- exportsList.forEach(f=>{if(f&&f.download_url)pdfHolder.append(buildPdfBanner(f));});
+ const rawExports=Array.isArray(fileExports)&&fileExports.length?fileExports:(pdfExport&&pdfExport.download_url?[pdfExport]:[]);
+ const verifiedExports=canExport?rawExports.filter(f=>f&&f.download_url&&(!f.validation||f.validation.valid!==false)):[];
+ verifiedExports.forEach(f=>pdfHolder.append(buildPdfBanner(f)));
  frag.append(pdfHolder);
+
  if(answer){
   const actions=document.createElement('div');actions.className='answer-actions';
-  const btnPdf=document.createElement('button');btnPdf.type='button';btnPdf.className='button secondary';btnPdf.textContent='PDF Olarak İndir';
-  const btnDesktop=document.createElement('button');btnDesktop.type='button';btnDesktop.className='button secondary';btnDesktop.textContent='Masaüstüne Kaydet';
+  const firstArchive=Array.isArray(sources)?sources.find(s=>s&&s.doc_id):null;
+  if(firstArchive){
+   const btnOpenSrc=document.createElement('button');btnOpenSrc.type='button';btnOpenSrc.className='button secondary';btnOpenSrc.textContent='Kaynağı Aç';
+   btnOpenSrc.addEventListener('click',()=>openSource(firstArchive.doc_id,firstArchive.version_id!=null?firstArchive.version_id:null));
+   actions.append(btnOpenSrc);
+  }
+  if(canExport){
+   const btnPdf=document.createElement('button');btnPdf.type='button';btnPdf.className='button secondary';btnPdf.textContent='PDF İndir';
+   const btnExcel=document.createElement('button');btnExcel.type='button';btnExcel.className='button secondary';btnExcel.textContent='Excel İndir';
+   const btnDesktop=document.createElement('button');btnDesktop.type='button';btnDesktop.className='button secondary';btnDesktop.textContent='Masaüstüne Kaydet';
+   const pdfTitle=(question||($('active-chat-title')&&$('active-chat-title').textContent)||'Araştırma Yanıtı').slice(0,80);
+   const runPdf=async saveDesktop=>{
+    btnPdf.disabled=true;btnDesktop.disabled=true;
+    try{
+     const res=await api('/api/export/pdf',{title:pdfTitle,markdown_text:answer,save_to_desktop:saveDesktop,status:normStatus,warnings:cleanWarnings,coverage:coverage||null,calculations:Array.isArray(calculations)?calculations:[],citations:Array.isArray(sources)?sources:[],task_id:taskId});
+     pdfHolder.replaceChildren(buildPdfBanner(res));
+     if(!saveDesktop){const a=document.createElement('a');a.href=res.download_url;a.download=res.file_name;a.click();}
+     else notice(`PDF masaüstüne kaydedildi: ${res.desktop_path}`);
+    }catch(err){notice(err.message,true);}finally{btnPdf.disabled=false;btnDesktop.disabled=false;}
+   };
+   const runExcel=async()=>{
+    btnExcel.disabled=true;
+    try{
+     const res=await api('/api/export/excel',{title:pdfTitle,status:normStatus,warnings:cleanWarnings,coverage:coverage||null,calculations:Array.isArray(calculations)?calculations:[],citations:Array.isArray(sources)?sources:[],task_id:taskId});
+     pdfHolder.replaceChildren(buildPdfBanner(res));
+     const a=document.createElement('a');a.href=res.download_url;a.download=res.file_name;a.click();
+    }catch(err){notice(err.message,true);}finally{btnExcel.disabled=false;}
+   };
+   btnPdf.addEventListener('click',()=>runPdf(false));
+   btnExcel.addEventListener('click',runExcel);
+   btnDesktop.addEventListener('click',()=>runPdf(true));
+   actions.append(btnPdf,btnExcel,btnDesktop);
+  }
   const btnCopy=document.createElement('button');btnCopy.type='button';btnCopy.className='button secondary';btnCopy.textContent='Metni Kopyala';
-  const pdfTitle=(question||($('active-chat-title')&&$('active-chat-title').textContent)||'Araştırma Yanıtı').slice(0,80);
-  const runPdf=async saveDesktop=>{
-   btnPdf.disabled=true;btnDesktop.disabled=true;
-   try{
-    const res=await api('/api/export/pdf',{title:pdfTitle,markdown_text:answer,save_to_desktop:saveDesktop,status:normStatus,warnings:cleanWarnings,coverage:coverage||null,calculations:Array.isArray(calculations)?calculations:[]});
-    pdfHolder.replaceChildren(buildPdfBanner(res));
-    if(!saveDesktop){const a=document.createElement('a');a.href=res.download_url;a.download=res.file_name;a.click();}
-    else notice(`PDF masaüstüne kaydedildi: ${res.desktop_path}`);
-   }catch(err){notice(err.message,true);}finally{btnPdf.disabled=false;btnDesktop.disabled=false;}
-  };
-  btnPdf.addEventListener('click',()=>runPdf(false));
-  btnDesktop.addEventListener('click',()=>runPdf(true));
   btnCopy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(answer);notice('Yanıt panoya kopyalandı.');}catch{notice('Panoya kopyalanamadı.',true);}});
-  actions.append(btnPdf,btnDesktop,btnCopy);frag.append(actions);
+  actions.append(btnCopy);
+  frag.append(actions);
  }
- if(Array.isArray(calculations)&&calculations.length){
-  const calcLines=calculations.map(c=>`${c.operation||'HESAP'}: ${c.expression||''} = ${c.result||c.formatted_result||''}${c.verified===false?' (doğrulanmadı)':''}`);
-  frag.append(buildDetailsBlock(`Doğrulanmış hesaplamalar (${calculations.length})`,calcLines,false));
- }
+
+ // 6. İsteğe Bağlı Açılan Teknik Yürütme Ayrıntıları
+ const techLines=[];
+ if(taskId)techLines.push(`Görev Kimliği: ${taskId}`);
+ if(Array.isArray(notes)&&notes.length)notes.forEach(n=>techLines.push(String(n)));
+ if(techLines.length)frag.append(buildDetailsBlock(`Teknik yürütme özeti (${techLines.length})`,techLines,false));
  if(executedScripts&&executedScripts.length){
   const txt=executedScripts.map((sc,idx)=>`# Adım ${idx+1} (exit=${sc.returncode})\n${sc.code}\n${sc.stdout?'\n[stdout]\n'+sc.stdout:''}${sc.stderr?'\n[stderr]\n'+sc.stderr:''}`).join('\n\n---\n\n');
   frag.append(buildDetailsBlock(`Çalıştırılan Python kodu (${executedScripts.length})`,txt,true));
  }
  if(thinking&&thinking.trim())frag.append(buildDetailsBlock('Model düşünme süreci',thinking.trim(),true));
- if(notes&&notes.length)frag.append(buildDetailsBlock(`İşlem adımları ve notlar (${notes.length})`,notes,false));
  host.replaceChildren(frag);
  if(updateSources)renderSources(sources||[]);
 }

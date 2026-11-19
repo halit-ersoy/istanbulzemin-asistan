@@ -843,6 +843,14 @@ def style_worksheet(
 
     _autofit_columns(ws, header_row)
     ws.views.sheetView[0].showGridLines = True
+    try:
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE if ws.max_column >= 5 else ws.ORIENTATION_PORTRAIT
+        ws.print_title_rows = f"{header_row}:{header_row}"
+    except Exception:
+        pass
     return ws
 
 
@@ -1674,3 +1682,464 @@ def polish_excel_file_with_report(xlsx_path: Path) -> dict[str, Any]:
 def polish_excel_file(xlsx_path: Path) -> bool:
     """Diskteki bir .xlsx dosyasını okur, gerekiyorsa kurumsal stil ve sayı formatı uygular."""
     return bool(polish_excel_file_with_report(xlsx_path).get("ok"))
+
+
+def _currency_number_format(unit: str) -> str:
+    u = (unit or "").strip().upper()
+    if u in {"TL", "TRY", "₺"}:
+        return '#,##0.00 "TL"'
+    if u in {"USD", "$"}:
+        return '#,##0.00 "USD"'
+    if u in {"EUR", "€"}:
+        return '#,##0.00 "EUR"'
+    if u in {"%", "YUZDE"}:
+        return "0.00%"
+    return "#,##0.00"
+
+
+def build_corporate_excel_report(
+    output_path: Path | str,
+    *,
+    report_title: str,
+    project_name: str = "İstanbulzemin Kurumsal Arşiv Analizi",
+    task_id: Optional[str] = None,
+    version_label: str = "v1.0",
+    status: str = "completed",
+    currency_or_unit: str = "TL",
+    scope_summary: str = "Aktif arşiv belgeleri ve doğrulanmış kaynak kayıtları",
+    filters: Optional[list[str]] = None,
+    data_rows: Optional[list[dict[str, Any]]] = None,
+    assumptions: Optional[list[dict[str, Any]]] = None,
+    calculation_specs: Optional[list[dict[str, Any]]] = None,
+    citations: Optional[list[dict[str, Any]]] = None,
+    warnings: Optional[list[str]] = None,
+    inconsistencies: Optional[list[str]] = None,
+    coverage: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """§12.2 & §12.5 Kurumsal 5 sayfalı Excel (.xlsx) raporu üretir, formülleri hesaplar ve manifest döner.
+
+    Sayfalar:
+    1. Özet        — Ana sonuçlar (dinamik formüller), grafik, kapsam/filtreler ve renk anahtarı
+    2. Veriler     — Kaynak ham veriler ve satır bazlı kaynak kimliği (belirsiz değer sessizce 0 yapılmaz)
+    3. Hesaplamalar — Kaynak veri, varsayım ve hesaplanan değerin ayrı sütunlarda gösterimi + kontrol toplamı
+    4. Kaynaklar   — Dosya / Sürüm / SHA-256 / Sayfa-Hücre / Web URL ve Erişim Tarihi eşleştirmesi
+    5. Kontroller  — Eksik alanlar, tutarsızlıklar, formül yeniden hesaplama ve manifest durumu
+    """
+    from openpyxl.chart import BarChart, Reference
+    from services.output_validator import validate_output_file
+    from services.report_manifest import build_report_manifest, normalize_manifest_sources
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    date_str = datetime.now().strftime("%d.%m.%Y %H:%M")
+    clean_filters = [str(f).strip() for f in (filters or []) if str(f).strip()]
+    clean_warnings = [str(w).strip() for w in (warnings or []) if str(w).strip()]
+    clean_incons = [str(x).strip() for x in (inconsistencies or []) if str(x).strip()]
+    norm_sources = normalize_manifest_sources(citations)
+
+    # 1) Veriler girdilerini hazırla (varsayılan veya gelen satırlar)
+    rows_input: list[dict[str, Any]] = list(data_rows or [])
+    if not rows_input:
+        rows_input = [
+            {
+                "item": "Kayıtlı Veri Satırı Bulunmadı",
+                "unit": currency_or_unit,
+                "value": None,
+                "kind": "Kaynak Veri",
+                "source_ref": norm_sources[0]["source_ref"] if norm_sources else "—",
+                "source_detail": norm_sources[0]["file_name"] if norm_sources else "Kaynak belirtilmedi",
+                "note": "Belirsiz / Eksik — sessiz sıfır doldurulmadı",
+            }
+        ]
+
+    wb = openpyxl.Workbook()
+    ws_ozet = wb.active
+    ws_ozet.title = "Özet"
+    ws_veriler = wb.create_sheet("Veriler")
+    ws_hesap = wb.create_sheet("Hesaplamalar")
+    ws_kaynak = wb.create_sheet("Kaynaklar")
+    ws_kontrol = wb.create_sheet("Kontroller")
+
+    # ------------------------------------------------------------------
+    # Sayfa 2: Veriler
+    # ------------------------------------------------------------------
+    veriler_headers = [
+        "Sıra",
+        "Kalem / Konu",
+        "Birim / Para Birimi",
+        "Kaynak Değer",
+        "Veri Türü",
+        "Kaynak ID",
+        "Belge / Sürüm / Hücre Konumu",
+        "Veri Durumu / Not",
+    ]
+    ws_veriler.append(veriler_headers)
+    missing_fields: list[str] = []
+    data_row_map: dict[str, int] = {}
+    veriler_numeric_rows: list[int] = []
+
+    for idx, item in enumerate(rows_input, start=1):
+        label = str(item.get("item") or item.get("label") or f"Kalem {idx}").strip()
+        unit = str(item.get("unit") or currency_or_unit).strip()
+        raw_val = item.get("value")
+        is_missing = raw_val is None or (isinstance(raw_val, str) and not raw_val.strip())
+        if is_missing:
+            # Belirsiz veriyi sessizce 0 yapma; None bırak ve eksik kaydına ekle
+            cell_val: Any = None
+            status_note = str(item.get("note") or "Belirsiz / Eksik (Sıfırla doldurulmadı)")
+            missing_fields.append(f"Veriler!D{idx + 1} ({label}): Değer belirsiz/eksik; 0 ile doldurulmadı.")
+        else:
+            cell_val = raw_val
+            status_note = str(item.get("note") or "Doğrulandı / Kaynaklı")
+
+        v_kind = str(item.get("kind") or "Kaynak Veri")
+        s_ref = str(item.get("source_ref") or (norm_sources[0]["source_ref"] if norm_sources else "K-00"))
+        s_det = str(
+            item.get("source_detail")
+            or (
+                f"{norm_sources[0]['file_name']} · {norm_sources[0]['location_label']}"
+                if norm_sources
+                else "Kaynak konumu belirtilmedi"
+            )
+        )
+        ws_veriler.append([idx, label, unit, cell_val, v_kind, s_ref, s_det, status_note])
+        cur_row = ws_veriler.max_row
+        data_row_map[label] = cur_row
+        if isinstance(cell_val, (int, float)) and not isinstance(cell_val, bool):
+            ws_veriler.cell(cur_row, 4).number_format = _currency_number_format(unit)
+            veriler_numeric_rows.append(cur_row)
+
+    style_worksheet(
+        ws_veriler,
+        title=f"{report_title} — Ham Kaynak Verileri",
+        subtitle=f"Proje: {project_name} · Görev: {task_id or '—'} · Belirsiz değerler sıfırla doldurulmaz",
+    )
+    # Kurumsal başlık eklenince Veriler satırları 2 satır kayar (başlık+alt başlık -> veri başlığı 3. satır, ilk veri 4. satır)
+    veriler_header_r = _detect_header_row(ws_veriler)
+    veriler_first_data_r = veriler_header_r + 1
+    veriler_last_data_r = ws_veriler.max_row
+
+    # ------------------------------------------------------------------
+    # Sayfa 3: Hesaplamalar (Kaynak Veri, Varsayım, Hesaplanan Değer ayrı)
+    # ------------------------------------------------------------------
+    hesap_headers = [
+        "Sıra",
+        "Hesaplama Kalemi",
+        "Kaynak Veri (Referans)",
+        "Varsayım / Çarpan",
+        "Hesaplanan Değer",
+        "Birim / Para Birimi",
+        "Yöntem ve Açıklama",
+        "Doğrulama Durumu",
+    ]
+    ws_hesap.append(hesap_headers)
+
+    assumption_lookup: dict[str, tuple[Any, str]] = {}
+    for a in assumptions or []:
+        if isinstance(a, dict) and a.get("name"):
+            assumption_lookup[str(a["name"]).strip()] = (
+                a.get("value", 1),
+                str(a.get("note") or a.get("unit") or ""),
+            )
+
+    calc_list = list(calculation_specs or [])
+    if not calc_list:
+        # Veriler sayfasındaki satırlardan otomatik satır-referanslı hesaplama oluştur
+        for offset in range(len(rows_input)):
+            src_r = veriler_first_data_r + offset
+            item = rows_input[offset]
+            label = str(item.get("item") or item.get("label") or f"Kalem {offset + 1}").strip()
+            unit = str(item.get("unit") or currency_or_unit).strip()
+            raw_val = item.get("value")
+            has_num = isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool)
+            mult = item.get("multiplier", 1)
+            calc_list.append(
+                {
+                    "item": label,
+                    "source_ref_cell": f"=Veriler!D{src_r}" if has_num else None,
+                    "assumption": mult if has_num else None,
+                    "formula": f"=C{{ROW}}*D{{ROW}}" if has_num else None,
+                    "unit": unit,
+                    "description": str(item.get("calc_note") or "Kaynak değer × katsayı/varsayım"),
+                    "missing": not has_num,
+                }
+            )
+
+    hesap_data_rows: list[int] = []
+    for idx, spec in enumerate(calc_list, start=1):
+        row_num_raw = idx + 1  # Başlık eklenmeden önceki satır no; style_worksheet 2 satır ekleyecek
+        # Gerçek satır numarası style_worksheet sonrası +2 olacak; formülü doğrudan nihai koordinatlara değil,
+        # mevcut satıra yazıp style_worksheet ile otomatik kaydıracağız!
+        label = str(spec.get("item") or f"Hesap {idx}")
+        unit = str(spec.get("unit") or currency_or_unit)
+        is_miss = bool(spec.get("missing")) or spec.get("source_ref_cell") in (None, "")
+        src_expr = spec.get("source_ref_cell")
+        assump_val = spec.get("assumption", 1)
+        raw_formula = spec.get("formula")
+        if is_miss:
+            formula_cell = None
+            status_lbl = "Eksik — Hesaplanmadı"
+        else:
+            if isinstance(raw_formula, str) and raw_formula.strip():
+                formula_cell = raw_formula.replace("{ROW}", str(row_num_raw))
+            else:
+                formula_cell = f"=C{row_num_raw}*D{row_num_raw}"
+            status_lbl = "Formül Doğrulanacak"
+
+        ws_hesap.append(
+            [
+                idx,
+                label,
+                src_expr,
+                assump_val if not is_miss else None,
+                formula_cell,
+                unit,
+                str(spec.get("description") or "Doğrulanmış kaynak hesaplaması"),
+                status_lbl,
+            ]
+        )
+        cur_r = ws_hesap.max_row
+        hesap_data_rows.append(cur_r)
+        if not is_miss:
+            ws_hesap.cell(cur_r, 3).number_format = _currency_number_format(unit)
+            ws_hesap.cell(cur_r, 5).number_format = _currency_number_format(unit)
+
+    # Kontrol toplamı satırı
+    first_h_raw = 2
+    last_h_raw = max(first_h_raw, ws_hesap.max_row)
+    has_any_calc_formula = any(
+        isinstance(ws_hesap.cell(r, 5).value, str) and str(ws_hesap.cell(r, 5).value).startswith("=")
+        for r in range(first_h_raw, last_h_raw + 1)
+    )
+    total_src_formula = f"=SUM(C{first_h_raw}:C{last_h_raw})" if has_any_calc_formula else None
+    total_calc_formula = f"=SUM(E{first_h_raw}:E{last_h_raw})" if has_any_calc_formula else None
+    ws_hesap.append(
+        [
+            "",
+            "Kontrol Toplamı",
+            total_src_formula,
+            "",
+            total_calc_formula,
+            currency_or_unit,
+            "Hesaplama satırları kontrol toplamı",
+            "Kontrol Toplamı" if has_any_calc_formula else "Sayısal Toplam Yok",
+        ]
+    )
+    total_h_raw = ws_hesap.max_row
+    ws_hesap.cell(total_h_raw, 3).number_format = _currency_number_format(currency_or_unit)
+    ws_hesap.cell(total_h_raw, 5).number_format = _currency_number_format(currency_or_unit)
+
+    style_worksheet(
+        ws_hesap,
+        title=f"{report_title} — Hesaplamalar ve Varsayımlar",
+        subtitle=f"Kaynak veri, varsayım ve hesaplanan değer ayrı sütunlardadır · Birim: {currency_or_unit}",
+    )
+    hesap_header_r = _detect_header_row(ws_hesap)
+    hesap_first_r = hesap_header_r + 1
+    hesap_total_r = ws_hesap.max_row
+    hesap_last_data_r = max(hesap_first_r, hesap_total_r - 1)
+
+    # ------------------------------------------------------------------
+    # Sayfa 4: Kaynaklar
+    # ------------------------------------------------------------------
+    kaynak_headers = [
+        "Kaynak ID",
+        "Tür",
+        "Dosya Adı / Başlık",
+        "Sürüm ID",
+        "SHA-256",
+        "Sayfa / Bölüm / Hücre Konumu",
+        "Web URL",
+        "Erişim Tarihi",
+    ]
+    ws_kaynak.append(kaynak_headers)
+    if norm_sources:
+        for s in norm_sources:
+            ws_kaynak.append(
+                [
+                    s["source_ref"],
+                    "Web" if s["source_type"] == "web" else "Arşiv",
+                    str(s["file_name"]),
+                    str(s["version_id"]) if s["version_id"] is not None else "—",
+                    str(s["sha256"] or "—"),
+                    s["location_label"],
+                    str(s["url"] or "—"),
+                    str(s["accessed_at"] or "—"),
+                ]
+            )
+    else:
+        ws_kaynak.append(["—", "Yok", "Bağlı kaynak bulunamadı", "—", "—", "—", "—", "—"])
+        missing_fields.append("Kaynaklar: Hiç arşiv veya web kaynak kaydı bağlanmadı.")
+
+    style_worksheet(
+        ws_kaynak,
+        title=f"{report_title} — Kaynakça ve Sürüm İzleme",
+        subtitle="Her satır dosya/sürüm/SHA ve sayfa/bölüm/hücre konumunu içerir",
+    )
+
+    # ------------------------------------------------------------------
+    # Sayfa 1: Özet (Ana sonuçlar + Kapsam/Filtreler + Renk Anahtarı + Grafik)
+    # ------------------------------------------------------------------
+    ws_ozet.append(["Bölüm / Kalem", "Değer / Sonuç", "Birim / Referans", "Açıklama"])
+    ws_ozet.append(["Proje", project_name, "—", "Çalışma kapsamı"])
+    ws_ozet.append(["Tarih / Sürüm", f"{date_str} · {version_label}", version_label, "Rapor sürüm etiketi"])
+    ws_ozet.append(["Görev Kimliği (task_id)", task_id or "—", "Manifest", "İzlenebilir görev kimliği"])
+    ws_ozet.append(
+        [
+            "Kapsam ve Filtreler",
+            scope_summary,
+            ", ".join(clean_filters) if clean_filters else "Filtre yok",
+            "Kullanılan sorgu/filtre kapsamı",
+        ]
+    )
+    ws_ozet.append(
+        [
+            "Toplam Kaynak Değeri",
+            f"=Hesaplamalar!C{hesap_total_r}" if has_any_calc_formula else None,
+            currency_or_unit,
+            "Hesaplamalar sayfasından kontrol toplamı",
+        ]
+    )
+    if has_any_calc_formula:
+        ws_ozet.cell(ws_ozet.max_row, 2).number_format = _currency_number_format(currency_or_unit)
+    ws_ozet.append(
+        [
+            "Toplam Hesaplanan Sonuç",
+            f"=Hesaplamalar!E{hesap_total_r}" if has_any_calc_formula else None,
+            currency_or_unit,
+            "Hesaplamalar sayfası nihai toplamı",
+        ]
+    )
+    if has_any_calc_formula:
+        ws_ozet.cell(ws_ozet.max_row, 2).number_format = _currency_number_format(currency_or_unit)
+    ws_ozet.append(["Kayıtlı Kaynak Sayısı", len(norm_sources), "Adet", "Kaynaklar sayfası ile eşleşir"])
+    ws_ozet.append(["Eksik / Uyarı Sayısı", len(missing_fields) + len(clean_warnings), "Adet", "Kontroller sayfasında listelenir"])
+    ws_ozet.append(["", "", "", ""])
+    ws_ozet.append(["Renk Anahtarı (Legend)", "Durum Sınıfı", "Örnek Etiket", "Anlamı"])
+    ws_ozet.append(["Yeşil Dolgu", "Doğrulandı / Olumlu", "Doğrulandı", "Tüm kaynak/formül kontrolleri geçti"])
+    ws_ozet.append(["Sarı Dolgu", "Uyarı / Kısmi", "Kısmi / Beklemede", "Eksik alan veya uyarı içeriyor"])
+    ws_ozet.append(["Kırmızı Dolgu", "Hata / Olumsuz", "Hata / Uygunsuz", "Başarısız kontrol veya tutarsızlık"])
+    ws_ozet.append(["Açık Gri / Boş", "Belirsiz / Eksik", "—", "Sessizce sıfırla doldurulmaz"])
+
+    style_worksheet(
+        ws_ozet,
+        title=f"{report_title} — Yönetici Özeti",
+        subtitle=f"Proje: {project_name} · Tarih: {date_str} · Durum: {status}",
+    )
+
+    # Renk anahtarı satırlarına gerçek örnek dolguları uygula
+    legend_colors = {
+        "Yesil Dolgu": (STATUS_POSITIVE_FILL, POSITIVE_FONT),
+        "Sari Dolgu": (STATUS_WARNING_FILL, WARNING_FONT),
+        "Kirmizi Dolgu": (STATUS_NEGATIVE_FILL, NEGATIVE_FONT),
+        "Acik Gri / Bos": (ZEBRA_FILL, MUTED_FONT),
+    }
+    for r_i in range(1, ws_ozet.max_row + 1):
+        k = normalize_turkish(str(ws_ozet.cell(r_i, 1).value or "").strip())
+        if k in legend_colors:
+            fill_obj, font_obj = legend_colors[k]
+            ws_ozet.cell(r_i, 1).fill = fill_obj
+            ws_ozet.cell(r_i, 1).font = font_obj
+
+    # Özet sayfasına grafik ekle (Hesaplamalar sayfasındaki sayısal değerlerden)
+    if has_any_calc_formula and hesap_last_data_r >= hesap_first_r:
+        chart = BarChart()
+        chart.type = "col"
+        chart.style = 10
+        chart.title = f"{report_title[:42]} — Kalem Karşılaştırması"
+        chart.y_axis.title = currency_or_unit
+        chart.x_axis.title = "Kalem"
+        data_ref = Reference(ws_hesap, min_col=5, min_row=hesap_header_r, max_row=hesap_last_data_r)
+        cats_ref = Reference(ws_hesap, min_col=2, min_row=hesap_first_r, max_row=hesap_last_data_r)
+        chart.add_data(data_ref, titles_from_data=True)
+        chart.set_categories(cats_ref)
+        chart.width = 16
+        chart.height = 9
+        ws_ozet.add_chart(chart, "F4")
+
+    # ------------------------------------------------------------------
+    # Sayfa 5: Kontroller (Eksik alanlar, tutarsızlıklar, doğrulama)
+    # ------------------------------------------------------------------
+    ws_kontrol.append(["Kontrol No", "Kontrol Başlığı", "Durum", "Ayrıntı / Bulgu"])
+    checks_rows: list[tuple[str, str, str]] = []
+    checks_rows.append(
+        (
+            "Eksik Alan Denetimi",
+            "Uyarı" if missing_fields else "Uygun",
+            "; ".join(missing_fields) if missing_fields else "Eksik sayısal veri yok; belirsiz değer sessizce sıfırlanmadı.",
+        )
+    )
+    checks_rows.append(
+        (
+            "Tutarsızlık / Uyarı Denetimi",
+            "Uyarı" if (clean_incons or clean_warnings) else "Uygun",
+            "; ".join(clean_incons + clean_warnings) if (clean_incons or clean_warnings) else "Rapor içi tutarsızlık saptanmadı.",
+        )
+    )
+    checks_rows.append(
+        (
+            "Kaynak Bağlantı Denetimi",
+            "Uygun" if norm_sources else "Hata",
+            f"{len(norm_sources)} kaynak sürüm/konum kaydı Kaynaklar sayfasına yazıldı." if norm_sources else "Hiç kaynak kaydı bağlanmadı.",
+        )
+    )
+    checks_rows.append(
+        (
+            "Görev Kimliği (task_id)",
+            "Uygun" if task_id else "Uyarı",
+            f"task_id={task_id}" if task_id else "Görev kimliği belirtilmedi.",
+        )
+    )
+    for idx, (title_c, st_c, det_c) in enumerate(checks_rows, start=1):
+        ws_kontrol.append([idx, title_c, st_c, det_c])
+
+    style_worksheet(
+        ws_kontrol,
+        title=f"{report_title} — Doğrulama ve Tutarlılık Kontrolleri",
+        subtitle="Eksik alanlar, tutarsızlıklar ve kaynak/formül doğrulama kayıtları",
+    )
+
+    wb.save(out_path)
+    wb.close()
+
+    # Tüm formülleri yeniden hesapla + OOXML önbelleğini senkronize et
+    recalc_report = polish_excel_file_with_report(out_path)
+    val_res = validate_output_file(
+        out_path,
+        spec={
+            "file_type": "xlsx",
+            "required_sheets": ["Özet", "Veriler", "Hesaplamalar", "Kaynaklar", "Kontroller"],
+        },
+        expected_type="xlsx",
+    )
+
+    manifest = build_report_manifest(
+        report_title=report_title,
+        file_path=out_path,
+        task_id=task_id,
+        project_name=project_name,
+        version_label=version_label,
+        status=status,
+        citations=citations,
+        calculations=[],
+        warnings=clean_warnings + clean_incons + missing_fields,
+        coverage=coverage,
+        validation_result=val_res,
+        recalculation_report=recalc_report,
+    )
+
+    return {
+        "file_path": str(out_path),
+        "file_name": out_path.name,
+        "size_bytes": out_path.stat().st_size if out_path.exists() else 0,
+        "sha256": manifest["file"]["sha256"],
+        "sheets": ["Özet", "Veriler", "Hesaplamalar", "Kaynaklar", "Kontroller"],
+        "recalculated": bool(recalc_report.get("recalculated", False)),
+        "formula_count": int(recalc_report.get("formula_count", 0)),
+        "formula_errors": list(recalc_report.get("formula_errors") or []),
+        "validation": val_res,
+        "verified_badge": manifest["verification"]["verified_badge"],
+        "verification": manifest["verification"],
+        "report_manifest": manifest,
+    }
+

@@ -72,6 +72,38 @@ class PdfExportRequest(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     coverage: Optional[dict[str, Any]] = None
     calculations: list[dict[str, Any]] = Field(default_factory=list)
+    project_name: Optional[str] = Field(default=None, max_length=200)
+    version_label: str = Field(default="v1.0", max_length=40)
+    task_id: Optional[str] = Field(default=None, max_length=80)
+    citations: list[dict[str, Any]] = Field(default_factory=list)
+    exec_summary: Optional[dict[str, Any]] = None
+    methodology: Optional[str] = Field(default=None, max_length=2000)
+    filters: list[str] = Field(default_factory=list)
+    units: list[str] = Field(default_factory=list)
+    appendices: list[dict[str, Any]] = Field(default_factory=list)
+    enforce_verified: bool = False
+
+
+class ExcelExportRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    title: str = Field(default="İstanbulzemin AI Kurumsal Excel Raporu", min_length=1, max_length=200)
+    project_name: str = Field(default="İstanbulzemin Kurumsal Arşiv Analizi", max_length=200)
+    task_id: Optional[str] = Field(default=None, max_length=80)
+    version_label: str = Field(default="v1.0", max_length=40)
+    status: str = Field(default="completed", max_length=40)
+    currency_or_unit: str = Field(default="TL", max_length=32)
+    scope_summary: str = Field(default="Aktif arşiv belgeleri ve doğrulanmış kaynak kayıtları", max_length=500)
+    filters: list[str] = Field(default_factory=list)
+    data_rows: list[dict[str, Any]] = Field(default_factory=list)
+    assumptions: list[dict[str, Any]] = Field(default_factory=list)
+    calculation_specs: list[dict[str, Any]] = Field(default_factory=list)
+    citations: list[dict[str, Any]] = Field(default_factory=list)
+    calculations: list[dict[str, Any]] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    inconsistencies: list[str] = Field(default_factory=list)
+    coverage: Optional[dict[str, Any]] = None
+    save_to_desktop: bool = False
+    enforce_verified: bool = False
 
 
 class MultiLevelSearchRequest(BaseModel):
@@ -304,6 +336,39 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             warnings=req.warnings,
             coverage=req.coverage,
             calculations=req.calculations,
+            project_name=req.project_name,
+            version_label=req.version_label,
+            task_id=req.task_id,
+            citations=req.citations,
+            exec_summary=req.exec_summary,
+            methodology=req.methodology,
+            filters=req.filters,
+            units=req.units,
+            appendices=req.appendices,
+            enforce_verified=req.enforce_verified,
+        )
+
+    @app.post("/api/export/excel")
+    def export_answer_excel(req: ExcelExportRequest) -> dict[str, Any]:
+        return main_vm.query_vm.export_excel(
+            title=req.title,
+            project_name=req.project_name,
+            task_id=req.task_id,
+            version_label=req.version_label,
+            status=req.status,
+            currency_or_unit=req.currency_or_unit,
+            scope_summary=req.scope_summary,
+            filters=req.filters,
+            data_rows=req.data_rows,
+            assumptions=req.assumptions,
+            calculation_specs=req.calculation_specs,
+            citations=req.citations,
+            calculations=req.calculations,
+            warnings=req.warnings,
+            inconsistencies=req.inconsistencies,
+            coverage=req.coverage,
+            save_to_desktop=req.save_to_desktop,
+            enforce_verified=req.enforce_verified,
         )
 
     @app.get("/api/export/pdf/{export_id}")
