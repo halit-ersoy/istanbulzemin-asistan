@@ -206,9 +206,6 @@ class GeneralAssistantService:
         nudge_python_pdf: bool = False,
         conversation_history: Optional[list[dict[str, str]]] = None,
     ) -> str:
-        desktop_dir = str(self.python_executor.desktop_dir.resolve())
-        export_dir = str(self.python_executor.export_dir.resolve())
-
         tools_doc: list[str] = []
         if allow_archive_search:
             tools_doc.append(
@@ -241,9 +238,10 @@ class GeneralAssistantService:
             "- Kullanıcı senden **PDF**, **Excel (.xlsx)**, **Word (.docx)**, **CSV** oluşturmanı veya **masaüstüne dosya kaydetmeni** isterse, "
             "bunu ASLA düz metinle geçiştirme; MUTLAKA `run_python` aracını çağırarak gerçek Python kodu yaz ve çalıştır!\n"
             "- `run_python` çalıştırıp gerçek çıktı almadan ASLA 'Excel/PDF/dosya oluşturuldu' veya 'masaüstüne kaydedildi' yazma!\n"
-            f"- Python içinde hazır ortam değişkenleri vardır:\n"
-            f"  * Masaüstü klasörü (`IZ_DESKTOP_DIR`): `{desktop_dir}`\n"
-            f"  * Çıktı/indirme klasörü (`IZ_EXPORT_DIR`): `{export_dir}`\n"
+            "- Python içinde her görev için izole ortam değişkenleri tanımlıdır (asla sabit kullanıcı Masaüstü yolu yazma):\n"
+            "  * Görev çıktı klasörü (`IZ_TASK_DIR`): İndirmeye açılacak dosyalar için\n"
+            "  * Masaüstü geçici klasörü (`IZ_DESKTOP_DIR`): Doğrulama geçerse Masaüstüne çakışmasız kopyalanır\n"
+            "  * Çıktı/indirme geçici klasörü (`IZ_EXPORT_DIR`): `PdfExportService` vb. için\n"
             "- Excel (.xlsx) oluştururken sade ham tablo yerine **kurumsal başlık bandı, kenarlık, otomatik sütun genişliği, duruma göre renkler (yeşil/kırmızı/kehribar) ve okunaklı sayı formatları** (`3,67E+10` olmaması için `'0'` veya `'#,##0'`, baştaki sıfırlar için `'@'`) kullan; formüllü çalışmalarda kapak/özet sayfasını ayırmak veya başlık alanını veriden önce kurmak tercih edilir ve hazır `style_worksheet` yardımcısı formül adreslerini korur:\n"
             "  ```python\n"
             "  import os, openpyxl\n"
@@ -315,6 +313,16 @@ class GeneralAssistantService:
         has_file_ref = any(k in norm for k in (".xlsx", ".pdf", ".docx", ".csv", "excel dosyasi", "pdf dosyasi", "masaustu"))
         return has_action and has_file_ref
 
+    @staticmethod
+    def _infer_expected_output_type(question: str) -> Optional[str]:
+        norm = normalize_turkish((question or "").lower())
+        wants_xlsx = any(k in norm for k in (".xlsx", "excel", "tablo dosyasi"))
+        wants_pdf = any(k in norm for k in (".pdf", "pdf"))
+        wants_docx = any(k in norm for k in (".docx", "word"))
+        wants_csv = any(k in norm for k in (".csv", "csv"))
+        matches = [t for flag, t in ((wants_xlsx, "xlsx"), (wants_pdf, "pdf"), (wants_docx, "docx"), (wants_csv, "csv")) if flag]
+        return matches[0] if len(matches) == 1 else None
+
     def _run_tool(
         self,
         tool_name: str,
@@ -329,6 +337,8 @@ class GeneralAssistantService:
         archive_top_k: int = 8,
         evidence_entries: Optional[list[dict[str, Any]]] = None,
         calculations: Optional[list[dict[str, Any]]] = None,
+        question: str = "",
+        save_to_desktop: bool = False,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
         tname = tool_name.strip().lower()
@@ -491,19 +501,49 @@ class GeneralAssistantService:
                 return "Hata: 'code' parametresi boş.", new_sources, False
             db_path = getattr(self.engine.catalog, "db_path", ":memory:")
             extra_env = {"IZ_DB_PATH": str(db_path)} if db_path and str(db_path) != ":memory:" else None
-            res = self.python_executor.execute(code, extra_env=extra_env)
-            outs = res.get("created_outputs") or res.get("created_pdfs") or []
+
+            raw_expected = args.get("expected_outputs") or args.get("output_spec") or args.get("outputs")
+            expected_outputs = raw_expected if isinstance(raw_expected, list) else None
+            expected_type = args.get("expected_type") or self._infer_expected_output_type(question)
+            wants_desktop = bool(save_to_desktop) or ("masaustu" in normalize_turkish((question or "").lower()))
+            source_manifest = [
+                {
+                    "doc_id": s.get("doc_id"),
+                    "version_id": s.get("version_id"),
+                    "file_name": s.get("file_name"),
+                    "url": s.get("url"),
+                    "sha256": s.get("sha256"),
+                    "source_type": s.get("source_type"),
+                }
+                for s in sources
+            ]
+
+            res = self.python_executor.execute(
+                code,
+                extra_env=extra_env,
+                expected_outputs=expected_outputs,
+                expected_type=str(expected_type) if expected_type else None,
+                save_to_desktop=wants_desktop,
+                source_manifest=source_manifest,
+            )
+            outs = (res.get("created_outputs") or res.get("created_pdfs") or []) if res.get("ok") else []
+            rejected = list(res.get("rejected_outputs") or [])
             exec_warnings = list(res.get("warnings") or [])
             executed_scripts.append(
                 {
                     "code": code,
                     "ok": res["ok"],
+                    "status": res.get("status") or ("completed" if res["ok"] else "failed"),
+                    "task_id": res.get("task_id"),
+                    "manifest_path": res.get("manifest_path"),
                     "returncode": res["returncode"],
                     "stdout": res["stdout"],
                     "stderr": res["stderr"],
-                    "created_pdfs": res["created_pdfs"],
+                    "created_pdfs": res["created_pdfs"] if res.get("ok") else [],
                     "created_outputs": outs,
+                    "rejected_outputs": rejected,
                     "warnings": exec_warnings,
+                    "retry_blocked_on_partial": bool(res.get("retry_blocked_on_partial")),
                 }
             )
             if calculations is not None and res["ok"] and res.get("stdout"):
@@ -513,27 +553,39 @@ class GeneralAssistantService:
                     "result": str(res["stdout"])[:500],
                     "verified": True,
                 })
-            if res["created_pdfs"]:
+            if res.get("ok") and res["created_pdfs"]:
                 created_pdfs.extend(res["created_pdfs"])
-            if outs:
+            if res.get("ok") and outs:
                 if created_outputs is not None:
                     created_outputs.extend(outs)
                 pdf_made = True
-            summary_parts = [f"returncode={res['returncode']} (ok={res['ok']})"]
+            summary_parts = [f"status={res.get('status')} returncode={res['returncode']} (ok={res['ok']})"]
             if res["stdout"]:
                 summary_parts.append(f"stdout:\n{res['stdout']}")
             if res["stderr"]:
                 summary_parts.append(f"stderr:\n{res['stderr']}")
             if exec_warnings:
                 summary_parts.append("Uyarılar:\n" + "\n".join(f"- {w}" for w in exec_warnings))
-            if outs:
+            if rejected:
+                rej_desc = "\n".join(
+                    f"- {r.get('file_name')}: {r.get('reason') or 'reddedildi'}"
+                    for r in rejected
+                )
+                summary_parts.append(
+                    f"Reddedilen / Yayımlanmayan dosyalar (tanılama alanında tutuldu):\n{rej_desc}"
+                )
+            if res.get("ok") and outs:
                 out_desc = "\n".join(
-                    f"- {p['file_name']} (masaüstü={p.get('desktop_path') or '-'}, indirme={p['download_url']}, boyut={p['size_bytes']} B)"
+                    f"- {p['file_name']} (masaüstü={p.get('desktop_path') or '-'}, indirme={p['download_url']}, boyut={p['size_bytes']} B, sha256={str(p.get('sha256') or '')[:12]})"
                     for p in outs
                 )
                 summary_parts.append(
-                    f"Üretilen dosyalar:\n{out_desc}\n\n"
-                    "[BİLGİ: İstenen dosya başarıyla oluşturuldu. Tekrar `run_python` çağırma; şimdi kullanıcıya temiz Türkçe Markdown özetini yaz.]"
+                    f"Doğrulanan ve yayımlanan dosyalar:\n{out_desc}\n\n"
+                    "[BİLGİ: İstenen dosya başarıyla oluşturuldu ve doğrulandı. Tekrar `run_python` çağırma; şimdi kullanıcıya temiz Türkçe Markdown özetini yaz.]"
+                )
+            elif not res.get("ok"):
+                summary_parts.append(
+                    "[UYARI: İşlem başarısız oldu veya çıktı doğrulamadan geçemedi. Asla 'dosya hazır / oluşturuldu' yazma; hatayı gidererek yeniden üret veya sorunu açıkça raporla.]"
                 )
             return "\n\n".join(summary_parts), new_sources, pdf_made
 
@@ -786,6 +838,8 @@ class GeneralAssistantService:
                     archive_top_k=archive_top_k,
                     evidence_entries=evidence_entries,
                     calculations=calculations,
+                    question=question,
+                    save_to_desktop=save_to_desktop,
                 )
                 if new_sources or not emitted_sources:
                     emitted_sources = True
@@ -799,8 +853,8 @@ class GeneralAssistantService:
                         + (f" · {out_count} dosya üretildi" if file_made else "")
                     )
                     for exec_w in last_exec.get("warnings") or []:
-                        if exec_w not in warnings:
-                            warnings.append(exec_w)
+                        if exec_w not in stream_warnings:
+                            stream_warnings.append(exec_w)
                         notes.append(f"Dosya uyarısı: {exec_w}")
                 elif tool_name == "web_search":
                     web_tool_called = True
