@@ -1,21 +1,41 @@
-"""İstanbulzemin AI — Kurumsal Excel (.xlsx) Biçimlendirme ve Durum Renklendirme Yardımcısı.
+"""İstanbulzemin AI — Kurumsal Excel (.xlsx) Biçimlendirme, Formül Bütünlüğü ve Doğrulama Yardımcısı.
 
 Özellikler:
 - Başlık bandı, kurumsal koyu yeşil/turkuaz tablo başlığı, ince kenarlıklar ve zebra satırlar uygular.
-- Duruma/metne göre otomatik renk vurgusu yapar (örn. Aktif/Giriş/Tamamlandı -> yeşil,
-  Ayrılış/Hata/Kritik -> kırmızı, Beklemede/Uyarı/Eksik -> kehribar, Toplam/Fark -> vurgu mavisi/yeşili).
-- 10+ haneli T.C. Kimlik / Sicil / Fark / Tutar sayılarında Excel'in `3,67E+10` bilimsel gösterimini engeller.
-- Tüm sütun genişliklerini içeriğe göre otomatik ayarlar, başlık satırını dondurur ve filtre ekler.
+- Başlık satırı eklenirken satır/sütun kaymalarını yalnızca ilgili sayfayı hedefleyen formüller,
+  mutlak/karma ($B$2, B$2, $B2) başvurular, sayfalar arası başvurular, adlandırılmış aralıklar,
+  tablolar, koşullu biçimlendirmeler, veri doğrulamalar, birleştirilmiş hücreler ve grafiklerde
+  `openpyxl.formula.Tokenizer` ile güvenli biçimde günceller.
+- Duruma/metne göre otomatik renk vurgusu yapar.
+- 10+ haneli T.C. Kimlik / Sicil / Fark / Tutar sayılarında Excel'in `3,67E+10` bilimsel gösterimini engeller;
+  baştaki sıfırları (`001245`, `0532...`) ve açık `@` metin formatlı kimlik/kod alanlarını korur.
+- Formülleri deterministic Python motoruyla (ve varsa LibreOffice ile) yeniden hesaplayıp OOXML önbellek
+  değerlerini (`<v>`) günceller; hesaplanamayan formüllerde eski önbelleği siler ve açık uyarı üretir.
 """
 
 from __future__ import annotations
 
+import io
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import zipfile
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional
 
 import openpyxl
+from lxml import etree
+from openpyxl.cell.cell import Cell
+from openpyxl.formula import Tokenizer
+from openpyxl.formula.tokenizer import Token
+from openpyxl.formatting.formatting import ConditionalFormattingList
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter
+from openpyxl.worksheet.formula import ArrayFormula
 from openpyxl.worksheet.worksheet import Worksheet
 
 from models.catalog_model import normalize_turkish
@@ -116,6 +136,433 @@ _AMOUNT_HEADER_TOKENS = (
     "odeme",
 )
 
+_CELL_COORD_RE = re.compile(r"^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$")
+_ROW_ONLY_RE = re.compile(r"^(\$?)(\d+)$")
+_COL_ONLY_RE = re.compile(r"^(\$?)([A-Za-z]{1,3})$")
+_EXCEL_ERROR_TOKENS = {"#DIV/0!", "#N/A", "#NAME?", "#NULL!", "#NUM!", "#REF!", "#VALUE!"}
+
+_SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+# ---------------------------------------------------------------------------
+# Formül / Referans Kaydırma Yardımcıları (B02)
+# ---------------------------------------------------------------------------
+
+
+def _unquote_sheet_name(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s.startswith("'") and s.endswith("'"):
+        return s[1:-1].replace("''", "'")
+    return s
+
+
+def _split_sheet_prefix(operand: str) -> tuple[Optional[str], str]:
+    """`Sheet!A1:B2` veya `'Ana Sayfa'!$B$2` ifadesini `(sheet_part, ref_part)` olarak böler."""
+    if "!" not in operand:
+        return None, operand
+    in_quotes = False
+    i = 0
+    while i < len(operand):
+        ch = operand[i]
+        if ch == "'":
+            if in_quotes and i + 1 < len(operand) and operand[i + 1] == "'":
+                i += 2
+                continue
+            in_quotes = not in_quotes
+        elif ch == "!" and not in_quotes:
+            return operand[:i], operand[i + 1 :]
+        i += 1
+    return None, operand
+
+
+def _sheet_matches_target(
+    sheet_part: Optional[str],
+    *,
+    target_sheet: str,
+    current_sheet: str,
+    sheet_order: Optional[list[str]] = None,
+) -> bool:
+    if sheet_part is None:
+        return current_sheet.casefold() == target_sheet.casefold()
+    if "[" in sheet_part or "]" in sheet_part:
+        # Dış çalışma kitabı başvurusu ([other.xlsx]Sheet1!A1) — dokunma
+        return False
+    if ":" in sheet_part and not (sheet_part.startswith("'") and sheet_part.endswith("'")):
+        # 3B sayfa aralığı: Sheet1:Sheet3
+        parts = sheet_part.split(":", 1)
+        s_start = _unquote_sheet_name(parts[0]).casefold()
+        s_end = _unquote_sheet_name(parts[1]).casefold()
+        if sheet_order:
+            lowered = [s.casefold() for s in sheet_order]
+            t_cf = target_sheet.casefold()
+            if s_start in lowered and s_end in lowered and t_cf in lowered:
+                lo, hi = sorted((lowered.index(s_start), lowered.index(s_end)))
+                return lo <= lowered.index(t_cf) <= hi
+        return target_sheet.casefold() in (s_start, s_end)
+    return _unquote_sheet_name(sheet_part).casefold() == target_sheet.casefold()
+
+
+def _shift_coord_part(part: str, *, row_delta: int, min_row: int) -> str:
+    m_cell = _CELL_COORD_RE.match(part)
+    if m_cell:
+        col_abs, col, row_abs, row_s = m_cell.groups()
+        row = int(row_s)
+        if row >= min_row:
+            row = max(1, row + row_delta)
+        return f"{col_abs}{col}{row_abs}{row}"
+
+    m_row = _ROW_ONLY_RE.match(part)
+    if m_row:
+        row_abs, row_s = m_row.groups()
+        row = int(row_s)
+        if row >= min_row:
+            row = max(1, row + row_delta)
+        return f"{row_abs}{row}"
+
+    return part
+
+
+def _shift_range_token_value(
+    token_val: str,
+    *,
+    target_sheet: str,
+    current_sheet: str,
+    row_delta: int,
+    min_row: int = 1,
+    sheet_order: Optional[list[str]] = None,
+) -> str:
+    sheet_part, ref_part = _split_sheet_prefix(token_val)
+    if "[" in ref_part or "]" in ref_part:
+        # Yapısal tablo başvurusu (Table1[Kolon]) — satır numarası içermez
+        return token_val
+    if not _sheet_matches_target(
+        sheet_part,
+        target_sheet=target_sheet,
+        current_sheet=current_sheet,
+        sheet_order=sheet_order,
+    ):
+        return token_val
+
+    if ":" in ref_part:
+        left, right = ref_part.split(":", 1)
+        new_ref = (
+            f"{_shift_coord_part(left, row_delta=row_delta, min_row=min_row)}:"
+            f"{_shift_coord_part(right, row_delta=row_delta, min_row=min_row)}"
+        )
+    else:
+        new_ref = _shift_coord_part(ref_part, row_delta=row_delta, min_row=min_row)
+
+    return f"{sheet_part}!{new_ref}" if sheet_part is not None else new_ref
+
+
+def shift_formula_references(
+    formula: str,
+    *,
+    target_sheet: str,
+    current_sheet: str,
+    row_delta: int,
+    min_row: int = 1,
+    sheet_order: Optional[list[str]] = None,
+) -> str:
+    """Bir Excel formülündeki hedef sayfa başvurularını `Tokenizer` ile güvenli biçimde kaydırır."""
+    if not formula or row_delta == 0:
+        return formula
+    has_equals = formula.startswith("=")
+    parse_input = formula if has_equals else f"={formula}"
+    try:
+        tok = Tokenizer(parse_input)
+    except Exception:
+        return formula
+
+    rebuilt: list[str] = []
+    for item in tok.items:
+        val = item.value
+        if item.type == Token.OPERAND and item.subtype == Token.RANGE:
+            val = _shift_range_token_value(
+                val,
+                target_sheet=target_sheet,
+                current_sheet=current_sheet,
+                row_delta=row_delta,
+                min_row=min_row,
+                sheet_order=sheet_order,
+            )
+        rebuilt.append(val)
+
+    result = "".join(rebuilt)
+    return f"={result}" if has_equals else result
+
+
+def shift_range_ref(
+    ref_str: str,
+    *,
+    target_sheet: str,
+    current_sheet: str,
+    row_delta: int,
+    min_row: int = 1,
+    sheet_order: Optional[list[str]] = None,
+) -> str:
+    """Tekli/çoklu aralık veya grafik/tablo/birleştirme başvuru dizgesini kaydırır."""
+    if not ref_str or row_delta == 0:
+        return ref_str
+    return shift_formula_references(
+        ref_str,
+        target_sheet=target_sheet,
+        current_sheet=current_sheet,
+        row_delta=row_delta,
+        min_row=min_row,
+        sheet_order=sheet_order,
+    )
+
+
+def _shift_series_ref(
+    num_or_str_ref: Any,
+    *,
+    target_sheet: str,
+    current_sheet: str,
+    row_delta: int,
+    min_row: int,
+    sheet_order: list[str],
+) -> None:
+    if num_or_str_ref is None:
+        return
+    for attr in ("numRef", "strRef"):
+        ref_obj = getattr(num_or_str_ref, attr, None)
+        if ref_obj is not None and getattr(ref_obj, "f", None):
+            ref_obj.f = shift_range_ref(
+                ref_obj.f,
+                target_sheet=target_sheet,
+                current_sheet=current_sheet,
+                row_delta=row_delta,
+                min_row=min_row,
+                sheet_order=sheet_order,
+            )
+
+
+def _insert_rows_and_shift_workbook(ws: Worksheet, amount: int, min_row: int = 1) -> None:
+    """`ws` üzerinde `min_row` konumuna `amount` satır ekler ve çalışma kitabındaki tüm referansları kaydırır."""
+    if amount <= 0:
+        return
+
+    wb = ws.parent
+    target_sheet = ws.title
+    sheet_order = [s.title for s in wb.worksheets] if wb is not None else [target_sheet]
+
+    # 1. insert_rows öncesi birleştirme, tablo, filtre, koşullu biçimlendirme ve veri doğrulamayı al
+    saved_merges = [str(rng) for rng in list(ws.merged_cells.ranges)]
+    for rng_str in saved_merges:
+        ws.unmerge_cells(rng_str)
+
+    saved_freeze = ws.freeze_panes
+    saved_auto_filter = ws.auto_filter.ref
+    if saved_auto_filter:
+        ws.auto_filter.ref = None
+
+    saved_cf = [(str(cf.sqref), list(cf.rules)) for cf in ws.conditional_formatting]
+    ws.conditional_formatting = ConditionalFormattingList()
+
+    # 2. Fiziksel satır eklemesi
+    ws.insert_rows(min_row, amount=amount)
+
+    # 3. Sayfa içi yapıları kaydırılmış koordinatlarla geri kur
+    for rng_str in saved_merges:
+        shifted_rng = shift_range_ref(
+            rng_str,
+            target_sheet=target_sheet,
+            current_sheet=target_sheet,
+            row_delta=amount,
+            min_row=min_row,
+            sheet_order=sheet_order,
+        )
+        ws.merge_cells(shifted_rng)
+
+    if saved_freeze:
+        ws.freeze_panes = shift_range_ref(
+            str(saved_freeze),
+            target_sheet=target_sheet,
+            current_sheet=target_sheet,
+            row_delta=amount,
+            min_row=min_row,
+            sheet_order=sheet_order,
+        )
+
+    if saved_auto_filter:
+        ws.auto_filter.ref = shift_range_ref(
+            saved_auto_filter,
+            target_sheet=target_sheet,
+            current_sheet=target_sheet,
+            row_delta=amount,
+            min_row=min_row,
+            sheet_order=sheet_order,
+        )
+
+    for tbl in list(ws.tables.values()):
+        if tbl.ref:
+            tbl.ref = shift_range_ref(
+                tbl.ref,
+                target_sheet=target_sheet,
+                current_sheet=target_sheet,
+                row_delta=amount,
+                min_row=min_row,
+                sheet_order=sheet_order,
+            )
+        if getattr(tbl, "autoFilter", None) is not None and getattr(tbl.autoFilter, "ref", None):
+            tbl.autoFilter.ref = shift_range_ref(
+                tbl.autoFilter.ref,
+                target_sheet=target_sheet,
+                current_sheet=target_sheet,
+                row_delta=amount,
+                min_row=min_row,
+                sheet_order=sheet_order,
+            )
+
+    for sqref_str, rules in saved_cf:
+        new_sqref = " ".join(
+            shift_range_ref(
+                part,
+                target_sheet=target_sheet,
+                current_sheet=target_sheet,
+                row_delta=amount,
+                min_row=min_row,
+                sheet_order=sheet_order,
+            )
+            for part in str(sqref_str).split()
+        )
+        for rule in rules:
+            if getattr(rule, "formula", None):
+                rule.formula = [
+                    shift_formula_references(
+                        f,
+                        target_sheet=target_sheet,
+                        current_sheet=target_sheet,
+                        row_delta=amount,
+                        min_row=min_row,
+                        sheet_order=sheet_order,
+                    )
+                    if isinstance(f, str)
+                    else f
+                    for f in rule.formula
+                ]
+            ws.conditional_formatting.add(new_sqref, rule)
+
+    # 4. Tüm çalışma kitabındaki hücre formülleri, veri doğrulamaları ve grafikleri güncelle
+    all_sheets = wb.worksheets if wb is not None else [ws]
+    for sheet in all_sheets:
+        cur_name = sheet.title
+        for row in sheet.iter_rows():
+            for cell in row:
+                val = cell.value
+                if isinstance(val, str) and val.startswith("="):
+                    cell.value = shift_formula_references(
+                        val,
+                        target_sheet=target_sheet,
+                        current_sheet=cur_name,
+                        row_delta=amount,
+                        min_row=min_row,
+                        sheet_order=sheet_order,
+                    )
+                elif isinstance(val, ArrayFormula) and isinstance(val.text, str) and val.text.startswith("="):
+                    val.text = shift_formula_references(
+                        val.text,
+                        target_sheet=target_sheet,
+                        current_sheet=cur_name,
+                        row_delta=amount,
+                        min_row=min_row,
+                        sheet_order=sheet_order,
+                    )
+                    if val.ref and cur_name.casefold() == target_sheet.casefold():
+                        val.ref = shift_range_ref(
+                            val.ref,
+                            target_sheet=target_sheet,
+                            current_sheet=cur_name,
+                            row_delta=amount,
+                            min_row=min_row,
+                            sheet_order=sheet_order,
+                        )
+
+        dv_list = getattr(getattr(sheet, "data_validations", None), "dataValidation", None) or []
+        for dv in dv_list:
+            if cur_name.casefold() == target_sheet.casefold() and getattr(dv, "sqref", None):
+                shifted_sq = " ".join(
+                    shift_range_ref(
+                        part,
+                        target_sheet=target_sheet,
+                        current_sheet=cur_name,
+                        row_delta=amount,
+                        min_row=min_row,
+                        sheet_order=sheet_order,
+                    )
+                    for part in str(dv.sqref).split()
+                )
+                dv.sqref = shifted_sq
+            for attr in ("formula1", "formula2"):
+                f_val = getattr(dv, attr, None)
+                if isinstance(f_val, str) and f_val:
+                    setattr(
+                        dv,
+                        attr,
+                        shift_formula_references(
+                            f_val,
+                            target_sheet=target_sheet,
+                            current_sheet=cur_name,
+                            row_delta=amount,
+                            min_row=min_row,
+                            sheet_order=sheet_order,
+                        ),
+                    )
+
+        for chart in getattr(sheet, "_charts", []) or []:
+            for series in getattr(chart, "series", []) or []:
+                for attr in ("val", "cat", "xVal", "yVal", "bubbleSize"):
+                    _shift_series_ref(
+                        getattr(series, attr, None),
+                        target_sheet=target_sheet,
+                        current_sheet=cur_name,
+                        row_delta=amount,
+                        min_row=min_row,
+                        sheet_order=sheet_order,
+                    )
+                title_obj = getattr(series, "title", None)
+                if title_obj is not None:
+                    _shift_series_ref(
+                        title_obj,
+                        target_sheet=target_sheet,
+                        current_sheet=cur_name,
+                        row_delta=amount,
+                        min_row=min_row,
+                        sheet_order=sheet_order,
+                    )
+
+    # 5. Adlandırılmış aralıklar (DefinedNames)
+    if wb is not None and getattr(wb, "defined_names", None) is not None:
+        target_idx = sheet_order.index(target_sheet) if target_sheet in sheet_order else None
+        for dn in wb.defined_names.values():
+            attr_text = getattr(dn, "attr_text", None)
+            if not isinstance(attr_text, str) or not attr_text:
+                continue
+            local_id = getattr(dn, "localSheetId", None)
+            if local_id is not None and 0 <= local_id < len(sheet_order):
+                dn_current_sheet = sheet_order[local_id]
+            elif target_idx is not None and "!" not in attr_text:
+                # Kısmi/sayfa adı olmayan global adlandırılmış aralık dokunulmaz
+                dn_current_sheet = "__none__"
+            else:
+                dn_current_sheet = "__none__"
+            dn.attr_text = shift_formula_references(
+                attr_text,
+                target_sheet=target_sheet,
+                current_sheet=dn_current_sheet,
+                row_delta=amount,
+                min_row=min_row,
+                sheet_order=sheet_order,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Biçimlendirme Yardımcıları
+# ---------------------------------------------------------------------------
+
 
 def _has_custom_fill(cell: Any) -> bool:
     fill = getattr(cell, "fill", None)
@@ -129,20 +576,52 @@ def _has_custom_fill(cell: Any) -> bool:
     return rgb not in {"", "00000000", "FFFFFFFF"}
 
 
+def _get_fill_rgb(cell: Any) -> str:
+    fill = getattr(cell, "fill", None)
+    if fill is None:
+        return ""
+    fg = getattr(fill, "fgColor", None)
+    return str(getattr(fg, "rgb", "") or "").upper()
+
+
+def _has_title_banner(ws: Worksheet) -> bool:
+    """Sayfanın 1. satırında zaten kurumsal başlık bandı olup olmadığını saptar."""
+    if ws.max_row < 1 or ws.max_column < 1:
+        return False
+    rgb1 = _get_fill_rgb(ws.cell(1, 1))
+    if rgb1.endswith("14362D"):
+        return True
+    for rng in ws.merged_cells.ranges:
+        if rng.min_row == 1 and rng.max_col > rng.min_col and _has_custom_fill(ws.cell(1, 1)):
+            return True
+    return False
+
+
 def _detect_header_row(ws: Worksheet) -> int:
-    """Tablo başlık satırını (1-indeksli) bulur."""
+    """Tablo başlık satırını (1-indeksli) bulur; kurumsal başlık/alt başlık bantlarını atlar."""
     merged_rows = {rng.min_row for rng in ws.merged_cells.ranges if rng.max_col > rng.min_col}
-    for row_idx in range(1, min(ws.max_row, 8) + 1):
-        if row_idx in merged_rows:
+    banner_rows: set[int] = set()
+    if _has_title_banner(ws):
+        banner_rows.add(1)
+        if ws.max_row >= 2 and (
+            _get_fill_rgb(ws.cell(2, 1)).endswith("EDF4F0") or 2 in merged_rows
+        ):
+            banner_rows.add(2)
+
+    first_non_empty_candidate: Optional[int] = None
+    for row_idx in range(1, min(ws.max_row, 10) + 1):
+        if row_idx in banner_rows or row_idx in merged_rows:
             continue
         non_empty = [
             ws.cell(row=row_idx, column=c).value
             for c in range(1, ws.max_column + 1)
             if ws.cell(row=row_idx, column=c).value not in (None, "")
         ]
+        if non_empty and first_non_empty_candidate is None:
+            first_non_empty_candidate = row_idx
         if len(non_empty) >= 2:
             return row_idx
-    return 1
+    return first_non_empty_candidate or 1
 
 
 def _classify_status(text_val: str, col_header: str) -> Optional[str]:
@@ -151,7 +630,6 @@ def _classify_status(text_val: str, col_header: str) -> Optional[str]:
         return None
     norm_hdr = normalize_turkish((col_header or "").strip().lower())
 
-    # Uzun açıklamalarda yanlış pozitif olmaması için kısa/orta durum veya tarih içeren ayrılış alanları
     if any(tok in norm_val for tok in _NEGATIVE_TOKENS):
         return "negative"
     if any(tok in norm_val for tok in _WARNING_TOKENS):
@@ -159,13 +637,17 @@ def _classify_status(text_val: str, col_header: str) -> Optional[str]:
     if any(tok in norm_val for tok in _POSITIVE_TOKENS):
         return "positive"
 
-    # İşten ayrılış tarihi doluysa kırmızı/uyarı vurgusu
     if "ayrilis" in norm_hdr and norm_val not in {"-", "—", "yok", "devam"}:
         return "negative"
     return None
 
 
 def _fix_number_format(cell: Any, col_header: str) -> None:
+    """Sayısal gösterimi düzeltir; açık metin biçimini (`@`) ve baştaki sıfırları (`001245`) korur."""
+    existing_fmt = getattr(cell, "number_format", "General")
+    if existing_fmt not in ("General", "", None):
+        return
+
     val = cell.value
     norm_hdr = normalize_turkish((col_header or "").lower())
     is_id_col = any(tok in norm_hdr for tok in _ID_HEADER_TOKENS)
@@ -173,15 +655,27 @@ def _fix_number_format(cell: Any, col_header: str) -> None:
 
     if isinstance(val, str):
         s = val.strip()
-        if s.isascii() and s.isdigit() and 6 <= len(s) <= 14 and not s.startswith("0"):
-            val = int(s)
-            cell.value = val
+        if s.startswith("="):
+            return
+        if s.isascii() and s.isdigit():
+            # Baştaki sıfırlı kod/telefon/sicil değerlerini metin (@) olarak koru
+            if len(s) >= 2 and s.startswith("0"):
+                cell.number_format = "@"
+                return
+            if 6 <= len(s) <= 14:
+                val = int(s)
+                cell.value = val
+            else:
+                return
+        elif is_id_col and len(s) >= 4 and (s.startswith("+") or any(ch.isdigit() for ch in s)):
+            # +90 532 ..., 001-245 gibi kimlik/telefon dizgelerini metin olarak koru
+            if s.startswith("+") or "-" in s:
+                cell.number_format = "@"
+            return
         else:
             return
 
     if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return
-    if getattr(cell, "number_format", "General") not in ("General", "", None):
         return
 
     if isinstance(val, int):
@@ -207,13 +701,11 @@ def _autofit_columns(ws: Worksheet, header_row: int) -> None:
             val = cell.value
             if val is None:
                 continue
-            s = str(val)
+            s = val.text if isinstance(val, ArrayFormula) else str(val)
             if s.startswith("="):
                 s_len = 14
             else:
-                # Çok satırlı hücrelerde en uzun satırı ölç
                 s_len = max((len(line) for line in s.splitlines()), default=0)
-            # Binlik ayraçlı sayılar için biraz pay ekle
             if isinstance(val, (int, float)) and not isinstance(val, bool) and abs(val) >= 1000:
                 s_len += 3
             if s_len > max_len:
@@ -231,12 +723,18 @@ def style_worksheet(
     subtitle: Optional[str] = None,
     force_style: bool = False,
 ) -> Worksheet:
-    """Bir çalışma sayfasını kurumsal renkler, durum vurgusu ve okunaklı sayı biçimleriyle düzenler."""
+    """Bir çalışma sayfasını kurumsal renkler, durum vurgusu ve okunaklı sayı biçimleriyle düzenler.
+
+    Satır eklendiğinde formüller, mutlak/karma/sayfalar arası başvurular, adlandırılmış aralıklar,
+    tablolar, koşullu biçimlendirmeler, veri doğrulamalar, birleştirilmiş hücreler ve grafikler
+    otomatik olarak güncellenir. İkinci çağrıda idempotent davranır.
+    """
     if ws.max_row < 1 or ws.max_column < 1:
         return ws
 
-    if title and not ws.merged_cells.ranges and ws.cell(1, 1).value != title:
-        ws.insert_rows(1, amount=2 if subtitle else 1)
+    if title and not _has_title_banner(ws) and ws.cell(1, 1).value != title:
+        shift_amount = 2 if subtitle else 1
+        _insert_rows_and_shift_workbook(ws, amount=shift_amount, min_row=1)
         end_col = max(ws.max_column, 2)
         ws.cell(1, 1, title)
         for c in range(1, end_col + 1):
@@ -259,7 +757,6 @@ def style_worksheet(
     header_row = _detect_header_row(ws)
     headers = [str(ws.cell(row=header_row, column=c).value or "") for c in range(1, ws.max_column + 1)]
 
-    # Zaten YZ tarafından renkli biçimlendirilmiş mi kontrol et
     already_styled = not force_style and any(
         _has_custom_fill(ws.cell(row=header_row, column=c)) for c in range(1, ws.max_column + 1)
     )
@@ -290,13 +787,18 @@ def style_worksheet(
                 col_hdr = headers[col_idx - 1]
                 norm_hdr = normalize_turkish(col_hdr.lower())
                 val = cell.value
+                is_formula = (isinstance(val, str) and val.startswith("=")) or isinstance(val, ArrayFormula)
 
                 cell.border = CELL_BORDER
                 _fix_number_format(cell, col_hdr)
                 val = cell.value
 
                 if not _has_custom_fill(cell):
-                    status_kind = _classify_status(str(val or ""), col_hdr) if isinstance(val, str) else None
+                    status_kind = (
+                        _classify_status(str(val or ""), col_hdr)
+                        if (isinstance(val, str) and not is_formula)
+                        else None
+                    )
                     if status_kind == "positive":
                         cell.fill = STATUS_POSITIVE_FILL
                         cell.font = POSITIVE_FONT
@@ -321,7 +823,7 @@ def style_worksheet(
                             cell.font = BODY_FONT
 
                 # Hizalama
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if is_formula or (isinstance(val, (int, float)) and not isinstance(val, bool)):
                     cell.alignment = Alignment(horizontal="right", vertical="center")
                 elif str(val or "").strip() in {"-", "—"}:
                     cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -335,7 +837,6 @@ def style_worksheet(
         if ws.max_row > header_row and ws.max_column >= 2 and not ws.auto_filter.ref:
             ws.auto_filter.ref = f"A{header_row}:{get_column_letter(ws.max_column)}{ws.max_row}"
     else:
-        # YZ kendi stilini kurmuşsa renkleri bozmadan yalnızca bilimsel gösterim ve eksik kenarlıkları koru
         for row_idx in range(header_row + 1, ws.max_row + 1):
             for col_idx in range(1, ws.max_column + 1):
                 _fix_number_format(ws.cell(row=row_idx, column=col_idx), headers[col_idx - 1])
@@ -345,16 +846,831 @@ def style_worksheet(
     return ws
 
 
-def polish_excel_file(xlsx_path: Path) -> bool:
-    """Diskteki bir .xlsx dosyasını okur, gerekiyorsa kurumsal stil ve sayı formatı uygular."""
+# ---------------------------------------------------------------------------
+# Formül Değerlendirici ve OOXML Önbellek Senkronizasyonu (B02 Adım 5-6)
+# ---------------------------------------------------------------------------
+
+
+class _FormulaError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _UnsupportedFormula(Exception):
+    pass
+
+
+class _WorkbookFormulaEvaluator:
+    """Yaygın Excel formüllerini çalışma kitabı genelinde deterministic hesaplar."""
+
+    def __init__(self, wb: openpyxl.Workbook) -> None:
+        self.wb = wb
+        self.sheet_map: dict[str, Worksheet] = {ws.title.casefold(): ws for ws in wb.worksheets}
+        self.cache: dict[tuple[str, str], Any] = {}
+        self.visiting: set[tuple[str, str]] = set()
+
+    @staticmethod
+    def _to_number(val: Any) -> float:
+        if val is None or val == "":
+            return 0.0
+        if isinstance(val, bool):
+            return 1.0 if val else 0.0
+        if isinstance(val, (int, float)):
+            return float(val)
+        if isinstance(val, str):
+            s = val.strip()
+            if s in _EXCEL_ERROR_TOKENS:
+                raise _FormulaError(s, f"Excel hatası: {s}")
+            try:
+                return float(s)
+            except ValueError as exc:
+                raise _FormulaError("#VALUE!", f"Sayıya çevrilemedi: {val!r}") from exc
+        raise _FormulaError("#VALUE!", f"Geçersiz sayısal değer: {val!r}")
+
+    @staticmethod
+    def _to_bool(val: Any) -> bool:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return val != 0
+        if val is None or val == "":
+            return False
+        if isinstance(val, str):
+            u = val.strip().upper()
+            if u == "TRUE" or u == "DOĞRU":
+                return True
+            if u == "FALSE" or u == "YANLIŞ":
+                return False
+        raise _FormulaError("#VALUE!", f"Mantıksal değere çevrilemedi: {val!r}")
+
+    @staticmethod
+    def _clean_number(num: float) -> int | float:
+        if not math.isfinite(num):
+            raise _FormulaError("#NUM!", "Sayısal taşma")
+        if abs(num - round(num)) < 1e-12 and abs(num) < 1e15:
+            return int(round(num))
+        return num
+
+    def _get_sheet(self, name: str) -> Worksheet:
+        ws = self.sheet_map.get(name.casefold())
+        if ws is None:
+            raise _FormulaError("#REF!", f"Sayfa bulunamadı: {name}")
+        return ws
+
+    def _eval_cell(self, sheet_name: str, coord: str) -> Any:
+        norm_coord = coord.replace("$", "").upper()
+        ws = self._get_sheet(sheet_name)
+        key = (ws.title.casefold(), norm_coord)
+        if key in self.cache:
+            return self.cache[key]
+        if key in self.visiting:
+            raise _FormulaError("#REF!", f"Döngüsel başvuru: {ws.title}!{norm_coord}")
+
+        cell = ws[norm_coord]
+        val = cell.value
+        if isinstance(val, ArrayFormula):
+            formula_text = val.text
+        elif isinstance(val, str) and val.startswith("="):
+            formula_text = val
+        else:
+            return val
+
+        self.visiting.add(key)
+        try:
+            computed = self.evaluate_formula(formula_text, ws.title)
+            self.cache[key] = computed
+            return computed
+        finally:
+            self.visiting.discard(key)
+
+    def _expand_range(self, range_token: str, current_sheet: str) -> list[list[Any]]:
+        sheet_part, ref_part = _split_sheet_prefix(range_token)
+        if "[" in ref_part or (sheet_part and ("[" in sheet_part or ":" in sheet_part)):
+            raise _UnsupportedFormula(f"Desteklenmeyen aralık: {range_token}")
+
+        if sheet_part is None:
+            target_ws = self._get_sheet(current_sheet)
+        else:
+            target_ws = self._get_sheet(_unquote_sheet_name(sheet_part))
+
+        clean_ref = ref_part.replace("$", "")
+        if ":" not in clean_ref:
+            return [[self._eval_cell(target_ws.title, clean_ref)]]
+
+        left, right = clean_ref.split(":", 1)
+        m_left = _CELL_COORD_RE.match(left)
+        m_right = _CELL_COORD_RE.match(right)
+        if not m_left or not m_right:
+            raise _UnsupportedFormula(f"Desteklenmeyen aralık biçimi: {range_token}")
+
+        c1 = column_index_from_string(m_left.group(2).upper())
+        r1 = int(m_left.group(4))
+        c2 = column_index_from_string(m_right.group(2).upper())
+        r2 = int(m_right.group(4))
+        if c1 > c2:
+            c1, c2 = c2, c1
+        if r1 > r2:
+            r1, r2 = r2, r1
+
+        if (r2 - r1 + 1) * (c2 - c1 + 1) > 100_000:
+            raise _UnsupportedFormula(f"Aşırı büyük aralık: {range_token}")
+
+        matrix: list[list[Any]] = []
+        for r in range(r1, r2 + 1):
+            row_vals: list[Any] = []
+            for c in range(c1, c2 + 1):
+                coord = f"{get_column_letter(c)}{r}"
+                row_vals.append(self._eval_cell(target_ws.title, coord))
+            matrix.append(row_vals)
+        return matrix
+
+    def _resolve_range_or_name(self, token_val: str, current_sheet: str) -> Any:
+        # Adlandırılmış aralık kontrolü
+        if "!" not in token_val and ":" not in token_val and not _CELL_COORD_RE.match(token_val):
+            dn = self.wb.defined_names.get(token_val)
+            if dn is not None and getattr(dn, "attr_text", None):
+                attr = str(dn.attr_text).strip()
+                if "," in attr:
+                    raise _UnsupportedFormula(f"Çok parçalı adlandırılmış aralık: {token_val}")
+                return self._expand_range(attr, current_sheet)
+            raise _UnsupportedFormula(f"Bilinmeyen ad/başvuru: {token_val}")
+
+        if ":" in token_val.split("!", 1)[-1]:
+            return _RangeValue(self._expand_range(token_val, current_sheet))
+
+        sheet_part, ref_part = _split_sheet_prefix(token_val)
+        if sheet_part and ("[" in sheet_part or ":" in sheet_part):
+            raise _UnsupportedFormula(f"Dış/3B başvuru: {token_val}")
+        target_sheet = current_sheet if sheet_part is None else _unquote_sheet_name(sheet_part)
+        m = _CELL_COORD_RE.match(ref_part)
+        if not m:
+            raise _UnsupportedFormula(f"Bilinmeyen başvuru: {token_val}")
+        return self._eval_cell(target_sheet, f"{m.group(2)}{m.group(4)}")
+
+    def evaluate_formula(self, formula: str, current_sheet: str) -> Any:
+        if not formula or not formula.startswith("="):
+            return formula
+        try:
+            tok = Tokenizer(formula)
+        except Exception as exc:
+            raise _UnsupportedFormula(f"Formül ayrıştırılamadı: {formula}") from exc
+
+        tokens = [t for t in tok.items if t.type != Token.WSPACE]
+        pos = 0
+
+        def peek() -> Optional[Token]:
+            return tokens[pos] if pos < len(tokens) else None
+
+        def consume() -> Token:
+            nonlocal pos
+            t = tokens[pos]
+            pos += 1
+            return t
+
+        def parse_comparison() -> Any:
+            left = parse_concat()
+            while (t := peek()) is not None and t.type == Token.OP_IN and t.value in ("=", "<>", "<", "<=", ">", ">="):
+                op = consume().value
+                right = parse_concat()
+                left = self._apply_comparison(op, left, right)
+            return left
+
+        def parse_concat() -> Any:
+            left = parse_add()
+            while (t := peek()) is not None and t.type == Token.OP_IN and t.value == "&":
+                consume()
+                right = parse_add()
+                l_s = "" if left is None else str(left)
+                r_s = "" if right is None else str(right)
+                left = l_s + r_s
+            return left
+
+        def parse_add() -> Any:
+            left = parse_mul()
+            while (t := peek()) is not None and t.type == Token.OP_IN and t.value in ("+", "-"):
+                op = consume().value
+                right = parse_mul()
+                a, b = self._to_number(left), self._to_number(right)
+                left = self._clean_number(a + b if op == "+" else a - b)
+            return left
+
+        def parse_mul() -> Any:
+            left = parse_pow()
+            while (t := peek()) is not None and t.type == Token.OP_IN and t.value in ("*", "/"):
+                op = consume().value
+                right = parse_pow()
+                a, b = self._to_number(left), self._to_number(right)
+                if op == "/":
+                    if b == 0:
+                        raise _FormulaError("#DIV/0!", "Sıfıra bölme hatası")
+                    left = self._clean_number(a / b)
+                else:
+                    left = self._clean_number(a * b)
+            return left
+
+        def parse_pow() -> Any:
+            left = parse_unary()
+            if (t := peek()) is not None and t.type == Token.OP_IN and t.value == "^":
+                consume()
+                right = parse_pow()
+                a, b = self._to_number(left), self._to_number(right)
+                left = self._clean_number(a**b)
+            return left
+
+        def parse_unary() -> Any:
+            t = peek()
+            if t is not None and t.type == Token.OP_PRE and t.value in ("+", "-"):
+                op = consume().value
+                val = parse_unary()
+                num = self._to_number(val)
+                return self._clean_number(-num if op == "-" else num)
+            return parse_postfix()
+
+        def parse_postfix() -> Any:
+            val = parse_primary()
+            while (t := peek()) is not None and t.type == Token.OP_POST and t.value == "%":
+                consume()
+                val = self._clean_number(self._to_number(val) / 100.0)
+            return val
+
+        def parse_primary() -> Any:
+            t = peek()
+            if t is None:
+                raise _UnsupportedFormula("Beklenmeyen formül sonu")
+
+            if t.type == Token.PAREN and t.subtype == Token.OPEN:
+                consume()
+                val = parse_comparison()
+                closing = peek()
+                if closing is None or closing.type != Token.PAREN or closing.subtype != Token.CLOSE:
+                    raise _UnsupportedFormula("Kapanmamış parantez")
+                consume()
+                return val
+
+            if t.type == Token.FUNC and t.subtype == Token.OPEN:
+                func_name = consume().value[:-1].strip().upper()
+                # IFERROR özel: hataları yakalayabilir
+                if func_name == "IFERROR":
+                    if (p := peek()) is not None and p.type == Token.FUNC and p.subtype == Token.CLOSE:
+                        raise _UnsupportedFormula("IFERROR en az 2 argüman ister")
+                    try:
+                        first_val = parse_comparison()
+                        first_err = None
+                    except _FormulaError as fe:
+                        first_val = None
+                        first_err = fe
+                    if (sep := peek()) is None or sep.type != Token.SEP:
+                        raise _UnsupportedFormula("IFERROR ikinci argüman eksik")
+                    consume()
+                    fallback_val = parse_comparison()
+                    closing = peek()
+                    if closing is None or closing.type != Token.FUNC or closing.subtype != Token.CLOSE:
+                        raise _UnsupportedFormula("IFERROR fazla argüman")
+                    consume()
+                    return fallback_val if first_err is not None else first_val
+
+                args: list[Any] = []
+                if (p := peek()) is not None and not (p.type == Token.FUNC and p.subtype == Token.CLOSE):
+                    while True:
+                        args.append(parse_comparison())
+                        nxt = peek()
+                        if nxt is not None and nxt.type == Token.SEP and nxt.subtype == Token.ARG:
+                            consume()
+                            continue
+                        break
+                closing = peek()
+                if closing is None or closing.type != Token.FUNC or closing.subtype != Token.CLOSE:
+                    raise _UnsupportedFormula(f"Fonksiyon kapanışı eksik: {func_name}")
+                consume()
+                return self._call_function(func_name, args)
+
+            if t.type == Token.OPERAND:
+                consume()
+                if t.subtype == Token.NUMBER:
+                    s = t.value
+                    return float(s) if ("." in s or "e" in s.lower()) else int(s)
+                if t.subtype == Token.TEXT:
+                    raw = t.value
+                    if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
+                        return raw[1:-1].replace('""', '"')
+                    return raw
+                if t.subtype == Token.LOGICAL:
+                    return t.value.upper() == "TRUE"
+                if t.subtype == Token.ERROR:
+                    raise _FormulaError(t.value, f"Formül sabiti hatası: {t.value}")
+                if t.subtype == Token.RANGE:
+                    res = self._resolve_range_or_name(t.value, current_sheet)
+                    if isinstance(res, list):
+                        return _RangeValue(res)
+                    return res
+
+            raise _UnsupportedFormula(f"Desteklenmeyen simge: {t.value} ({t.type}/{t.subtype})")
+
+        value = parse_comparison()
+        if pos != len(tokens):
+            raise _UnsupportedFormula(f"Ayrıştırılmayan kuyruk: {tokens[pos].value}")
+        if isinstance(value, _RangeValue):
+            # Tek hücre aralığıysa değerini döndür
+            if len(value.matrix) == 1 and len(value.matrix[0]) == 1:
+                return value.matrix[0][0]
+            raise _UnsupportedFormula("Dizi/aralık tek hücreye sığmadı")
+        return value
+
+    @staticmethod
+    def _apply_comparison(op: str, left: Any, right: Any) -> bool:
+        if left is None and isinstance(right, (int, float)):
+            left = 0
+        elif right is None and isinstance(left, (int, float)):
+            right = 0
+        elif left is None and isinstance(right, str):
+            left = ""
+        elif right is None and isinstance(left, str):
+            right = ""
+
+        if isinstance(left, str) and isinstance(right, str):
+            l_cmp: Any = left.casefold()
+            r_cmp: Any = right.casefold()
+        elif isinstance(left, (int, float)) and not isinstance(left, bool) and isinstance(right, (int, float)) and not isinstance(right, bool):
+            l_cmp = float(left)
+            r_cmp = float(right)
+        else:
+            l_cmp = left
+            r_cmp = right
+
+        try:
+            if op == "=":
+                return l_cmp == r_cmp
+            if op == "<>":
+                return l_cmp != r_cmp
+            if op == "<":
+                return l_cmp < r_cmp
+            if op == "<=":
+                return l_cmp <= r_cmp
+            if op == ">":
+                return l_cmp > r_cmp
+            if op == ">=":
+                return l_cmp >= r_cmp
+        except TypeError:
+            return op == "<>"
+        raise _UnsupportedFormula(f"Karşılaştırma hatası: {op}")
+
+    def _iter_numeric_args(self, args: list[Any]) -> list[float]:
+        nums: list[float] = []
+        for a in args:
+            if isinstance(a, _RangeValue):
+                for cell_val in a.flat():
+                    if isinstance(cell_val, (int, float)) and not isinstance(cell_val, bool):
+                        nums.append(float(cell_val))
+                    elif isinstance(cell_val, str) and cell_val.strip() in _EXCEL_ERROR_TOKENS:
+                        raise _FormulaError(cell_val.strip(), "Aralıkta hata değeri var")
+            elif a is None or a == "":
+                continue
+            else:
+                nums.append(self._to_number(a))
+        return nums
+
+    def _matches_criteria(self, val: Any, criteria: Any) -> bool:
+        if isinstance(criteria, str):
+            crit = criteria.strip()
+            for op in ("<>", "<=", ">=", "=", "<", ">"):
+                if crit.startswith(op):
+                    rhs_raw = crit[len(op) :].strip()
+                    try:
+                        rhs: Any = float(rhs_raw)
+                    except ValueError:
+                        rhs = rhs_raw
+                    return self._apply_comparison(op, val, rhs)
+            return self._apply_comparison("=", val, crit)
+        return self._apply_comparison("=", val, criteria)
+
+    def _call_function(self, name: str, args: list[Any]) -> Any:
+        if name == "SUM":
+            return self._clean_number(sum(self._iter_numeric_args(args)))
+        if name in ("AVERAGE", "AVG"):
+            nums = self._iter_numeric_args(args)
+            if not nums:
+                raise _FormulaError("#DIV/0!", "AVERAGE boş aralık")
+            return self._clean_number(sum(nums) / len(nums))
+        if name == "MIN":
+            nums = self._iter_numeric_args(args)
+            return self._clean_number(min(nums)) if nums else 0
+        if name == "MAX":
+            nums = self._iter_numeric_args(args)
+            return self._clean_number(max(nums)) if nums else 0
+        if name == "COUNT":
+            return len(self._iter_numeric_args(args))
+        if name == "COUNTA":
+            cnt = 0
+            for a in args:
+                if isinstance(a, _RangeValue):
+                    cnt += sum(1 for v in a.flat() if v not in (None, ""))
+                elif a not in (None, ""):
+                    cnt += 1
+            return cnt
+        if name == "COUNTBLANK":
+            cnt = 0
+            for a in args:
+                if isinstance(a, _RangeValue):
+                    cnt += sum(1 for v in a.flat() if v in (None, ""))
+                elif a in (None, ""):
+                    cnt += 1
+            return cnt
+        if name == "PRODUCT":
+            nums = self._iter_numeric_args(args)
+            if not nums:
+                return 0
+            prod = 1.0
+            for n in nums:
+                prod *= n
+            return self._clean_number(prod)
+        if name == "SUMPRODUCT":
+            if not args:
+                raise _UnsupportedFormula("SUMPRODUCT boş")
+            arrays: list[list[float]] = []
+            for a in args:
+                if isinstance(a, _RangeValue):
+                    arrays.append([
+                        float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
+                        for v in a.flat()
+                    ])
+                else:
+                    arrays.append([self._to_number(a)])
+            length = len(arrays[0])
+            if any(len(arr) != length for arr in arrays):
+                raise _FormulaError("#VALUE!", "SUMPRODUCT boyut uyumsuzluğu")
+            total = sum(math.prod(arr[i] for arr in arrays) for i in range(length))
+            return self._clean_number(total)
+        if name == "COUNTIF" and len(args) == 2:
+            rng, crit = args[0], args[1]
+            vals = rng.flat() if isinstance(rng, _RangeValue) else [rng]
+            return sum(1 for v in vals if self._matches_criteria(v, crit))
+        if name == "SUMIF" and len(args) in (2, 3):
+            rng = args[0].flat() if isinstance(args[0], _RangeValue) else [args[0]]
+            crit = args[1]
+            sum_rng = (
+                (args[2].flat() if isinstance(args[2], _RangeValue) else [args[2]])
+                if len(args) == 3
+                else rng
+            )
+            total = 0.0
+            for v, sv in zip(rng, sum_rng):
+                if self._matches_criteria(v, crit) and isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                    total += float(sv)
+            return self._clean_number(total)
+        if name == "ROUND" and len(args) == 2:
+            val = self._to_number(args[0])
+            digits = int(self._to_number(args[1]))
+            # Excel yarımı sıfırdan uzağa yuvarlar
+            factor = 10**digits
+            shifted = val * factor
+            rounded = math.floor(shifted + 0.5) if shifted >= 0 else math.ceil(shifted - 0.5)
+            return self._clean_number(rounded / factor)
+        if name == "ROUNDUP" and len(args) == 2:
+            val = self._to_number(args[0])
+            digits = int(self._to_number(args[1]))
+            factor = 10**digits
+            shifted = val * factor
+            res = math.ceil(shifted) if shifted >= 0 else math.floor(shifted)
+            return self._clean_number(res / factor)
+        if name == "ROUNDDOWN" and len(args) == 2:
+            val = self._to_number(args[0])
+            digits = int(self._to_number(args[1]))
+            factor = 10**digits
+            return self._clean_number(math.trunc(val * factor) / factor)
+        if name == "ABS" and len(args) == 1:
+            return self._clean_number(abs(self._to_number(args[0])))
+        if name == "INT" and len(args) == 1:
+            return int(math.floor(self._to_number(args[0])))
+        if name == "MOD" and len(args) == 2:
+            a, b = self._to_number(args[0]), self._to_number(args[1])
+            if b == 0:
+                raise _FormulaError("#DIV/0!", "MOD sıfıra bölme")
+            return self._clean_number(a % b)
+        if name == "POWER" and len(args) == 2:
+            return self._clean_number(self._to_number(args[0]) ** self._to_number(args[1]))
+        if name == "SQRT" and len(args) == 1:
+            v = self._to_number(args[0])
+            if v < 0:
+                raise _FormulaError("#NUM!", "Negatif SQRT")
+            return self._clean_number(math.sqrt(v))
+        if name == "LOG10" and len(args) == 1:
+            v = self._to_number(args[0])
+            if v <= 0:
+                raise _FormulaError("#NUM!", "Pozitif olmayan LOG10")
+            return self._clean_number(math.log10(v))
+        if name == "IF" and len(args) in (2, 3):
+            cond = self._to_bool(args[0])
+            return args[1] if cond else (args[2] if len(args) == 3 else False)
+        if name == "IFS" and len(args) >= 2 and len(args) % 2 == 0:
+            for i in range(0, len(args), 2):
+                if self._to_bool(args[i]):
+                    return args[i + 1]
+            raise _FormulaError("#N/A", "IFS hiçbir koşula uymadı")
+        if name == "AND":
+            flat: list[Any] = []
+            for a in args:
+                flat.extend(a.flat() if isinstance(a, _RangeValue) else [a])
+            return all(self._to_bool(v) for v in flat if v is not None)
+        if name == "OR":
+            flat = []
+            for a in args:
+                flat.extend(a.flat() if isinstance(a, _RangeValue) else [a])
+            return any(self._to_bool(v) for v in flat if v is not None)
+        if name == "NOT" and len(args) == 1:
+            return not self._to_bool(args[0])
+        if name == "ISBLANK" and len(args) == 1:
+            return args[0] is None or args[0] == ""
+        if name == "ISNUMBER" and len(args) == 1:
+            return isinstance(args[0], (int, float)) and not isinstance(args[0], bool)
+        if name == "ISTEXT" and len(args) == 1:
+            return isinstance(args[0], str)
+        if name == "LEN" and len(args) == 1:
+            return len("" if args[0] is None else str(args[0]))
+        if name == "TRIM" and len(args) == 1:
+            return " ".join(("" if args[0] is None else str(args[0])).split())
+        if name == "UPPER" and len(args) == 1:
+            return ("" if args[0] is None else str(args[0])).upper()
+        if name == "LOWER" and len(args) == 1:
+            return ("" if args[0] is None else str(args[0])).lower()
+        if name in ("CONCAT", "CONCATENATE"):
+            parts: list[str] = []
+            for a in args:
+                if isinstance(a, _RangeValue):
+                    parts.extend("" if v is None else str(v) for v in a.flat())
+                elif a is not None:
+                    parts.append(str(a))
+            return "".join(parts)
+
+        raise _UnsupportedFormula(f"Desteklenmeyen fonksiyon: {name}")
+
+
+class _RangeValue:
+    def __init__(self, matrix: list[list[Any]]) -> None:
+        self.matrix = matrix
+
+    def flat(self) -> list[Any]:
+        return [v for row in self.matrix for v in row]
+
+
+def evaluate_workbook_formulas(wb: openpyxl.Workbook) -> dict[str, Any]:
+    """Çalışma kitabındaki tüm formülleri değerlendirir ve özet durum döndürür."""
+    evaluator = _WorkbookFormulaEvaluator(wb)
+    values: dict[tuple[str, str], Any] = {}
+    unrecalculated: list[dict[str, str]] = []
+    formula_errors: list[dict[str, str]] = []
+    formula_count = 0
+
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for cell in row:
+                val = cell.value
+                if isinstance(val, ArrayFormula) and isinstance(val.text, str) and val.text.startswith("="):
+                    formula_text = val.text
+                elif isinstance(val, str) and val.startswith("="):
+                    formula_text = val
+                else:
+                    continue
+
+                formula_count += 1
+                coord = cell.coordinate
+                try:
+                    computed = evaluator._eval_cell(ws.title, coord)
+                    if isinstance(computed, (datetime, date)):
+                        computed = computed.isoformat()
+                    values[(ws.title, coord)] = computed
+                except _FormulaError as fe:
+                    formula_errors.append({
+                        "sheet": ws.title,
+                        "cell": coord,
+                        "formula": formula_text,
+                        "error": fe.code,
+                        "reason": fe.message,
+                    })
+                except _UnsupportedFormula as ue:
+                    unrecalculated.append({
+                        "sheet": ws.title,
+                        "cell": coord,
+                        "formula": formula_text,
+                        "reason": str(ue),
+                    })
+
+    return {
+        "formula_count": formula_count,
+        "evaluated_count": len(values),
+        "values": values,
+        "unrecalculated_formulas": unrecalculated,
+        "formula_errors": formula_errors,
+    }
+
+
+def _find_libreoffice_bin() -> Optional[str]:
+    found = shutil.which("soffice") or shutil.which("libreoffice")
+    if found:
+        return found
+    for cand in (
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    ):
+        if Path(cand).exists():
+            return cand
+    return None
+
+
+def _try_libreoffice_recalc(
+    xlsx_path: Path,
+    targets: list[dict[str, str]],
+) -> Optional[dict[tuple[str, str], Any]]:
+    """LibreOffice mevcutsa Python motorunun çözemediği formülleri başsız kipte hesaplar."""
+    soffice = _find_libreoffice_bin()
+    if not soffice:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="iz_calc_") as tmp_dir:
+            tmp_out = Path(tmp_dir)
+            proc = subprocess.run(
+                [soffice, "--headless", "--convert-to", "xlsx", "--outdir", str(tmp_out), str(xlsx_path)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            converted = tmp_out / xlsx_path.name
+            if proc.returncode != 0 or not converted.exists():
+                return None
+            wb_val = openpyxl.load_workbook(converted, data_only=True)
+            try:
+                resolved: dict[tuple[str, str], Any] = {}
+                for item in targets:
+                    ws = wb_val[item["sheet"]] if item["sheet"] in wb_val.sheetnames else None
+                    if ws is None:
+                        continue
+                    v = ws[item["cell"]].value
+                    if v is None or (isinstance(v, str) and v.strip() in _EXCEL_ERROR_TOKENS):
+                        return None
+                    resolved[(item["sheet"], item["cell"])] = v
+                return resolved
+            finally:
+                wb_val.close()
+    except Exception:
+        return None
+
+
+def _resolve_sheet_xml_paths(zf: zipfile.ZipFile) -> dict[str, str]:
+    """`workbook.xml` ve `workbook.xml.rels` üzerinden sayfa adını ZIP iç yoluna eşler."""
+    mapping: dict[str, str] = {}
+    if "xl/workbook.xml" not in zf.namelist() or "xl/_rels/workbook.xml.rels" not in zf.namelist():
+        return mapping
+
+    rels_root = etree.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+    rel_targets: dict[str, str] = {}
+    for rel in rels_root.xpath(".//r:Relationship", namespaces={"r": _PKG_REL_NS}):
+        rid = rel.get("Id")
+        target = rel.get("Target") or ""
+        if rid and target:
+            clean = target.lstrip("/")
+            if not clean.startswith("xl/"):
+                clean = f"xl/{clean}"
+            rel_targets[rid] = clean
+
+    wb_root = etree.fromstring(zf.read("xl/workbook.xml"))
+    for sh in wb_root.xpath(".//s:sheet", namespaces={"s": _SS_NS}):
+        name = sh.get("name")
+        rid = sh.get(f"{{{_R_NS}}}id")
+        if name and rid and rid in rel_targets:
+            mapping[name] = rel_targets[rid]
+    return mapping
+
+
+def _sync_ooxml_cached_values(
+    xlsx_path: Path,
+    eval_values: dict[tuple[str, str], Any],
+) -> None:
+    """Hesaplanan değerleri `<v>` olarak yazar; hesaplanamayan formüllerden eski `<v>` önbelleğini temizler."""
+    raw_bytes = xlsx_path.read_bytes()
+    in_buf = io.BytesIO(raw_bytes)
+    out_buf = io.BytesIO()
+    ns = {"s": _SS_NS}
+
+    with zipfile.ZipFile(in_buf, "r") as zin:
+        sheet_xml_map = _resolve_sheet_xml_paths(zin)
+        path_to_sheet = {v: k for k, v in sheet_xml_map.items()}
+
+        with zipfile.ZipFile(out_buf, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                sheet_name = path_to_sheet.get(item.filename)
+                if sheet_name is not None:
+                    root = etree.fromstring(data)
+                    changed = False
+                    for c in root.xpath(".//s:c", namespaces=ns):
+                        f_node = c.find("s:f", namespaces=ns)
+                        if f_node is None:
+                            continue
+                        coord = c.get("r")
+                        if not coord:
+                            continue
+                        key = (sheet_name, coord)
+                        v_node = c.find("s:v", namespaces=ns)
+                        if key in eval_values:
+                            val = eval_values[key]
+                            if v_node is None:
+                                v_node = etree.SubElement(c, f"{{{_SS_NS}}}v")
+                            if isinstance(val, bool):
+                                c.set("t", "b")
+                                v_node.text = "1" if val else "0"
+                            elif isinstance(val, (int, float)):
+                                c.set("t", "n")
+                                v_node.text = repr(val) if isinstance(val, float) else str(val)
+                            elif val is None:
+                                c.set("t", "str")
+                                v_node.text = ""
+                            else:
+                                c.set("t", "str")
+                                v_node.text = str(val)
+                            changed = True
+                        else:
+                            # Hesaplanamayan/hatalı formülde eski önbellek değerini doğrulanmış gibi saklama
+                            if v_node is not None:
+                                c.remove(v_node)
+                                if c.get("t") in {"n", "b", "str", "e"}:
+                                    del c.attrib["t"]
+                                changed = True
+                    if changed:
+                        data = etree.tostring(root, xml_declaration=True, encoding="UTF-8")
+                zout.writestr(item, data)
+
+    xlsx_path.write_bytes(out_buf.getvalue())
+
+
+def polish_excel_file_with_report(xlsx_path: Path) -> dict[str, Any]:
+    """Diskteki bir `.xlsx` dosyasını biçimlendirir, formülleri yeniden hesaplar ve doğrulama raporu döner."""
     path = Path(xlsx_path)
     if not path.exists() or path.suffix.lower() != ".xlsx":
-        return False
+        return {
+            "ok": False,
+            "path": str(path),
+            "formula_count": 0,
+            "recalculated": False,
+            "evaluated_count": 0,
+            "unrecalculated_formulas": [],
+            "formula_errors": [],
+            "warnings": ["Geçerli bir .xlsx dosyası bulunamadı."],
+            "engine": "none",
+        }
+
     wb = openpyxl.load_workbook(path)
     try:
         for ws in wb.worksheets:
             style_worksheet(ws, force_style=False)
+
+        eval_info = evaluate_workbook_formulas(wb)
+        wb.calculation.calcMode = "auto"
+        wb.calculation.fullCalcOnLoad = True
         wb.save(path)
-        return True
     finally:
         wb.close()
+
+    values: dict[tuple[str, str], Any] = dict(eval_info["values"])
+    unrecalculated: list[dict[str, str]] = list(eval_info["unrecalculated_formulas"])
+    formula_errors: list[dict[str, str]] = list(eval_info["formula_errors"])
+    engine = "python_evaluator" if eval_info["formula_count"] > 0 else "none"
+
+    if unrecalculated and not formula_errors:
+        lo_values = _try_libreoffice_recalc(path, unrecalculated)
+        if lo_values is not None:
+            values.update(lo_values)
+            unrecalculated = []
+            engine = "libreoffice"
+
+    if eval_info["formula_count"] > 0:
+        _sync_ooxml_cached_values(path, values)
+
+    warnings: list[str] = []
+    if unrecalculated:
+        sample = ", ".join(f"{x['sheet']}!{x['cell']} ({x['formula']})" for x in unrecalculated[:3])
+        warnings.append(
+            f"Excel'deki {len(unrecalculated)} formül ortamda desteklenen bir hesaplama motoruyla "
+            f"yeniden hesaplanamadı; eski önbellek değerleri temizlendi: {sample}"
+        )
+    if formula_errors:
+        sample = ", ".join(f"{x['sheet']}!{x['cell']}: {x['error']}" for x in formula_errors[:3])
+        warnings.append(f"Excel formüllerinde {len(formula_errors)} hesaplama hatası saptandı: {sample}")
+
+    recalculated = (eval_info["formula_count"] == 0) or (not unrecalculated and not formula_errors)
+    return {
+        "ok": True,
+        "path": str(path),
+        "formula_count": eval_info["formula_count"],
+        "recalculated": recalculated,
+        "evaluated_count": len(values),
+        "unrecalculated_formulas": unrecalculated,
+        "formula_errors": formula_errors,
+        "warnings": warnings,
+        "engine": engine,
+    }
+
+
+def polish_excel_file(xlsx_path: Path) -> bool:
+    """Diskteki bir .xlsx dosyasını okur, gerekiyorsa kurumsal stil ve sayı formatı uygular."""
+    return bool(polish_excel_file_with_report(xlsx_path).get("ok"))

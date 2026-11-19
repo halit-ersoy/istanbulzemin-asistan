@@ -172,19 +172,41 @@ class PythonExecutorService:
         ]
         new_run_files = list(after_run.keys())
 
+        excel_reports: list[dict[str, Any]] = []
+        excel_report_by_path: dict[Path, dict[str, Any]] = {}
+        exec_warnings: list[str] = []
         if returncode == 0:
             try:
-                from services.excel_formatter import polish_excel_file
+                from services.excel_formatter import polish_excel_file_with_report
 
                 for cand_path in [*new_desktop_files, *new_export_files, *new_run_files]:
                     if cand_path.suffix.lower() == ".xlsx":
-                        polish_excel_file(cand_path)
-            except Exception:
-                pass
+                        rep = polish_excel_file_with_report(cand_path)
+                        excel_reports.append(rep)
+                        excel_report_by_path[cand_path.resolve()] = rep
+                        for w in rep.get("warnings") or []:
+                            if w not in exec_warnings:
+                                exec_warnings.append(w)
+            except Exception as exc:
+                exec_warnings.append(f"Excel biçimlendirme/doğrulama uyarısı: {type(exc).__name__}: {exc}")
 
         created_outputs: list[dict[str, Any]] = []
         seen_names: set[str] = set()
         matched_exports: set[Path] = set()
+
+        def _attach_excel_meta(info: dict[str, Any], *cand_paths: Optional[Path]) -> dict[str, Any]:
+            for cp in cand_paths:
+                if cp is None:
+                    continue
+                rep = excel_report_by_path.get(cp.resolve())
+                if rep is not None:
+                    info["recalculated"] = bool(rep.get("recalculated", False))
+                    info["formula_count"] = int(rep.get("formula_count", 0))
+                    info["excel_engine"] = rep.get("engine") or "none"
+                    if rep.get("warnings"):
+                        info["warnings"] = list(rep["warnings"])
+                    break
+            return info
 
         for dp in sorted(new_desktop_files, key=lambda p: p.stat().st_mtime):
             matched_export: Optional[Path] = None
@@ -206,18 +228,20 @@ class PythonExecutorService:
                     continue
             if matched_export is not None:
                 matched_exports.add(matched_export)
-            info = self._register_output(matched_export or dp, desktop_path=dp)
+            info = _attach_excel_meta(self._register_output(matched_export or dp, desktop_path=dp), dp, matched_export)
             created_outputs.append(info)
             seen_names.add(dp.name)
 
         for ep in sorted(new_export_files, key=lambda p: p.stat().st_mtime):
             if ep not in matched_exports and ep.name not in seen_names:
-                created_outputs.append(self._register_output(ep, desktop_path=None))
+                info = _attach_excel_meta(self._register_output(ep, desktop_path=None), ep)
+                created_outputs.append(info)
                 seen_names.add(ep.name)
 
         for rp in sorted(new_run_files, key=lambda p: p.stat().st_mtime):
             if rp.name not in seen_names:
-                created_outputs.append(self._register_output(rp, desktop_path=None))
+                info = _attach_excel_meta(self._register_output(rp, desktop_path=None), rp)
+                created_outputs.append(info)
                 seen_names.add(rp.name)
 
         created_pdfs = [o for o in created_outputs if o.get("extension") == ".pdf"]
@@ -231,5 +255,7 @@ class PythonExecutorService:
             "created_pdfs": created_pdfs,
             "created_outputs": created_outputs,
             "created_files": created_files,
+            "warnings": exec_warnings,
+            "excel_reports": excel_reports,
             "script_path": str(script_path),
         }

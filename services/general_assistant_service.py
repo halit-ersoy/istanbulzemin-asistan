@@ -244,7 +244,7 @@ class GeneralAssistantService:
             f"- Python içinde hazır ortam değişkenleri vardır:\n"
             f"  * Masaüstü klasörü (`IZ_DESKTOP_DIR`): `{desktop_dir}`\n"
             f"  * Çıktı/indirme klasörü (`IZ_EXPORT_DIR`): `{export_dir}`\n"
-            "- Excel (.xlsx) oluştururken sade ham tablo yerine **kurumsal başlık bandı, kenarlık, otomatik sütun genişliği, duruma göre renkler (yeşil/kırmızı/kehribar) ve okunaklı sayı formatları** (`3,67E+10` olmaması için `'0'` veya `'#,##0'`) kullan; hazır `style_worksheet` yardımcısını çağırabilirsin:\n"
+            "- Excel (.xlsx) oluştururken sade ham tablo yerine **kurumsal başlık bandı, kenarlık, otomatik sütun genişliği, duruma göre renkler (yeşil/kırmızı/kehribar) ve okunaklı sayı formatları** (`3,67E+10` olmaması için `'0'` veya `'#,##0'`, baştaki sıfırlar için `'@'`) kullan; formüllü çalışmalarda kapak/özet sayfasını ayırmak veya başlık alanını veriden önce kurmak tercih edilir ve hazır `style_worksheet` yardımcısı formül adreslerini korur:\n"
             "  ```python\n"
             "  import os, openpyxl\n"
             "  from pathlib import Path\n"
@@ -493,6 +493,7 @@ class GeneralAssistantService:
             extra_env = {"IZ_DB_PATH": str(db_path)} if db_path and str(db_path) != ":memory:" else None
             res = self.python_executor.execute(code, extra_env=extra_env)
             outs = res.get("created_outputs") or res.get("created_pdfs") or []
+            exec_warnings = list(res.get("warnings") or [])
             executed_scripts.append(
                 {
                     "code": code,
@@ -502,6 +503,7 @@ class GeneralAssistantService:
                     "stderr": res["stderr"],
                     "created_pdfs": res["created_pdfs"],
                     "created_outputs": outs,
+                    "warnings": exec_warnings,
                 }
             )
             if calculations is not None and res["ok"] and res.get("stdout"):
@@ -522,6 +524,8 @@ class GeneralAssistantService:
                 summary_parts.append(f"stdout:\n{res['stdout']}")
             if res["stderr"]:
                 summary_parts.append(f"stderr:\n{res['stderr']}")
+            if exec_warnings:
+                summary_parts.append("Uyarılar:\n" + "\n".join(f"- {w}" for w in exec_warnings))
             if outs:
                 out_desc = "\n".join(
                     f"- {p['file_name']} (masaüstü={p.get('desktop_path') or '-'}, indirme={p['download_url']}, boyut={p['size_bytes']} B)"
@@ -794,6 +798,10 @@ class GeneralAssistantService:
                         f"Python çalıştırıldı (exit={last_exec['returncode']})"
                         + (f" · {out_count} dosya üretildi" if file_made else "")
                     )
+                    for exec_w in last_exec.get("warnings") or []:
+                        if exec_w not in warnings:
+                            warnings.append(exec_w)
+                        notes.append(f"Dosya uyarısı: {exec_w}")
                 elif tool_name == "web_search":
                     web_tool_called = True
                     notes.append(f"YZ internet araması yaptı: {args.get('query', '')}")
