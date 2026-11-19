@@ -274,6 +274,10 @@ class PdfExportService:
         markdown_text: str,
         save_to_desktop: bool = False,
         subtitle: str = "İstanbulzemin AI · Hazırlanan Çıktı Raporu",
+        status: str = "completed",
+        warnings: Optional[list[str]] = None,
+        coverage: Optional[dict[str, Any]] = None,
+        calculations: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         clean_title = (title or "İstanbulzemin AI Raporu").strip()
         slug = sanitize_pdf_filename(clean_title)
@@ -284,6 +288,54 @@ class PdfExportService:
         font_archive, font_rules, font_family = _build_font_archive()
         date_str = datetime.now().strftime("%d.%m.%Y %H:%M")
         body_html = markdown_to_html_body(markdown_text)
+
+        norm_status = str(status or "completed").strip().lower()
+        status_labels = {
+            "completed": ("Doğrulandı / Tamamlandı", "#e8f5e9", "#137333", "#b9dec0"),
+            "partial": ("Kısmi / Eksik Kanıt", "#fef7e0", "#9a5b00", "#ebd38c"),
+            "failed": ("Başarısız / Doğrulanamadı", "#fce8e6", "#a50e0e", "#ebb5b0"),
+            "needs_clarification": ("Açıklama Gerekli", "#edf3fb", "#1d4e89", "#b7cde8"),
+        }
+        st_label, st_bg, st_fg, st_bd = status_labels.get(norm_status, status_labels["partial"])
+        status_banner_html = ""
+        clean_warnings = [str(w).strip() for w in (warnings or []) if str(w).strip()]
+        if norm_status != "completed" or clean_warnings:
+            warn_items = "".join(f"<li>{html.escape(w)}</li>" for w in clean_warnings)
+            warn_list_html = f"<ul class='status-warn-list'>{warn_items}</ul>" if warn_items else ""
+            status_banner_html = (
+                f"<div class='status-callout' style='background:{st_bg};color:{st_fg};border:1px solid {st_bd};'>"
+                f"<strong>Yanıt Durumu: {html.escape(st_label)}</strong>"
+                f"{warn_list_html}"
+                f"</div>"
+            )
+
+        calc_html = ""
+        if calculations:
+            calc_items = []
+            for c in calculations[:12]:
+                if not isinstance(c, dict):
+                    continue
+                op = html.escape(str(c.get("operation") or "HESAP"))
+                expr = html.escape(str(c.get("expression") or ""))
+                res_val = html.escape(str(c.get("result") or c.get("formatted_result") or ""))
+                calc_items.append(f"<li><strong>{op}:</strong> {expr} = <code>{res_val}</code></li>")
+            if calc_items:
+                calc_html = (
+                    "<div class='calc-box'><strong>Doğrulanmış Hesaplama Özeti</strong><ul>"
+                    + "".join(calc_items)
+                    + "</ul></div>"
+                )
+
+        cov_text = ""
+        if isinstance(coverage, dict) and coverage.get("knowledge_type"):
+            ktype_map = {
+                "archive": "Arşiv Kanıtlı",
+                "general": "Genel Bilgi",
+                "web": "Web Kaynaklı",
+                "mixed": "Arşiv + Web",
+            }
+            klabel = ktype_map.get(str(coverage["knowledge_type"]), str(coverage["knowledge_type"]))
+            cov_text = f" · Kapsam: {klabel}"
 
         full_html = f"""<!doctype html>
 <html lang="tr">
@@ -320,6 +372,24 @@ body {{
 .doc-meta {{
   font-size: 8.5pt;
   color: #6b7a75;
+}}
+.status-callout {{
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin: 0 0 14px 0;
+  font-size: 9.2pt;
+}}
+.status-warn-list {{
+  margin: 4px 0 0 0;
+  padding-left: 16px;
+}}
+.calc-box {{
+  background-color: #f4f8f5;
+  border: 1px solid #d5e2da;
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin: 0 0 14px 0;
+  font-size: 9.2pt;
 }}
 h1, h2 {{
   font-size: 13pt;
@@ -398,8 +468,10 @@ a {{
   <div class="doc-header">
     <div class="doc-kicker">{html.escape(subtitle)}</div>
     <div class="doc-title">{html.escape(clean_title)}</div>
-    <div class="doc-meta">Oluşturulma tarihi: {html.escape(date_str)}</div>
+    <div class="doc-meta">Oluşturulma tarihi: {html.escape(date_str)} · Durum: {html.escape(st_label)}{html.escape(cov_text)}</div>
   </div>
+  {status_banner_html}
+  {calc_html}
   {body_html}
 </body>
 </html>"""
@@ -429,4 +501,5 @@ a {{
             "desktop_path": desktop_path_str,
             "download_url": f"/api/export/pdf/{export_id}",
             "size_bytes": pdf_path.stat().st_size,
+            "status": norm_status,
         }

@@ -595,6 +595,7 @@ textarea { resize: vertical; min-height: 112px; line-height: 1.75; }
 }
 .stream-status {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   font-size: 12px;
@@ -606,6 +607,43 @@ textarea { resize: vertical; min-height: 112px; line-height: 1.75; }
   padding: 10px 14px;
   margin-bottom: 14px;
 }
+.draft-badge {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 650;
+  color: #8a5300;
+  background: #fef7e0;
+  border: 1px solid #ecd289;
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+.contract-badges { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 2px 9px;
+  border: 1px solid transparent;
+}
+.status-pill.status-completed { background: #e8f5e9; color: #137333; border-color: #b9dec0; }
+.status-pill.status-partial { background: #fef7e0; color: #9a5b00; border-color: #ebd38c; }
+.status-pill.status-failed { background: #fce8e6; color: #a50e0e; border-color: #ebb5b0; }
+.status-pill.status-needs_clarification { background: #edf3fb; color: #1d4e89; border-color: #b7cde8; }
+.status-pill.scope-pill { background: #eef3f1; color: #2b4a42; border-color: #cfdcd6; font-weight: 600; }
+.warning-banner {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid #ebd38c;
+  background: #fef9e8;
+  color: #7c4900;
+  font-size: 12px;
+}
+.warning-banner.is-failed { border-color: #ebb5b0; background: #fdf0ee; color: #8c1313; }
+.warning-banner strong { display: block; margin-bottom: 4px; }
+.warning-banner ul { margin: 4px 0 0; padding-left: 18px; }
 
 .answer-content { white-space: normal; }
 .answer-content p { white-space: pre-wrap; margin: 0 0 12px; }

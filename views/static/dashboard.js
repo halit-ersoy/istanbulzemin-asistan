@@ -183,7 +183,7 @@ async function loadAnalyticsTables(docId){
  }catch{ $('analysis-hint').textContent='Tablo şeması alınamadı.'; }
 }
 async function refresh(){if(state.busy)return;state.busy=true;$('refresh').disabled=true;try{const [status,docs]=await Promise.all([api('/api/status'),api('/api/archive/documents')]);state.documents=docs;document.querySelectorAll('[data-stat]').forEach(el=>el.textContent=number(status.catalog[el.dataset.stat]));$('ollama-status').textContent=status.ollama_online?`Bağlı (${status.research_model||'yerel'})`:'Çevrimdışı';syncLocalModelUI(status);const cp=status.cloud_provider||{};const backendNames={antigravity_cli:'Antigravity CLI',gemini_rest_api:'Gemini REST API',none:'Hazır değil'};const cpLabel=backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';const fullUnrestricted=Boolean(status.allow_cloud_for_confidential&&status.allow_cloud_for_internal);const permScope=fullUnrestricted?'Tam yetkili (Gizlilik kısıtı yok)':(status.allow_cloud_for_confidential?'Tam izinli (Kurum içi + Gizli)':'Kurum içi izinli');$('cloud-policy-detail').textContent=fullUnrestricted?'Gizlilik kısıtlaması kapalı: Yerel ve bulut modeller arşivdeki tüm belge, tablo ve içerikleri eksiksiz işleyebilir.':status.allow_cloud_for_internal?'Kurum içi içerik için bulut aktarımı açık. Gizli belgeler ve tespit edilen kişisel veriler yerel modele yönlendirilir.':'Kurum içi ve gizli içerik için bulut aktarımı kapalı. Açık belgeler, seçtiğiniz yönteme göre bulutta işlenebilir.';$('cloud-status').textContent=status.allow_cloud_for_internal?(cp.ready?`${cpLabel} · ${permScope}`:`${permScope} · Sağlayıcı yok`):(cp.ready?`Kapalı (${cpLabel} hazır)`:'Kapalı (yalnız yerel)');if($('search-backend'))$('search-backend').textContent=status.vector_backend||'SQLite + FTS5';if($('vector-note'))$('vector-note').textContent=(status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) aktif · Embedding: ${status.embedding_model||'bilinmiyor'} (${status.embedding_ready?'hazır':'yedek hash'})`:'Qdrant devre dışı; SQLite + FTS5 kullanılıyor.';if($('qdrant-pilot-status'))$('qdrant-pilot-status').textContent=(status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) + ${status.embedding_model||'embedding'} aktif`:'Qdrant bekleniyor';if($('relations-count'))$('relations-count').textContent=number(status.catalog.total_relations);$('allowed-roots').replaceChildren();for(const path of status.allowed_roots){const li=document.createElement('li');li.textContent=path;$('allowed-roots').append(li);}const selected=$('analysis-doc').value;$('analysis-doc').replaceChildren(new Option('Belge seçin',''));docs.filter(d=>d.category==='excel').forEach(d=>$('analysis-doc').append(new Option(`${d.file_name} (#${d.id})`,String(d.id))));$('analysis-doc').value=selected;if($('analysis-doc').value)await loadAnalyticsTables($('analysis-doc').value);renderDocuments();await refreshJobs();$('connection').textContent='Sistem bağlı';$('connection').dataset.state='connected';$('updated-at').textContent='Son güncelleme '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});}catch(error){$('connection').textContent='Bağlantı hatası';$('connection').dataset.state='error';notice(error.message,true);}finally{state.busy=false;$('refresh').disabled=false;}}
-function renderSources(sources){$('source-count').textContent=String(sources.length);$('sources').replaceChildren();if(!sources.length){$('sources').textContent='Bu yanıt için kaynak bulunamadı.';return;}sources.forEach((s,i)=>{const item=document.createElement('div');item.className='source-item';const title=document.createElement('strong');title.textContent=`${i+1}. ${s.file_name||s.title||'Kaynak'}`;const location=document.createElement('p');location.textContent=[s.page_number?`Sayfa ${s.page_number}`:'',s.section_title||s.title||'',s.chunk_index!=null?`Parça ${s.chunk_index}`:''].filter(Boolean).join(' · ')||'Konum bilgisi verilmedi';const path=document.createElement('p');path.textContent=s.file_path||s.url||'';item.append(title,location,path);if(s.doc_id){const open=document.createElement('button');open.type='button';open.className='text-button';open.textContent='Kaynağı incele ↗';open.addEventListener('click',()=>openSource(s.doc_id));item.append(open);}else if(s.url&&/^https?:\/\//i.test(s.url)){const link=document.createElement('a');link.className='text-button';link.href=s.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Web sayfasını aç ↗';item.append(link);}$('sources').append(item);});}
+function renderSources(sources){$('source-count').textContent=String(sources.length);$('sources').replaceChildren();if(!sources.length){$('sources').textContent='Bu yanıt için kaynak bulunamadı.';return;}sources.forEach((s,i)=>{const item=document.createElement('div');item.className='source-item';const title=document.createElement('strong');const kind=s.source_type==='web'?'[Web] ':'[Arşiv] ';title.textContent=`${i+1}. ${kind}${s.file_name||s.title||'Kaynak'}`;const location=document.createElement('p');location.textContent=[s.page_number?`Sayfa ${s.page_number}`:'',s.section_title||s.title||'',s.cell_address?`Hücre ${s.cell_address}`:'',s.chunk_index!=null?`Parça ${s.chunk_index}`:'',s.version_id!=null?`Sürüm #${s.version_id}`:'',s.sha256?`SHA ${String(s.sha256).slice(0,8)}`:''].filter(Boolean).join(' · ')||'Konum bilgisi verilmedi';const path=document.createElement('p');path.textContent=s.file_path||s.url||'';item.append(title,location,path);if(s.doc_id){const open=document.createElement('button');open.type='button';open.className='text-button';open.textContent='Kaynağı incele ↗';open.addEventListener('click',()=>openSource(s.doc_id));item.append(open);}else if(s.url&&/^https?:\/\//i.test(s.url)){const link=document.createElement('a');link.className='text-button';link.href=s.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Web sayfasını aç ↗';item.append(link);}$('sources').append(item);});}
 async function streamNdjson(path,body,onEvent){
  const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
  if(!response.ok){let msg='Akış başlatılamadı.';try{const d=await response.json();msg=d.detail||d.error||msg;}catch{}throw new Error(msg);}
@@ -335,6 +335,10 @@ async function openChatSession(sessionId){
       thinking:m.thinking||'',
       executedScripts:m.executed_scripts||[],
       fileExports:m.file_exports||[],
+      status:m.status||'completed',
+      coverage:m.coverage||{},
+      calculations:m.calculations||[],
+      warnings:m.warnings||[],
       createdAt:m.created_at,
       target:box,
       updateSources:false
@@ -387,7 +391,7 @@ async function deleteChatSession(sessionId){
   notice(error.message,true);
  }
 }
-function renderCompletedAnswer({question,answer,meta,sources,notes,thinking,executedScripts,pdfExport,fileExports,createdAt,target,updateSources=true}){
+function renderCompletedAnswer({question,answer,meta,sources,notes,thinking,executedScripts,pdfExport,fileExports,status='completed',coverage={},calculations=[],warnings=[],createdAt,target,updateSources=true}){
  const host=target||$('answer');
  const frag=document.createDocumentFragment();
  const head=document.createElement('div');head.className='chat-turn-head';
@@ -400,10 +404,32 @@ function renderCompletedAnswer({question,answer,meta,sources,notes,thinking,exec
   head.append(srcBtn);
  }
  frag.append(head);
- if(meta){
-  const label=document.createElement('div');label.className='meta';
-  const left=document.createElement('span');left.textContent=meta;label.append(left);
-  frag.append(label);
+ const normStatus=String(status||'completed').toLowerCase();
+ const statusMap={completed:'Doğrulandı',partial:'Kısmi / Eksik',failed:'Başarısız / Hata',needs_clarification:'Açıklama Gerekli'};
+ const scopeMap={archive:'Arşiv Kanıtlı',general:'Genel Bilgi',web:'Web Kaynaklı',mixed:'Arşiv + Web'};
+ const label=document.createElement('div');label.className='meta';
+ const left=document.createElement('span');left.textContent=meta||'Yanıt özeti';
+ const badges=document.createElement('span');badges.className='contract-badges';
+ const stPill=document.createElement('span');stPill.className=`status-pill status-${statusMap[normStatus]?normStatus:'partial'}`;stPill.textContent=statusMap[normStatus]||normStatus;
+ badges.append(stPill);
+ if(coverage&&coverage.knowledge_type){
+  const scPill=document.createElement('span');scPill.className='status-pill scope-pill';scPill.textContent=scopeMap[coverage.knowledge_type]||coverage.knowledge_type;
+  badges.append(scPill);
+ }
+ label.append(left,badges);
+ frag.append(label);
+ const cleanWarnings=Array.isArray(warnings)?warnings.filter(w=>String(w||'').trim()):[];
+ if(cleanWarnings.length||normStatus!=='completed'){
+  const warnBox=document.createElement('div');warnBox.className='warning-banner'+(normStatus==='failed'?' is-failed':'');
+  const strong=document.createElement('strong');
+  strong.textContent=normStatus==='failed'?'Doğrulama veya akış hatası:':(normStatus==='needs_clarification'?'Netleştirme gerekli:':'Kısmi yanıt / doğrulama uyarısı:');
+  warnBox.append(strong);
+  if(cleanWarnings.length){
+   const ul=document.createElement('ul');
+   cleanWarnings.forEach(w=>{const li=document.createElement('li');li.textContent=String(w);ul.append(li);});
+   warnBox.append(ul);
+  }
+  frag.append(warnBox);
  }
  frag.append(renderAnswer(answer||'Yanıt içeriği boş.'));
  const pdfHolder=document.createElement('div');
@@ -419,7 +445,7 @@ function renderCompletedAnswer({question,answer,meta,sources,notes,thinking,exec
   const runPdf=async saveDesktop=>{
    btnPdf.disabled=true;btnDesktop.disabled=true;
    try{
-    const res=await api('/api/export/pdf',{title:pdfTitle,markdown_text:answer,save_to_desktop:saveDesktop});
+    const res=await api('/api/export/pdf',{title:pdfTitle,markdown_text:answer,save_to_desktop:saveDesktop,status:normStatus,warnings:cleanWarnings,coverage:coverage||null,calculations:Array.isArray(calculations)?calculations:[]});
     pdfHolder.replaceChildren(buildPdfBanner(res));
     if(!saveDesktop){const a=document.createElement('a');a.href=res.download_url;a.download=res.file_name;a.click();}
     else notice(`PDF masaüstüne kaydedildi: ${res.desktop_path}`);
@@ -429,6 +455,10 @@ function renderCompletedAnswer({question,answer,meta,sources,notes,thinking,exec
   btnDesktop.addEventListener('click',()=>runPdf(true));
   btnCopy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(answer);notice('Yanıt panoya kopyalandı.');}catch{notice('Panoya kopyalanamadı.',true);}});
   actions.append(btnPdf,btnDesktop,btnCopy);frag.append(actions);
+ }
+ if(Array.isArray(calculations)&&calculations.length){
+  const calcLines=calculations.map(c=>`${c.operation||'HESAP'}: ${c.expression||''} = ${c.result||c.formatted_result||''}${c.verified===false?' (doğrulanmadı)':''}`);
+  frag.append(buildDetailsBlock(`Doğrulanmış hesaplamalar (${calculations.length})`,calcLines,false));
  }
  if(executedScripts&&executedScripts.length){
   const txt=executedScripts.map((sc,idx)=>`# Adım ${idx+1} (exit=${sc.returncode})\n${sc.code}\n${sc.stdout?'\n[stdout]\n'+sc.stdout:''}${sc.stderr?'\n[stderr]\n'+sc.stderr:''}`).join('\n\n---\n\n');
@@ -472,7 +502,7 @@ async function submitQuery(event){
    turnBox.textContent='Arşiv aranıyor…';
    const data=await api('/api/search/multi-level',{query:q,top_k:selectedTopK,max_per_document:3,session_id:state.activeSessionId});
    const answer=data.length?data.map((h,i)=>`### [${i+1}] ${h.title||h.file_name}\n${h.content}`).join('\n\n'):'İlgili kaynak bulunamadı.';
-   renderCompletedAnswer({question:q,answer,meta:'Üç seviyeli arama · Model yanıtı üretilmedi',sources:data,notes:[],createdAt:new Date().toISOString(),target:turnBox});
+   renderCompletedAnswer({question:q,answer,meta:'Üç seviyeli arama · Model yanıtı üretilmedi',sources:data,notes:[],status:data.length?'completed':'partial',coverage:{knowledge_type:'archive',sources_count:data.length},createdAt:new Date().toISOString(),target:turnBox});
   }else{
    const isAssistant=mode==='assistant'||mode==='assistant_cloud';
    const isResearch=mode==='research'||mode==='research_cloud';
@@ -484,7 +514,8 @@ async function submitQuery(event){
    const statusBar=document.createElement('div');statusBar.className='stream-status';
    const spinner=document.createElement('span');spinner.className='loading-mark';spinner.setAttribute('aria-hidden','true');
    const statusText=document.createElement('span');statusText.textContent=isAssistant?'Otonom asistan başlatılıyor…':(isResearch?'Planlı araştırma başlatılıyor…':'Arşiv araştırılıyor…');
-   statusBar.append(spinner,statusText);
+   const draftBadge=document.createElement('span');draftBadge.className='draft-badge';draftBadge.textContent='Taslak yanıt üretiliyor (henüz doğrulanmadı)';
+   statusBar.append(spinner,statusText,draftBadge);
    const metaBar=document.createElement('div');metaBar.className='meta';metaBar.hidden=true;
    const thinkDet=buildDetailsBlock('Düşünme süreci (canlı)','',true);thinkDet.classList.add('think-live');thinkDet.hidden=true;
    const thinkPre=thinkDet.querySelector('pre');
@@ -520,15 +551,17 @@ async function submitQuery(event){
    flushPreview(true);
    if(donePayload){
     if(isResearch){
-     renderCompletedAnswer({question:q,answer:donePayload.final_synthesis,meta:`Planlı araştırma (${donePayload.strategy||mode}) · ${donePayload.total_steps} adım`,sources:donePayload.sources_cited||[],notes:donePayload.unresolved_questions||[],createdAt:new Date().toISOString(),target:turnBox});
+     renderCompletedAnswer({question:q,answer:donePayload.final_synthesis,meta:`Planlı araştırma (${donePayload.strategy||mode}) · ${donePayload.total_steps} adım`,sources:donePayload.sources_cited||[],notes:donePayload.unresolved_questions||[],status:donePayload.status||'completed',coverage:donePayload.coverage||{},calculations:donePayload.calculations||[],warnings:donePayload.warnings||[],createdAt:new Date().toISOString(),target:turnBox});
     }else{
      const baseProvider=providerNames[donePayload.provider_used]||donePayload.provider_used||'yerel';
      const baseMeta=isAssistant?`Akıllı Asistan · ${metaModel||baseProvider}`:(donePayload.provider_used==='local_qwen3'&&metaModel?`Yerel (${metaModel})`:baseProvider);
      const metaParts=[baseMeta];
      if(typeof metaThink==='boolean')metaParts.push(`Düşünme: ${metaThink?'Açık':'Kapalı'}`);
      if(ctxInfo)metaParts.push(ctxInfo);
-     renderCompletedAnswer({question:q,answer:donePayload.answer_text||streamedText,meta:metaParts.join(' · '),sources:donePayload.citations||[],notes:donePayload.security_notes||[],thinking:donePayload.thinking||streamedThink,executedScripts:donePayload.executed_scripts||[],pdfExport:donePayload.pdf_export,fileExports:donePayload.file_exports||[],createdAt:new Date().toISOString(),target:turnBox});
+     renderCompletedAnswer({question:q,answer:donePayload.answer_text||streamedText,meta:metaParts.join(' · '),sources:donePayload.citations||[],notes:donePayload.security_notes||[],thinking:donePayload.thinking||streamedThink,executedScripts:donePayload.executed_scripts||[],pdfExport:donePayload.pdf_export,fileExports:donePayload.file_exports||[],status:donePayload.status||'completed',coverage:donePayload.coverage||{},calculations:donePayload.calculations||[],warnings:donePayload.warnings||[],createdAt:new Date().toISOString(),target:turnBox});
     }
+   }else{
+    renderCompletedAnswer({question:q,answer:streamedText||'Sunucu akışı tamamlanamadı.',meta:'Kesilmiş akış (doğrulanmadı)',sources:[],notes:[],thinking:streamedThink,status:'partial',warnings:['Akış tamamlandı sinyali alınmadan sona erdi; yanıt doğrulanmamış olabilir.'],createdAt:new Date().toISOString(),target:turnBox});
    }
   }
   await loadChatSessions();

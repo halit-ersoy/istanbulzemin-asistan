@@ -19,8 +19,10 @@ from typing import Any, Iterator, Optional
 from models.catalog_model import normalize_turkish
 from models.engine_model import EngineModel
 from models.schemas import ConfidentialityLevel
+from services.answer_validation import verify_answer_claims
 from services.pdf_export_service import PdfExportService
 from services.python_executor_service import PythonExecutorService
+from services.response_contract import finalize_contract_fields
 from services.web_search_service import WebSearchService
 
 
@@ -251,8 +253,8 @@ class GeneralAssistantService:
             "  ws = wb.active\n"
             "  ws.title = 'Özet'\n"
             "  ws.append(['Kişi', 'T.C. Kimlik No', 'Durum', 'Fark'])\n"
-            "  ws.append(['Halit Ersoy', 11537478422, 'Aktif', 0])\n"
-            "  ws.append(['Ali Yoldaş', 48286100830, 'İşten Ayrılış', 36748622408])\n"
+            "  ws.append(['Örnek Kişi A', 10000000146, 'Aktif', 0])\n"
+            "  ws.append(['Örnek Kişi B', 10000000238, 'İşten Ayrılış', 100])\n"
             "  style_worksheet(ws, title='Personel Karşılaştırma Raporu', subtitle='İstanbulzemin AI · Arşiv Çıktısı')\n"
             "  out = Path(os.environ['IZ_DESKTOP_DIR']) / 'Rapor.xlsx'\n"
             "  wb.save(out)\n"
@@ -325,6 +327,8 @@ class GeneralAssistantService:
         created_pdfs: list[dict[str, Any]],
         created_outputs: Optional[list[dict[str, Any]]] = None,
         archive_top_k: int = 8,
+        evidence_entries: Optional[list[dict[str, Any]]] = None,
+        calculations: Optional[list[dict[str, Any]]] = None,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
         tname = tool_name.strip().lower()
@@ -344,8 +348,20 @@ class GeneralAssistantService:
             for idx, w in enumerate(items, start=1):
                 url = str(w.get("url") or "")
                 title = str(w.get("title") or url)
-                body = str(w.get("excerpt") or w.get("snippet") or "")[:1800]
+                snippet = str(w.get("snippet") or "").strip()
+                excerpt = str(w.get("excerpt") or "").strip()
+                if excerpt and snippet and snippet not in excerpt:
+                    body = f"{snippet}\n{excerpt}"[:1800]
+                else:
+                    body = (excerpt or snippet)[:1800]
                 lines.append(f"[Web {idx}] {title}\nURL: {url}\nİçerik: {body}")
+                if evidence_entries is not None and body:
+                    evidence_entries.append({
+                        "source_type": "web",
+                        "file_name": title,
+                        "url": url,
+                        "text": body,
+                    })
                 if url and url not in seen_source_keys:
                     seen_source_keys.add(url)
                     src = {
@@ -380,10 +396,20 @@ class GeneralAssistantService:
                 return f"Arşivde '{query}' ile eşleşen belge bulunamadı.", new_sources, False
             lines = []
             for idx, h in enumerate(hits[:req_top_k], start=1):
+                snip_txt = str(h.snippet)[:2000]
                 lines.append(
                     f"[Arşiv {idx}] doc_id={h.doc_id} | dosya={h.file_name} | sayfa={h.page_number or 1} | skor={h.score:.3f}\n"
-                    f"{str(h.snippet)[:2000]}"
+                    f"{snip_txt}"
                 )
+                if evidence_entries is not None and snip_txt:
+                    evidence_entries.append({
+                        "source_type": "archive",
+                        "doc_id": h.doc_id,
+                        "file_name": h.file_name,
+                        "page_number": h.page_number or 1,
+                        "section_id": h.section_title or "",
+                        "text": snip_txt,
+                    })
                 key = f"doc:{h.doc_id}:{h.chunk_index}"
                 if key not in seen_source_keys:
                     seen_source_keys.add(key)
@@ -433,6 +459,15 @@ class GeneralAssistantService:
                 (did,),
             ).fetchall()
             full_text = "\n\n".join(str(r["text"]).strip() for r in rows if str(r["text"]).strip())[:14000]
+            if evidence_entries is not None and full_text:
+                evidence_entries.append({
+                    "source_type": "archive",
+                    "doc_id": did,
+                    "file_name": doc_row["file_name"],
+                    "page_number": 1,
+                    "section_id": "Tam belge",
+                    "text": full_text,
+                })
             key = f"doc:{did}:full"
             if key not in seen_source_keys:
                 seen_source_keys.add(key)
@@ -469,6 +504,13 @@ class GeneralAssistantService:
                     "created_outputs": outs,
                 }
             )
+            if calculations is not None and res["ok"] and res.get("stdout"):
+                calculations.append({
+                    "operation": "PYTHON_EXEC",
+                    "expression": "run_python",
+                    "result": str(res["stdout"])[:500],
+                    "verified": True,
+                })
             if res["created_pdfs"]:
                 created_pdfs.extend(res["created_pdfs"])
             if outs:
@@ -529,6 +571,8 @@ class GeneralAssistantService:
         history: list[dict[str, str]] = []
         notes: list[str] = []
         sources: list[dict[str, Any]] = []
+        evidence_entries: list[dict[str, Any]] = []
+        calculations: list[dict[str, Any]] = []
         seen_source_keys: set[str] = set()
         seen_tool_sigs: set[str] = set()
         executed_scripts: list[dict[str, Any]] = []
@@ -536,6 +580,11 @@ class GeneralAssistantService:
         created_outputs: list[dict[str, Any]] = []
         thinking_parts: list[str] = []
         final_answer_text = ""
+        stream_error = False
+        stream_truncated = False
+        stream_warnings: list[str] = []
+        archive_tool_called = False
+        web_tool_called = False
 
         norm_q = normalize_turkish((question or "").lower())
         user_wants_file = bool(
@@ -648,6 +697,9 @@ class GeneralAssistantService:
                 elif ev_type == "loop_detected":
                     msg = str(ev.get("message") or "Model tekrar döngüsüne girdiği için adım erken durduruldu.")
                     notes.append(f"{step}. Adım: {msg}")
+                    stream_error = True
+                    stream_truncated = True
+                    stream_warnings.append(msg)
                     yield {
                         "type": "status",
                         "stage": "loop_recovery",
@@ -685,6 +737,10 @@ class GeneralAssistantService:
                 elif ev_type == "error":
                     turn_error = str(ev.get("message") or "Model akışı tamamlanamadı.")
                     notes.append(turn_error)
+                    stream_error = True
+                    if ev.get("truncated"):
+                        stream_truncated = True
+                    stream_warnings.append(turn_error)
 
             raw_turn = provider._strip_thinking_trace("".join(turn_tokens))
             tool_call = self._extract_tool_call(raw_turn)
@@ -724,6 +780,8 @@ class GeneralAssistantService:
                     created_pdfs=created_pdfs,
                     created_outputs=created_outputs,
                     archive_top_k=archive_top_k,
+                    evidence_entries=evidence_entries,
+                    calculations=calculations,
                 )
                 if new_sources or not emitted_sources:
                     emitted_sources = True
@@ -737,10 +795,13 @@ class GeneralAssistantService:
                         + (f" · {out_count} dosya üretildi" if file_made else "")
                     )
                 elif tool_name == "web_search":
+                    web_tool_called = True
                     notes.append(f"YZ internet araması yaptı: {args.get('query', '')}")
                 elif tool_name == "search_archive":
+                    archive_tool_called = True
                     notes.append(f"YZ arşiv araması yaptı: {args.get('query', '')}")
                 elif tool_name == "read_archive_document":
+                    archive_tool_called = True
                     notes.append(f"YZ belge okudu: {args.get('doc_id') or args.get('file_name')}")
 
                 history.append({"role": "ASİSTAN ARAÇ ÇAĞRISI", "content": raw_turn})
@@ -804,8 +865,25 @@ class GeneralAssistantService:
                 continue
             break
 
-        if not emitted_sources:
-            yield {"type": "sources", "sources": list(sources)}
+        has_arch_ev = any(e.get("source_type") == "archive" for e in evidence_entries)
+        has_web_ev = any(e.get("source_type") == "web" for e in evidence_entries)
+        if has_arch_ev and has_web_ev:
+            knowledge_type = "mixed"
+        elif has_arch_ev or archive_tool_called:
+            knowledge_type = "archive"
+        elif has_web_ev or web_tool_called:
+            knowledge_type = "web"
+        else:
+            knowledge_type = "general"
+
+        abstained = False
+        missing_evidence = False
+        validation_rejected = False
+        verified = True
+        numeric_verified = True
+        semantic_verified = True
+        is_fallback = False
+        warnings: list[str] = list(stream_warnings)
 
         if not final_answer_text:
             if created_outputs:
@@ -817,10 +895,57 @@ class GeneralAssistantService:
                     f"- Konum: `{loc_info}`\n"
                 )
             else:
+                is_fallback = True
+                verified = False
                 provider_name = "extractive_fallback"
+                warnings.append("Model yanıt üretemedi veya akış yarıda kesildi.")
                 final_answer_text = (
                     "Model yanıt üretemedi. Lütfen yerel Ollama servisinin veya bulut bağlantısının aktif olduğunu doğrulayın."
                 )
+        else:
+            missing_data = _indicates_missing_data(final_answer_text)
+            if missing_data:
+                abstained = True
+                missing_evidence = True
+                verified = False
+                warnings.append("Kanıt eksikliği nedeniyle çekimser yanıt döndürüldü.")
+            elif knowledge_type != "general":
+                report = verify_answer_claims(
+                    final_answer_text,
+                    evidence_entries,
+                    calculations=calculations,
+                    knowledge_type=knowledge_type,
+                )
+                numeric_verified = report.numeric_verified
+                semantic_verified = report.semantic_verified
+                verified = report.verified
+                if not report.verified:
+                    validation_rejected = True
+                    abstained = True
+                    is_fallback = True
+                    provider_name = "extractive_fallback"
+                    warnings.extend(report.warnings)
+                    notes.append(
+                        "Doğrulama katmanı yanıtı reddetti: "
+                        + ("; ".join(report.warnings) if report.warnings else "tutarsızlık")
+                    )
+                    excerpt_lines = [
+                        f"- **{e.get('file_name') or 'Kaynak'}:** {str(e.get('text') or '')[:320]}"
+                        for e in evidence_entries[:4]
+                    ]
+                    final_answer_text = (
+                        "### Doğrulama Uyarısı — Yanıt Yayınlanmadı\n\n"
+                        "Modelin ürettiği taslak yanıt kaynak belgelerdeki sayısal değerler veya hükümlerle çeliştiği için güvenlik/doğrulama katmanı tarafından reddedildi.\n\n"
+                        + ("**Tespit edilen sorunlar:**\n" + "\n".join(f"- {w}" for w in report.warnings) + "\n\n" if report.warnings else "")
+                        + ("**Dayanak kaynak kesitleri:**\n" + "\n".join(excerpt_lines) if excerpt_lines else "")
+                    )
+
+        if archive_tool_called and not has_arch_ev:
+            missing_evidence = True
+            if "Arşiv aramasında eşleşen kanıt bulunamadı." not in warnings:
+                warnings.append("Arşiv aramasında eşleşen kanıt bulunamadı.")
+        if stream_truncated:
+            warnings.append("Model yanıtı uzunluk/bağlam sınırında kesildiği için çıktı kısmi olarak işaretlendi.")
 
         # Eğer API üzerinden açıkça export_pdf=True istendiyse ve YZ yine de Python ile PDF üretemediyse yedek oluştur
         pdf_info: Optional[dict[str, Any]] = (
@@ -828,7 +953,13 @@ class GeneralAssistantService:
             if created_pdfs
             else None
         )
-        if pdf_info is None and (export_pdf or save_to_desktop) and final_answer_text and provider_name != "extractive_fallback":
+        if (
+            pdf_info is None
+            and (export_pdf or save_to_desktop)
+            and final_answer_text
+            and provider_name != "extractive_fallback"
+            and not validation_rejected
+        ):
             try:
                 pdf_info = self.pdf_export.export_markdown_to_pdf(
                     title=question[:80],
@@ -840,17 +971,45 @@ class GeneralAssistantService:
             except Exception as exc:
                 notes.append(f"PDF oluşturulamadı: {exc}")
 
+        contract = finalize_contract_fields(
+            mode="assistant",
+            knowledge_type=knowledge_type,
+            answer_text=final_answer_text,
+            citations=sources,
+            catalog=self.engine.catalog,
+            calculations=calculations,
+            warnings=warnings,
+            file_exports=created_outputs,
+            abstained=abstained,
+            verified=verified,
+            numeric_verified=numeric_verified,
+            semantic_verified=semantic_verified,
+            truncated=stream_truncated,
+            stream_error=stream_error,
+            missing_evidence=missing_evidence,
+            validation_rejected=validation_rejected,
+            is_fallback=is_fallback,
+            evidence_char_count=sum(len(str(e.get("text") or "")) for e in evidence_entries),
+        )
+
+        if not emitted_sources:
+            yield {"type": "sources", "sources": contract["citations"]}
+
         payload = {
             "question": question,
             "answer_text": final_answer_text,
             "provider_used": provider_name,
-            "abstained": False,
-            "citations": sources,
+            "abstained": abstained,
+            "citations": contract["citations"],
             "security_notes": notes,
             "thinking": "".join(thinking_parts).strip(),
             "executed_scripts": executed_scripts,
             "pdf_export": pdf_info,
-            "file_exports": created_outputs,
+            "file_exports": contract["file_exports"],
+            "status": contract["status"],
+            "coverage": contract["coverage"],
+            "calculations": contract["calculations"],
+            "warnings": contract["warnings"],
         }
         yield {"type": "done", "payload": payload}
 

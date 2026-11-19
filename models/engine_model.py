@@ -23,6 +23,7 @@ from models.extractor_model import ExtractorModel
 from models.filesystem_model import FilesystemModel
 from models.ollama_model import OllamaModel
 from models.provider_model import AnswerPayload, ProviderModel
+from services.response_contract import enrich_citations
 
 _ORIGINAL_PROVIDER_ANALYZE = ProviderModel.analyze_query_for_search
 from models.schemas import (
@@ -1028,10 +1029,17 @@ class EngineModel:
             plan.prefer_cloud = prefer_cloud
             result = self.research_service.execute_research(plan)
             return AnswerPayload(
-                question=question, answer_text=result.final_synthesis,
+                question=question,
+                answer_text=result.final_synthesis,
                 provider_used="python_analytics" if plan.requires_math else "research_agent",
                 abstained=bool(result.unresolved_questions) if plan.requires_math else not bool(result.sources_cited),
-                citations=result.sources_cited, security_notes=result.unresolved_questions,
+                citations=result.sources_cited,
+                security_notes=result.unresolved_questions,
+                status=result.status,
+                coverage=result.coverage,
+                calculations=result.calculations,
+                warnings=result.warnings,
+                file_exports=result.file_exports,
             )
 
         hits, doc_conf, _ai_analysis, extra_notes = self._prepare_answer_hits(
@@ -1049,6 +1057,7 @@ class EngineModel:
         if think_mode is not None:
             synth_kw["think_mode"] = think_mode
         payload = self.provider.synthesize_answer(**synth_kw)
+        payload.citations = enrich_citations(payload.citations, catalog=self.catalog)
         for note in reversed(extra_notes):
             payload.security_notes.insert(0, note)
         return payload
@@ -1077,6 +1086,11 @@ class EngineModel:
                 abstained=bool(result.unresolved_questions) if plan.requires_math else not bool(result.sources_cited),
                 citations=result.sources_cited,
                 security_notes=result.unresolved_questions,
+                status=result.status,
+                coverage=result.coverage,
+                calculations=result.calculations,
+                warnings=result.warnings,
+                file_exports=result.file_exports,
             )
             yield {"type": "sources", "sources": payload.citations}
             yield {"type": "done", "payload": asdict(payload)}
@@ -1098,7 +1112,14 @@ class EngineModel:
             stream_kw["local_model"] = local_model
         if think_mode is not None:
             stream_kw["think_mode"] = think_mode
-        yield from self.provider.stream_answer(**stream_kw)
+        for ev in self.provider.stream_answer(**stream_kw):
+            if ev.get("type") == "sources":
+                ev = {**ev, "sources": enrich_citations(ev.get("sources") or [], catalog=self.catalog)}
+            elif ev.get("type") == "done" and isinstance(ev.get("payload"), dict):
+                p = dict(ev["payload"])
+                p["citations"] = enrich_citations(p.get("citations") or [], catalog=self.catalog)
+                ev = {"type": "done", "payload": p}
+            yield ev
 
     def evaluate_dataset(
         self,

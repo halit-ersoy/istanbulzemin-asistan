@@ -35,6 +35,7 @@ from models.schemas import (
 )
 from services.analytics_service import AnalyticsService
 from services.relation_service import RelationService
+from services.response_contract import finalize_contract_fields
 from services.retrieval_service import MultiLevelSearchResult, RetrievalService
 
 _QUERY_STOPWORDS = {
@@ -73,6 +74,7 @@ class ResearchService:
         steps_executed: list[ResearchStepResult] = []
         sources_cited: list[dict[str, Any]] = []
         unresolved: list[str] = []
+        calculations: list[dict[str, Any]] = []
 
         strategy = plan.strategy
         # These prototype strategies have a fixed two-stage workflow. Refuse
@@ -84,13 +86,32 @@ class ResearchService:
             ResearchStrategy.STRUCTURED_ANALYTICS,
         }
         if plan.max_steps < (2 if strategy in two_step else 1):
+            budget_msg = "Bu araştırma için adım bütçesi yetersiz; işlem başlatılmadı."
+            budget_warn = "Araştırma adım sınırı artırılmalı."
+            contract = finalize_contract_fields(
+                mode=f"research:{strategy.value}",
+                knowledge_type="archive",
+                answer_text=budget_msg,
+                citations=[],
+                catalog=self.catalog,
+                warnings=[budget_warn],
+                abstained=True,
+                verified=False,
+                missing_evidence=True,
+                budget_exceeded=True,
+            )
             return ResearchResult(
                 query=plan.query,
                 strategy=strategy,
                 plan=plan,
-                final_synthesis="Bu araştırma için adım bütçesi yetersiz; işlem başlatılmadı.",
-                unresolved_questions=["Araştırma adım sınırı artırılmalı."],
+                final_synthesis=budget_msg,
+                unresolved_questions=[budget_warn],
                 is_budget_exceeded=True,
+                status=contract["status"],
+                coverage=contract["coverage"],
+                calculations=contract["calculations"],
+                warnings=contract["warnings"],
+                file_exports=contract["file_exports"],
             )
 
         if strategy == ResearchStrategy.EXACT_DOCUMENT:
@@ -102,13 +123,40 @@ class ResearchService:
         elif strategy == ResearchStrategy.SECTION_DEEP_READ:
             final_text = self._execute_section_deep_read(plan, steps_executed, sources_cited, unresolved)
         elif strategy == ResearchStrategy.STRUCTURED_ANALYTICS:
-            final_text = self._execute_structured_analytics(plan, steps_executed, sources_cited, unresolved)
+            final_text = self._execute_structured_analytics(
+                plan, steps_executed, sources_cited, unresolved, calculations=calculations
+            )
         elif strategy == ResearchStrategy.ENTITY_RELATION:
             final_text = self._execute_entity_relation(plan, steps_executed, sources_cited, unresolved)
         else:
             final_text = self._execute_hybrid_general(plan, steps_executed, sources_cited, unresolved)
 
         elapsed_ms = round((time.perf_counter() - start_t) * 1000.0, 2)
+        is_budget_exceeded = len(steps_executed) > plan.max_steps
+        missing_ev = not bool(sources_cited)
+        low_unres = " ".join(unresolved).lower()
+        needs_clarification = any(
+            kw in low_unres for kw in ("belirtin", "seçin", "secin", "seçimi", "secimi", "eşleşti", "eslesti")
+        )
+        is_fallback = any("extractive_fallback" in (s.action or "").lower() for s in steps_executed)
+        abstained = missing_ev and bool(unresolved)
+
+        contract = finalize_contract_fields(
+            mode=f"research:{strategy.value}",
+            knowledge_type="archive",
+            answer_text=final_text,
+            citations=sources_cited,
+            catalog=self.catalog,
+            calculations=calculations,
+            warnings=unresolved,
+            abstained=abstained,
+            verified=(not unresolved and not missing_ev and not is_fallback),
+            missing_evidence=missing_ev,
+            needs_clarification=needs_clarification,
+            is_fallback=is_fallback,
+            budget_exceeded=is_budget_exceeded,
+            evidence_char_count=len(final_text or ""),
+        )
 
         return ResearchResult(
             query=plan.query,
@@ -116,11 +164,16 @@ class ResearchService:
             plan=plan,
             steps_executed=steps_executed,
             final_synthesis=final_text,
-            sources_cited=sources_cited,
+            sources_cited=contract["citations"],
             unresolved_questions=unresolved,
             execution_time_ms=elapsed_ms,
             total_steps=len(steps_executed),
-            is_budget_exceeded=len(steps_executed) > plan.max_steps,
+            is_budget_exceeded=is_budget_exceeded,
+            status=contract["status"],
+            coverage=contract["coverage"],
+            calculations=contract["calculations"],
+            warnings=contract["warnings"],
+            file_exports=contract["file_exports"],
         )
 
     def _collect_doc_confidentialities(
@@ -952,6 +1005,7 @@ class ResearchService:
         steps: list[ResearchStepResult],
         sources: list[dict[str, Any]],
         unresolved: list[str],
+        calculations: Optional[list[dict[str, Any]]] = None,
     ) -> str:
         """Faz 6: Excel/Bordro tablolarını yeniden kurar ve %100 deterministik Python hesaplaması yapar."""
         import re
@@ -1152,6 +1206,21 @@ class ResearchService:
                 coord_span = f"{coords[0]}..{coords[-1]} ({len(coords)} hücre)"
             else:
                 coord_span = ", ".join(coords)
+            if calculations is not None:
+                calculations.append({
+                    "operation": op,
+                    "column": col,
+                    "sheet": best_table.sheet_name,
+                    "expression": f"{op}({best_table.sheet_name}!{col})",
+                    "operands": [str(c.get("raw_value")) for c in res.contributing_cells[:25] if c.get("raw_value") is not None],
+                    "result": str(res.result_value),
+                    "unit": res.currency_or_unit,
+                    "row_count": res.row_count,
+                    "cell_refs": [f"{best_table.sheet_name}!{ca}" for ca in coords],
+                    "verified": bool(res.is_exact_math),
+                })
+            if sources and not sources[-1].get("cell_address") and coords:
+                sources[-1]["cell_address"] = f"{best_table.sheet_name}!{coord_span}"
             calc_blocks.append(
                 f"- {res.summary}\n"
                 f"  - **Hücre Kanıtı:** `{best_doc['file_name']}!{best_table.sheet_name}!{coord_span}`"

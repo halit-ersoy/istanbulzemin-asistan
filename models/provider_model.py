@@ -14,7 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
@@ -23,7 +23,8 @@ from urllib.parse import urlparse
 import httpx
 
 from models.schemas import ConfidentialityLevel, SearchHit, SecurityPolicy
-from services.answer_validation import unsupported_numbers
+from services.answer_validation import unsupported_numbers, verify_answer_claims
+from services.response_contract import finalize_contract_fields
 
 
 def _clean_excerpt_for_display(text: str) -> str:
@@ -42,7 +43,11 @@ def _clean_excerpt_for_display(text: str) -> str:
     return raw
 
 
-def _extract_primary_numbers_for_math(text: str, prioritize_tc: bool = False) -> list[Decimal]:
+def _extract_primary_numbers_for_math(
+    text: str,
+    prioritize_tc: bool = False,
+    include_currency_amounts: bool = False,
+) -> list[Decimal]:
     """Kanıt metninden Python ile doğrulanabilir ana sayısal değerleri çıkarır."""
     candidates: list[tuple[int, Decimal]] = []
     seen_str: set[str] = set()
@@ -81,49 +86,137 @@ def _extract_primary_numbers_for_math(text: str, prioritize_tc: bool = False) ->
                 except InvalidOperation:
                     continue
 
+        if include_currency_amounts:
+            for m in re.finditer(
+                r"(?<!\w)(\d{1,3}(?:[.,]\d+)?)\s*(?:tl|try|usd|eur|₺|\$|€)(?!\w)",
+                cleaned,
+                flags=re.IGNORECASE,
+            ):
+                tok = m.group(1)
+                norm = tok.replace(",", ".")
+                if norm not in seen_str:
+                    try:
+                        dec = Decimal(norm)
+                        seen_str.add(norm)
+                        candidates.append((40, dec))
+                    except InvalidOperation:
+                        continue
+
     candidates.sort(key=lambda item: item[0], reverse=True)
     return [c[1] for c in candidates]
 
 
-def _build_verified_archive_calculations(question: str, hits: Sequence[SearchHit]) -> tuple[str, str]:
-    """Arşiv sorusunda fark/toplam/kıyas istendiğinde Python ile kesin aritmetik bloğu üretir."""
+def _build_verified_archive_calculations_with_records(
+    question: str,
+    hits: Sequence[SearchHit],
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Arşiv sorusunda fark/toplam/kıyas istendiğinde Python ile kesin aritmetik bloğu ve hesaplama kaydı üretir."""
     q_low = (question or "").lower()
     wants_diff = any(k in q_low for k in ("fark", "farkı", "farkını", "çıkar", "cikar", "kaç fazla", "kac fazla"))
     wants_sum = any(k in q_low for k in ("toplam", "topla", "ikisinin toplamı"))
-    if not (wants_diff or wants_sum) or len(hits) < 2:
-        return "", ""
+    if not (wants_diff or wants_sum) or not hits:
+        return "", "", []
 
     prioritize_tc = any(k in q_low for k in ("tc", "t.c", "kimlik", "sicil"))
-    per_doc: list[tuple[str, Decimal]] = []
+    per_doc: list[tuple[str, int, Decimal]] = []
     seen_docs: set[int] = set()
     for hit in hits[:8]:
         if hit.doc_id in seen_docs:
             continue
-        nums = _extract_primary_numbers_for_math(hit.snippet, prioritize_tc=prioritize_tc)
+        nums = _extract_primary_numbers_for_math(
+            hit.snippet, prioritize_tc=prioritize_tc, include_currency_amounts=True
+        )
         if nums:
             seen_docs.add(hit.doc_id)
-            per_doc.append((hit.file_name, nums[0]))
+            per_doc.append((hit.file_name, hit.doc_id, nums[0]))
 
-    if len(per_doc) < 2:
-        return "", ""
-
+    records: list[dict[str, Any]] = []
     lines: list[str] = ["<verified_python_calculation>"]
-    val_a_name, val_a = per_doc[0]
-    val_b_name, val_b = per_doc[1]
-    big, small = (val_a, val_b) if val_a >= val_b else (val_b, val_a)
-    diff_val = (big - small).normalize()
-    sum_val = (val_a + val_b).normalize()
-    diff_str = format(diff_val, "f")
-    sum_str = format(sum_val, "f")
-    lines.append(f"Belge 1 ({val_a_name}): {format(val_a.normalize(), 'f')}")
-    lines.append(f"Belge 2 ({val_b_name}): {format(val_b.normalize(), 'f')}")
-    if wants_diff:
-        lines.append(f"Kesin Fark (|Belge 1 - Belge 2|): {format(big.normalize(), 'f')} - {format(small.normalize(), 'f')} = {diff_str}")
-    if wants_sum:
-        lines.append(f"Kesin Toplam (Belge 1 + Belge 2): {sum_str}")
+
+    if len(per_doc) >= 2:
+        val_a_name, val_a_did, val_a = per_doc[0]
+        val_b_name, val_b_did, val_b = per_doc[1]
+        big, small = (val_a, val_b) if val_a >= val_b else (val_b, val_a)
+        diff_val = (big - small).normalize()
+        sum_val = (val_a + val_b).normalize()
+        diff_str = format(diff_val, "f")
+        sum_str = format(sum_val, "f")
+        a_str = format(val_a.normalize(), "f")
+        b_str = format(val_b.normalize(), "f")
+        lines.append(f"Belge 1 ({val_a_name}): {a_str}")
+        lines.append(f"Belge 2 ({val_b_name}): {b_str}")
+        if wants_diff:
+            lines.append(f"Kesin Fark (|Belge 1 - Belge 2|): {format(big.normalize(), 'f')} - {format(small.normalize(), 'f')} = {diff_str}")
+            records.append({
+                "operation": "DIFF",
+                "expression": f"{format(big.normalize(), 'f')} - {format(small.normalize(), 'f')}",
+                "operands": [format(big.normalize(), "f"), format(small.normalize(), "f")],
+                "result": diff_str,
+                "verified": True,
+                "source_refs": [
+                    {"doc_id": val_a_did, "file_name": val_a_name},
+                    {"doc_id": val_b_did, "file_name": val_b_name},
+                ],
+            })
+        if wants_sum:
+            lines.append(f"Kesin Toplam (Belge 1 + Belge 2): {sum_str}")
+            records.append({
+                "operation": "SUM",
+                "expression": f"{a_str} + {b_str}",
+                "operands": [a_str, b_str],
+                "result": sum_str,
+                "verified": True,
+                "source_refs": [
+                    {"doc_id": val_a_did, "file_name": val_a_name},
+                    {"doc_id": val_b_did, "file_name": val_b_name},
+                ],
+            })
+    else:
+        # Tek belge içinde birden fazla tutar/sayı varsa doğrulanmış toplam/fark üret
+        single_hit = hits[0]
+        doc_nums = _extract_primary_numbers_for_math(
+            single_hit.snippet, prioritize_tc=prioritize_tc, include_currency_amounts=True
+        )
+        if len(doc_nums) < 2:
+            return "", "", []
+        val_a, val_b = doc_nums[0], doc_nums[1]
+        a_str = format(val_a.normalize(), "f")
+        b_str = format(val_b.normalize(), "f")
+        lines.append(f"Belge ({single_hit.file_name}) Değerleri: {', '.join(format(n.normalize(), 'f') for n in doc_nums)}")
+        if wants_diff:
+            big, small = (val_a, val_b) if val_a >= val_b else (val_b, val_a)
+            diff_str = format((big - small).normalize(), "f")
+            lines.append(f"Kesin Fark: {format(big.normalize(), 'f')} - {format(small.normalize(), 'f')} = {diff_str}")
+            records.append({
+                "operation": "DIFF",
+                "expression": f"{format(big.normalize(), 'f')} - {format(small.normalize(), 'f')}",
+                "operands": [format(big.normalize(), "f"), format(small.normalize(), "f")],
+                "result": diff_str,
+                "verified": True,
+                "source_refs": [{"doc_id": single_hit.doc_id, "file_name": single_hit.file_name}],
+            })
+        if wants_sum:
+            sum_total = sum(doc_nums, Decimal(0)).normalize()
+            sum_str = format(sum_total, "f")
+            op_strs = [format(n.normalize(), "f") for n in doc_nums]
+            lines.append(f"Kesin Toplam: {' + '.join(op_strs)} = {sum_str}")
+            records.append({
+                "operation": "SUM",
+                "expression": " + ".join(op_strs),
+                "operands": op_strs,
+                "result": sum_str,
+                "verified": True,
+                "source_refs": [{"doc_id": single_hit.doc_id, "file_name": single_hit.file_name}],
+            })
+
     lines.append("</verified_python_calculation>")
     block = "\n".join(lines)
-    return block, f"\n{block}"
+    return block, f"\n{block}", records
+
+
+def _build_verified_archive_calculations(question: str, hits: Sequence[SearchHit]) -> tuple[str, str]:
+    block, addition, _ = _build_verified_archive_calculations_with_records(question, hits)
+    return block, addition
 
 
 @dataclass
@@ -135,6 +228,11 @@ class AnswerPayload:
     abstained: bool
     citations: list[dict[str, object]]
     security_notes: list[str]
+    status: str = "completed"
+    coverage: dict[str, Any] = field(default_factory=dict)
+    calculations: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    file_exports: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ProviderModel:
@@ -509,8 +607,8 @@ class ProviderModel:
             "- 'search_queries' listesine en fazla 6 kısa, saf arama ifadesi yaz.\n"
             "- 'intent' şu değerlerden biri olsun: entity_lookup, document_lookup, analytics, comparison, summary, general.\n"
             "Örnek:\n"
-            'Soru: "ali yoldaş ve halit ersoy tc kimlik numaralarını karşılaştır"\n'
-            'JSON: {"entities": ["Ali Yoldaş", "Halit Ersoy"], "project_codes": [], "document_hints": ["TC kimlik", "İGB", "İAB"], "search_queries": ["Ali Yoldaş TC kimlik", "Halit Ersoy TC kimlik"], "intent": "comparison"}\n\n'
+            'Soru: "kisi a ve kisi b numaralarini karsilastir"\n'
+            'JSON: {"entities": ["Kişi A", "Kişi B"], "project_codes": [], "document_hints": ["kimlik", "İGB", "İAB"], "search_queries": ["Kişi A kimlik", "Kişi B kimlik"], "intent": "comparison"}\n\n'
             'JSON Şeması: {"entities": [], "project_codes": [], "document_hints": [], "search_queries": [], "intent": "general"}\n\n'
             f"KULLANICI SORUSU: {clean_q}\n\nJSON:"
         )
@@ -816,10 +914,14 @@ class ProviderModel:
                             yield {"type": "thinking" if in_think_tag else "token", "delta": pending}
                             pending = ""
                         if chunk.get("done_reason") == "length":
-                            yield {"type": "error", "message": "Model yanıtı token sınırında kesildi."}
+                            yield {"type": "error", "truncated": True, "message": "Model yanıtı token sınırında kesildi."}
                         return
+                if pending:
+                    yield {"type": "thinking" if in_think_tag else "token", "delta": pending}
+                    pending = ""
+                yield {"type": "error", "truncated": True, "message": "Ollama akışı tamamlanmadan kesildi."}
         except Exception as exc:
-            yield {"type": "error", "message": f"Ollama akış hatası: {type(exc).__name__}"}
+            yield {"type": "error", "truncated": True, "message": f"Ollama akış hatası: {type(exc).__name__}"}
 
     def stream_gemini_api(self, prompt: str, api_key: Optional[str] = None) -> Iterator[dict[str, Any]]:
         """Bulut Gemini yanıtını desteklenen arka uç üzerinden akışla (veya CLI fallback ile) üretir."""
@@ -843,6 +945,7 @@ class ProviderModel:
                     if resp.status_code == 200:
                         self.last_cloud_backend = "gemini_rest_api"
                         self.last_cloud_error = None
+                        saw_bad_finish: Optional[str] = None
                         for raw_line in resp.iter_lines():
                             line = (raw_line or "").strip()
                             if not line.startswith("data:"):
@@ -854,6 +957,11 @@ class ProviderModel:
                                 data = json.loads(payload_str)
                             except ValueError:
                                 continue
+                            if isinstance(data, dict) and data.get("error"):
+                                err_obj = data["error"]
+                                msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                                yield {"type": "error", "truncated": True, "message": f"Bulut akış hatası: {msg}"}
+                                return
                             cands = data.get("candidates") or []
                             if cands:
                                 parts = (cands[0].get("content") or {}).get("parts") or []
@@ -861,6 +969,16 @@ class ProviderModel:
                                     txt = str(p.get("text") or "")
                                     if txt:
                                         yield {"type": "token", "delta": txt}
+                                fr = str(cands[0].get("finishReason") or "").strip().upper()
+                                if fr and fr not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
+                                    saw_bad_finish = fr
+                        if saw_bad_finish:
+                            yield {
+                                "type": "error",
+                                "truncated": saw_bad_finish == "MAX_TOKENS",
+                                "finish_reason": saw_bad_finish,
+                                "message": f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish}).",
+                            }
                         return
                     self.last_cloud_error = f"REST HTTP {resp.status_code}"
             except Exception as exc:
@@ -1047,14 +1165,22 @@ class ProviderModel:
             finally:
                 self._ollama_multi_step_hint = prev_hint
 
-        numeric_source = '\n'.join(
-            f"{b.get('content') or ''}\n| {b.get('file_name') or ''} | {b.get('doc_id') or ''} | {b.get('section_id') or ''} | {b.get('page_number') or 1}"
+        evidence_entries = [
+            {
+                "doc_id": b.get("doc_id"),
+                "file_name": b.get("file_name") or "",
+                "section_id": b.get("section_id") or "",
+                "page_number": b.get("page_number") or 1,
+                "text": b.get("content") or "",
+            }
             for b in evidence_blocks[:max_blocks]
-        )
-        if ai_text and unsupported_numbers(ai_text, numeric_source):
-            security_notes.append('Model kaynakta bulunmayan sayı üretti; yanıt reddedildi, kaynak alıntıları kullanılacak.')
-            return None, 'extractive_fallback', security_notes
+        ]
         if ai_text:
+            report = verify_answer_claims(ai_text, evidence_entries, knowledge_type="archive")
+            if not report.verified:
+                reason = "; ".join(report.warnings) if report.warnings else "Model yanıtı doğrulama katmanından geçemedi."
+                security_notes.append(f"{reason} Yanıt reddedildi, kaynak alıntıları kullanılacak.")
+                return None, "extractive_fallback", security_notes
             return ai_text, provider, security_notes
         reason = f" ({self.last_cloud_error})" if provider == "cloud_gemini" and self.last_cloud_error else ""
         security_notes.append(f"{provider} yanıt üretmedi{reason}; deterministik kaynak sentezi kullanıldı.")
@@ -1094,16 +1220,63 @@ class ProviderModel:
         valid_hits: Sequence[SearchHit],
         security_notes: list[str],
         math_numeric_addition: str = "",
+        math_calculations: Optional[list[dict[str, Any]]] = None,
+        stream_error: bool = False,
+        stream_truncated: bool = False,
+        stream_warnings: Optional[list[str]] = None,
     ) -> AnswerPayload:
         citations, concise_refs, evidence_lines = self._format_citations_and_excerpts(valid_hits)
-        numeric_source = '\n'.join(
-            f"{h.snippet}\n| {h.file_name} | {h.doc_id} | {h.page_number or 1}"
+        evidence_entries = [
+            {
+                "doc_id": h.doc_id,
+                "file_name": h.file_name,
+                "section_id": h.section_title or "",
+                "page_number": h.page_number or 1,
+                "text": h.snippet,
+            }
             for h in valid_hits
-        ) + math_numeric_addition
-        if ai_generated_text and unsupported_numbers(ai_generated_text, numeric_source):
-            security_notes.append('Model kaynakta bulunmayan sayı üretti; yanıt reddedildi.')
-            ai_generated_text = None
+        ]
+        warnings: list[str] = list(stream_warnings or [])
+        validation_rejected = False
+        numeric_verified = True
+        semantic_verified = True
+        verified = True
+
+        if ai_generated_text:
+            report = verify_answer_claims(
+                ai_generated_text,
+                evidence_entries,
+                calculations=math_calculations,
+                knowledge_type="archive",
+            )
+            # Legacy caller compatibility when only math_numeric_addition is passed without structured records
+            if not report.verified and not math_calculations and math_numeric_addition:
+                numeric_source = "\n".join(
+                    f"{h.snippet}\n| {h.file_name} | {h.doc_id} | {h.page_number or 1}"
+                    for h in valid_hits
+                ) + math_numeric_addition
+                if not unsupported_numbers(ai_generated_text, numeric_source):
+                    if not report.attribution_errors and not report.polarity_errors:
+                        report.verified = True
+                        report.numeric_verified = True
+                        report.unsupported_numbers = []
+                        report.warnings = []
+
+            numeric_verified = report.numeric_verified
+            semantic_verified = report.semantic_verified
+            verified = report.verified
+            if not report.verified:
+                validation_rejected = True
+                warnings.extend(report.warnings)
+                security_notes.append(
+                    "Model yanıtı doğrulama katmanından geçemedi ("
+                    + ("; ".join(report.warnings) if report.warnings else "tutarsızlık")
+                    + "); yanıt reddedildi."
+                )
+                ai_generated_text = None
+
         abstained = False
+        is_fallback = False
         if ai_generated_text:
             from models.catalog_model import normalize_turkish
             norm_ai = normalize_turkish(ai_generated_text.lower())
@@ -1127,22 +1300,54 @@ class ProviderModel:
                     + "\n".join(concise_refs)
                 )
         else:
+            is_fallback = True
             reason = f" ({self.last_cloud_error})" if provider == "cloud_gemini" and self.last_cloud_error else ""
-            security_notes.append(f"{provider} yanıt üretmedi{reason}; yalnızca kaynak alıntıları gösteriliyor.")
+            if not validation_rejected:
+                security_notes.append(f"{provider} yanıt üretmedi{reason}; yalnızca kaynak alıntıları gösteriliyor.")
             provider = "extractive_fallback"
             answer_text = (
                 "### Arşivden Bulunan Kaynak Alıntıları\n"
-                "*Model yanıtı üretilmediği için doğrudan belge alıntıları listelenmektedir:*\n\n"
+                "*Doğrulanmış model yanıtı üretilemediği için doğrudan belge alıntıları listelenmektedir:*\n\n"
                 + "\n\n".join(evidence_lines)
             )
+            verified = False
+
+        if stream_truncated:
+            warnings.append("Model yanıtı uzunluk/bağlam sınırında kesildiği için çıktı kısmi olarak işaretlendi.")
+        elif stream_error and not warnings:
+            warnings.append("Model akışı hata veya kesinti nedeniyle tamamlanamadı.")
+
+        contract = finalize_contract_fields(
+            mode="archive_qa",
+            knowledge_type="archive",
+            answer_text=answer_text,
+            citations=citations,
+            calculations=math_calculations,
+            warnings=warnings,
+            abstained=abstained,
+            verified=verified,
+            numeric_verified=numeric_verified,
+            semantic_verified=semantic_verified,
+            truncated=stream_truncated,
+            stream_error=stream_error,
+            missing_evidence=abstained,
+            validation_rejected=validation_rejected,
+            is_fallback=is_fallback,
+            evidence_char_count=sum(len(str(h.snippet or "")) for h in valid_hits),
+        )
 
         return AnswerPayload(
             question=question,
             answer_text=answer_text,
             provider_used=provider,
             abstained=abstained,
-            citations=citations,
+            citations=contract["citations"],
             security_notes=security_notes,
+            status=contract["status"],
+            coverage=contract["coverage"],
+            calculations=contract["calculations"],
+            warnings=contract["warnings"],
+            file_exports=contract["file_exports"],
         )
 
     def synthesize_answer(
@@ -1158,16 +1363,34 @@ class ProviderModel:
         """Arama sonuçlarından kaynak doğrulamalı cevap üretir veya kanıt yoksa belirsizlik bildirir."""
         valid_hits = [h for h in hits if h.score >= min_score_threshold]
         if not valid_hits:
+            abstain_text = "Arşivde bu soruyu doğrulayacak yeterli kaynak veya kanıt bulunamadı (Belirsizlik / Eksik Bilgi)."
+            contract = finalize_contract_fields(
+                mode="archive_qa",
+                knowledge_type="archive",
+                answer_text=abstain_text,
+                citations=[],
+                warnings=["Kanıt eşiği altında sonuç: doğrulanabilir arşiv kaynağı bulunamadı."],
+                abstained=True,
+                verified=False,
+                missing_evidence=True,
+            )
             return AnswerPayload(
                 question=question,
-                answer_text="Arşivde bu soruyu doğrulayacak yeterli kaynak veya kanıt bulunamadı (Belirsizlik / Eksik Bilgi).",
+                answer_text=abstain_text,
                 provider_used="none",
                 abstained=True,
                 citations=[],
                 security_notes=["Kanıt eşiği altında sonuç: Uydurma (hallucination) engellendi."],
+                status=contract["status"],
+                coverage=contract["coverage"],
+                calculations=contract["calculations"],
+                warnings=contract["warnings"],
+                file_exports=contract["file_exports"],
             )
 
-        math_block, math_numeric_addition = _build_verified_archive_calculations(question, valid_hits)
+        math_block, math_numeric_addition, math_records = _build_verified_archive_calculations_with_records(
+            question, valid_hits
+        )
         provider, _safe_prompt, security_notes = self.build_safe_context_prompt(
             question=question,
             hits=valid_hits,
@@ -1202,6 +1425,7 @@ class ProviderModel:
             valid_hits=valid_hits,
             security_notes=security_notes,
             math_numeric_addition=math_numeric_addition,
+            math_calculations=math_records,
         )
 
     def stream_answer(
@@ -1220,18 +1444,36 @@ class ProviderModel:
 
         valid_hits = [h for h in hits if h.score >= min_score_threshold]
         if not valid_hits:
+            abstain_text = "Arşivde bu soruyu doğrulayacak yeterli kaynak veya kanıt bulunamadı (Belirsizlik / Eksik Bilgi)."
+            contract = finalize_contract_fields(
+                mode="archive_qa",
+                knowledge_type="archive",
+                answer_text=abstain_text,
+                citations=[],
+                warnings=["Kanıt eşiği altında sonuç: doğrulanabilir arşiv kaynağı bulunamadı."],
+                abstained=True,
+                verified=False,
+                missing_evidence=True,
+            )
             payload = AnswerPayload(
                 question=question,
-                answer_text="Arşivde bu soruyu doğrulayacak yeterli kaynak veya kanıt bulunamadı (Belirsizlik / Eksik Bilgi).",
+                answer_text=abstain_text,
                 provider_used="none",
                 abstained=True,
                 citations=[],
                 security_notes=(extra_security_notes or []) + ["Kanıt eşiği altında sonuç: Uydurma (hallucination) engellendi."],
+                status=contract["status"],
+                coverage=contract["coverage"],
+                calculations=contract["calculations"],
+                warnings=contract["warnings"],
+                file_exports=contract["file_exports"],
             )
             yield {"type": "done", "payload": asdict(payload)}
             return
 
-        math_block, math_numeric_addition = _build_verified_archive_calculations(question, valid_hits)
+        math_block, math_numeric_addition, math_records = _build_verified_archive_calculations_with_records(
+            question, valid_hits
+        )
         provider, _safe_prompt, security_notes = self.build_safe_context_prompt(
             question=question,
             hits=valid_hits,
@@ -1265,6 +1507,9 @@ class ProviderModel:
             else self.stream_ollama_api(_safe_prompt, **stream_kw)
         )
         collected_tokens: list[str] = []
+        stream_error = False
+        stream_truncated = False
+        stream_warnings: list[str] = []
         for ev in stream_iter:
             ev_type = ev.get("type")
             if ev_type == "meta":
@@ -1281,8 +1526,16 @@ class ProviderModel:
             elif ev_type == "loop_detected":
                 msg = str(ev.get("message") or "Model tekrar döngüsü nedeniyle durduruldu.")
                 security_notes.append(msg)
+                stream_error = True
+                stream_truncated = True
+                stream_warnings.append(msg)
             elif ev_type == "error":
-                security_notes.append(str(ev.get("message") or "Akış kesildi."))
+                msg = str(ev.get("message") or "Akış kesildi.")
+                security_notes.append(msg)
+                stream_error = True
+                if ev.get("truncated"):
+                    stream_truncated = True
+                stream_warnings.append(msg)
 
         raw_ai = self._strip_thinking_trace("".join(collected_tokens)) or None
         payload = self._finalize_archive_answer(
@@ -1292,5 +1545,9 @@ class ProviderModel:
             valid_hits=valid_hits,
             security_notes=security_notes,
             math_numeric_addition=math_numeric_addition,
+            math_calculations=math_records,
+            stream_error=stream_error,
+            stream_truncated=stream_truncated,
+            stream_warnings=stream_warnings,
         )
         yield {"type": "done", "payload": asdict(payload)}

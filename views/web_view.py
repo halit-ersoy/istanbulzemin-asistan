@@ -68,6 +68,10 @@ class PdfExportRequest(BaseModel):
     title: str = Field(default="İstanbulzemin AI Raporu", min_length=1, max_length=200)
     markdown_text: str = Field(min_length=1, max_length=120000)
     save_to_desktop: bool = False
+    status: str = Field(default="completed", max_length=40)
+    warnings: list[str] = Field(default_factory=list)
+    coverage: Optional[dict[str, Any]] = None
+    calculations: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class MultiLevelSearchRequest(BaseModel):
@@ -296,6 +300,10 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             title=req.title,
             markdown_text=req.markdown_text,
             save_to_desktop=req.save_to_desktop,
+            status=req.status,
+            warnings=req.warnings,
+            coverage=req.coverage,
+            calculations=req.calculations,
         )
 
     @app.get("/api/export/pdf/{export_id}")

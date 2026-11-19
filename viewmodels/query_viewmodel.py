@@ -86,6 +86,10 @@ class QueryViewModel:
         file_exports = payload.get("file_exports") or (
             [payload["pdf_export"]] if payload.get("pdf_export") else []
         )
+        status = str(payload.get("status") or "completed")
+        coverage = payload.get("coverage") if isinstance(payload.get("coverage"), dict) else {}
+        calculations = payload.get("calculations") if isinstance(payload.get("calculations"), list) else []
+        warnings = payload.get("warnings") if isinstance(payload.get("warnings"), list) else []
         self.engine.catalog.append_chat_message(
             session_id=session_id,
             role="assistant",
@@ -99,6 +103,10 @@ class QueryViewModel:
             executed_scripts=executed_scripts,
             file_exports=file_exports,
             model_name=model_name,
+            status=status,
+            coverage=coverage,
+            calculations=calculations,
+            warnings=warnings,
         )
         payload["session_id"] = session_id
 
@@ -289,11 +297,19 @@ class QueryViewModel:
         title: str,
         markdown_text: str,
         save_to_desktop: bool = False,
+        status: str = "completed",
+        warnings: Optional[list[str]] = None,
+        coverage: Optional[dict[str, Any]] = None,
+        calculations: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         return self.assistant_service.pdf_export.export_markdown_to_pdf(
             title=title,
             markdown_text=markdown_text,
             save_to_desktop=save_to_desktop,
+            status=status,
+            warnings=warnings,
+            coverage=coverage,
+            calculations=calculations,
         )
 
     def resolve_pdf_export_path(self, export_id: str) -> Optional[Path]:
@@ -335,6 +351,14 @@ class QueryViewModel:
                 meta="Üç seviyeli arama · Model yanıtı üretilmedi",
                 provider_used="search",
                 citations=items,
+                status="completed" if items else "partial",
+                coverage={
+                    "mode": "search",
+                    "knowledge_type": "archive",
+                    "sources_count": len(items),
+                    "verified": bool(items),
+                    "missing_evidence": not bool(items),
+                },
             )
         return items
 

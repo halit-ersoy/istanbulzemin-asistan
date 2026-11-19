@@ -517,6 +517,11 @@ class ResearchResult:
     execution_time_ms: float = 0.0
     total_steps: int = 0
     is_budget_exceeded: bool = False
+    status: str = "completed"
+    coverage: dict[str, Any] = field(default_factory=dict)
+    calculations: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    file_exports: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

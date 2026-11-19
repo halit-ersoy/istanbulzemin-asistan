@@ -380,6 +380,10 @@ class CatalogModel:
                 notes_json TEXT NOT NULL DEFAULT '[]',
                 executed_scripts_json TEXT NOT NULL DEFAULT '[]',
                 file_exports_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'completed',
+                coverage_json TEXT NOT NULL DEFAULT '{}',
+                calculations_json TEXT NOT NULL DEFAULT '[]',
+                warnings_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
             );
@@ -410,6 +414,15 @@ class CatalogModel:
             if "analysis_state" not in columns:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN analysis_state TEXT NOT NULL DEFAULT 'draft'")
                 self._conn.execute(f"UPDATE {table} SET analysis_state='legacy_unverified'")
+        chat_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(chat_messages)")}
+        for col_name, col_def in (
+            ("status", "TEXT NOT NULL DEFAULT 'completed'"),
+            ("coverage_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("calculations_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("warnings_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if col_name not in chat_cols:
+                self._conn.execute(f"ALTER TABLE chat_messages ADD COLUMN {col_name} {col_def}")
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS source_extractions (
                 version_id INTEGER PRIMARY KEY REFERENCES document_versions(id) ON DELETE CASCADE,
@@ -1771,6 +1784,16 @@ class CatalogModel:
         except ValueError:
             return []
 
+    @staticmethod
+    def _json_loads_dict(raw: Optional[str]) -> dict[str, Any]:
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+
     def create_chat_session(
         self,
         session_id: Optional[str] = None,
@@ -1844,6 +1867,7 @@ class CatalogModel:
         ).fetchall()
         messages: list[dict[str, Any]] = []
         for mr in msg_rows:
+            mr_keys = mr.keys() if hasattr(mr, "keys") else ()
             messages.append(
                 {
                     "id": mr["id"],
@@ -1858,6 +1882,10 @@ class CatalogModel:
                     "notes": self._json_loads_list(mr["notes_json"]),
                     "executed_scripts": self._json_loads_list(mr["executed_scripts_json"]),
                     "file_exports": self._json_loads_list(mr["file_exports_json"]),
+                    "status": (mr["status"] if "status" in mr_keys else None) or "completed",
+                    "coverage": self._json_loads_dict(mr["coverage_json"]) if "coverage_json" in mr_keys else {},
+                    "calculations": self._json_loads_list(mr["calculations_json"]) if "calculations_json" in mr_keys else [],
+                    "warnings": self._json_loads_list(mr["warnings_json"]) if "warnings_json" in mr_keys else [],
                     "created_at": mr["created_at"],
                 }
             )
@@ -1903,10 +1931,15 @@ class CatalogModel:
         executed_scripts: Optional[list[dict[str, Any]]] = None,
         file_exports: Optional[list[dict[str, Any]]] = None,
         model_name: Optional[str] = None,
+        status: Optional[str] = None,
+        coverage: Optional[dict[str, Any]] = None,
+        calculations: Optional[list[dict[str, Any]]] = None,
+        warnings: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         sid = (session_id or "").strip() or uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
         clean_role = "user" if role == "user" else "assistant"
+        clean_status = str(status or "completed").strip() or "completed"
         with self._write_lock:
             sess = self._conn.execute("SELECT id, title, mode, model_name FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
             if not sess:
@@ -1927,8 +1960,9 @@ class CatalogModel:
                 """
                 INSERT INTO chat_messages (
                     session_id, role, content, mode, meta, provider_used, thinking,
-                    citations_json, notes_json, executed_scripts_json, file_exports_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    citations_json, notes_json, executed_scripts_json, file_exports_json,
+                    status, coverage_json, calculations_json, warnings_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sid,
@@ -1942,6 +1976,10 @@ class CatalogModel:
                     json.dumps(notes or [], ensure_ascii=False),
                     json.dumps(executed_scripts or [], ensure_ascii=False),
                     json.dumps(file_exports or [], ensure_ascii=False),
+                    clean_status,
+                    json.dumps(coverage or {}, ensure_ascii=False),
+                    json.dumps(calculations or [], ensure_ascii=False),
+                    json.dumps(warnings or [], ensure_ascii=False),
                     now,
                 ),
             )
@@ -1960,6 +1998,10 @@ class CatalogModel:
             "notes": notes or [],
             "executed_scripts": executed_scripts or [],
             "file_exports": file_exports or [],
+            "status": clean_status,
+            "coverage": coverage or {},
+            "calculations": calculations or [],
+            "warnings": warnings or [],
             "created_at": now,
         }
 
