@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import asdict
+import inspect
 from pathlib import Path
+import threading
 from typing import Any, Iterator, Optional
 
 from models.engine_model import EngineModel
+from services.conversation_context_service import (
+    ConversationContextService,
+    PreparedConversationContext,
+)
 from services.general_assistant_service import GeneralAssistantService
 
 
@@ -16,6 +23,31 @@ class QueryViewModel:
     def __init__(self, engine: EngineModel) -> None:
         self.engine = engine
         self.assistant_service = GeneralAssistantService(engine)
+        self.context_service = ConversationContextService(self.engine.catalog)
+        self._locks_guard = threading.Lock()
+        self._session_locks: dict[str, threading.RLock] = {}
+
+    def _get_session_lock(self, session_id: Optional[str]) -> Optional[threading.RLock]:
+        sid = (session_id or "").strip() or None
+        if not sid:
+            return None
+        with self._locks_guard:
+            lock = self._session_locks.get(sid)
+            if lock is None:
+                lock = threading.RLock()
+                self._session_locks[sid] = lock
+            return lock
+
+    @staticmethod
+    def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+                return True
+        return False
 
     # ------------------------------------------------------------------
     # Sohbet Geçmişi ve Oturum Yönetimi
@@ -52,12 +84,18 @@ class QueryViewModel:
         question: str,
         mode: str,
         model_name: Optional[str] = None,
-    ) -> tuple[Optional[str], list[dict[str, str]]]:
+    ) -> tuple[Optional[str], list[dict[str, str]], Optional[PreparedConversationContext]]:
         sid = (session_id or "").strip() or None
         if not sid:
-            return None, []
+            return None, [], None
         self.engine.catalog.create_chat_session(session_id=sid, mode=mode, model_name=model_name)
+        prior_context_msgs = self.engine.catalog.get_session_context_messages(sid, limit_messages=12)
         prior_history = self.engine.catalog.get_recent_chat_history(sid, limit_messages=8)
+        prepared_ctx = self.context_service.prepare(
+            session_id=sid,
+            current_query=question,
+            prior_messages=prior_context_msgs,
+        )
         self.engine.catalog.append_chat_message(
             session_id=sid,
             role="user",
@@ -65,7 +103,7 @@ class QueryViewModel:
             mode=mode,
             model_name=model_name,
         )
-        return sid, prior_history
+        return sid, prior_history, prepared_ctx
 
     def _finalize_chat_turn(
         self,
@@ -151,16 +189,20 @@ class QueryViewModel:
     ) -> dict[str, Any]:
         mode = "cloud" if prefer_cloud else "local"
         used_model = local_model or self.engine.provider.ollama_model
-        sid, _ = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
-        kw: dict[str, Any] = {"question": question, "top_k": top_k, "prefer_cloud": prefer_cloud}
-        if local_model:
-            kw["local_model"] = local_model
-        if think_mode is not None:
-            kw["think_mode"] = think_mode
-        payload = asdict(self.engine.answer_question(**kw))
-        meta_str = self._format_stream_meta(mode, payload, None if prefer_cloud else used_model, think_mode, None)
-        self._finalize_chat_turn(sid, payload, mode=mode, model_name=used_model, meta_label=meta_str)
-        return payload
+        lock = self._get_session_lock(session_id)
+        with (lock if lock is not None else nullcontext()):
+            sid, _, prepared_ctx = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
+            kw: dict[str, Any] = {"question": question, "top_k": top_k, "prefer_cloud": prefer_cloud}
+            if local_model:
+                kw["local_model"] = local_model
+            if think_mode is not None:
+                kw["think_mode"] = think_mode
+            if prepared_ctx is not None and self._accepts_kwarg(self.engine.answer_question, "prepared_context"):
+                kw["prepared_context"] = prepared_ctx
+            payload = asdict(self.engine.answer_question(**kw))
+            meta_str = self._format_stream_meta(mode, payload, None if prefer_cloud else used_model, think_mode, None)
+            self._finalize_chat_turn(sid, payload, mode=mode, model_name=used_model, meta_label=meta_str)
+            return payload
 
     def stream_ask(
         self,
@@ -173,36 +215,47 @@ class QueryViewModel:
     ) -> Iterator[dict[str, Any]]:
         mode = "cloud" if prefer_cloud else "local"
         used_model = local_model or self.engine.provider.ollama_model
-        sid, _ = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
-        kw: dict[str, Any] = {"question": question, "top_k": top_k, "prefer_cloud": prefer_cloud}
-        if local_model:
-            kw["local_model"] = local_model
-        if think_mode is not None:
-            kw["think_mode"] = think_mode
-        raw_iter = self.engine.stream_answer_question(**kw)
-        if not sid:
-            return raw_iter
+        clean_sid = (session_id or "").strip() or None
+        if not clean_sid:
+            kw: dict[str, Any] = {"question": question, "top_k": top_k, "prefer_cloud": prefer_cloud}
+            if local_model:
+                kw["local_model"] = local_model
+            if think_mode is not None:
+                kw["think_mode"] = think_mode
+            return self.engine.stream_answer_question(**kw)
+
+        lock = self._get_session_lock(clean_sid)
 
         def _tracked_iter() -> Iterator[dict[str, Any]]:
-            sess = self.engine.catalog.get_chat_session(sid)
-            if sess:
-                yield {"type": "session", "session_id": sid, "title": sess["title"]}
-            meta_model: Optional[str] = None
-            meta_think: Optional[bool] = None
-            meta_ctx: Optional[int] = None
-            for ev in raw_iter:
-                if ev.get("type") == "meta":
-                    meta_model = ev.get("model") or meta_model
-                    if isinstance(ev.get("think"), bool):
-                        meta_think = ev["think"]
-                    if ev.get("num_ctx"):
-                        meta_ctx = int(ev["num_ctx"])
-                elif ev.get("type") == "done":
-                    payload = dict(ev.get("payload") or {})
-                    meta_str = self._format_stream_meta(mode, payload, meta_model or used_model, meta_think, meta_ctx)
-                    self._finalize_chat_turn(sid, payload, mode=mode, model_name=meta_model or used_model, meta_label=meta_str)
-                    ev = {"type": "done", "payload": payload}
-                yield ev
+            with (lock if lock is not None else nullcontext()):
+                sid, _, prepared_ctx = self._prepare_chat_turn(clean_sid, question, mode=mode, model_name=used_model)
+                kw: dict[str, Any] = {"question": question, "top_k": top_k, "prefer_cloud": prefer_cloud}
+                if local_model:
+                    kw["local_model"] = local_model
+                if think_mode is not None:
+                    kw["think_mode"] = think_mode
+                if prepared_ctx is not None and self._accepts_kwarg(self.engine.stream_answer_question, "prepared_context"):
+                    kw["prepared_context"] = prepared_ctx
+                raw_iter = self.engine.stream_answer_question(**kw)
+                sess = self.engine.catalog.get_chat_session(sid) if sid else None
+                if sess:
+                    yield {"type": "session", "session_id": sid, "title": sess["title"]}
+                meta_model: Optional[str] = None
+                meta_think: Optional[bool] = None
+                meta_ctx: Optional[int] = None
+                for ev in raw_iter:
+                    if ev.get("type") == "meta":
+                        meta_model = ev.get("model") or meta_model
+                        if isinstance(ev.get("think"), bool):
+                            meta_think = ev["think"]
+                        if ev.get("num_ctx"):
+                            meta_ctx = int(ev["num_ctx"])
+                    elif ev.get("type") == "done":
+                        payload = dict(ev.get("payload") or {})
+                        meta_str = self._format_stream_meta(mode, payload, meta_model or used_model, meta_think, meta_ctx)
+                        self._finalize_chat_turn(sid, payload, mode=mode, model_name=meta_model or used_model, meta_label=meta_str)
+                        ev = {"type": "done", "payload": payload}
+                    yield ev
 
         return _tracked_iter()
 
@@ -221,22 +274,27 @@ class QueryViewModel:
     ) -> dict[str, Any]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
         used_model = local_model or self.engine.provider.ollama_model
-        sid, prior = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
-        payload = self.assistant_service.run(
-            question=question,
-            prefer_cloud=prefer_cloud,
-            allow_web_search=allow_web_search,
-            allow_archive_search=allow_archive_search,
-            export_pdf=export_pdf,
-            save_to_desktop=save_to_desktop,
-            local_model=local_model,
-            think_mode=think_mode,
-            conversation_history=prior,
-            archive_top_k=archive_top_k,
-        )
-        meta_str = self._format_stream_meta(mode, payload, None if prefer_cloud else used_model, think_mode, None)
-        self._finalize_chat_turn(sid, payload, mode=mode, model_name=used_model, meta_label=meta_str)
-        return payload
+        lock = self._get_session_lock(session_id)
+        with (lock if lock is not None else nullcontext()):
+            sid, prior, prepared_ctx = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
+            run_kw: dict[str, Any] = {
+                "question": question,
+                "prefer_cloud": prefer_cloud,
+                "allow_web_search": allow_web_search,
+                "allow_archive_search": allow_archive_search,
+                "export_pdf": export_pdf,
+                "save_to_desktop": save_to_desktop,
+                "local_model": local_model,
+                "think_mode": think_mode,
+                "conversation_history": prior,
+                "archive_top_k": archive_top_k,
+            }
+            if prepared_ctx is not None and self._accepts_kwarg(self.assistant_service.run, "prepared_context"):
+                run_kw["prepared_context"] = prepared_ctx
+            payload = self.assistant_service.run(**run_kw)
+            meta_str = self._format_stream_meta(mode, payload, None if prefer_cloud else used_model, think_mode, None)
+            self._finalize_chat_turn(sid, payload, mode=mode, model_name=used_model, meta_label=meta_str)
+            return payload
 
     def stream_assistant(
         self,
@@ -253,42 +311,60 @@ class QueryViewModel:
     ) -> Iterator[dict[str, Any]]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
         used_model = local_model or self.engine.provider.ollama_model
-        sid, prior = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
-        raw_iter = self.assistant_service.stream_run(
-            question=question,
-            prefer_cloud=prefer_cloud,
-            allow_web_search=allow_web_search,
-            allow_archive_search=allow_archive_search,
-            export_pdf=export_pdf,
-            save_to_desktop=save_to_desktop,
-            local_model=local_model,
-            think_mode=think_mode,
-            conversation_history=prior,
-            archive_top_k=archive_top_k,
-        )
-        if not sid:
-            return raw_iter
+        clean_sid = (session_id or "").strip() or None
+        if not clean_sid:
+            return self.assistant_service.stream_run(
+                question=question,
+                prefer_cloud=prefer_cloud,
+                allow_web_search=allow_web_search,
+                allow_archive_search=allow_archive_search,
+                export_pdf=export_pdf,
+                save_to_desktop=save_to_desktop,
+                local_model=local_model,
+                think_mode=think_mode,
+                conversation_history=[],
+                archive_top_k=archive_top_k,
+            )
+
+        lock = self._get_session_lock(clean_sid)
 
         def _tracked_iter() -> Iterator[dict[str, Any]]:
-            sess = self.engine.catalog.get_chat_session(sid)
-            if sess:
-                yield {"type": "session", "session_id": sid, "title": sess["title"]}
-            meta_model: Optional[str] = None
-            meta_think: Optional[bool] = None
-            meta_ctx: Optional[int] = None
-            for ev in raw_iter:
-                if ev.get("type") == "meta":
-                    meta_model = ev.get("model") or meta_model
-                    if isinstance(ev.get("think"), bool):
-                        meta_think = ev["think"]
-                    if ev.get("num_ctx"):
-                        meta_ctx = int(ev["num_ctx"])
-                elif ev.get("type") == "done":
-                    payload = dict(ev.get("payload") or {})
-                    meta_str = self._format_stream_meta(mode, payload, meta_model or used_model, meta_think, meta_ctx)
-                    self._finalize_chat_turn(sid, payload, mode=mode, model_name=meta_model or used_model, meta_label=meta_str)
-                    ev = {"type": "done", "payload": payload}
-                yield ev
+            with (lock if lock is not None else nullcontext()):
+                sid, prior, prepared_ctx = self._prepare_chat_turn(clean_sid, question, mode=mode, model_name=used_model)
+                stream_kw: dict[str, Any] = {
+                    "question": question,
+                    "prefer_cloud": prefer_cloud,
+                    "allow_web_search": allow_web_search,
+                    "allow_archive_search": allow_archive_search,
+                    "export_pdf": export_pdf,
+                    "save_to_desktop": save_to_desktop,
+                    "local_model": local_model,
+                    "think_mode": think_mode,
+                    "conversation_history": prior,
+                    "archive_top_k": archive_top_k,
+                }
+                if prepared_ctx is not None and self._accepts_kwarg(self.assistant_service.stream_run, "prepared_context"):
+                    stream_kw["prepared_context"] = prepared_ctx
+                raw_iter = self.assistant_service.stream_run(**stream_kw)
+                sess = self.engine.catalog.get_chat_session(sid) if sid else None
+                if sess:
+                    yield {"type": "session", "session_id": sid, "title": sess["title"]}
+                meta_model: Optional[str] = None
+                meta_think: Optional[bool] = None
+                meta_ctx: Optional[int] = None
+                for ev in raw_iter:
+                    if ev.get("type") == "meta":
+                        meta_model = ev.get("model") or meta_model
+                        if isinstance(ev.get("think"), bool):
+                            meta_think = ev["think"]
+                        if ev.get("num_ctx"):
+                            meta_ctx = int(ev["num_ctx"])
+                    elif ev.get("type") == "done":
+                        payload = dict(ev.get("payload") or {})
+                        meta_str = self._format_stream_meta(mode, payload, meta_model or used_model, meta_think, meta_ctx)
+                        self._finalize_chat_turn(sid, payload, mode=mode, model_name=meta_model or used_model, meta_label=meta_str)
+                        ev = {"type": "done", "payload": payload}
+                    yield ev
 
         return _tracked_iter()
 
@@ -330,37 +406,39 @@ class QueryViewModel:
         session_id: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         """Faz 4 — 3 Seviyeli Hibrit Arama ve Belge Çeşitliliği MVVM fonksiyonu."""
-        sid, _ = self._prepare_chat_turn(session_id, query, mode="search", model_name="search")
-        results = self.engine.search_multi_level(
-            query=query,
-            top_k=top_k,
-            max_per_document=max_per_document,
-        )
-        items = [r.to_dict() for r in results]
-        if sid:
-            answer = (
-                "\n\n".join(f"### [{i + 1}] {h.get('title') or h.get('file_name')}\n{h.get('content', '')}" for i, h in enumerate(items))
-                if items
-                else "İlgili kaynak bulunamadı."
+        lock = self._get_session_lock(session_id)
+        with (lock if lock is not None else nullcontext()):
+            sid, _, _ = self._prepare_chat_turn(session_id, query, mode="search", model_name="search")
+            results = self.engine.search_multi_level(
+                query=query,
+                top_k=top_k,
+                max_per_document=max_per_document,
             )
-            self.engine.catalog.append_chat_message(
-                session_id=sid,
-                role="assistant",
-                content=answer,
-                mode="search",
-                meta="Üç seviyeli arama · Model yanıtı üretilmedi",
-                provider_used="search",
-                citations=items,
-                status="completed" if items else "partial",
-                coverage={
-                    "mode": "search",
-                    "knowledge_type": "archive",
-                    "sources_count": len(items),
-                    "verified": bool(items),
-                    "missing_evidence": not bool(items),
-                },
-            )
-        return items
+            items = [r.to_dict() for r in results]
+            if sid:
+                answer = (
+                    "\n\n".join(f"### [{i + 1}] {h.get('title') or h.get('file_name')}\n{h.get('content', '')}" for i, h in enumerate(items))
+                    if items
+                    else "İlgili kaynak bulunamadı."
+                )
+                self.engine.catalog.append_chat_message(
+                    session_id=sid,
+                    role="assistant",
+                    content=answer,
+                    mode="search",
+                    meta="Üç seviyeli arama · Model yanıtı üretilmedi",
+                    provider_used="search",
+                    citations=items,
+                    status="completed" if items else "partial",
+                    coverage={
+                        "mode": "search",
+                        "knowledge_type": "archive",
+                        "sources_count": len(items),
+                        "verified": bool(items),
+                        "missing_evidence": not bool(items),
+                    },
+                )
+            return items
 
     def research(
         self,
@@ -374,24 +452,29 @@ class QueryViewModel:
         """Faz 5 — Soru Yönlendirme ve Akıllı Araştırma (Research Agent) MVVM fonksiyonu."""
         mode = "research_cloud" if prefer_cloud else "research"
         used_model = local_model or self.engine.provider.ollama_model
-        sid, _ = self._prepare_chat_turn(session_id, query, mode=mode, model_name=used_model)
-        prev_model = self.engine.provider.ollama_model
-        prev_think = self.engine.provider.think_enabled
-        try:
-            if local_model:
-                clean = local_model.strip()
-                if "cloud" in clean.lower():
-                    raise ValueError("Yerel araştırma için bulut modeli seçilemez.")
-                self.engine.provider.ollama_model = clean
-            if think_mode is not None:
-                self.engine.provider.think_enabled = bool(think_mode)
-            result = asdict(self.engine.plan_and_research(query=query, max_steps=max_steps, prefer_cloud=prefer_cloud))
-            meta_str = self._format_stream_meta(mode, result, None if prefer_cloud else used_model, think_mode, None)
-            self._finalize_chat_turn(sid, result, mode=mode, model_name=used_model, meta_label=meta_str)
-            return result
-        finally:
-            self.engine.provider.ollama_model = prev_model
-            self.engine.provider.think_enabled = prev_think
+        lock = self._get_session_lock(session_id)
+        with (lock if lock is not None else nullcontext()):
+            sid, _, prepared_ctx = self._prepare_chat_turn(session_id, query, mode=mode, model_name=used_model)
+            prev_model = self.engine.provider.ollama_model
+            prev_think = self.engine.provider.think_enabled
+            try:
+                if local_model:
+                    clean = local_model.strip()
+                    if "cloud" in clean.lower():
+                        raise ValueError("Yerel araştırma için bulut modeli seçilemez.")
+                    self.engine.provider.ollama_model = clean
+                if think_mode is not None:
+                    self.engine.provider.think_enabled = bool(think_mode)
+                r_kw: dict[str, Any] = {"query": query, "max_steps": max_steps, "prefer_cloud": prefer_cloud}
+                if prepared_ctx is not None and self._accepts_kwarg(self.engine.plan_and_research, "prepared_context"):
+                    r_kw["prepared_context"] = prepared_ctx
+                result = asdict(self.engine.plan_and_research(**r_kw))
+                meta_str = self._format_stream_meta(mode, result, None if prefer_cloud else used_model, think_mode, None)
+                self._finalize_chat_turn(sid, result, mode=mode, model_name=used_model, meta_label=meta_str)
+                return result
+            finally:
+                self.engine.provider.ollama_model = prev_model
+                self.engine.provider.think_enabled = prev_think
 
     def calculate_table_metric(
         self,

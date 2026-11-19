@@ -30,6 +30,7 @@ def enrich_citations(
         return []
 
     doc_meta_cache: dict[int, dict[str, Any]] = {}
+    ver_meta_cache: dict[int, dict[str, Any]] = {}
     chunk_meta_cache: dict[tuple[int, int], dict[str, Any]] = {}
 
     if catalog is not None and getattr(catalog, "_conn", None) is not None:
@@ -51,6 +52,19 @@ def enrich_citations(
                 doc_meta_cache[int(r["doc_id"])] = {
                     "version_id": int(r["version_id"]) if r["version_id"] is not None else None,
                     "sha256": r["version_sha256"] or r["doc_sha256"],
+                }
+
+        explicit_vids = sorted({int(c["version_id"]) for c in citations if c.get("version_id") is not None})
+        if explicit_vids:
+            v_placeholders = ",".join("?" for _ in explicit_vids)
+            v_rows = conn.execute(
+                f"SELECT id, doc_id, sha256 FROM document_versions WHERE id IN ({v_placeholders})",
+                tuple(explicit_vids),
+            ).fetchall()
+            for r in v_rows:
+                ver_meta_cache[int(r["id"])] = {
+                    "doc_id": int(r["doc_id"]),
+                    "sha256": r["sha256"],
                 }
 
         chunk_keys = [
@@ -88,6 +102,15 @@ def enrich_citations(
             except (TypeError, ValueError):
                 did = None
             if did is not None:
+                explicit_vid = item.get("version_id")
+                if explicit_vid is not None:
+                    try:
+                        v_meta = ver_meta_cache.get(int(explicit_vid), {})
+                    except (TypeError, ValueError):
+                        v_meta = {}
+                    if not item.get("sha256") and v_meta.get("sha256"):
+                        item["sha256"] = v_meta["sha256"]
+
                 d_meta = doc_meta_cache.get(did, {})
                 if item.get("version_id") is None and d_meta.get("version_id") is not None:
                     item["version_id"] = d_meta["version_id"]
@@ -128,10 +151,11 @@ def build_coverage(
     truncated: bool = False,
     missing_evidence: bool = False,
     evidence_char_count: int = 0,
+    extra_coverage: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     archive_count = sum(1 for c in citations if c.get("source_type") != "web")
     web_count = sum(1 for c in citations if c.get("source_type") == "web")
-    return {
+    cov: dict[str, Any] = {
         "mode": mode,
         "knowledge_type": knowledge_type,
         "sources_count": len(citations),
@@ -144,6 +168,11 @@ def build_coverage(
         "missing_evidence": bool(missing_evidence),
         "evidence_char_count": int(max(0, evidence_char_count)),
     }
+    if extra_coverage:
+        for k, v in extra_coverage.items():
+            if k not in cov or v is not None:
+                cov[k] = v
+    return cov
 
 
 def resolve_response_status(
@@ -191,6 +220,7 @@ def finalize_contract_fields(
     is_fallback: bool = False,
     budget_exceeded: bool = False,
     evidence_char_count: int = 0,
+    extra_coverage: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     enriched_cites = enrich_citations(citations, catalog=catalog)
     clean_warnings = list(dict.fromkeys(str(w).strip() for w in (warnings or []) if str(w).strip()))
@@ -219,6 +249,7 @@ def finalize_contract_fields(
         truncated=truncated or stream_error,
         missing_evidence=missing_evidence,
         evidence_char_count=evidence_char_count,
+        extra_coverage=extra_coverage,
     )
     return {
         "status": status,

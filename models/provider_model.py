@@ -1116,12 +1116,16 @@ class ProviderModel:
         for blk in evidence_blocks[:max_blocks]:
             doc_id_str = str(blk.get("doc_id") or "0")
             file_name = str(blk.get("file_name") or "belge")
-            page = blk.get("page_number") or 1
+            page = blk.get("page_number")
             section = blk.get("section_id") or blk.get("title") or ""
             if "char_start" in blk and "char_end" in blk:
                 source_ref = f"{file_name} (kaynak karakterleri {blk['char_start']}–{blk['char_end']})"
-            else:
+            elif page is not None:
                 source_ref = f"{file_name} (s.{page}" + (f", {section})" if section else ")")
+            elif section:
+                source_ref = f"{file_name} ({section})"
+            else:
+                source_ref = file_name
             content = str(blk.get("content") or "")[:per_block_limit]
             wrapped_blocks.append(
                 self.security_policy.wrap_untrusted_document(
@@ -1170,7 +1174,7 @@ class ProviderModel:
                 "doc_id": b.get("doc_id"),
                 "file_name": b.get("file_name") or "",
                 "section_id": b.get("section_id") or "",
-                "page_number": b.get("page_number") or 1,
+                "page_number": b.get("page_number"),
                 "text": b.get("content") or "",
             }
             for b in evidence_blocks[:max_blocks]
@@ -1231,7 +1235,7 @@ class ProviderModel:
                 "doc_id": h.doc_id,
                 "file_name": h.file_name,
                 "section_id": h.section_title or "",
-                "page_number": h.page_number or 1,
+                "page_number": h.page_number,
                 "text": h.snippet,
             }
             for h in valid_hits
@@ -1252,7 +1256,7 @@ class ProviderModel:
             # Legacy caller compatibility when only math_numeric_addition is passed without structured records
             if not report.verified and not math_calculations and math_numeric_addition:
                 numeric_source = "\n".join(
-                    f"{h.snippet}\n| {h.file_name} | {h.doc_id} | {h.page_number or 1}"
+                    f"{h.snippet}\n| {h.file_name} | {h.doc_id} | {h.page_number or ''}"
                     for h in valid_hits
                 ) + math_numeric_addition
                 if not unsupported_numbers(ai_generated_text, numeric_source):

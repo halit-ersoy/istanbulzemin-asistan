@@ -492,6 +492,12 @@ class ResearchPlan:
     prefer_cloud: bool = False
     ai_search_queries: list[str] = field(default_factory=list)
     ai_analysis_used: bool = False
+    target_doc_ids: list[int] = field(default_factory=list)
+    version_id: Optional[int] = None
+    start_offset: Optional[int] = None
+    cursor: Optional[str] = None
+    active_filters: dict[str, Any] = field(default_factory=dict)
+    context_used: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

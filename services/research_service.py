@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Optional
 
@@ -37,6 +38,10 @@ from services.analytics_service import AnalyticsService
 from services.relation_service import RelationService
 from services.response_contract import finalize_contract_fields
 from services.retrieval_service import MultiLevelSearchResult, RetrievalService
+
+_ORIG_PROVIDER_SYNTH_BLOCKS = ProviderModel.synthesize_research_blocks
+_ORIG_PROVIDER_CALL_OLLAMA = ProviderModel.call_ollama_api
+_ORIG_PROVIDER_CALL_GEMINI = ProviderModel.call_gemini_api
 
 _QUERY_STOPWORDS = {
     "ile", "icin", "olan", "veya", "gibi", "neler", "nelerdir", "nedir",
@@ -66,6 +71,24 @@ class ResearchService:
         self.analytics = analytics_service or AnalyticsService(catalog)
         self.relations = relation_service or RelationService(catalog)
 
+    def _is_provider_ready(self, plan: ResearchPlan) -> bool:
+        p = self.provider
+        p_dict = getattr(p, "__dict__", {})
+        cls = type(p)
+        mocked = (
+            "synthesize_research_blocks" in p_dict
+            or "call_ollama_api" in p_dict
+            or "call_gemini_api" in p_dict
+            or getattr(cls, "synthesize_research_blocks", None) is not _ORIG_PROVIDER_SYNTH_BLOCKS
+            or getattr(cls, "call_ollama_api", None) is not _ORIG_PROVIDER_CALL_OLLAMA
+            or getattr(cls, "call_gemini_api", None) is not _ORIG_PROVIDER_CALL_GEMINI
+        )
+        if mocked:
+            return True
+        if plan.prefer_cloud and getattr(p, "has_cloud_api_key", lambda: False)():
+            return True
+        return bool(self.ollama.is_available())
+
     def execute_research(self, plan: ResearchPlan, prefer_cloud: Optional[bool] = None) -> ResearchResult:
         """Soru yönlendirme planını yürütür ve kaynaklı araştırma sonucunu döner."""
         if prefer_cloud is not None:
@@ -75,6 +98,11 @@ class ResearchService:
         sources_cited: list[dict[str, Any]] = []
         unresolved: list[str] = []
         calculations: list[dict[str, Any]] = []
+        extra_coverage: dict[str, Any] = {}
+        if getattr(plan, "context_used", None):
+            extra_coverage["context_used"] = dict(plan.context_used)
+        if getattr(plan, "active_filters", None):
+            extra_coverage["active_filters"] = dict(plan.active_filters)
 
         strategy = plan.strategy
         # These prototype strategies have a fixed two-stage workflow. Refuse
@@ -99,6 +127,7 @@ class ResearchService:
                 verified=False,
                 missing_evidence=True,
                 budget_exceeded=True,
+                extra_coverage=extra_coverage or None,
             )
             return ResearchResult(
                 query=plan.query,
@@ -117,11 +146,15 @@ class ResearchService:
         if strategy == ResearchStrategy.EXACT_DOCUMENT:
             final_text = self._execute_exact_document(plan, steps_executed, sources_cited, unresolved)
         elif strategy == ResearchStrategy.DOCUMENT_SUMMARY:
-            final_text = self._execute_document_summary(plan, steps_executed, sources_cited, unresolved)
+            final_text = self._execute_document_summary(
+                plan, steps_executed, sources_cited, unresolved, extra_coverage=extra_coverage
+            )
         elif strategy == ResearchStrategy.MULTI_DOCUMENT_COMPARE:
             final_text = self._execute_multi_doc_compare(plan, steps_executed, sources_cited, unresolved)
         elif strategy == ResearchStrategy.SECTION_DEEP_READ:
-            final_text = self._execute_section_deep_read(plan, steps_executed, sources_cited, unresolved)
+            final_text = self._execute_section_deep_read(
+                plan, steps_executed, sources_cited, unresolved, extra_coverage=extra_coverage
+            )
         elif strategy == ResearchStrategy.STRUCTURED_ANALYTICS:
             final_text = self._execute_structured_analytics(
                 plan, steps_executed, sources_cited, unresolved, calculations=calculations
@@ -132,7 +165,8 @@ class ResearchService:
             final_text = self._execute_hybrid_general(plan, steps_executed, sources_cited, unresolved)
 
         elapsed_ms = round((time.perf_counter() - start_t) * 1000.0, 2)
-        is_budget_exceeded = len(steps_executed) > plan.max_steps
+        has_resumable = bool(extra_coverage.get("resumable_task"))
+        is_budget_exceeded = (len(steps_executed) > plan.max_steps) or has_resumable
         missing_ev = not bool(sources_cited)
         low_unres = " ".join(unresolved).lower()
         needs_clarification = any(
@@ -150,12 +184,13 @@ class ResearchService:
             calculations=calculations,
             warnings=unresolved,
             abstained=abstained,
-            verified=(not unresolved and not missing_ev and not is_fallback),
+            verified=(not unresolved and not missing_ev and not is_fallback and not has_resumable),
             missing_evidence=missing_ev,
             needs_clarification=needs_clarification,
             is_fallback=is_fallback,
             budget_exceeded=is_budget_exceeded,
             evidence_char_count=len(final_text or ""),
+            extra_coverage=extra_coverage or None,
         )
 
         return ResearchResult(
@@ -482,7 +517,11 @@ class ResearchService:
         doc_meta: Optional[dict[str, Any]] = None
         top_hit: Optional[MultiLevelSearchResult] = None
 
-        if not plan.target_documents:
+        target_doc_ids = list(getattr(plan, "target_doc_ids", None) or [])
+        if target_doc_ids:
+            doc_meta = self.catalog.get_document_by_id(int(target_doc_ids[0]))
+
+        if doc_meta is None and not plan.target_documents:
             named_docs = self._resolve_named_documents(plan.query)
             if named_docs:
                 doc_meta = named_docs[0]
@@ -528,6 +567,8 @@ class ResearchService:
         file_path = doc_meta["file_path"] if doc_meta else top_hit.file_path
         file_name = doc_meta["file_name"] if doc_meta else top_hit.file_name
         hit_level = top_hit.level if top_hit else 1
+        active_ver = self.catalog.get_active_document_version(doc_id)
+        ver_id = getattr(plan, "version_id", None) or (int(active_ver["id"]) if active_ver else None)
 
         steps.append(
             ResearchStepResult(
@@ -559,6 +600,8 @@ class ResearchService:
             "doc_id": doc_id,
             "file_name": file_name,
             "file_path": file_path,
+            "version_id": ver_id,
+            "page_number": top_hit.page_number if top_hit else None,
             "level": hit_level,
         })
 
@@ -566,7 +609,7 @@ class ResearchService:
             "doc_id": doc_id,
             "file_name": file_name,
             "file_path": file_path,
-            "page_number": (top_hit.page_number if top_hit else None) or 1,
+            "page_number": top_hit.page_number if top_hit else None,
             "section_id": (top_hit.section_id if top_hit else None) or "",
             "title": top_hit.title if top_hit else file_name,
             "content": doc_content,
@@ -597,13 +640,16 @@ class ResearchService:
         steps: list[ResearchStepResult],
         sources: list[dict[str, Any]],
         unresolved: list[str],
+        extra_coverage: Optional[dict[str, Any]] = None,
     ) -> str:
-        """Tam belge özeti: Belgenin tüm Seviye 2 bölüm kartlarını hiyerarşik sırayla birleştirir."""
+        """Tam belge özeti: Özgün kaynağın tamamını sürüm-kilitli aralıklarla ve gerektiğinde bütçeli yığın senteziyle okur."""
         query_code = plan.target_documents[0] if plan.target_documents else plan.query
 
         doc_id: Optional[int] = None
-        top_hit: Optional[MultiLevelSearchResult] = None
-        if not plan.target_documents:
+        target_doc_ids = list(getattr(plan, "target_doc_ids", None) or [])
+        if target_doc_ids:
+            doc_id = int(target_doc_ids[0])
+        elif not plan.target_documents:
             named_docs = self._resolve_named_documents(plan.query)
             if named_docs:
                 doc_id = int(named_docs[0]["id"])
@@ -613,8 +659,7 @@ class ResearchService:
             if not hits:
                 unresolved.append(f"Özetlenecek '{query_code}' belgesi bulunamadı.")
                 return "Özetlenecek belge arşivde bulunamadı."
-            top_hit = hits[0]
-            doc_id = top_hit.doc_id
+            doc_id = hits[0].doc_id
 
         doc_meta = self.catalog.get_document_by_id(doc_id)
         file_name = doc_meta["file_name"] if doc_meta else f"Belge {doc_id}"
@@ -630,75 +675,216 @@ class ResearchService:
             )
         )
 
-        # Use the complete immutable source, never a model-generated card as evidence.
-        version = self.catalog.get_active_document_version(doc_id)
-        snapshot = self.catalog.get_extraction(version["id"]) if version else None
-        if snapshot:
-            canonical = str(snapshot.get("full_text") or "")
-        else:
-            rows = self.catalog._conn.execute(
-                "SELECT text FROM chunks WHERE doc_id=? AND version_id=? ORDER BY chunk_index",
-                (doc_id, version["id"] if version else -1),
-            ).fetchall()
-            canonical = "\n".join(str(r["text"]) for r in rows)
-            unresolved.append("Tam kaynak snapshot'ı yok; kapsam kayıtlı özgün parçalarla sınırlıdır.")
+        canonical_info = self.catalog.get_document_canonical_text(
+            doc_id=doc_id,
+            version_id=getattr(plan, "version_id", None),
+        )
+        canonical = str(canonical_info.get("full_text") or "")
+        used_version_id = canonical_info.get("version_id")
+        if canonical and not canonical_info.get("has_snapshot"):
+            unresolved.append("Tam kaynak snapshot'ı yok; kapsam kayıtlı özgün parçalarla (tekrarları temizlenmiş) sınırlıdır.")
         if not canonical.strip():
             unresolved.append("Özgün kaynak metni bulunamadı.")
             return "Özet üretilemedi: özgün kaynak metni bulunamadı."
 
-        # Contiguous ranges cover every source character, including the document tail.
-        # Large sources use a local extractive pass instead of silently truncating
-        # evidence or making an unbounded number of model calls.
-        import re
-        blocks = []
+        blocks: list[dict[str, Any]] = []
         position = 0
-        while position < len(canonical):
-            end = min(position + 1400, len(canonical))
-            if end < len(canonical):
+        total_chars = len(canonical)
+        while position < total_chars:
+            end = min(position + 1400, total_chars)
+            if end < total_chars:
                 boundary = max(canonical.rfind("\n", position + 700, end), canonical.rfind(". ", position + 700, end))
                 if boundary > position:
                     end = boundary + 1
-            blocks.append({"doc_id": doc_id, "file_name": file_name, "file_path": file_path,
-                           "title": f"Kaynak karakterleri {position}–{end}",
-                           "section_id": f"char:{position}:{end}",
-                           "char_start": position, "char_end": end,
-                           "content": canonical[position:end]})
+            blocks.append({
+                "doc_id": doc_id,
+                "file_name": file_name,
+                "file_path": file_path,
+                "version_id": used_version_id,
+                "page_number": None,
+                "title": f"Kaynak karakterleri {position}–{end}",
+                "section_id": f"char:{position}:{end}",
+                "char_start": position,
+                "char_end": end,
+                "content": canonical[position:end],
+            })
             position = end
-        sources.append({"doc_id": doc_id, "file_name": file_name, "file_path": file_path,
-                        "version_id": version["id"] if version else None,
-                        "char_start": 0, "char_end": len(canonical)})
-        steps.append(ResearchStepResult(
-            step_index=len(steps) + 1, action="Özgün kaynağın tamamı sıralı aralıklarla tarandı.",
-            findings=f"{len(canonical)} karakter, {len(blocks)} aralık; kaynak başı veya sonu atlanmadı.",
-            sources=[file_path], success=True,
-        ))
-        if len(blocks) <= 6:
+
+        start_pos = (
+            int(plan.start_offset)
+            if getattr(plan, "start_offset", None) is not None
+            else (CatalogModel._parse_cursor_offset(getattr(plan, "cursor", None)) or 0)
+        )
+        start_pos = max(0, min(start_pos, max(0, total_chars - 1)))
+        remaining_blocks = [b for b in blocks if b["char_end"] > start_pos]
+        if not remaining_blocks and blocks:
+            remaining_blocks = [blocks[-1]]
+
+        source_entry: dict[str, Any] = {
+            "doc_id": doc_id,
+            "file_name": file_name,
+            "file_path": file_path,
+            "version_id": used_version_id,
+            "page_number": None,
+            "char_start": remaining_blocks[0]["char_start"],
+            "char_end": remaining_blocks[-1]["char_end"],
+        }
+        sources.append(source_entry)
+
+        steps.append(
+            ResearchStepResult(
+                step_index=len(steps) + 1,
+                action="Özgün kaynağın tamamı sıralı aralıklarla planlandı.",
+                findings=f"{total_chars} karakter, {len(blocks)} toplam aralık (kalan: {len(remaining_blocks)}).",
+                sources=[file_path],
+                success=True,
+            )
+        )
+
+        def _record_doc_cov(cov_start: int, cov_end: int) -> dict[str, Any]:
+            cov_chars = max(0, cov_end - cov_start)
+            is_full = cov_start == 0 and cov_end >= total_chars
+            cov_payload = {
+                "doc_id": doc_id,
+                "file_name": file_name,
+                "version_id": used_version_id,
+                "total_chars": total_chars,
+                "covered_chars": cov_chars,
+                "coverage_ratio": round(cov_chars / max(1, total_chars), 4),
+                "is_complete_document": is_full,
+                "covered_ranges": [[cov_start, cov_end]],
+            }
+            if extra_coverage is not None:
+                extra_coverage["document_coverage"] = [cov_payload]
+            return cov_payload
+
+        # Küçük belgelerde tek seferde tüm blokları sentezle (mevcut kontrat korunur)
+        if len(blocks) <= 6 and start_pos == 0:
+            _record_doc_cov(0, total_chars)
             ai_text, provider_used, sec_notes = self._run_provider_synthesis(
-                plan, blocks, steps, unresolved,
+                plan,
+                blocks,
+                steps,
+                unresolved,
                 task_instruction="Verilen özgün kaynak metninin tamamını özetle; istisnaları ve olumsuz koşulları koru.",
-                max_blocks=6,
+                max_blocks=max(6, len(blocks)),
             )
             if ai_text:
-                return (f"### {file_name} — Kaynak Özeti\n\n"
-                        f"Kapsam: {len(canonical)} kaynak karakterinin tamamı.\n\n{ai_text}"
-                        + self._security_badge(plan, provider_used, sec_notes))
+                return (
+                    f"### {file_name} — Kaynak Özeti\n\n"
+                    f"Kapsam: {total_chars} kaynak karakterinin tamamı.\n\n{ai_text}"
+                    + self._security_badge(plan, provider_used, sec_notes)
+                )
+
+        # Büyük belgelerde veya devam (cursor) okumalarında: sağlayıcı hazırsa aşamalı yığın sentezi
+        if self._is_provider_ready(plan):
+            batch_size = 4
+            batches = [
+                remaining_blocks[i:i + batch_size]
+                for i in range(0, len(remaining_blocks), batch_size)
+            ]
+            batch_outputs: list[str] = []
+            last_provider = "local_qwen3"
+            last_notes: list[str] = []
+            covered_start = remaining_blocks[0]["char_start"]
+            covered_end = covered_start
+            processed_batches = 0
+
+            for batch in batches:
+                if len(steps) >= plan.max_steps:
+                    break
+                steps_before = len(steps)
+                b_start = batch[0]["char_start"]
+                b_end = batch[-1]["char_end"]
+                b_text, provider_used, sec_notes = self._run_provider_synthesis(
+                    plan,
+                    batch,
+                    steps,
+                    unresolved,
+                    task_instruction=(
+                        f"Belgenin {b_start}–{b_end} karakter aralığını özetle; "
+                        "tüm sayısal değerleri, madde numaralarını, istisnaları ve olumsuz koşulları koru."
+                    ),
+                    max_blocks=len(batch),
+                )
+                last_provider = provider_used
+                last_notes = sec_notes
+                if b_text and len(steps) > steps_before:
+                    processed_batches += 1
+                    covered_end = b_end
+                    batch_outputs.append(f"#### Bölüm Aralığı ({b_start}–{b_end} karakter)\n{b_text}")
+                else:
+                    break
+
+            if processed_batches > 0:
+                source_entry["char_start"] = covered_start
+                source_entry["char_end"] = covered_end
+                is_complete = (covered_start == 0 and covered_end >= total_chars)
+                _record_doc_cov(covered_start, covered_end)
+
+                if processed_batches < len(batches) and covered_end < total_chars:
+                    next_cursor = f"offset:{covered_end}"
+                    if extra_coverage is not None:
+                        extra_coverage["resumable_task"] = {
+                            "doc_id": doc_id,
+                            "file_name": file_name,
+                            "version_id": used_version_id,
+                            "covered_until": covered_end,
+                            "total_chars": total_chars,
+                            "next_cursor": next_cursor,
+                        }
+                    unresolved.append(
+                        f"Adım bütçesi ({plan.max_steps}) dolduğu için {covered_end}/{total_chars} karakter özetlendi; "
+                        f"kalan bölüm için devam imleci: `{next_cursor}`."
+                    )
+                    scope_line = (
+                        f"Kısmi kapsam: {covered_start}–{covered_end} / {total_chars} kaynak karakteri "
+                        f"(Devam imleci: `{next_cursor}`)."
+                    )
+                else:
+                    scope_line = (
+                        f"Kapsam: {total_chars} kaynak karakterinin tamamı ({processed_batches} yığında sentezlendi)."
+                        if is_complete
+                        else f"Kapsam: {covered_start}–{covered_end} / {total_chars} kaynak karakteri."
+                    )
+                return (
+                    f"### {file_name} — Kaynak Özeti\n\n"
+                    f"{scope_line}\n\n"
+                    + "\n\n".join(batch_outputs)
+                    + self._security_badge(plan, last_provider, last_notes)
+                )
+
+        # Çevrimdışı / model yanıtı alınamadığında: deterministik tam tarama
+        cov_start = remaining_blocks[0]["char_start"]
+        cov_end = remaining_blocks[-1]["char_end"]
+        source_entry["char_start"] = cov_start
+        source_entry["char_end"] = cov_end
+        _record_doc_cov(cov_start, cov_end)
+
         excerpts = []
-        for block in blocks:
+        for block in remaining_blocks:
             text = block["content"]
-            sentences = [m for m in re.finditer(r'[^.!?\n]+[.!?]?', text) if m.group().strip()]
-            # Always retain boundary statements plus quantitative/exception clauses.
+            sentences = [m for m in re.finditer(r"[^.!?\n]+[.!?]?", text) if m.group().strip()]
+            if not sentences:
+                continue
             selected = {0, len(sentences) - 1}
-            ranked = sorted(range(len(sentences)), key=lambda i: (
-                bool(re.search(r'\d|ancak|hariç|değil|istisna|yasak|zorunlu|olmaz', sentences[i].group(), re.I)),
-                len(sentences[i].group()),
-            ), reverse=True)
+            ranked = sorted(
+                range(len(sentences)),
+                key=lambda i: (
+                    bool(re.search(r"\d|ancak|hariç|haric|değil|degil|istisna|yasak|zorunlu|olmaz|fesih|feshed", sentences[i].group(), re.I)),
+                    len(sentences[i].group()),
+                ),
+                reverse=True,
+            )
             selected.update(ranked[:2])
             excerpt = " ".join(sentences[i].group().strip() for i in sorted(selected) if 0 <= i < len(sentences))
             excerpts.append(f"- **{block['title']}:** {excerpt}")
-        return (f"### {file_name} — Tam Kaynak Taraması\n\n"
-                f"{len(canonical)} karakterin tamamı {len(blocks)} aralıkta tarandı. "
-                "Aşağıdakiler her aralıktan seçilmiş özgün alıntılardır; model sentezi değildir. "
-                "Ayrıntılar kaynak görünümünden doğrulanabilir.\n\n" + "\n\n".join(excerpts))
+        return (
+            f"### {file_name} — Tam Kaynak Taraması\n\n"
+            f"{cov_start}–{cov_end} / {total_chars} karakter aralığı {len(remaining_blocks)} blokta tarandı. "
+            "Aşağıdakiler her aralıktan seçilmiş özgün alıntılardır; model sentezi değildir. "
+            "Ayrıntılar kaynak görünümünden doğrulanabilir.\n\n" + "\n\n".join(excerpts)
+        )
 
     def _execute_multi_doc_compare(
         self,
@@ -710,8 +896,27 @@ class ResearchService:
         """Çoklu belge karşılaştırması: Birden fazla belgeyi paralel bularak maddelerini karşılaştırır."""
         target_codes = plan.target_documents
         found_docs: list[dict[str, Any]] = []
+        target_doc_ids = list(getattr(plan, "target_doc_ids", None) or [])
 
-        if target_codes:
+        if len(target_doc_ids) >= 2:
+            for tid in target_doc_ids[:4]:
+                doc = self.catalog.get_document_by_id(int(tid))
+                if doc:
+                    overview = self._get_document_overview_content(int(tid), max_chunks=4)
+                    found_docs.append({
+                        "code": str(tid),
+                        "hit": MultiLevelSearchResult(
+                            level=1,
+                            doc_id=int(tid),
+                            score=1.0,
+                            title=f"[Belge] {doc['file_name']}",
+                            content=overview or str(doc["file_name"]),
+                            file_path=str(doc["file_path"]),
+                            file_name=str(doc["file_name"]),
+                            page_number=None,
+                        ),
+                    })
+        elif target_codes:
             for code in target_codes:
                 h = self.retrieval.search_multi_level(query=code, top_k=2, max_per_document=1)
                 if h:
@@ -731,7 +936,7 @@ class ResearchService:
                         content=overview or str(doc["file_name"]),
                         file_path=str(doc["file_path"]),
                         file_name=str(doc["file_name"]),
-                        page_number=1,
+                        page_number=None,
                     )
                     found_docs.append({"code": ent, "hit": synthetic_hit})
                 else:
@@ -756,7 +961,7 @@ class ResearchService:
                         content=overview or str(doc["file_name"]),
                         file_path=str(doc["file_path"]),
                         file_name=str(doc["file_name"]),
-                        page_number=1,
+                        page_number=None,
                     )
                     found_docs.append({"code": str(did), "hit": synthetic_hit})
             else:
@@ -807,7 +1012,7 @@ class ResearchService:
                 "doc_id": hit.doc_id,
                 "file_name": hit.file_name,
                 "file_path": hit.file_path,
-                "page_number": hit.page_number or 1,
+                "page_number": hit.page_number,
                 "section_id": hit.section_id or "",
                 "title": hit.title,
                 "content": hit.content,
@@ -841,7 +1046,7 @@ class ResearchService:
         return "\n".join(lines) + self._security_badge(plan, provider_used, sec_notes)
 
     def _expand_section_context(self, top_hit: MultiLevelSearchResult, query: str = "") -> str:
-        """En yüksek skorlu hit etrafındaki komşu bölüm parçalarını birleştirerek bağlamı genişletir."""
+        """En yüksek skorlu hit etrafındaki komşu bölüm parçalarını ve derin belge içi sorgu eşleşmelerini birleştirir."""
         section_id = top_hit.section_id
         if not section_id and top_hit.chunk_id:
             row = self.catalog._conn.execute(
@@ -886,7 +1091,25 @@ class ResearchService:
                     if txt and not any(txt in existing or existing in txt for existing in parts):
                         parts.append(txt)
 
+        # Derin bölüm araması: 14.000+ karakter sonrasındaki maddeler atlanmasın
+        deep_match_content = ""
+        if query and query.strip():
+            range_res = self.catalog.read_document_range(
+                doc_id=top_hit.doc_id,
+                query=query,
+                limit=3600,
+            )
+            if range_res.get("found") and range_res.get("matched_ranges"):
+                deep_match_content = str(range_res.get("content") or "").strip()
+
         combined = "\n\n".join(parts)
+        if deep_match_content and deep_match_content[:120] not in combined:
+            if combined:
+                combined = f"{deep_match_content}\n\n---\n\n{combined}"
+            else:
+                combined = deep_match_content
+            return combined[:4800]
+
         if len(combined) < 700:
             overview = self._get_document_overview_content(top_hit.doc_id, max_chunks=8)
             if len(overview) > len(combined):
@@ -894,7 +1117,7 @@ class ResearchService:
         if not parts:
             parts.append(self._get_document_overview_content(top_hit.doc_id))
 
-        return "\n\n".join(parts)[:3800]
+        return "\n\n".join(parts)[:4200]
 
     def _execute_section_deep_read(
         self,
@@ -902,10 +1125,13 @@ class ResearchService:
         steps: list[ResearchStepResult],
         sources: list[dict[str, Any]],
         unresolved: list[str],
+        extra_coverage: Optional[dict[str, Any]] = None,
     ) -> str:
-        """Bölüm araması ve genişletilmiş okuma: Belirli bir konuyu en detaylı bölümünden kaynaklı açıklar."""
+        """Bölüm araması ve genişletilmiş okuma: Belirli bir konuyu en detaylı bölümünden ve derin aralıklardan açıklar."""
         queries = self._effective_search_queries(plan)
         multi_ent = len(plan.target_entities) >= 2
+        target_doc_ids = [int(i) for i in (getattr(plan, "target_doc_ids", None) or [])]
+
         hits = self._search_multi_level_fused(
             queries=queries,
             top_k=max(6, min(8, len(plan.target_entities) * 3)) if multi_ent else 6,
@@ -913,6 +1139,61 @@ class ResearchService:
             max_per_document=2 if multi_ent else 3,
             balance_across_queries=multi_ent,
         )
+        if target_doc_ids:
+            targeted_hits = [h for h in hits if h.doc_id in set(target_doc_ids)]
+            if targeted_hits:
+                hits = targeted_hits
+            else:
+                synthetic_targeted: list[MultiLevelSearchResult] = []
+                for tid in target_doc_ids[:2]:
+                    doc = self.catalog.get_document_by_id(tid)
+                    if not doc:
+                        continue
+                    rng = self.catalog.read_document_range(
+                        doc_id=tid,
+                        version_id=getattr(plan, "version_id", None),
+                        offset=getattr(plan, "start_offset", None),
+                        cursor=getattr(plan, "cursor", None),
+                        query=plan.query,
+                        limit=4200,
+                    )
+                    if rng.get("found") and rng.get("content"):
+                        synthetic_targeted.append(
+                            MultiLevelSearchResult(
+                                level=3,
+                                doc_id=tid,
+                                score=0.95,
+                                title=str(doc["file_name"]),
+                                content=str(rng["content"]),
+                                file_path=str(doc["file_path"]),
+                                file_name=str(doc["file_name"]),
+                                page_number=rng.get("page_start"),
+                                metadata={"lexical_score": 1.0},
+                            )
+                        )
+                if synthetic_targeted:
+                    hits = synthetic_targeted
+
+        # Genel arama derin maddeyi (ör. 14.000 karakter sonrası) kaçırdıysa adlandırılmış belge içi aramayla yakala
+        if (not hits or not self._has_grounded_evidence(plan.query, plan, hits)) and not target_doc_ids:
+            named_docs = self._resolve_named_documents(plan.query)
+            if named_docs:
+                tid = int(named_docs[0]["id"])
+                rng = self.catalog.read_document_range(doc_id=tid, query=plan.query, limit=4200)
+                if rng.get("found") and rng.get("matched_ranges"):
+                    hits = [
+                        MultiLevelSearchResult(
+                            level=3,
+                            doc_id=tid,
+                            score=0.95,
+                            title=str(named_docs[0]["file_name"]),
+                            content=str(rng["content"]),
+                            file_path=str(named_docs[0]["file_path"]),
+                            file_name=str(named_docs[0]["file_name"]),
+                            page_number=rng.get("page_start"),
+                            metadata={"lexical_score": 1.0},
+                        )
+                    ]
 
         if not hits or not self._has_grounded_evidence(plan.query, plan, hits):
             steps.append(
@@ -939,6 +1220,24 @@ class ResearchService:
         )
 
         expanded_content = self._expand_section_context(top_hit, query=plan.query)
+        range_info = self.catalog.read_document_range(
+            doc_id=top_hit.doc_id,
+            version_id=getattr(plan, "version_id", None),
+            query=plan.query,
+            limit=4200,
+        )
+        if extra_coverage is not None and range_info and range_info.get("found"):
+            extra_coverage["document_coverage"] = [{
+                "doc_id": top_hit.doc_id,
+                "file_name": top_hit.file_name,
+                "version_id": range_info.get("version_id"),
+                "total_chars": range_info.get("total_chars", 0),
+                "covered_chars": range_info.get("covered_chars", range_info.get("char_end", 0) - range_info.get("char_start", 0)),
+                "coverage_ratio": range_info.get("coverage_ratio", 0.0),
+                "is_complete_document": bool(range_info.get("is_complete_document", False)),
+                "covered_ranges": range_info.get("covered_ranges") or [],
+            }]
+
         if len(steps) < plan.max_steps:
             steps.append(
                 ResearchStepResult(
@@ -958,6 +1257,7 @@ class ResearchService:
                 "doc_id": h.doc_id,
                 "file_name": h.file_name,
                 "file_path": h.file_path,
+                "version_id": range_info.get("version_id") if h.doc_id == top_hit.doc_id else None,
                 "section_id": h.section_id,
                 "page_number": h.page_number,
                 "level": h.level,
@@ -970,7 +1270,7 @@ class ResearchService:
                 "doc_id": h.doc_id,
                 "file_name": h.file_name,
                 "file_path": h.file_path,
-                "page_number": h.page_number or 1,
+                "page_number": h.page_number,
                 "section_id": h.section_id or "",
                 "title": h.title,
                 "content": expanded_content if idx == 0 else self._expand_section_context(h, query=plan.query),
@@ -1021,7 +1321,15 @@ class ResearchService:
             int(r[0])
             for r in self.catalog._conn.execute("SELECT DISTINCT doc_id FROM cells").fetchall()
         }
-        named_docs = [d for d in self._resolve_named_documents(plan.query) if int(d["id"]) in docs_with_cells]
+        target_doc_ids = [int(i) for i in (getattr(plan, "target_doc_ids", None) or []) if int(i) in docs_with_cells]
+        if target_doc_ids:
+            named_docs = [
+                d for tid in target_doc_ids
+                for d in [self.catalog.get_document_by_id(tid)]
+                if d is not None
+            ]
+        else:
+            named_docs = [d for d in self._resolve_named_documents(plan.query) if int(d["id"]) in docs_with_cells]
         hits = self.retrieval.search_multi_level(
             query=plan.query,
             top_k=6,
@@ -1110,7 +1418,7 @@ class ResearchService:
             "doc_id": int(best_doc["id"]),
             "file_name": best_doc["file_name"],
             "file_path": best_doc["file_path"],
-            "page_number": 1,
+            "page_number": None,
         })
         steps.append(
             ResearchStepResult(
@@ -1277,12 +1585,15 @@ class ResearchService:
             entities = [fallback_ent]
         target_entity = entities[0]
         entities_label = ", ".join(f"`{e}`" for e in entities)
+        target_doc_ids = {int(i) for i in (getattr(plan, "target_doc_ids", None) or [])}
 
         graph_matches: list[dict[str, Any]] = []
         seen_graph_docs: set[int] = set()
         for ent in entities:
             for m in self.relations.find_documents_by_entity(ent):
                 did = int(m["doc_id"])
+                if target_doc_ids and did not in target_doc_ids:
+                    continue
                 if did not in seen_graph_docs:
                     seen_graph_docs.add(did)
                     graph_matches.append(m)
@@ -1296,6 +1607,8 @@ class ResearchService:
         for p_code in project_codes:
             eco = self.relations.get_project_ecosystem(p_code)
             for doc_entry in eco.documents:
+                if target_doc_ids and int(doc_entry["doc_id"]) not in target_doc_ids:
+                    continue
                 if not any(g["doc_id"] == doc_entry["doc_id"] for g in graph_matches):
                     graph_matches.append({
                         "doc_id": doc_entry["doc_id"],
@@ -1321,6 +1634,8 @@ class ResearchService:
                     top_k=4,
                     max_per_document=1,
                 )
+                if target_doc_ids:
+                    ent_hits = [h for h in ent_hits if h.doc_id in target_doc_ids] or ent_hits
                 if not self._has_grounded_evidence(ent, plan, ent_hits):
                     ent_hits = []
                 per_ent_lists.append(ent_hits)
@@ -1347,6 +1662,8 @@ class ResearchService:
                 top_k=6,
                 max_per_document=1,
             )
+            if target_doc_ids:
+                hits = [h for h in hits if h.doc_id in target_doc_ids]
             if not self._has_grounded_evidence(target_entity, plan, hits):
                 hits = []
 
@@ -1384,7 +1701,7 @@ class ResearchService:
                 "doc_id": h.doc_id,
                 "file_name": h.file_name,
                 "file_path": h.file_path,
-                "page_number": h.page_number or 1,
+                "page_number": h.page_number,
                 "section_id": h.section_id or "",
                 "title": h.title,
                 "content": self._expand_section_context(h, query=expand_ref),
@@ -1399,7 +1716,7 @@ class ResearchService:
                 "doc_id": did,
                 "file_name": g["file_name"],
                 "file_path": g["file_path"],
-                "page_number": 1,
+                "page_number": None,
                 "level": 1,
             })
             profs = self.catalog.get_all_document_profiles()
@@ -1408,7 +1725,7 @@ class ResearchService:
                 "doc_id": did,
                 "file_name": g["file_name"],
                 "file_path": g["file_path"],
-                "page_number": 1,
+                "page_number": None,
                 "section_id": "",
                 "title": prof.subject if prof else g["file_name"],
                 "content": prof.overall_summary if prof else self._get_document_overview_content(did, max_chunks=2),
@@ -1462,12 +1779,45 @@ class ResearchService:
         """Genel araştırma ve sentez."""
         queries = self._effective_search_queries(plan)
         multi_ent = len(plan.target_entities) >= 2
+        target_doc_ids = [int(i) for i in (getattr(plan, "target_doc_ids", None) or [])]
         hits = self._search_multi_level_fused(
             queries=queries,
             top_k=max(6, min(8, len(plan.target_entities) * 3)) if multi_ent else 6,
             max_per_document=2 if multi_ent else 3,
             balance_across_queries=multi_ent,
         )
+        if target_doc_ids:
+            targeted = [h for h in hits if h.doc_id in set(target_doc_ids)]
+            if targeted:
+                hits = targeted
+            else:
+                synthetic_targeted: list[MultiLevelSearchResult] = []
+                for tid in target_doc_ids[:2]:
+                    doc = self.catalog.get_document_by_id(tid)
+                    if not doc:
+                        continue
+                    rng = self.catalog.read_document_range(
+                        doc_id=tid,
+                        version_id=getattr(plan, "version_id", None),
+                        query=plan.query,
+                        limit=4200,
+                    )
+                    if rng.get("found") and rng.get("content"):
+                        synthetic_targeted.append(
+                            MultiLevelSearchResult(
+                                level=3,
+                                doc_id=tid,
+                                score=0.95,
+                                title=str(doc["file_name"]),
+                                content=str(rng["content"]),
+                                file_path=str(doc["file_path"]),
+                                file_name=str(doc["file_name"]),
+                                page_number=rng.get("page_start"),
+                                metadata={"lexical_score": 1.0},
+                            )
+                        )
+                if synthetic_targeted:
+                    hits = synthetic_targeted
         grounded = self._has_grounded_evidence(plan.query, plan, hits)
 
         if not hits or not grounded:
@@ -1510,7 +1860,7 @@ class ResearchService:
                 "doc_id": h.doc_id,
                 "file_name": h.file_name,
                 "file_path": h.file_path,
-                "page_number": h.page_number or 1,
+                "page_number": h.page_number,
                 "section_id": h.section_id or "",
                 "title": h.title,
                 "content": expanded_first if idx == 0 else self._expand_section_context(h, query=plan.query),

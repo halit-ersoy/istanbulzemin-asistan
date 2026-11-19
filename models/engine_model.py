@@ -23,7 +23,7 @@ from models.extractor_model import ExtractorModel
 from models.filesystem_model import FilesystemModel
 from models.ollama_model import OllamaModel
 from models.provider_model import AnswerPayload, ProviderModel
-from services.response_contract import enrich_citations
+from services.response_contract import enrich_citations, finalize_contract_fields
 
 _ORIGINAL_PROVIDER_ANALYZE = ProviderModel.analyze_query_for_search
 from models.schemas import (
@@ -159,14 +159,58 @@ class EngineModel:
         except Exception:
             return None
 
-    def plan_and_research(self, query: str, max_steps: int = 5, prefer_cloud: bool = False) -> ResearchResult:
+    def plan_and_research(
+        self,
+        query: str,
+        max_steps: int = 5,
+        prefer_cloud: bool = False,
+        prepared_context: Optional[Any] = None,
+    ) -> ResearchResult:
         """Faz 5 — Soruyu analiz eder (AI Sorgu Analizi + Kural Planı), sınırlandırılmış araştırma icra eder."""
         from models.schemas import ResearchStrategy
 
-        plan = self.query_planner.plan_query(query=query, max_steps=max_steps)
-        plan.prefer_cloud = prefer_cloud
+        if prepared_context is not None and getattr(prepared_context, "needs_clarification", False):
+            clar_msg = getattr(prepared_context, "clarification_question", None) or "Lütfen isteğinizi netleştirin."
+            plan = self.query_planner.plan_query(query=query, max_steps=max_steps)
+            plan.prefer_cloud = prefer_cloud
+            plan.context_used = dict(getattr(prepared_context, "context_used", {}) or {})
+            contract = finalize_contract_fields(
+                mode="research:clarification",
+                knowledge_type="archive",
+                answer_text=clar_msg,
+                citations=[],
+                catalog=self.catalog,
+                warnings=[clar_msg],
+                abstained=True,
+                verified=False,
+                missing_evidence=True,
+                needs_clarification=True,
+                extra_coverage={"context_used": dict(getattr(prepared_context, "context_used", {}) or {})},
+            )
+            return ResearchResult(
+                query=query,
+                strategy=plan.strategy,
+                plan=plan,
+                final_synthesis=clar_msg,
+                unresolved_questions=[clar_msg],
+                status=contract["status"],
+                coverage=contract["coverage"],
+                calculations=contract["calculations"],
+                warnings=contract["warnings"],
+                file_exports=contract["file_exports"],
+            )
 
-        ai_analysis = self._run_ai_query_analysis(query)
+        effective_query = (
+            getattr(prepared_context, "resolved_query", None) if prepared_context is not None else None
+        ) or query
+        plan = self.query_planner.plan_query(query=effective_query, max_steps=max_steps)
+        plan.prefer_cloud = prefer_cloud
+        if prepared_context is not None:
+            plan.target_doc_ids = list(getattr(prepared_context, "target_doc_ids", []) or [])
+            plan.active_filters = dict(getattr(prepared_context, "active_filters", {}) or {})
+            plan.context_used = dict(getattr(prepared_context, "context_used", {}) or {})
+
+        ai_analysis = self._run_ai_query_analysis(effective_query)
         if ai_analysis:
             plan.ai_analysis_used = True
             plan.ai_search_queries = list(ai_analysis.get("search_queries") or [])
@@ -899,11 +943,52 @@ class EngineModel:
             deduped.append(hit)
         return deduped
 
+    def _load_target_doc_fallback_hits(self, target_doc_ids: Sequence[int], question: str) -> list[SearchHit]:
+        """Hedef belge bağlamı (B07) mevcutsa doğrudan o belgeden kanıt parçaları yükler."""
+        out: list[SearchHit] = []
+        for tid in list(target_doc_ids)[:3]:
+            doc_row = self.catalog.get_document_by_id(int(tid))
+            if not doc_row or doc_row.get("is_deleted"):
+                continue
+            rng = self.catalog.read_document_range(doc_id=int(tid), query=question, limit=3600)
+            snippet = str(rng.get("content") or "").strip() if rng.get("found") else ""
+            if not snippet:
+                continue
+            chunk_row = self.catalog._conn.execute(
+                """
+                SELECT c.id, c.chunk_index, c.page_number, c.section_title, c.section_id
+                FROM chunks c
+                JOIN document_versions v ON v.id = c.version_id
+                WHERE c.doc_id = ? AND v.is_active = 1
+                ORDER BY c.chunk_index ASC
+                LIMIT 1
+                """,
+                (int(tid),),
+            ).fetchone()
+            out.append(
+                SearchHit(
+                    doc_id=int(tid),
+                    file_path=str(doc_row["file_path"]),
+                    file_name=str(doc_row["file_name"]),
+                    chunk_id=int(chunk_row["id"]) if chunk_row else -int(tid),
+                    chunk_index=int(chunk_row["chunk_index"]) if chunk_row else 0,
+                    score=0.85,
+                    search_source="session_context",
+                    snippet=snippet[:3600],
+                    page_number=rng.get("page_start") if rng.get("page_start") is not None else (chunk_row["page_number"] if chunk_row else None),
+                    section_title=chunk_row["section_title"] if chunk_row else None,
+                    section_id=chunk_row["section_id"] if chunk_row else None,
+                )
+            )
+        return out
+
     def _prepare_answer_hits(
         self,
         question: str,
         top_k: int = 5,
         prefer_cloud: bool = True,
+        target_doc_ids: Optional[Sequence[int]] = None,
+        excluded_doc_ids: Optional[Sequence[int]] = None,
     ) -> tuple[list[SearchHit], dict[int, ConfidentialityLevel], Optional[dict[str, Any]], list[str]]:
         """1. Aşama AI Sorgu Analizi -> 2. Aşama Çoklu İndeks + Dengeli Çoklu Varlık Seçimi."""
         ai_analysis = self._run_ai_query_analysis(question)
@@ -913,6 +998,18 @@ class EngineModel:
                 raw_hits = self.search_hybrid_rrf(question, top_k=top_k)
         else:
             raw_hits = self.search_hybrid_rrf(question, top_k=top_k)
+
+        excl_set = {int(i) for i in (excluded_doc_ids or [])}
+        tgt_list = [int(i) for i in (target_doc_ids or [])]
+        tgt_set = set(tgt_list)
+        if excl_set:
+            raw_hits = [h for h in raw_hits if h.doc_id not in excl_set or h.doc_id in tgt_set]
+        if tgt_set:
+            targeted_raw = [h for h in raw_hits if h.doc_id in tgt_set]
+            if targeted_raw:
+                raw_hits = targeted_raw
+            else:
+                raw_hits = self._load_target_doc_fallback_hits(tgt_list, question)
 
         ai_entities = [
             str(e).strip() for e in ((ai_analysis or {}).get("entities") or []) if str(e).strip()
@@ -1022,9 +1119,48 @@ class EngineModel:
         prefer_cloud: bool = True,
         local_model: Optional[str] = None,
         think_mode: Optional[bool] = None,
+        prepared_context: Optional[Any] = None,
     ) -> AnswerPayload:
         """3 Aşamalı AI Hattı: (1) AI Sorgu Analizi -> (2) Çoklu İndeks Arama -> (3) AI Sentez."""
-        plan = self.query_planner.plan_query(question)
+        if prepared_context is not None and getattr(prepared_context, "needs_clarification", False):
+            clar_msg = getattr(prepared_context, "clarification_question", None) or "Lütfen isteğinizi netleştirin."
+            contract = finalize_contract_fields(
+                mode="archive_qa:clarification",
+                knowledge_type="archive",
+                answer_text=clar_msg,
+                citations=[],
+                catalog=self.catalog,
+                warnings=[clar_msg],
+                abstained=True,
+                verified=False,
+                missing_evidence=True,
+                needs_clarification=True,
+                extra_coverage={"context_used": dict(getattr(prepared_context, "context_used", {}) or {})},
+            )
+            return AnswerPayload(
+                question=question,
+                answer_text=clar_msg,
+                provider_used="context_clarification",
+                abstained=True,
+                citations=[],
+                security_notes=[clar_msg],
+                status=contract["status"],
+                coverage=contract["coverage"],
+                calculations=contract["calculations"],
+                warnings=contract["warnings"],
+                file_exports=contract["file_exports"],
+            )
+
+        effective_question = (
+            getattr(prepared_context, "resolved_query", None) if prepared_context is not None else None
+        ) or question
+
+        plan = self.query_planner.plan_query(effective_question)
+        if prepared_context is not None:
+            plan.target_doc_ids = list(getattr(prepared_context, "target_doc_ids", []) or [])
+            plan.active_filters = dict(getattr(prepared_context, "active_filters", {}) or {})
+            plan.context_used = dict(getattr(prepared_context, "context_used", {}) or {})
+
         if plan.strategy in {ResearchStrategy.STRUCTURED_ANALYTICS, ResearchStrategy.DOCUMENT_SUMMARY}:
             plan.prefer_cloud = prefer_cloud
             result = self.research_service.execute_research(plan)
@@ -1043,10 +1179,14 @@ class EngineModel:
             )
 
         hits, doc_conf, _ai_analysis, extra_notes = self._prepare_answer_hits(
-            question=question, top_k=top_k, prefer_cloud=prefer_cloud
+            question=effective_question,
+            top_k=top_k,
+            prefer_cloud=prefer_cloud,
+            target_doc_ids=getattr(prepared_context, "target_doc_ids", None) if prepared_context is not None else None,
+            excluded_doc_ids=getattr(prepared_context, "excluded_doc_ids", None) if prepared_context is not None else None,
         )
         synth_kw: dict[str, Any] = {
-            "question": question,
+            "question": effective_question,
             "hits": hits,
             "doc_confidentialities": doc_conf,
             "min_score_threshold": 0.16,
@@ -1057,7 +1197,13 @@ class EngineModel:
         if think_mode is not None:
             synth_kw["think_mode"] = think_mode
         payload = self.provider.synthesize_answer(**synth_kw)
+        payload.question = question
         payload.citations = enrich_citations(payload.citations, catalog=self.catalog)
+        if prepared_context is not None and isinstance(payload.coverage, dict):
+            payload.coverage = {
+                **payload.coverage,
+                "context_used": dict(getattr(prepared_context, "context_used", {}) or {}),
+            }
         for note in reversed(extra_notes):
             payload.security_notes.insert(0, note)
         return payload
@@ -1069,12 +1215,55 @@ class EngineModel:
         prefer_cloud: bool = True,
         local_model: Optional[str] = None,
         think_mode: Optional[bool] = None,
+        prepared_context: Optional[Any] = None,
     ) -> Iterator[dict[str, Any]]:
         """3 Aşamalı AI Hattını canlı adım ve token akışıyla çalıştırır."""
         from dataclasses import asdict
 
+        if prepared_context is not None and getattr(prepared_context, "needs_clarification", False):
+            clar_msg = getattr(prepared_context, "clarification_question", None) or "Lütfen isteğinizi netleştirin."
+            contract = finalize_contract_fields(
+                mode="archive_qa:clarification",
+                knowledge_type="archive",
+                answer_text=clar_msg,
+                citations=[],
+                catalog=self.catalog,
+                warnings=[clar_msg],
+                abstained=True,
+                verified=False,
+                missing_evidence=True,
+                needs_clarification=True,
+                extra_coverage={"context_used": dict(getattr(prepared_context, "context_used", {}) or {})},
+            )
+            payload = AnswerPayload(
+                question=question,
+                answer_text=clar_msg,
+                provider_used="context_clarification",
+                abstained=True,
+                citations=[],
+                security_notes=[clar_msg],
+                status=contract["status"],
+                coverage=contract["coverage"],
+                calculations=contract["calculations"],
+                warnings=contract["warnings"],
+                file_exports=contract["file_exports"],
+            )
+            yield {"type": "token", "delta": clar_msg}
+            yield {"type": "sources", "sources": []}
+            yield {"type": "done", "payload": asdict(payload)}
+            return
+
+        effective_question = (
+            getattr(prepared_context, "resolved_query", None) if prepared_context is not None else None
+        ) or question
+
         yield {"type": "status", "stage": "plan", "message": "1. Aşama: Sorgu analiz ediliyor…"}
-        plan = self.query_planner.plan_query(question)
+        plan = self.query_planner.plan_query(effective_question)
+        if prepared_context is not None:
+            plan.target_doc_ids = list(getattr(prepared_context, "target_doc_ids", []) or [])
+            plan.active_filters = dict(getattr(prepared_context, "active_filters", {}) or {})
+            plan.context_used = dict(getattr(prepared_context, "context_used", {}) or {})
+
         if plan.strategy in {ResearchStrategy.STRUCTURED_ANALYTICS, ResearchStrategy.DOCUMENT_SUMMARY}:
             yield {"type": "status", "stage": "research", "message": f"Strateji yürütülüyor ({plan.strategy.value})…"}
             plan.prefer_cloud = prefer_cloud
@@ -1098,10 +1287,14 @@ class EngineModel:
 
         yield {"type": "status", "stage": "search", "message": "2. Aşama: Arşiv belgeleri ve ilişkiler taranıyor…"}
         hits, doc_conf, _ai_analysis, extra_notes = self._prepare_answer_hits(
-            question=question, top_k=top_k, prefer_cloud=prefer_cloud
+            question=effective_question,
+            top_k=top_k,
+            prefer_cloud=prefer_cloud,
+            target_doc_ids=getattr(prepared_context, "target_doc_ids", None) if prepared_context is not None else None,
+            excluded_doc_ids=getattr(prepared_context, "excluded_doc_ids", None) if prepared_context is not None else None,
         )
         stream_kw: dict[str, Any] = {
-            "question": question,
+            "question": effective_question,
             "hits": hits,
             "doc_confidentialities": doc_conf,
             "min_score_threshold": 0.16,
@@ -1117,7 +1310,12 @@ class EngineModel:
                 ev = {**ev, "sources": enrich_citations(ev.get("sources") or [], catalog=self.catalog)}
             elif ev.get("type") == "done" and isinstance(ev.get("payload"), dict):
                 p = dict(ev["payload"])
+                p["question"] = question
                 p["citations"] = enrich_citations(p.get("citations") or [], catalog=self.catalog)
+                if prepared_context is not None:
+                    cov = dict(p.get("coverage") or {})
+                    cov["context_used"] = dict(getattr(prepared_context, "context_used", {}) or {})
+                    p["coverage"] = cov
                 ev = {"type": "done", "payload": p}
             yield ev
 

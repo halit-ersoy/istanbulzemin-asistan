@@ -479,6 +479,458 @@ class CatalogModel:
         return [dict(r) for r in self._conn.execute(
             "SELECT * FROM document_versions WHERE doc_id=? ORDER BY version_number DESC", (doc_id,))]
 
+    @staticmethod
+    def _merge_overlapping_chunks(chunk_rows: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+        """Örtüşen parça metinlerini yineleme yapmadan birleştirir ve karakter konumlarını korur."""
+        accum = ""
+        spans: list[dict[str, Any]] = []
+        prev_end_orig: Optional[int] = None
+        for row in chunk_rows:
+            raw_txt = str(row.get("text") or "")
+            if not raw_txt.strip():
+                continue
+            c_start_orig = row.get("char_start")
+            c_end_orig = row.get("char_end")
+            overlap_trim = 0
+
+            if accum:
+                # 1) Exact suffix-prefix overlap detection
+                max_ov = min(len(accum), len(raw_txt), 500)
+                for k in range(max_ov, 11, -1):
+                    if accum.endswith(raw_txt[:k]):
+                        overlap_trim = k
+                        break
+                # 2) Fallback: char_start/char_end overlap when whitespace slightly differs
+                if (
+                    overlap_trim == 0
+                    and prev_end_orig is not None
+                    and c_start_orig is not None
+                    and c_end_orig is not None
+                    and int(c_start_orig) < prev_end_orig
+                    and int(c_end_orig) > prev_end_orig
+                ):
+                    est_ov = prev_end_orig - int(c_start_orig)
+                    if 0 < est_ov < len(raw_txt):
+                        cand_prefix = raw_txt[:est_ov].strip()
+                        if cand_prefix and cand_prefix in accum[-max(len(cand_prefix) + 40, 200):]:
+                            overlap_trim = est_ov
+
+            append_part = raw_txt[overlap_trim:] if overlap_trim > 0 else raw_txt
+            if accum and overlap_trim == 0:
+                needs_sep = not (
+                    prev_end_orig is not None
+                    and c_start_orig is not None
+                    and int(c_start_orig) == prev_end_orig
+                )
+                if needs_sep and not accum.endswith("\n") and not append_part.startswith("\n"):
+                    accum += "\n\n"
+            span_start = len(accum)
+            accum += append_part
+            span_end = len(accum)
+            if c_end_orig is not None:
+                prev_end_orig = int(c_end_orig)
+            spans.append(
+                {
+                    "chunk_index": row.get("chunk_index"),
+                    "char_start": span_start,
+                    "char_end": span_end,
+                    "page_number": row.get("page_number"),
+                    "section_id": row.get("section_id"),
+                    "section_title": row.get("section_title"),
+                }
+            )
+        return accum, spans
+
+    def get_document_canonical_text(
+        self,
+        doc_id: int,
+        version_id: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Belgenin istenen (veya aktif) sürümü için tam kaynak metnini ve konum haritasını döner."""
+        doc = self.get_document_by_id(doc_id)
+        if not doc:
+            return None
+
+        if version_id is not None:
+            ver_row = self._conn.execute(
+                "SELECT * FROM document_versions WHERE id = ? AND doc_id = ?",
+                (int(version_id), int(doc_id)),
+            ).fetchone()
+            version = dict(ver_row) if ver_row else None
+        else:
+            version = self.get_active_document_version(doc_id)
+
+        if not version:
+            return {
+                "doc_id": int(doc_id),
+                "file_name": doc["file_name"],
+                "file_path": doc["file_path"],
+                "version_id": None,
+                "version_number": None,
+                "sha256": doc.get("sha256"),
+                "source_kind": "empty",
+                "full_text": "",
+                "total_chars": 0,
+                "sections": [],
+                "spans": [],
+                "has_snapshot": False,
+            }
+
+        ver_id = int(version["id"])
+        snapshot = self.get_extraction(ver_id)
+        sec_rows = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT * FROM sections WHERE doc_id = ? AND version_id = ? ORDER BY char_start ASC, id ASC",
+                (int(doc_id), ver_id),
+            ).fetchall()
+        ]
+        chunk_rows = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT * FROM chunks WHERE doc_id = ? AND version_id = ? ORDER BY chunk_index ASC",
+                (int(doc_id), ver_id),
+            ).fetchall()
+        ]
+
+        ext_sections: list[dict[str, Any]] = []
+        if snapshot:
+            full_text = str(snapshot.get("full_text") or "")
+            source_kind = "snapshot"
+            has_snapshot = True
+            try:
+                ext_obj = json.loads(snapshot.get("extraction_json") or "{}")
+                if isinstance(ext_obj, dict) and isinstance(ext_obj.get("sections"), list):
+                    ext_sections = ext_obj["sections"]
+            except ValueError:
+                ext_sections = []
+            spans = [
+                {
+                    "chunk_index": r.get("chunk_index"),
+                    "char_start": r.get("char_start"),
+                    "char_end": r.get("char_end"),
+                    "page_number": r.get("page_number"),
+                    "section_id": r.get("section_id"),
+                    "section_title": r.get("section_title"),
+                }
+                for r in chunk_rows
+            ]
+        else:
+            full_text, spans = self._merge_overlapping_chunks(chunk_rows)
+            source_kind = "chunks_dedup"
+            has_snapshot = False
+
+        sections = ext_sections if ext_sections else sec_rows
+        return {
+            "doc_id": int(doc_id),
+            "file_name": doc["file_name"],
+            "file_path": doc["file_path"],
+            "version_id": ver_id,
+            "version_number": version.get("version_number"),
+            "sha256": version.get("sha256") or doc.get("sha256"),
+            "source_kind": source_kind,
+            "full_text": full_text,
+            "total_chars": len(full_text),
+            "sections": sections,
+            "spans": spans,
+            "has_snapshot": has_snapshot,
+        }
+
+    @staticmethod
+    def _parse_cursor_offset(cursor: Optional[str]) -> Optional[int]:
+        if cursor is None:
+            return None
+        s = str(cursor).strip()
+        if not s:
+            return None
+        if s.startswith("offset:"):
+            s = s.split(":", 1)[1].strip()
+        try:
+            return max(0, int(s))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _resolve_pages_for_range(
+        start: int,
+        end: int,
+        sections: list[dict[str, Any]],
+        spans: list[dict[str, Any]],
+    ) -> tuple[Optional[int], Optional[int]]:
+        pages: list[int] = []
+        for sec in sections:
+            for ps in sec.get("page_spans") or []:
+                pnum = ps.get("page_number")
+                s_c = int(ps.get("char_start") or 0)
+                e_c = int(ps.get("char_end") or 0)
+                if pnum and int(pnum) > 0 and e_c > start and s_c < end:
+                    pages.append(int(pnum))
+            if not (sec.get("page_spans") or []):
+                p_start = int(sec.get("page_start") or 0)
+                p_end = int(sec.get("page_end") or 0)
+                s_c = int(sec.get("char_start") or 0)
+                e_c = int(sec.get("char_end") or 0)
+                if p_start > 0 and (e_c == 0 or (e_c > start and s_c < end)):
+                    pages.append(p_start)
+                    if p_end >= p_start:
+                        pages.append(p_end)
+        for sp in spans:
+            pnum = sp.get("page_number")
+            s_c = int(sp.get("char_start") or 0)
+            e_c = int(sp.get("char_end") or 0)
+            if pnum and int(pnum) > 0 and (e_c == 0 or (e_c > start and s_c < end)):
+                pages.append(int(pnum))
+        if not pages:
+            return None, None
+        return min(pages), max(pages)
+
+    def read_document_range(
+        self,
+        doc_id: int,
+        version_id: Optional[int] = None,
+        offset: Optional[int] = None,
+        limit: int = 8000,
+        cursor: Optional[str] = None,
+        section_id: Optional[str] = None,
+        query: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Belgenin belirtilen sürümünü sayfalı, bölüm veya sorgu odaklı olarak okur; tam kapsam döner."""
+        canonical = self.get_document_canonical_text(doc_id=doc_id, version_id=version_id)
+        if canonical is None:
+            return {
+                "found": False,
+                "doc_id": doc_id,
+                "version_id": version_id,
+                "text": "",
+                "content": "",
+                "total_chars": 0,
+                "char_start": 0,
+                "char_end": 0,
+                "covered_chars": 0,
+                "coverage_ratio": 0.0,
+                "covered_ranges": [],
+                "has_more": False,
+                "next_cursor": None,
+                "is_complete_document": False,
+                "coverage_label": "Belge bulunamadı",
+                "page_start": None,
+                "page_end": None,
+                "page_number": None,
+                "matched_ranges": [],
+            }
+
+        full_text: str = canonical["full_text"]
+        total_chars = len(full_text)
+        sections: list[dict[str, Any]] = canonical["sections"]
+        spans: list[dict[str, Any]] = canonical["spans"]
+        try:
+            safe_limit = max(200, min(24000, int(limit)))
+        except (TypeError, ValueError):
+            safe_limit = 8000
+
+        parsed_cursor = self._parse_cursor_offset(cursor)
+        start_pos = max(0, int(offset)) if offset is not None else (parsed_cursor or 0)
+        if start_pos > total_chars:
+            start_pos = total_chars
+
+        # 1) Bölüm ID ile okuma
+        if section_id:
+            target_sec = next(
+                (s for s in sections if str(s.get("section_id") or "") == str(section_id).strip()),
+                None,
+            )
+            if target_sec is not None:
+                sec_start = max(0, int(target_sec.get("char_start") or 0))
+                sec_end = min(total_chars, int(target_sec.get("char_end") or 0))
+                if sec_end <= sec_start and target_sec.get("content"):
+                    txt = str(target_sec["content"])
+                    found_at = full_text.find(txt)
+                    if found_at >= 0:
+                        sec_start, sec_end = found_at, found_at + len(txt)
+                local_start = sec_start + start_pos if offset is not None or parsed_cursor is not None else sec_start
+                local_start = min(local_start, sec_end)
+                local_end = min(sec_end, local_start + safe_limit)
+                text_out = full_text[local_start:local_end] if sec_end > sec_start else str(target_sec.get("content") or "")[:safe_limit]
+                p_start, p_end = self._resolve_pages_for_range(local_start, local_end, sections, spans)
+                has_more_sec = local_end < sec_end
+                cov_chars = max(0, local_end - local_start) if text_out else 0
+                return {
+                    **{k: canonical[k] for k in ("doc_id", "file_name", "file_path", "version_id", "version_number", "sha256", "source_kind", "has_snapshot")},
+                    "found": True,
+                    "text": text_out,
+                    "content": text_out,
+                    "total_chars": total_chars,
+                    "char_start": local_start,
+                    "char_end": local_end,
+                    "covered_chars": cov_chars,
+                    "coverage_ratio": round(cov_chars / max(1, total_chars), 4) if total_chars > 0 else 0.0,
+                    "covered_ranges": [[local_start, local_end]] if text_out else [],
+                    "has_more": has_more_sec,
+                    "next_cursor": f"offset:{local_end - sec_start}" if has_more_sec else None,
+                    "is_complete_document": bool(local_start == 0 and local_end >= total_chars and total_chars > 0),
+                    "coverage_label": "Tam belge" if (local_start == 0 and local_end >= total_chars and total_chars > 0) else f"Bölüm: {target_sec.get('title') or section_id}",
+                    "section_id": str(section_id),
+                    "section_title": str(target_sec.get("title") or section_id),
+                    "page_start": p_start,
+                    "page_end": p_end,
+                    "page_number": p_start,
+                    "matched_ranges": [{"char_start": local_start, "char_end": local_end, "page_number": p_start, "section_id": str(section_id)}],
+                }
+
+        # 2) Sorgu odaklı tam belge taraması (baş, orta ve 14.000 karakter sonrası son bölümler dahil)
+        if query and str(query).strip() and total_chars > 0:
+            q_str = str(query).strip()
+            norm_q = normalize_turkish(q_str.lower())
+            q_stop = {
+                "nedir", "nelerdir", "nasil", "kac", "hangi", "bu", "bir", "ile",
+                "icin", "olan", "ve", "veya", "hakkinda", "ilgili", "bul", "getir",
+                "ozetle", "acikla", "goster", "belge", "belgesi", "belgesindeki",
+            }
+            q_tokens = [
+                tok for tok in re.findall(r"[a-z0-9%]+", norm_q)
+                if len(tok) >= 2 and tok not in q_stop
+            ]
+            # Build candidate windows covering the entire full_text without overlap
+            win_size = min(1400, max(600, safe_limit // 3))
+            windows: list[tuple[int, int]] = []
+            pos = 0
+            while pos < total_chars:
+                end = min(total_chars, pos + win_size)
+                if end < total_chars:
+                    br = max(full_text.rfind("\n", pos + win_size // 2, end), full_text.rfind(". ", pos + win_size // 2, end))
+                    if br > pos:
+                        end = br + 1
+                windows.append((pos, end))
+                pos = end
+
+            scored_wins: list[tuple[float, int, int]] = []
+            for w_start, w_end in windows:
+                w_txt = full_text[w_start:w_end]
+                w_norm = normalize_turkish(w_txt.lower())
+                sc = 0.0
+                if norm_q and norm_q in w_norm:
+                    sc += 10.0
+                for tok in q_tokens:
+                    if tok in w_norm:
+                        sc += 2.0 if tok.isdigit() or len(tok) >= 5 else 1.0
+                if sc > 0:
+                    scored_wins.append((sc, w_start, w_end))
+
+            if scored_wins:
+                scored_wins.sort(key=lambda item: (-item[0], item[1]))
+                selected_wins: list[tuple[int, int]] = []
+                used_chars = 0
+                for _sc, ws, we in scored_wins:
+                    w_len = we - ws
+                    if selected_wins and used_chars + w_len > safe_limit:
+                        continue
+                    selected_wins.append((ws, we))
+                    used_chars += w_len
+                    if used_chars >= safe_limit:
+                        break
+                selected_wins.sort(key=lambda item: item[0])
+
+                # Expand adjacent neighbors for contiguous context when room allows
+                parts: list[str] = []
+                matched_meta: list[dict[str, Any]] = []
+                for ws, we in selected_wins:
+                    ps, pe = self._resolve_pages_for_range(ws, we, sections, spans)
+                    page_tag = f" | Sayfa {ps}" if ps else ""
+                    parts.append(f"[Konum: {ws}–{we} / {total_chars} karakter{page_tag}]\n{full_text[ws:we].strip()}")
+                    matched_meta.append({"char_start": ws, "char_end": we, "page_number": ps})
+
+                text_out = "\n\n---\n\n".join(parts)
+                r_start = selected_wins[0][0]
+                r_end = selected_wins[-1][1]
+                p_start, p_end = self._resolve_pages_for_range(r_start, r_end, sections, spans)
+                is_complete = len(selected_wins) == len(windows)
+                has_more_q = len(scored_wins) > len(selected_wins)
+                cov_chars = sum(we - ws for ws, we in selected_wins)
+                return {
+                    **{k: canonical[k] for k in ("doc_id", "file_name", "file_path", "version_id", "version_number", "sha256", "source_kind", "has_snapshot")},
+                    "found": True,
+                    "text": text_out,
+                    "content": text_out,
+                    "total_chars": total_chars,
+                    "char_start": r_start,
+                    "char_end": r_end,
+                    "covered_chars": cov_chars,
+                    "coverage_ratio": round(cov_chars / max(1, total_chars), 4),
+                    "covered_ranges": [[ws, we] for ws, we in selected_wins],
+                    "has_more": has_more_q,
+                    "next_cursor": f"offset:{r_end}" if (not is_complete and r_end < total_chars) else None,
+                    "is_complete_document": is_complete,
+                    "coverage_label": "Tam belge" if is_complete else f"Sorgu odaklı kesit ({len(selected_wins)}/{len(windows)} aralık)",
+                    "section_id": None,
+                    "section_title": "Tam belge" if is_complete else "Sorgu odaklı kesit",
+                    "page_start": p_start,
+                    "page_end": p_end,
+                    "page_number": p_start,
+                    "matched_ranges": matched_meta,
+                }
+
+        # 3) Sıralı sayfalı okuma (offset / limit)
+        if total_chars == 0:
+            return {
+                **{k: canonical[k] for k in ("doc_id", "file_name", "file_path", "version_id", "version_number", "sha256", "source_kind", "has_snapshot")},
+                "found": False,
+                "text": "",
+                "content": "",
+                "total_chars": 0,
+                "char_start": 0,
+                "char_end": 0,
+                "covered_chars": 0,
+                "coverage_ratio": 0.0,
+                "covered_ranges": [],
+                "has_more": False,
+                "next_cursor": None,
+                "is_complete_document": False,
+                "coverage_label": "Boş içerik",
+                "section_id": None,
+                "section_title": "Boş içerik",
+                "page_start": None,
+                "page_end": None,
+                "page_number": None,
+                "matched_ranges": [],
+            }
+
+        end_pos = min(total_chars, start_pos + safe_limit)
+        if end_pos < total_chars and safe_limit >= 400:
+            br = max(
+                full_text.rfind("\n", start_pos + safe_limit // 2, end_pos),
+                full_text.rfind(". ", start_pos + safe_limit // 2, end_pos),
+            )
+            if br > start_pos:
+                end_pos = br + 1
+
+        text_out = full_text[start_pos:end_pos]
+        has_more = end_pos < total_chars
+        is_complete = bool(start_pos == 0 and end_pos >= total_chars)
+        p_start, p_end = self._resolve_pages_for_range(start_pos, end_pos, sections, spans)
+        cov_chars = max(0, end_pos - start_pos)
+        return {
+            **{k: canonical[k] for k in ("doc_id", "file_name", "file_path", "version_id", "version_number", "sha256", "source_kind", "has_snapshot")},
+            "found": True,
+            "text": text_out,
+            "content": text_out,
+            "total_chars": total_chars,
+            "char_start": start_pos,
+            "char_end": end_pos,
+            "covered_chars": cov_chars,
+            "coverage_ratio": round(cov_chars / max(1, total_chars), 4),
+            "covered_ranges": [[start_pos, end_pos]],
+            "has_more": has_more,
+            "next_cursor": f"offset:{end_pos}" if has_more else None,
+            "is_complete_document": is_complete,
+            "coverage_label": "Tam belge" if is_complete else f"Kısmi aralık ({start_pos}–{end_pos} / {total_chars})",
+            "section_id": None,
+            "section_title": "Tam belge" if is_complete else f"Karakter {start_pos}–{end_pos}",
+            "page_start": p_start,
+            "page_end": p_end,
+            "page_number": p_start,
+            "matched_ranges": [{"char_start": start_pos, "char_end": end_pos, "page_number": p_start}],
+        }
+
     def ensure_default_index_version(
         self,
         version_tag: str = "idx-v2.0-source",
@@ -2014,6 +2466,37 @@ class CatalogModel:
             (sid, max(1, int(limit_messages))),
         ).fetchall()
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+
+    def get_session_context_messages(self, session_id: str, limit_messages: int = 12) -> list[dict[str, Any]]:
+        """Yalnızca ilgili oturuma ait yapısal mesaj geçmişini (atıflar + kapsama dahil) kronolojik sırada döner."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT id, role, content, citations_json, coverage_json, calculations_json, status, created_at
+            FROM chat_messages
+            WHERE session_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (sid, max(1, int(limit_messages))),
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for r in reversed(rows):
+            items.append(
+                {
+                    "id": r["id"],
+                    "role": r["role"],
+                    "content": r["content"],
+                    "citations": self._json_loads_list(r["citations_json"]),
+                    "coverage": self._json_loads_dict(r["coverage_json"]),
+                    "calculations": self._json_loads_list(r["calculations_json"]),
+                    "status": r["status"] or "completed",
+                    "created_at": r["created_at"],
+                }
+            )
+        return items
 
     def register_close_hook(self, fn: Any) -> None:
         if fn not in self._close_hooks:

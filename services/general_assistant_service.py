@@ -197,6 +197,20 @@ class GeneralAssistantService:
                     return t_name, {"doc_id": int(id_match.group(1))}
         return None
 
+    @staticmethod
+    def _merge_char_ranges(ranges: list[list[int]]) -> list[list[int]]:
+        cleaned = sorted(
+            ([int(r[0]), int(r[1])] for r in ranges if isinstance(r, (list, tuple)) and len(r) == 2 and int(r[1]) > int(r[0])),
+            key=lambda x: (x[0], x[1]),
+        )
+        merged: list[list[int]] = []
+        for start, end in cleaned:
+            if not merged or start > merged[-1][1]:
+                merged.append([start, end])
+            else:
+                merged[-1][1] = max(merged[-1][1], end)
+        return merged
+
     def _build_agent_prompt(
         self,
         question: str,
@@ -205,6 +219,7 @@ class GeneralAssistantService:
         allow_archive_search: bool,
         nudge_python_pdf: bool = False,
         conversation_history: Optional[list[dict[str, str]]] = None,
+        prepared_context: Optional[Any] = None,
     ) -> str:
         tools_doc: list[str] = []
         if allow_archive_search:
@@ -213,8 +228,8 @@ class GeneralAssistantService:
                 '   Çağrı: `{"tool": "search_archive", "args": {"query": "aranacak ifade", "top_k": 12}}`'
             )
             tools_doc.append(
-                '2. `read_archive_document` — Bir arşiv belgesinin tam metnini okur (`doc_id` veya `file_name`).\n'
-                '   Çağrı: `{"tool": "read_archive_document", "args": {"doc_id": 1}}`'
+                '2. `read_archive_document` — Bir arşiv belgesini tam, sayfalı (`offset`, `limit`, `cursor`), bölüm odaklı (`section_id`) veya sorgu odaklı (`query`) okur (`doc_id` veya `file_name`, isteğe bağlı `version_id`).\n'
+                '   Çağrı: `{"tool": "read_archive_document", "args": {"doc_id": 1, "offset": 0, "limit": 8000}}` (veya `{"doc_id": 1, "query": "aranan madde"}` ya da sonraki sayfa için `{"doc_id": 1, "cursor": "offset:8000"}`)'
             )
         if allow_web_search:
             tools_doc.append(
@@ -235,6 +250,7 @@ class GeneralAssistantService:
             "- Bir araca ihtiyacın varsa (arşiv arama, internet araması veya Python çalıştırma), kararını kendin ver ve SADECE geçerli tek bir JSON aracı çağrısı döndür:\n"
             '  `{"tool": "arac_adi", "args": {...}}`\n'
             "- Araç çağrısı yaparken etrafına açıklama yazma; sadece JSON (veya `run_python` için `<run_python>...</run_python>`) döndür.\n"
+            "- `read_archive_document` çıktısında `has_more=True` ve `next_cursor` görürsen belgenin tamamını okumamışsın demektir; gerektiğinde `cursor` ile sonraki aralığı veya `query` ile ilgili maddeyi oku ve kısmi okumayı asla 'tam belge' diye sunma.\n"
             "- Kullanıcı senden **PDF**, **Excel (.xlsx)**, **Word (.docx)**, **CSV** oluşturmanı veya **masaüstüne dosya kaydetmeni** isterse, "
             "bunu ASLA düz metinle geçiştirme; MUTLAKA `run_python` aracını çağırarak gerçek Python kodu yaz ve çalıştır!\n"
             "- `run_python` çalıştırıp gerçek çıktı almadan ASLA 'Excel/PDF/dosya oluşturuldu' veya 'masaüstüne kaydedildi' yazma!\n"
@@ -290,19 +306,43 @@ class GeneralAssistantService:
                 'Sadece `{"tool": "run_python", "args": {"code": "..."}}` JSON nesnesi döndür.'
             )
 
+        effective_conv = (
+            list(prepared_context.sanitized_history)
+            if prepared_context is not None and getattr(prepared_context, "sanitized_history", None)
+            else list(conversation_history or [])
+        )
         conv_blocks: list[str] = []
-        for turn in (conversation_history or [])[-8:]:
-            t_role = "KULLANICI" if turn.get("role") == "user" else "ASİSTAN"
+        for turn in effective_conv[-8:]:
+            raw_role = str(turn.get("role") or "user").lower()
+            t_role = "KULLANICI" if raw_role == "user" else "ASİSTAN_ÖZETİ"
             t_content = (turn.get("content") or "").strip()
             if not t_content:
                 continue
             if len(t_content) > 1400:
                 t_content = t_content[:1400].rstrip() + "…"
+            if raw_role != "user" and "kanıt değildir" not in t_content.lower():
+                t_content = "[Önceki model yanıtı arşiv kanıtı değildir; mutlaka arşiv araçlarıyla doğrula]\n" + t_content
             conv_blocks.append(f"[{t_role}]\n{t_content}")
         conv_text = ("\n\nÖNCEKİ SOHBET GEÇMİŞİ:\n" + "\n\n".join(conv_blocks) + "\n") if conv_blocks else ""
 
+        ctx_block = ""
+        if prepared_context is not None and getattr(prepared_context, "context_used", None):
+            ctx_u = prepared_context.context_used
+            if ctx_u.get("applied") or ctx_u.get("target_doc_ids") or ctx_u.get("active_filters"):
+                ctx_lines: list[str] = []
+                if getattr(prepared_context, "target_doc_ids", None):
+                    pairs = [
+                        f"{fn} (doc_id={did})"
+                        for did, fn in zip(prepared_context.target_doc_ids, prepared_context.target_file_names)
+                    ]
+                    ctx_lines.append("Hedef belgeler: " + ", ".join(pairs))
+                if getattr(prepared_context, "active_filters", None):
+                    ctx_lines.append("Etkin filtreler: " + json.dumps(prepared_context.active_filters, ensure_ascii=False))
+                if ctx_lines:
+                    ctx_block = "\n\nOTURUM BAĞLAMI:\n" + "\n".join(ctx_lines) + "\n"
+
         hist_text = ("\n\n" + "\n\n".join(hist_blocks)) if hist_blocks else ""
-        return f"{system_prompt}{conv_text}\nKULLANICI İSTEĞİ: {question}{hist_text}{extra}\n\nYANIT VEYA ARAÇ ÇAĞRISI:"
+        return f"{system_prompt}{conv_text}{ctx_block}\nKULLANICI İSTEĞİ: {question}{hist_text}{extra}\n\nYANIT VEYA ARAÇ ÇAĞRISI:"
 
     @staticmethod
     def _claims_file_created(text: str) -> bool:
@@ -339,6 +379,7 @@ class GeneralAssistantService:
         calculations: Optional[list[dict[str, Any]]] = None,
         question: str = "",
         save_to_desktop: bool = False,
+        doc_coverage_tracker: Optional[dict[tuple[int, Optional[int]], dict[str, Any]]] = None,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
         tname = tool_name.strip().lower()
@@ -407,8 +448,9 @@ class GeneralAssistantService:
             lines = []
             for idx, h in enumerate(hits[:req_top_k], start=1):
                 snip_txt = str(h.snippet)[:2000]
+                page_label = str(h.page_number) if h.page_number is not None else "bilinmiyor"
                 lines.append(
-                    f"[Arşiv {idx}] doc_id={h.doc_id} | dosya={h.file_name} | sayfa={h.page_number or 1} | skor={h.score:.3f}\n"
+                    f"[Arşiv {idx}] doc_id={h.doc_id} | dosya={h.file_name} | sayfa={page_label} | skor={h.score:.3f}\n"
                     f"{snip_txt}"
                 )
                 if evidence_entries is not None and snip_txt:
@@ -416,7 +458,7 @@ class GeneralAssistantService:
                         "source_type": "archive",
                         "doc_id": h.doc_id,
                         "file_name": h.file_name,
-                        "page_number": h.page_number or 1,
+                        "page_number": h.page_number,
                         "section_id": h.section_title or "",
                         "text": snip_txt,
                     })
@@ -458,42 +500,127 @@ class GeneralAssistantService:
                 return "Belge bulunamadı. Önce `search_archive` ile geçerli `doc_id` arayın.", new_sources, False
 
             did = int(doc_row["id"])
-            rows = self.engine.catalog._conn.execute(
-                """
-                SELECT c.chunk_index, c.page_number, c.text
-                FROM chunks c
-                JOIN document_versions v ON v.id = c.version_id
-                WHERE c.doc_id = ? AND v.is_active = 1
-                ORDER BY c.chunk_index ASC
-                """,
-                (did,),
-            ).fetchall()
-            full_text = "\n\n".join(str(r["text"]).strip() for r in rows if str(r["text"]).strip())[:14000]
+            raw_vid = args.get("version_id")
+            req_vid: Optional[int] = None
+            if raw_vid is not None:
+                try:
+                    req_vid = int(raw_vid)
+                except (TypeError, ValueError):
+                    req_vid = None
+            raw_offset = args.get("offset")
+            req_offset: Optional[int] = None
+            if raw_offset is not None:
+                try:
+                    req_offset = int(raw_offset)
+                except (TypeError, ValueError):
+                    req_offset = None
+            raw_limit = args.get("limit")
+            try:
+                req_limit = int(raw_limit) if raw_limit is not None else 8000
+            except (TypeError, ValueError):
+                req_limit = 8000
+
+            range_res = self.engine.catalog.read_document_range(
+                doc_id=did,
+                version_id=req_vid,
+                offset=req_offset,
+                limit=req_limit,
+                cursor=args.get("cursor"),
+                section_id=args.get("section_id"),
+                query=args.get("query"),
+            )
+            if not range_res or not range_res.get("found"):
+                return "Belge sürümü veya içeriği okunamadı.", new_sources, False
+
+            full_text = str(range_res.get("text") or "")
+            total_chars = int(range_res.get("total_chars") or 0)
+            char_start = int(range_res.get("char_start") or 0)
+            char_end = int(range_res.get("char_end") or 0)
+            covered_ranges = list(range_res.get("covered_ranges") or [])
+            has_more = bool(range_res.get("has_more"))
+            next_cursor = range_res.get("next_cursor")
+            is_complete = bool(range_res.get("is_complete_document"))
+            coverage_label = str(range_res.get("coverage_label") or ("Tam belge" if is_complete else "Kısmi aralık"))
+            real_page = range_res.get("page_number")
+            resolved_vid = range_res.get("version_id")
+            resolved_sha = range_res.get("sha256")
+            source_kind = str(range_res.get("source_kind") or "snapshot")
+            section_label = "Tam belge" if is_complete else str(range_res.get("section_title") or coverage_label)
+
+            if doc_coverage_tracker is not None:
+                t_key = (did, int(resolved_vid) if resolved_vid is not None else None)
+                entry = doc_coverage_tracker.setdefault(
+                    t_key,
+                    {
+                        "doc_id": did,
+                        "version_id": resolved_vid,
+                        "file_name": doc_row["file_name"],
+                        "total_chars": total_chars,
+                        "covered_ranges": [],
+                        "next_cursor": next_cursor,
+                        "has_more": has_more,
+                        "source_kind": source_kind,
+                    },
+                )
+                entry["covered_ranges"] = self._merge_char_ranges(entry["covered_ranges"] + covered_ranges)
+                covered_sum = sum(r[1] - r[0] for r in entry["covered_ranges"])
+                entry["covered_chars"] = covered_sum
+                entry["is_complete_document"] = bool(
+                    total_chars > 0
+                    and len(entry["covered_ranges"]) == 1
+                    and entry["covered_ranges"][0][0] == 0
+                    and entry["covered_ranges"][0][1] >= total_chars
+                )
+                if entry["is_complete_document"]:
+                    entry["has_more"] = False
+                    entry["next_cursor"] = None
+                else:
+                    entry["has_more"] = has_more or (covered_sum < total_chars)
+                    entry["next_cursor"] = next_cursor or (
+                        f"offset:{entry['covered_ranges'][-1][1]}"
+                        if entry["covered_ranges"] and entry["covered_ranges"][-1][1] < total_chars
+                        else None
+                    )
+
             if evidence_entries is not None and full_text:
                 evidence_entries.append({
                     "source_type": "archive",
                     "doc_id": did,
+                    "version_id": resolved_vid,
                     "file_name": doc_row["file_name"],
-                    "page_number": 1,
-                    "section_id": "Tam belge",
+                    "page_number": real_page,
+                    "section_id": range_res.get("section_id") or section_label,
+                    "char_start": char_start,
+                    "char_end": char_end,
                     "text": full_text,
                 })
-            key = f"doc:{did}:full"
+            key = f"doc:{did}:v{resolved_vid}:range:{char_start}:{char_end}"
             if key not in seen_source_keys:
                 seen_source_keys.add(key)
                 src = {
                     "doc_id": did,
+                    "version_id": resolved_vid,
+                    "sha256": resolved_sha,
                     "file_name": doc_row["file_name"],
                     "file_path": doc_row["file_path"],
-                    "page_number": 1,
-                    "section_title": "Tam belge",
-                    "chunk_index": 0,
+                    "page_number": real_page,
+                    "section_id": range_res.get("section_id"),
+                    "section_title": section_label,
+                    "char_start": char_start,
+                    "char_end": char_end,
+                    "chunk_index": 0 if is_complete else None,
                     "score": 1.0,
                     "source_type": "archive",
                 }
                 sources.append(src)
                 new_sources.append(src)
-            return f"BELGE: {doc_row['file_name']} (doc_id={did})\n\n{full_text or '(Boş belge)'}", new_sources, False
+            page_txt = str(real_page) if real_page is not None else "bilinmiyor"
+            return (
+                f"BELGE: {doc_row['file_name']} (doc_id={did}, version_id={resolved_vid}, kaynak={source_kind})\n"
+                f"KAPSAM: {coverage_label} | aralık={char_start}–{char_end} / {total_chars} karakter | "
+                f"sayfa={page_txt} | has_more={has_more} | next_cursor={next_cursor or '-'}\n\n"
+                f"{full_text or '(Boş belge)'}"
+            ), new_sources, False
 
         if tname == "run_python":
             code = str(args.get("code") or args.get("script") or "").strip()
@@ -604,6 +731,7 @@ class GeneralAssistantService:
         think_mode: Optional[bool] = None,
         conversation_history: Optional[list[dict[str, str]]] = None,
         archive_top_k: int = 8,
+        prepared_context: Optional[Any] = None,
     ) -> Iterator[dict[str, Any]]:
         """Otonom araç çağrılı asistanı canlı düşünme ve token akışıyla yürütür."""
         provider = self.engine.provider
@@ -613,6 +741,55 @@ class GeneralAssistantService:
         provider_name = self._select_model_provider(prefer_cloud=prefer_cloud)
         active_local_name = clean_local_model or provider.ollama_model
         effective_think = provider.get_think_enabled() if think_mode is None else bool(think_mode)
+
+        if prepared_context is not None and getattr(prepared_context, "needs_clarification", False):
+            clar_q = str(
+                getattr(prepared_context, "clarification_question", None)
+                or "Devam sorunuz için hangi belge veya dönemi kastettiğinizi netleştirin."
+            )
+            ctx_used = dict(getattr(prepared_context, "context_used", None) or {})
+            yield {
+                "type": "status",
+                "stage": "clarification",
+                "message": "Belirsiz referans için kısa netleştirme isteniyor…",
+            }
+            yield {"type": "sources", "sources": []}
+            contract = finalize_contract_fields(
+                mode="assistant",
+                knowledge_type="general",
+                answer_text=clar_q,
+                citations=[],
+                catalog=self.engine.catalog,
+                warnings=[clar_q],
+                abstained=True,
+                verified=False,
+                needs_clarification=True,
+                extra_coverage={"context_used": ctx_used},
+            )
+            payload = {
+                "question": question,
+                "answer_text": clar_q,
+                "provider_used": "context_clarification",
+                "abstained": True,
+                "citations": [],
+                "security_notes": ["Belirsiz oturum referansı nedeniyle netleştirme soruldu."],
+                "thinking": "",
+                "executed_scripts": [],
+                "pdf_export": None,
+                "file_exports": [],
+                "status": contract["status"],
+                "coverage": contract["coverage"],
+                "calculations": contract["calculations"],
+                "warnings": contract["warnings"],
+            }
+            yield {"type": "done", "payload": payload}
+            return
+
+        effective_question = (
+            str(getattr(prepared_context, "resolved_query", "") or "").strip()
+            if prepared_context is not None
+            else ""
+        ) or question
 
         yield {
             "type": "status",
@@ -626,9 +803,12 @@ class GeneralAssistantService:
 
         history: list[dict[str, str]] = []
         notes: list[str] = []
+        if prepared_context is not None and (getattr(prepared_context, "context_used", None) or {}).get("applied"):
+            notes.append(f"Oturum bağlamı uygulandı: {effective_question[:160]}")
         sources: list[dict[str, Any]] = []
         evidence_entries: list[dict[str, Any]] = []
         calculations: list[dict[str, Any]] = []
+        doc_coverage_tracker: dict[tuple[int, Optional[int]], dict[str, Any]] = {}
         seen_source_keys: set[str] = set()
         seen_tool_sigs: set[str] = set()
         executed_scripts: list[dict[str, Any]] = []
@@ -642,7 +822,7 @@ class GeneralAssistantService:
         archive_tool_called = False
         web_tool_called = False
 
-        norm_q = normalize_turkish((question or "").lower())
+        norm_q = normalize_turkish((effective_question or "").lower())
         user_wants_file = bool(
             export_pdf
             or save_to_desktop
@@ -665,6 +845,7 @@ class GeneralAssistantService:
         )
         nudged_for_file = False
         emitted_sources = False
+        last_step_was_tool = False
 
         def _indicates_missing_data(text: str) -> bool:
             low = (text or "").lower()
@@ -691,12 +872,13 @@ class GeneralAssistantService:
                 nudged_for_file = True
 
             prompt = self._build_agent_prompt(
-                question=question,
+                question=effective_question,
                 history=history,
                 allow_web_search=allow_web_search,
                 allow_archive_search=allow_archive_search,
                 nudge_python_pdf=nudge_now,
                 conversation_history=conversation_history,
+                prepared_context=prepared_context,
             )
 
             yield {
@@ -825,6 +1007,7 @@ class GeneralAssistantService:
                     "stage": f"tool:{tool_name}",
                     "message": status_labels.get(tool_name, f"Araç çalıştırılıyor: {tool_name}"),
                 }
+                last_step_was_tool = True
                 result_text, new_sources, file_made = self._run_tool(
                     tool_name=tool_name,
                     args=args,
@@ -838,8 +1021,9 @@ class GeneralAssistantService:
                     archive_top_k=archive_top_k,
                     evidence_entries=evidence_entries,
                     calculations=calculations,
-                    question=question,
+                    question=effective_question,
                     save_to_desktop=save_to_desktop,
+                    doc_coverage_tracker=doc_coverage_tracker,
                 )
                 if new_sources or not emitted_sources:
                     emitted_sources = True
@@ -894,6 +1078,7 @@ class GeneralAssistantService:
                 break
 
             # Araç çağrısı yok -> normal metin yanıtı
+            last_step_was_tool = False
             if nudge_now:
                 # Model nudge turunda araç çağırmadı; ilk yanıtı koru
                 break
@@ -938,6 +1123,37 @@ class GeneralAssistantService:
         else:
             knowledge_type = "general"
 
+        doc_coverage_list: list[dict[str, Any]] = []
+        resumable_task: Optional[dict[str, Any]] = None
+        for cov_item in doc_coverage_tracker.values():
+            total_c = int(cov_item.get("total_chars") or 0)
+            cov_c = int(cov_item.get("covered_chars") or 0)
+            ratio = round(cov_c / total_c, 4) if total_c > 0 else 0.0
+            summary_item = {
+                "doc_id": cov_item["doc_id"],
+                "version_id": cov_item["version_id"],
+                "file_name": cov_item["file_name"],
+                "total_chars": total_c,
+                "covered_chars": cov_c,
+                "covered_ranges": cov_item["covered_ranges"],
+                "coverage_ratio": ratio,
+                "is_complete_document": bool(cov_item.get("is_complete_document")),
+                "has_more": bool(cov_item.get("has_more")),
+                "next_cursor": cov_item.get("next_cursor"),
+                "source_kind": cov_item.get("source_kind"),
+            }
+            doc_coverage_list.append(summary_item)
+            if resumable_task is None and summary_item["has_more"] and summary_item["next_cursor"]:
+                resumable_task = {
+                    "doc_id": summary_item["doc_id"],
+                    "version_id": summary_item["version_id"],
+                    "file_name": summary_item["file_name"],
+                    "covered_ranges": summary_item["covered_ranges"],
+                    "covered_chars": cov_c,
+                    "total_chars": total_c,
+                    "next_cursor": summary_item["next_cursor"],
+                }
+
         abstained = False
         missing_evidence = False
         validation_rejected = False
@@ -945,6 +1161,7 @@ class GeneralAssistantService:
         numeric_verified = True
         semantic_verified = True
         is_fallback = False
+        budget_exceeded = bool(step >= max_steps and last_step_was_tool and not final_answer_text and not created_outputs)
         warnings: list[str] = list(stream_warnings)
 
         if not final_answer_text:
@@ -955,6 +1172,21 @@ class GeneralAssistantService:
                     f"### Dosya Oluşturuldu\n\n"
                     f"Python kodu çalıştırılarak **{last_out['file_name']}** dosyası oluşturuldu.\n\n"
                     f"- Konum: `{loc_info}`\n"
+                )
+            elif budget_exceeded and evidence_entries:
+                is_fallback = True
+                verified = False
+                warnings.append("Adım bütçesi sınırı nedeniyle belge kısmi olarak okundu.")
+                if resumable_task:
+                    warnings.append(f"Devam etmek için cursor={resumable_task['next_cursor']} kullanın.")
+                snippets = "\n".join(
+                    f"- **{e.get('file_name') or 'Kaynak'} ({e.get('char_start', 0)}–{e.get('char_end', 0)}):** {str(e.get('text') or '')[:280]}"
+                    for e in evidence_entries[:4]
+                )
+                final_answer_text = (
+                    "### Kısmi Araştırma Özeti (Adım Sınırı)\n\n"
+                    "Belirlenen adım bütçesi içinde belgenin yalnızca bir bölümü okunabildi:\n\n"
+                    + snippets
                 )
             else:
                 is_fallback = True
@@ -1033,6 +1265,14 @@ class GeneralAssistantService:
             except Exception as exc:
                 notes.append(f"PDF oluşturulamadı: {exc}")
 
+        extra_coverage: dict[str, Any] = {}
+        if doc_coverage_list:
+            extra_coverage["document_coverage"] = doc_coverage_list
+        if resumable_task is not None:
+            extra_coverage["resumable_task"] = resumable_task
+        if prepared_context is not None and getattr(prepared_context, "context_used", None):
+            extra_coverage["context_used"] = prepared_context.context_used
+
         contract = finalize_contract_fields(
             mode="assistant",
             knowledge_type=knowledge_type,
@@ -1051,7 +1291,9 @@ class GeneralAssistantService:
             missing_evidence=missing_evidence,
             validation_rejected=validation_rejected,
             is_fallback=is_fallback,
+            budget_exceeded=budget_exceeded,
             evidence_char_count=sum(len(str(e.get("text") or "")) for e in evidence_entries),
+            extra_coverage=extra_coverage or None,
         )
 
         if not emitted_sources:
@@ -1087,6 +1329,7 @@ class GeneralAssistantService:
         think_mode: Optional[bool] = None,
         conversation_history: Optional[list[dict[str, str]]] = None,
         archive_top_k: int = 8,
+        prepared_context: Optional[Any] = None,
     ) -> dict[str, Any]:
         """Otonom asistanı senkron olarak çalıştırır ve son çıktıyı döner."""
         final_payload: dict[str, Any] = {}
@@ -1101,6 +1344,7 @@ class GeneralAssistantService:
             think_mode=think_mode,
             conversation_history=conversation_history,
             archive_top_k=archive_top_k,
+            prepared_context=prepared_context,
         ):
             if ev.get("type") == "done":
                 final_payload = ev.get("payload") or {}

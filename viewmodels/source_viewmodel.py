@@ -27,13 +27,36 @@ class SourceViewModel:
         if version is None:
             raise LookupError('Belge sürümü bulunamadı')
         saved = self.catalog.get_extraction(version_id)
+        if saved is not None:
+            return {'document_id': doc_id, 'file_path': doc['file_path'], 'version': version,
+                    'source_available': True,
+                    'source_kind': 'immutable_extracted_text',
+                    'original_binary_archived': False,
+                    'pipeline_version': saved['pipeline_version'],
+                    'extraction': json.loads(saved['extraction_json']),
+                    'notice': None}
+        canonical = self.catalog.get_document_canonical_text(doc_id, version_id=version_id)
+        if canonical and canonical.get('full_text'):
+            reconstructed = {
+                'full_text': canonical['full_text'],
+                'sections': canonical.get('sections') or [],
+                'status_detail': 'Kayıtlı sürüm parçalarından derlendi',
+                'quality_warnings': [],
+            }
+            return {'document_id': doc_id, 'file_path': doc['file_path'], 'version': version,
+                    'source_available': True,
+                    'source_kind': 'reconstructed_from_chunks',
+                    'original_binary_archived': False,
+                    'pipeline_version': None,
+                    'extraction': reconstructed,
+                    'notice': 'Eski sürüm: tam anlık görüntü yok, kayıtlı parçalardan derlendi.'}
         return {'document_id': doc_id, 'file_path': doc['file_path'], 'version': version,
-                'source_available': saved is not None,
+                'source_available': False,
                 'source_kind': 'immutable_extracted_text',
                 'original_binary_archived': False,
-                'pipeline_version': saved['pipeline_version'] if saved else None,
-                'extraction': json.loads(saved['extraction_json']) if saved else None,
-                'notice': None if saved else 'Eski kayıt: tam çıkarım anlık görüntüsü yok; yeniden tarama gerekiyor.'}
+                'pipeline_version': None,
+                'extraction': None,
+                'notice': 'Eski kayıt: tam çıkarım anlık görüntüsü yok; yeniden tarama gerekiyor.'}
 
     def trace(self, level, item_id):
         trace = self.engine.profile_service.trace(level, item_id)
