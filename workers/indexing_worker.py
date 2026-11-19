@@ -40,8 +40,14 @@ class IndexingWorker:
         batch_size: int = 15,
         idle_sleep_sec: float = 0.5,
         model_digest: Optional[str] = None,
+        allowed_job_types: Optional[list[str]] = None,
+        queue_budgets: Optional[dict[str, int]] = None,
+        min_free_disk_mb: Optional[float] = None,
+        max_memory_mb: Optional[float] = None,
+        disk_check_path: Optional[Path | str] = None,
+        sync_vectors: bool = True,
     ) -> dict[str, Any]:
-        """İşçi döngüsünü çalıştırır; belirlenen süre veya iş limitine kadar kuyruktan görev tüketir."""
+        """İşçi döngüsünü çalıştırır; belirlenen süre, iş ve donanım sınırlarına kadar kuyruktan görev tüketir."""
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Derin analiz işçisi zaten çalışıyor.")
         process_lock = None
@@ -78,11 +84,21 @@ class IndexingWorker:
         total_processed = 0
         total_succeeded = 0
         total_failed = 0
+        processed_by_type: dict[str, int] = {}
+        succeeded_by_type: dict[str, int] = {}
+        peak_rss_mb: Optional[float] = None
+        min_free_seen_mb: Optional[float] = None
         blocked_reason = None
         vector_sync_error = None
         previous_stop = self.service.should_stop
         self.service.should_stop = lambda: self._stop_event.is_set() or (
             max_seconds is not None and time.monotonic() - start_time >= max_seconds)
+
+        from services.migration_scale_service import collect_hardware_snapshot
+
+        probe_target = disk_check_path or (
+            self.service.catalog.db_path if self.service.catalog.db_path != ":memory:" else None
+        )
 
         try:
             if model_digest:
@@ -93,18 +109,54 @@ class IndexingWorker:
                 if max_jobs is not None and total_processed >= max_jobs:
                     break
 
-                # One job per iteration makes stop/time/job limits effective between jobs.
-                batch = self.service.process_pending_jobs(batch_size=1)
+                hw = collect_hardware_snapshot(probe_target)
+                free_mb = hw.get("disk_free_mb")
+                rss_mb = hw.get("process_rss_mb")
+                if free_mb is not None:
+                    min_free_seen_mb = float(free_mb) if min_free_seen_mb is None else min(min_free_seen_mb, float(free_mb))
+                if rss_mb is not None:
+                    peak_rss_mb = float(rss_mb) if peak_rss_mb is None else max(peak_rss_mb, float(rss_mb))
+
+                if min_free_disk_mb is not None and free_mb is not None and float(free_mb) < float(min_free_disk_mb):
+                    blocked_reason = (
+                        f"insufficient_disk_space: Boş disk {float(free_mb):.1f} MB < alt sınır {float(min_free_disk_mb):.1f} MB"
+                    )
+                    break
+                if max_memory_mb is not None and rss_mb is not None and float(rss_mb) > float(max_memory_mb):
+                    blocked_reason = (
+                        f"memory_budget_exceeded: Süreç belleği {float(rss_mb):.1f} MB > sınır {float(max_memory_mb):.1f} MB"
+                    )
+                    break
+
+                effective_types = list(allowed_job_types) if allowed_job_types is not None else None
+                if queue_budgets:
+                    within_budget = [
+                        jt for jt, cap in queue_budgets.items()
+                        if processed_by_type.get(jt, 0) < int(cap)
+                    ]
+                    if effective_types is not None:
+                        effective_types = [jt for jt in effective_types if jt in within_budget]
+                    else:
+                        effective_types = within_budget
+                    if not effective_types:
+                        break
+
+                # One job per iteration makes stop/time/job/resource limits effective between jobs.
+                batch = self.service.process_pending_jobs(batch_size=1, job_types=effective_types)
                 total_processed += batch["processed_count"]
                 total_succeeded += batch["succeeded_count"]
                 total_failed += batch["failed_count"]
+                for jt, cnt in (batch.get("processed_by_type") or {}).items():
+                    processed_by_type[jt] = processed_by_type.get(jt, 0) + int(cnt)
+                for jt, cnt in (batch.get("succeeded_by_type") or {}).items():
+                    succeeded_by_type[jt] = succeeded_by_type.get(jt, 0) + int(cnt)
 
                 blocked_reason = batch.get("blocked_reason")
                 if blocked_reason or batch["processed_count"] == 0:
                     break
 
                 self._stop_event.wait(idle_sleep_sec)
-            if total_succeeded > 0:
+            if total_succeeded > 0 and sync_vectors:
                 try:
                     sync_catalog_vectors(
                         self.service.catalog,
@@ -139,6 +191,10 @@ class IndexingWorker:
             "total_processed": total_processed,
             "total_succeeded": total_succeeded,
             "total_failed": total_failed,
+            "processed_by_type": processed_by_type,
+            "succeeded_by_type": succeeded_by_type,
+            "peak_process_rss_mb": peak_rss_mb,
+            "min_free_disk_mb_seen": min_free_seen_mb,
             "processing_speed_jobs_per_sec": speed,
             "remaining_pending": self.service.catalog.get_job_counts(active_only=True).get("pending", 0),
         }

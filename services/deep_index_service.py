@@ -262,16 +262,22 @@ class DeepIndexService:
                     WHERE version_id=? AND index_version_id!=?''', (index_id, version[0], index_id))
         return index_id
 
-    def process_pending_jobs(self, batch_size: int = 20) -> dict[str, Any]:
+    def process_pending_jobs(
+        self,
+        batch_size: int = 20,
+        job_types: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
         """Bekleyen işleri çeker, işler, kesintiye uğrasa bile kaldığı yerden devam eder."""
         seen_jobs = set()
         processed = 0
         succeeded = 0
         failed = 0
         blocked_reason = None
+        processed_by_type: dict[str, int] = {}
+        succeeded_by_type: dict[str, int] = {}
 
         for _ in range(batch_size):
-            jobs = self.catalog.get_pending_jobs(limit=batch_size + len(seen_jobs))
+            jobs = self.catalog.get_pending_jobs(limit=batch_size + len(seen_jobs), job_types=job_types)
             job = next((item for item in jobs if item["id"] not in seen_jobs), None)
             if job is None:
                 break
@@ -279,7 +285,7 @@ class DeepIndexService:
             seen_jobs.add(job_id)
             doc_id = int(job["doc_id"])
             sec_db_id = job.get("section_db_id")
-            job_type = job["job_type"]
+            job_type = str(job["job_type"])
 
             # Claim atomically: simultaneous worker calls cannot execute the same task.
             claimed = self.catalog._conn.execute(
@@ -292,6 +298,7 @@ class DeepIndexService:
             if not claimed:
                 continue
             processed += 1
+            processed_by_type[job_type] = processed_by_type.get(job_type, 0) + 1
 
             try:
                 if job_type == JobType.SECTION_PROFILE.value and sec_db_id:
@@ -302,6 +309,7 @@ class DeepIndexService:
                     raise ValueError(f"Desteklenmeyen görev türü: {job_type}")
 
                 succeeded += 1
+                succeeded_by_type[job_type] = succeeded_by_type.get(job_type, 0) + 1
             except (LocalModelUnavailable, AnalysisPaused) as exc:
                 failed += int(isinstance(exc, LocalModelUnavailable))
                 blocked_reason = str(exc)
@@ -309,6 +317,7 @@ class DeepIndexService:
                     "UPDATE processing_jobs SET status='pending',attempt_count=attempt_count-1,error_message=? WHERE id=?",
                     (blocked_reason, job_id),
                 )
+                self.catalog._conn.commit()
                 break
             except Exception as exc:
                 failed += 1
@@ -324,6 +333,8 @@ class DeepIndexService:
             "processed_count": processed,
             "succeeded_count": succeeded,
             "failed_count": failed,
+            "processed_by_type": processed_by_type,
+            "succeeded_by_type": succeeded_by_type,
             "remaining_pending": self.catalog.get_job_counts(active_only=True).get("pending", 0),
         }
 

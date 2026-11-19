@@ -94,6 +94,7 @@ class JobsViewModel:
             "eta_note": eta_note,
             "last_speed_jobs_per_sec": speed,
             "last_run_stats": self.last_run_stats,
+            "queue_by_type": self.engine.catalog.get_job_counts_by_type(active_only=True),
         }
 
     def get_model_settings(self) -> dict[str, Any]:
@@ -287,3 +288,15 @@ class JobsViewModel:
     def prepare_resume_task(self, task_id: str) -> dict[str, Any]:
         return self.task_registry.prepare_resume(task_id)
 
+    def get_migration_readiness(self) -> dict[str, Any]:
+        """§13: Donanım telemetrisi, ayrı kuyruk durumları ve geçiş defteri özetini döner."""
+        from services.migration_scale_service import collect_hardware_snapshot
+
+        db_path = getattr(self.engine.catalog, "db_path", ":memory:")
+        hw = collect_hardware_snapshot(db_path if db_path != ":memory:" else None)
+        return {
+            "hardware": hw,
+            "catalog_stats": self.engine.catalog.get_catalog_stats(),
+            "queue_overview": self.get_queue_overview(),
+            "ledger_entries": self.engine.catalog.list_migration_ledger(limit=20),
+        }

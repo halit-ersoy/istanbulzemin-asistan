@@ -1,0 +1,105 @@
+{
+  "generated_at": "2026-11-19T10:08:50.267541+00:00",
+  "pilot_3gb_summary": {
+    "audited_at": "2026-11-19T09:12:56Z",
+    "read_only": true,
+    "sqlite_path": "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\work\\iz-test.db",
+    "sqlite_size_mb": 3198.52,
+    "qdrant_size_mb": 1249.74,
+    "source_total_gb": 2.904,
+    "total_documents": 2807,
+    "indexed_documents": 1753,
+    "indexed_coverage_ratio": 0.6245,
+    "health_breakdown": {
+      "corrupted": 27,
+      "empty": 30,
+      "healthy": 1706,
+      "partial_ocr": 545,
+      "unsupported": 499
+    },
+    "category_breakdown": {
+      "archive": 51,
+      "excel": 475,
+      "image": 132,
+      "pdf": 1838,
+      "text": 1,
+      "unsupported": 56,
+      "word": 254
+    },
+    "ocr_candidates_count": 677,
+    "ocr_ratio": 0.2412,
+    "sections_active": 32700,
+    "chunks_active": 123616,
+    "cells_total": 1605833,
+    "orphan_chunks_count": 0,
+    "qdrant_parity_ok": true,
+    "qdrant_total_points": 158069,
+    "pending_enrichment_jobs": 34453,
+    "failed_jobs": 0,
+    "deep_analysis_complete": false,
+    "fts_p50_latency_ms": 2.84,
+    "fts_p95_latency_ms": 60.29,
+    "ollama_ready": false
+  },
+  "pilot_page_metrics": {
+    "total_pages_or_sheets": 10248,
+    "avg_pages_per_paged_doc": 4.53,
+    "max_pages_or_sheets": 590,
+    "docs_with_pages_count": 2262,
+    "top_extensions": {
+      ".pdf": 1838,
+      ".xlsx": 286,
+      ".xls": 189,
+      ".docx": 183,
+      ".doc": 71,
+      ".jpg": 68,
+      ".jpeg": 48,
+      ".zip": 46,
+      ".png": 16,
+      ".imz": 7,
+      ".gif": 6,
+      ".art90": 6,
+      ".rar": 5,
+      ".exp": 5,
+      ".pptx": 4
+    }
+  },
+  "hardware_snapshot": {
+    "captured_at": "2026-11-19T10:08:50.267541+00:00",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "cpu_count": 20,
+    "total_ram_mb": 32472.7,
+    "available_ram_mb": 15874.1,
+    "ram_used_percent": 51.1,
+    "process_rss_mb": 137.16,
+    "disk_path": "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\work\\iz-test.db",
+    "disk_total_gb": 476.09,
+    "disk_used_gb": 405.0,
+    "disk_free_gb": 71.08,
+    "disk_free_mb": 72789.2
+  },
+  "projected_400gb_from_3gb_pilot": {
+    "is_projection": true,
+    "based_on_source_gb": 2.904,
+    "measured_sqlite_gb": 3.124,
+    "measured_qdrant_gb": 1.22,
+    "sqlite_to_source_ratio": 1.076,
+    "qdrant_to_source_ratio": 0.42,
+    "safety_factor": 1.25,
+    "projected_sqlite_gb": 537.9,
+    "projected_qdrant_gb": 210.1,
+    "projected_total_with_backup_gb": 1285.9,
+    "projected_total_chunks_millions": 17.03,
+    "projected_qdrant_points_millions": 21.77
+  },
+  "transition_gate": {
+    "engineering_controls_tested_in_isolation": true,
+    "live_400gb_ingestion_executed": false,
+    "ready_for_400gb_live_rollout": false,
+    "blocking_reasons": [
+      "Hedef disk (C:) bos alani 71.08 GB < tahmini 400 GB indeks+yedek gereksinimi (1285.9 GB); ek/harici NVMe depolama veya embedding_json ayrıştırması gereklidir.",
+      "3 GB pilotta 34453 adet derin analiz gorevi bekliyor (deep_analysis_complete=False).",
+      "Yerel Ollama / EmbeddingGemma servisi denetim aninda erisilebilir degil (ollama_ready=False)."
+    ]
+  }
+}

@@ -116,6 +116,7 @@ class CatalogModel:
         self.db_path = str(db_path)
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30, isolation_level=None, factory=CatalogConnection)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 30000;")
         self._write_lock = self._conn.operation_lock
         self._close_hooks: list[Any] = []
         self._init_schema()
@@ -476,6 +477,29 @@ class CatalogModel:
             CREATE INDEX IF NOT EXISTS idx_jobs_identity ON processing_jobs(doc_id,version_id,index_version_id,section_db_id,job_type);
             CREATE INDEX IF NOT EXISTS idx_section_profiles_version ON section_profiles(doc_id,version_id);
             CREATE INDEX IF NOT EXISTS idx_facts_version ON extracted_facts(doc_id,version_id);
+            CREATE TABLE IF NOT EXISTS migration_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                migration_id TEXT NOT NULL UNIQUE,
+                stage_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                data_snapshot_id TEXT,
+                data_snapshot_sha256 TEXT,
+                manifest_path TEXT,
+                index_version_tag TEXT NOT NULL,
+                llm_model TEXT NOT NULL,
+                llm_digest TEXT,
+                embedding_model TEXT NOT NULL,
+                embedding_dim INTEGER,
+                chunking_strategy TEXT NOT NULL,
+                prompt_template_version TEXT NOT NULL,
+                pipeline_version TEXT NOT NULL,
+                scope_summary_json TEXT NOT NULL DEFAULT '{}',
+                rollback_plan_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_migration_ledger_created ON migration_ledger(created_at DESC);
         """)
         self._conn.commit()
 
@@ -1885,11 +1909,25 @@ class CatalogModel:
             )
         self._conn.commit()
 
-    def get_pending_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+    def get_pending_jobs(
+        self,
+        limit: int = 50,
+        job_types: Optional[list[str]] = None,
+    ) -> list[dict[str, Any]]:
         """Bekleyen veya yeniden denenebilir (attempt_count < max_retries) görevleri çeker."""
         cur = self._conn.cursor()
+        params: list[Any] = []
+        type_clause = ""
+        if job_types is not None:
+            clean_types = [str(t) for t in job_types if t]
+            if not clean_types:
+                return []
+            placeholders = ",".join("?" for _ in clean_types)
+            type_clause = f" AND job_type IN ({placeholders})"
+            params.extend(clean_types)
+        params.append(limit)
         rows = cur.execute(
-            """
+            f"""
             SELECT * FROM processing_jobs AS j
             WHERE status IN ('pending', 'failed') AND attempt_count < max_retries
               AND version_id IN (SELECT v.id FROM document_versions v JOIN documents d ON d.id=v.doc_id WHERE v.is_active=1 AND d.is_deleted=0)
@@ -1899,10 +1937,11 @@ class CatalogModel:
                     AND child.index_version_id=j.index_version_id
                     AND child.job_type='section_profile' AND child.status!='completed'
               ))
+              {type_clause}
             ORDER BY CASE job_type WHEN 'section_profile' THEN 0 ELSE 1 END, id ASC
             LIMIT ?
             """,
-            (limit,),
+            tuple(params),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -1916,6 +1955,103 @@ class CatalogModel:
         for r in rows:
             counts[r["status"]] = int(r["cnt"])
         return counts
+
+    def get_job_counts_by_type(self, active_only: bool = True) -> dict[str, dict[str, int]]:
+        cur = self._conn.cursor()
+        scope = "WHERE version_id IN (SELECT v.id FROM document_versions v JOIN documents d ON d.id=v.doc_id WHERE v.is_active=1 AND d.is_deleted=0)" if active_only else ""
+        rows = cur.execute(
+            f"SELECT job_type, status, COUNT(*) AS cnt FROM processing_jobs {scope} GROUP BY job_type, status"
+        ).fetchall()
+        out: dict[str, dict[str, int]] = {}
+        for r in rows:
+            jt = str(r["job_type"])
+            bucket = out.setdefault(jt, {"pending": 0, "running": 0, "completed": 0, "failed": 0, "skipped": 0})
+            bucket[str(r["status"])] = int(r["cnt"])
+        return out
+
+    def record_migration_ledger(
+        self,
+        migration_id: str,
+        stage_name: str,
+        status: str,
+        index_version_tag: str,
+        llm_model: str,
+        embedding_model: str,
+        chunking_strategy: str,
+        prompt_template_version: str,
+        pipeline_version: str,
+        data_snapshot_id: Optional[str] = None,
+        data_snapshot_sha256: Optional[str] = None,
+        manifest_path: Optional[str] = None,
+        llm_digest: Optional[str] = None,
+        embedding_dim: Optional[int] = None,
+        scope_summary: Optional[dict[str, Any]] = None,
+        rollback_plan: Optional[list[str]] = None,
+        notes: Optional[str] = None,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        scope_json = json.dumps(scope_summary or {}, ensure_ascii=False)
+        rollback_json = json.dumps(rollback_plan or [], ensure_ascii=False)
+        with self._write_lock:
+            self._conn.execute(
+                """
+                INSERT INTO migration_ledger (
+                    migration_id, stage_name, status, data_snapshot_id, data_snapshot_sha256,
+                    manifest_path, index_version_tag, llm_model, llm_digest, embedding_model,
+                    embedding_dim, chunking_strategy, prompt_template_version, pipeline_version,
+                    scope_summary_json, rollback_plan_json, notes, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(migration_id) DO UPDATE SET
+                    stage_name=excluded.stage_name,
+                    status=excluded.status,
+                    data_snapshot_id=COALESCE(excluded.data_snapshot_id, migration_ledger.data_snapshot_id),
+                    data_snapshot_sha256=COALESCE(excluded.data_snapshot_sha256, migration_ledger.data_snapshot_sha256),
+                    manifest_path=COALESCE(excluded.manifest_path, migration_ledger.manifest_path),
+                    llm_digest=COALESCE(excluded.llm_digest, migration_ledger.llm_digest),
+                    embedding_dim=COALESCE(excluded.embedding_dim, migration_ledger.embedding_dim),
+                    scope_summary_json=excluded.scope_summary_json,
+                    rollback_plan_json=excluded.rollback_plan_json,
+                    notes=COALESCE(excluded.notes, migration_ledger.notes),
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    migration_id,
+                    stage_name,
+                    status,
+                    data_snapshot_id,
+                    data_snapshot_sha256,
+                    manifest_path,
+                    index_version_tag,
+                    llm_model,
+                    llm_digest,
+                    embedding_model,
+                    embedding_dim,
+                    chunking_strategy,
+                    prompt_template_version,
+                    pipeline_version,
+                    scope_json,
+                    rollback_json,
+                    notes,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        rows = self.list_migration_ledger(limit=100)
+        return next((r for r in rows if r["migration_id"] == migration_id), {})
+
+    def list_migration_ledger(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM migration_ledger ORDER BY id DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["scope_summary"] = self._json_loads_dict(d.pop("scope_summary_json", "{}"))
+            d["rollback_plan"] = self._json_loads_list(d.pop("rollback_plan_json", "[]"))
+            out.append(d)
+        return out
 
     def trace_from_section_profile(self, section_profile_id: int) -> Optional[SourceTraceabilityChain]:
         """Faz 2 Tamamlanma Kriteri: Bölüm anlam kartından (Seviye 2) orijinal dosyaya, sayfaya ve parçaya (Seviye 3) geri döner."""

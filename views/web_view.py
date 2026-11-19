@@ -667,6 +667,14 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             check_qdrant_parity=True,
         )
 
+    @app.get("/api/migration/readiness")
+    def get_migration_readiness() -> dict[str, Any]:
+        return main_vm.jobs_vm.get_migration_readiness()
+
+    @app.get("/api/migration/ledger")
+    def list_migration_ledger(limit: int = 20) -> list[dict[str, Any]]:
+        return main_vm.engine.catalog.list_migration_ledger(limit=limit)
+
     return app
 
 
