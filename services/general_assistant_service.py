@@ -399,18 +399,21 @@ class GeneralAssistantService:
             for idx, w in enumerate(items, start=1):
                 url = str(w.get("url") or "")
                 title = str(w.get("title") or url)
+                accessed_at = str(w.get("accessed_at") or "").strip() or None
                 snippet = str(w.get("snippet") or "").strip()
                 excerpt = str(w.get("excerpt") or "").strip()
                 if excerpt and snippet and snippet not in excerpt:
                     body = f"{snippet}\n{excerpt}"[:1800]
                 else:
                     body = (excerpt or snippet)[:1800]
-                lines.append(f"[Web {idx}] {title}\nURL: {url}\nİçerik: {body}")
+                access_line = f"\nErişim zamanı (UTC): {accessed_at}" if accessed_at else ""
+                lines.append(f"[Web {idx}] {title}\nURL: {url}{access_line}\nİçerik: {body}")
                 if evidence_entries is not None and body:
                     evidence_entries.append({
                         "source_type": "web",
                         "file_name": title,
                         "url": url,
+                        "accessed_at": accessed_at,
                         "text": body,
                     })
                 if url and url not in seen_source_keys:
@@ -425,6 +428,7 @@ class GeneralAssistantService:
                         "score": None,
                         "source_type": "web",
                         "url": url,
+                        "accessed_at": accessed_at,
                     }
                     sources.append(src)
                     new_sources.append(src)

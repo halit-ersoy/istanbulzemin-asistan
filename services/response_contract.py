@@ -129,6 +129,8 @@ def enrich_citations(
 
         if not item.get("source_type"):
             item["source_type"] = "web" if item.get("url") and not item.get("doc_id") else "archive"
+        if item["source_type"] == "web":
+            item.setdefault("accessed_at", None)
         item.setdefault("version_id", None)
         item.setdefault("sha256", None)
         item.setdefault("section_id", None)

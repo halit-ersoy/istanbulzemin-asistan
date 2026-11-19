@@ -1,10 +1,15 @@
-# İstanbulzemin AI — Temel ve Test Bağımlılıkları (Faz 0)
-fastapi>=0.115.0
-uvicorn>=0.32.0
-pydantic>=2.9.0
-httpx>=0.27.0
-pypdf>=5.0.0
-python-docx>=1.1.2
-openpyxl>=3.1.5
-pytest>=8.3.0
-qdrant-client>=1.12.0
+# İstanbulzemin AI — Üretim (Runtime) Doğrudan Bağımlılıkları (Desteklenen Python: 3.12–3.14)
+# Geliştirme/test için: pip install -r requirements-dev.txt
+# Tam geçişli kilitli üretim kurulumu için: pip install -r requirements-lock.txt
+# İsteğe bağlı izole OCR/Docling worker için: pip install -r requirements-docling.txt
+fastapi==0.162.5
+uvicorn==0.54.0
+pydantic==2.14.3
+httpcore==1.0.9
+httpx==0.28.1
+lxml==6.1.3
+openpyxl==3.1.5
+PyMuPDF==2.1
+pypdf==7.0.1
+python-docx==1.2.0
+qdrant-client==1.20.0

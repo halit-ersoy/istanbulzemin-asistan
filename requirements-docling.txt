@@ -1,2 +1,3 @@
-# Optional isolated PDF/OCR pilot environment; keep out of the main .venv.
+# İsteğe bağlı izole PDF/OCR (Docling) worker ortamı; ana .venv dışında tutulmalıdır.
 docling==2.150.0
+pypdfium2==5.15.2
