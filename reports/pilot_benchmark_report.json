@@ -1,0 +1,65 @@
+{
+  "target_path": "C:\\Users\\halit\\OneDrive\\Masaüstü\\iz",
+  "started_at": "2026-11-12T12:33:37.162298+00:00",
+  "completed_at": "2026-11-12T12:42:19.047933+00:00",
+  "total_files_discovered": 2807,
+  "total_size_mb": 2973.6639,
+  "total_size_gb": 2.904,
+  "categories_breakdown": {
+    "pdf": 1838,
+    "excel": 475,
+    "word": 254,
+    "image": 132,
+    "unsupported": 56,
+    "text": 1,
+    "archive": 51
+  },
+  "health_status_breakdown": {
+    "healthy": 2751,
+    "unsupported": 56
+  },
+  "problematic_files_count": 56,
+  "inventory_duration_sec": 70.256,
+  "inventory_speed_files_per_sec": 40.0,
+  "inventory_speed_mb_per_sec": 42.3,
+  "batch_processed_files": 150,
+  "extraction_duration_sec": 451.616,
+  "extraction_speed_files_per_sec": 0.33,
+  "total_chunks_created": 5396,
+  "total_cells_created": 6235,
+  "peak_memory_mb": 218.18,
+  "sqlite_db_size_mb": 25.695,
+  "db_to_source_ratio_percent": 47.17,
+  "avg_query_latency_ms": 0.85,
+  "sample_queries_tested": [
+    {
+      "query": "zemin",
+      "latency_ms": 1.01,
+      "hits_count": 5
+    },
+    {
+      "query": "rapor",
+      "latency_ms": 1.01,
+      "hits_count": 5
+    },
+    {
+      "query": "proje",
+      "latency_ms": 0.75,
+      "hits_count": 5
+    },
+    {
+      "query": "kazık",
+      "latency_ms": 0.32,
+      "hits_count": 2
+    },
+    {
+      "query": "sözleşme",
+      "latency_ms": 1.15,
+      "hits_count": 5
+    }
+  ],
+  "projected_400gb_disk_required_gb": 80.0,
+  "projected_400gb_total_chunks_millions": 40.58,
+  "projected_400gb_indexing_hours": 689.6,
+  "recommended_ram_gb": 16
+}

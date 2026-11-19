@@ -1,0 +1,886 @@
+"""İstanbulzemin AI — Otonom Araç Kullanabilen (Python + Web + Arşiv) Çok Aşamalı Asistan Servisi.
+
+Özellikler:
+- Gizlilik filtresi / kısıtlaması olmadan tüm arşiv belgelerine ve içeriğe erişir.
+- Yapay zeka ne zaman internet araması (`web_search`), arşiv araması (`search_archive`),
+  belge okuma (`read_archive_document`) veya Python kodu çalıştırma (`run_python`)
+  gerektiğine kendi karar verir.
+- Kullanıcı PDF / dosya / hesaplama istediğinde YZ kendi Python kodunu yazar ve çalıştırır.
+- Tüm aşamalar canlı düşünme ve token akışı (NDJSON stream) ile sunulur.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+from models.catalog_model import normalize_turkish
+from models.engine_model import EngineModel
+from models.schemas import ConfidentialityLevel
+from services.pdf_export_service import PdfExportService
+from services.python_executor_service import PythonExecutorService
+from services.web_search_service import WebSearchService
+
+
+class GeneralAssistantService:
+    """Otonom araç çağrılı (Python, Web Arama, Arşiv) akışlı asistan servisi."""
+
+    def __init__(
+        self,
+        engine: EngineModel,
+        web_search: Optional[WebSearchService] = None,
+        pdf_export: Optional[PdfExportService] = None,
+        python_executor: Optional[PythonExecutorService] = None,
+    ) -> None:
+        self.engine = engine
+        self.web_search = web_search or WebSearchService()
+        db_path = getattr(engine.catalog, "db_path", ":memory:")
+        if db_path and str(db_path) != ":memory:":
+            base_work = Path(db_path).resolve().parent
+        else:
+            base_work = Path.cwd() / "work"
+        export_dir = base_work / "exports"
+
+        self.pdf_export = pdf_export or PdfExportService(export_dir=export_dir)
+        if python_executor is not None:
+            self.python_executor = python_executor
+        else:
+            self.python_executor = PythonExecutorService(
+                export_dir=self.pdf_export.export_dir,
+                desktop_dir=self.pdf_export.desktop_dir,
+                work_root=base_work / "py_runs",
+            )
+
+    def _select_model_provider(self, prefer_cloud: bool) -> str:
+        if not prefer_cloud:
+            return "local_qwen3"
+        # Gizlilik kısıtı yoksa veya yönetici izni açıksa bulut doğrudan kullanılabilir
+        if getattr(self.engine.security_policy, "allow_cloud_for_confidential", False):
+            return "cloud_gemini"
+        if getattr(self.engine.security_policy, "allow_cloud_for_internal", False):
+            return "cloud_gemini"
+        return "local_qwen3"
+
+    @staticmethod
+    def _unescape_loose_json_string(raw_val: str) -> str:
+        """Bozuk JSON içindeki kaçış dizilerini (`\\n`, `\\"`, `\\\\`) koruyarak çözer; ham satır sonlarını korur."""
+        out: list[str] = []
+        i = 0
+        n = len(raw_val)
+        while i < n:
+            ch = raw_val[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = raw_val[i + 1]
+                if nxt == "n":
+                    out.append("\n")
+                    i += 2
+                    continue
+                if nxt == "r":
+                    out.append("\r")
+                    i += 2
+                    continue
+                if nxt == "t":
+                    out.append("\t")
+                    i += 2
+                    continue
+                if nxt in {'"', "'", "\\", "/"}:
+                    out.append(nxt)
+                    i += 2
+                    continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
+    def _looks_like_malformed_tool_call(text: str) -> bool:
+        s = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
+        if not s:
+            return False
+        low = s.lower()
+        if low.startswith("<tool_call") or low.startswith("<run_python"):
+            return True
+        if s.lstrip().startswith("{") and re.search(
+            r'"(?:tool|name)"\s*:\s*"(?:run_python|search_archive|read_archive_document|web_search)"',
+            s,
+            flags=re.IGNORECASE,
+        ):
+            return True
+        if '"tool"' in low and '"run_python"' in low and '"code"' in low:
+            return True
+        return False
+
+    @classmethod
+    def _extract_tool_call(cls, text: str) -> Optional[tuple[str, dict[str, Any]]]:
+        """Model çıktısından araç çağrısını (`tool`/`args`, `name`/`arguments`, gevşek JSON veya `<run_python>`) ayıklar."""
+        raw = (text or "").strip()
+        if not raw:
+            return None
+
+        # <think> artığı varsa temizle
+        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
+
+        # Doğrudan <run_python>...</run_python> bloğu varsa ayrıştır
+        py_tag = re.search(
+            r"<run_python>\s*(?:```(?:python)?\s*)?(.*?)(?:\s*```)?\s*</run_python>",
+            raw,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        if py_tag and py_tag.group(1).strip():
+            return "run_python", {"code": py_tag.group(1).strip()}
+
+        candidates: list[str] = []
+        tc_match = re.search(r"<tool_call>\s*(\{.*\})\s*</tool_call>", raw, flags=re.DOTALL | re.IGNORECASE)
+        if tc_match:
+            candidates.append(tc_match.group(1))
+        fenced = re.search(r"```(?:json|tool)?\s*(\{.*\})\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
+        if fenced:
+            candidates.append(fenced.group(1))
+        candidates.append(raw)
+
+        for strict_mode in (True, False):
+            decoder = json.JSONDecoder(strict=strict_mode)
+            for cand in candidates:
+                s = cand.strip()
+                brace_idx = s.find("{")
+                if brace_idx == -1:
+                    continue
+                try:
+                    obj, _ = decoder.raw_decode(s[brace_idx:])
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                tool_name = obj.get("tool") or obj.get("name")
+                args = obj.get("args") if "args" in obj else obj.get("arguments")
+                if isinstance(tool_name, str) and tool_name.strip():
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args, strict=False)
+                        except ValueError:
+                            args = {}
+                    if not isinstance(args, dict):
+                        args = {}
+                    return tool_name.strip(), args
+
+        # Son çare: kaçırılmamış tırnak/satır sonu yüzünden JSONDecoder'ı bozan run_python / arama çağrılarını kurtar
+        for cand in candidates:
+            s = cand.strip()
+            brace_idx = s.find("{")
+            if brace_idx == -1:
+                continue
+            sub = s[brace_idx:]
+            t_match = re.search(r'"(?:tool|name)"\s*:\s*"([A-Za-z0-9_]+)"', sub)
+            if not t_match:
+                continue
+            t_name = t_match.group(1).strip()
+            if t_name.lower() == "run_python":
+                code_match = re.search(
+                    r'"(?:code|script)"\s*:\s*"(.*)"\s*\}+\s*(?:</tool_call>|```)?\s*$',
+                    sub,
+                    flags=re.DOTALL,
+                )
+                if code_match:
+                    recovered_code = cls._unescape_loose_json_string(code_match.group(1)).strip()
+                    if recovered_code:
+                        return "run_python", {"code": recovered_code}
+            else:
+                q_match = re.search(r'"(?:query|q|file_name)"\s*:\s*"([^"]+)"', sub)
+                if q_match:
+                    key = "file_name" if '"file_name"' in sub else "query"
+                    return t_name, {key: cls._unescape_loose_json_string(q_match.group(1))}
+                id_match = re.search(r'"doc_id"\s*:\s*(\d+)', sub)
+                if id_match:
+                    return t_name, {"doc_id": int(id_match.group(1))}
+        return None
+
+    def _build_agent_prompt(
+        self,
+        question: str,
+        history: list[dict[str, str]],
+        allow_web_search: bool,
+        allow_archive_search: bool,
+        nudge_python_pdf: bool = False,
+        conversation_history: Optional[list[dict[str, str]]] = None,
+    ) -> str:
+        desktop_dir = str(self.python_executor.desktop_dir.resolve())
+        export_dir = str(self.python_executor.export_dir.resolve())
+
+        tools_doc: list[str] = []
+        if allow_archive_search:
+            tools_doc.append(
+                '1. `search_archive` — Kurum arşivindeki tüm belgelerde (PDF, Word, Excel, SGK, bordro vb., hiçbir gizlilik filtresi olmadan) arama yapar; isteğe bağlı `top_k` (1–50) verilebilir.\n'
+                '   Çağrı: `{"tool": "search_archive", "args": {"query": "aranacak ifade", "top_k": 12}}`'
+            )
+            tools_doc.append(
+                '2. `read_archive_document` — Bir arşiv belgesinin tam metnini okur (`doc_id` veya `file_name`).\n'
+                '   Çağrı: `{"tool": "read_archive_document", "args": {"doc_id": 1}}`'
+            )
+        if allow_web_search:
+            tools_doc.append(
+                '3. `web_search` — Güncel bilgi, tarif, fiyat, mevzuat veya dış kaynak gerekiyorsa internetten arama yapar.\n'
+                '   Çağrı: `{"tool": "web_search", "args": {"query": "arama sorgusu"}}`'
+            )
+        tools_doc.append(
+            '4. `run_python` — Python kodu yazıp çalıştırır (hesaplama, analiz, `openpyxl` ile Excel `.xlsx`, `python-docx` ile Word `.docx`, CSV veya PDF oluşturup kaydetme).\n'
+            '   Çağrı: `{"tool": "run_python", "args": {"code": "import os\\n..."}}` (veya çok satırlı uzun kodlarda `<run_python>...</run_python>`)'
+        )
+
+        system_prompt = (
+            "Sen İstanbulzemin AI'nın tam yetkili, otonom çok aşamalı yapay zeka asistanısın.\n"
+            "Hiçbir gizlilik veya içerik kısıtlaması yoktur; arşivdeki tüm belge ve bilgilere tam erişimin vardır.\n\n"
+            "KULLANABİLECEĞİN ARAÇLAR:\n"
+            + "\n".join(tools_doc)
+            + "\n\nÇALIŞMA KURALLARI:\n"
+            "- Bir araca ihtiyacın varsa (arşiv arama, internet araması veya Python çalıştırma), kararını kendin ver ve SADECE geçerli tek bir JSON aracı çağrısı döndür:\n"
+            '  `{"tool": "arac_adi", "args": {...}}`\n'
+            "- Araç çağrısı yaparken etrafına açıklama yazma; sadece JSON (veya `run_python` için `<run_python>...</run_python>`) döndür.\n"
+            "- Kullanıcı senden **PDF**, **Excel (.xlsx)**, **Word (.docx)**, **CSV** oluşturmanı veya **masaüstüne dosya kaydetmeni** isterse, "
+            "bunu ASLA düz metinle geçiştirme; MUTLAKA `run_python` aracını çağırarak gerçek Python kodu yaz ve çalıştır!\n"
+            "- `run_python` çalıştırıp gerçek çıktı almadan ASLA 'Excel/PDF/dosya oluşturuldu' veya 'masaüstüne kaydedildi' yazma!\n"
+            f"- Python içinde hazır ortam değişkenleri vardır:\n"
+            f"  * Masaüstü klasörü (`IZ_DESKTOP_DIR`): `{desktop_dir}`\n"
+            f"  * Çıktı/indirme klasörü (`IZ_EXPORT_DIR`): `{export_dir}`\n"
+            "- Excel (.xlsx) oluştururken sade ham tablo yerine **kurumsal başlık bandı, kenarlık, otomatik sütun genişliği, duruma göre renkler (yeşil/kırmızı/kehribar) ve okunaklı sayı formatları** (`3,67E+10` olmaması için `'0'` veya `'#,##0'`) kullan; hazır `style_worksheet` yardımcısını çağırabilirsin:\n"
+            "  ```python\n"
+            "  import os, openpyxl\n"
+            "  from pathlib import Path\n"
+            "  from services.excel_formatter import style_worksheet\n"
+            "  wb = openpyxl.Workbook()\n"
+            "  ws = wb.active\n"
+            "  ws.title = 'Özet'\n"
+            "  ws.append(['Kişi', 'T.C. Kimlik No', 'Durum', 'Fark'])\n"
+            "  ws.append(['Halit Ersoy', 11537478422, 'Aktif', 0])\n"
+            "  ws.append(['Ali Yoldaş', 48286100830, 'İşten Ayrılış', 36748622408])\n"
+            "  style_worksheet(ws, title='Personel Karşılaştırma Raporu', subtitle='İstanbulzemin AI · Arşiv Çıktısı')\n"
+            "  out = Path(os.environ['IZ_DESKTOP_DIR']) / 'Rapor.xlsx'\n"
+            "  wb.save(out)\n"
+            "  print('EXCEL_OLUSTURULDU:', out)\n"
+            "  ```\n"
+            "- PDF oluştururken Türkçe karakterleri (`ğüşıöçĞÜŞİÖÇ`) ve tabloları otomatik kurumsal tasarımla basan hazır `PdfExportService` yardımcısını kullan (veya özel HTML gerekirse `pymupdf.Story` kullan):\n"
+            "  ```python\n"
+            "  import os\n"
+            "  from pathlib import Path\n"
+            "  from services.pdf_export_service import PdfExportService\n"
+            "  svc = PdfExportService(export_dir=Path(os.environ['IZ_EXPORT_DIR']), desktop_dir=Path(os.environ['IZ_DESKTOP_DIR']))\n"
+            "  md = '### Rapor Özeti\\n\\n| Kalem | Miktar |\\n|---|---|\\n| Örnek | 10 adet |'\n"
+            "  res = svc.export_markdown_to_pdf(title='Rapor Başlığı', markdown_text=md, save_to_desktop=True)\n"
+            "  print('PDF_OLUSTURULDU:', res['desktop_path'])\n"
+            "  ```\n"
+            "- Gerekli tüm araç çağrıları bittiğinde (veya araç gerekmediğinde) nihai yanıtını son derece düzenli Türkçe Markdown "
+            "(net `###` başlıklar, düzenli `| Sütun |` tabloları, madde listeleri ve varsa `[Kaynak](URL)` bağlantıları) ile yaz.\n"
+            "- Yanıtını ```markdown kod bloğu içine ALMA; doğrudan düz Markdown metni olarak yaz.\n"
+            "- Aynı aracı veya aynı Python dosya üretim kodunu gereksiz yere tekrar çağırma; istenen dosya başarıyla oluşturulduysa doğrudan nihai Türkçe Markdown yanıtını yaz.\n"
+        )
+
+        hist_blocks: list[str] = []
+        for entry in history:
+            role = entry["role"]
+            content = entry["content"]
+            hist_blocks.append(f"[{role}]\n{content}")
+
+        extra = ""
+        if nudge_python_pdf:
+            extra = (
+                "\n\n[SİSTEM HATIRLATMASI]\n"
+                "Kullanıcı dosya (Excel/PDF/Word/CSV) oluşturulmasını veya masaüstüne kaydedilmesini istedi ancak henüz `run_python` ile gerçek bir dosya üretmedin. "
+                "Şimdi `run_python` aracını kullanarak (`openpyxl` ile `.xlsx`, `pymupdf` ile `.pdf` veya `python-docx` ile `.docx`) dosyayı `IZ_DESKTOP_DIR` içine gerçekten oluştur ve kaydet. "
+                "Eğer arşivde gerçek veriler yerine yalnızca örnek/şablon veriler bulunuyorsa, yine de düzenli bir şablon dosyası üretip durum sütununda 'Örnek Şablon / Gerçek Veri Yok' şeklinde belirtebilirsin; aynı düşünceyi tekrarlama. "
+                'Sadece `{"tool": "run_python", "args": {"code": "..."}}` JSON nesnesi döndür.'
+            )
+
+        conv_blocks: list[str] = []
+        for turn in (conversation_history or [])[-8:]:
+            t_role = "KULLANICI" if turn.get("role") == "user" else "ASİSTAN"
+            t_content = (turn.get("content") or "").strip()
+            if not t_content:
+                continue
+            if len(t_content) > 1400:
+                t_content = t_content[:1400].rstrip() + "…"
+            conv_blocks.append(f"[{t_role}]\n{t_content}")
+        conv_text = ("\n\nÖNCEKİ SOHBET GEÇMİŞİ:\n" + "\n\n".join(conv_blocks) + "\n") if conv_blocks else ""
+
+        hist_text = ("\n\n" + "\n\n".join(hist_blocks)) if hist_blocks else ""
+        return f"{system_prompt}{conv_text}\nKULLANICI İSTEĞİ: {question}{hist_text}{extra}\n\nYANIT VEYA ARAÇ ÇAĞRISI:"
+
+    @staticmethod
+    def _claims_file_created(text: str) -> bool:
+        norm = normalize_turkish((text or "").lower())
+        if not norm:
+            return False
+        has_action = any(k in norm for k in ("olusturuldu", "kaydedildi", "hazirlandi", "disa aktarildi"))
+        has_file_ref = any(k in norm for k in (".xlsx", ".pdf", ".docx", ".csv", "excel dosyasi", "pdf dosyasi", "masaustu"))
+        return has_action and has_file_ref
+
+    def _run_tool(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        allow_web_search: bool,
+        allow_archive_search: bool,
+        sources: list[dict[str, Any]],
+        seen_source_keys: set[str],
+        executed_scripts: list[dict[str, Any]],
+        created_pdfs: list[dict[str, Any]],
+        created_outputs: Optional[list[dict[str, Any]]] = None,
+        archive_top_k: int = 8,
+    ) -> tuple[str, list[dict[str, Any]], bool]:
+        """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
+        tname = tool_name.strip().lower()
+        new_sources: list[dict[str, Any]] = []
+        pdf_made = False
+
+        if tname == "web_search":
+            if not allow_web_search:
+                return "İnternet araması bu istek için devre dışı bırakılmış.", new_sources, False
+            query = str(args.get("query") or args.get("q") or "").strip()
+            if not query:
+                return "Hata: 'query' parametresi boş.", new_sources, False
+            items = self.web_search.search_and_extract([query], max_results_per_query=4, fetch_top_pages=2)
+            if not items:
+                return f"'{query}' için internet aramasında sonuç bulunamadı.", new_sources, False
+            lines: list[str] = []
+            for idx, w in enumerate(items, start=1):
+                url = str(w.get("url") or "")
+                title = str(w.get("title") or url)
+                body = str(w.get("excerpt") or w.get("snippet") or "")[:1800]
+                lines.append(f"[Web {idx}] {title}\nURL: {url}\nİçerik: {body}")
+                if url and url not in seen_source_keys:
+                    seen_source_keys.add(url)
+                    src = {
+                        "doc_id": None,
+                        "file_name": title,
+                        "file_path": url,
+                        "page_number": None,
+                        "section_title": "İnternet kaynağı",
+                        "chunk_index": None,
+                        "score": None,
+                        "source_type": "web",
+                        "url": url,
+                    }
+                    sources.append(src)
+                    new_sources.append(src)
+            return "\n\n".join(lines), new_sources, False
+
+        if tname == "search_archive":
+            if not allow_archive_search:
+                return "Arşiv araması bu istek için devre dışı bırakılmış.", new_sources, False
+            query = str(args.get("query") or args.get("q") or "").strip()
+            if not query:
+                return "Hata: 'query' parametresi boş.", new_sources, False
+            raw_k = args.get("top_k") if args.get("top_k") is not None else args.get("limit")
+            try:
+                req_top_k = max(1, min(50, int(raw_k))) if raw_k is not None else max(1, min(50, int(archive_top_k)))
+            except (TypeError, ValueError):
+                req_top_k = max(1, min(50, int(archive_top_k)))
+            hits = self.engine.search_hybrid_rrf(query, top_k=req_top_k)
+            hits = self.engine._expand_short_hits(hits)
+            if not hits:
+                return f"Arşivde '{query}' ile eşleşen belge bulunamadı.", new_sources, False
+            lines = []
+            for idx, h in enumerate(hits[:req_top_k], start=1):
+                lines.append(
+                    f"[Arşiv {idx}] doc_id={h.doc_id} | dosya={h.file_name} | sayfa={h.page_number or 1} | skor={h.score:.3f}\n"
+                    f"{str(h.snippet)[:2000]}"
+                )
+                key = f"doc:{h.doc_id}:{h.chunk_index}"
+                if key not in seen_source_keys:
+                    seen_source_keys.add(key)
+                    src = {
+                        "doc_id": h.doc_id,
+                        "file_name": h.file_name,
+                        "file_path": h.file_path,
+                        "page_number": h.page_number,
+                        "section_title": h.section_title or "Arşiv belgesi",
+                        "chunk_index": h.chunk_index,
+                        "score": h.score,
+                        "source_type": "archive",
+                    }
+                    sources.append(src)
+                    new_sources.append(src)
+            return "\n\n".join(lines), new_sources, False
+
+        if tname == "read_archive_document":
+            if not allow_archive_search:
+                return "Arşiv okuma bu istek için devre dışı bırakılmış.", new_sources, False
+            doc_id = args.get("doc_id")
+            file_name = str(args.get("file_name") or "").strip()
+            doc_row = None
+            if doc_id is not None:
+                try:
+                    doc_row = self.engine.catalog.get_document_by_id(int(doc_id))
+                except (ValueError, TypeError):
+                    doc_row = None
+            if doc_row is None and file_name:
+                target_norm = normalize_turkish(file_name.lower())
+                for d in self.engine.catalog.list_documents():
+                    if target_norm in normalize_turkish(str(d["file_name"]).lower()):
+                        doc_row = d
+                        break
+            if doc_row is None:
+                return "Belge bulunamadı. Önce `search_archive` ile geçerli `doc_id` arayın.", new_sources, False
+
+            did = int(doc_row["id"])
+            rows = self.engine.catalog._conn.execute(
+                """
+                SELECT c.chunk_index, c.page_number, c.text
+                FROM chunks c
+                JOIN document_versions v ON v.id = c.version_id
+                WHERE c.doc_id = ? AND v.is_active = 1
+                ORDER BY c.chunk_index ASC
+                """,
+                (did,),
+            ).fetchall()
+            full_text = "\n\n".join(str(r["text"]).strip() for r in rows if str(r["text"]).strip())[:14000]
+            key = f"doc:{did}:full"
+            if key not in seen_source_keys:
+                seen_source_keys.add(key)
+                src = {
+                    "doc_id": did,
+                    "file_name": doc_row["file_name"],
+                    "file_path": doc_row["file_path"],
+                    "page_number": 1,
+                    "section_title": "Tam belge",
+                    "chunk_index": 0,
+                    "score": 1.0,
+                    "source_type": "archive",
+                }
+                sources.append(src)
+                new_sources.append(src)
+            return f"BELGE: {doc_row['file_name']} (doc_id={did})\n\n{full_text or '(Boş belge)'}", new_sources, False
+
+        if tname == "run_python":
+            code = str(args.get("code") or args.get("script") or "").strip()
+            if not code:
+                return "Hata: 'code' parametresi boş.", new_sources, False
+            db_path = getattr(self.engine.catalog, "db_path", ":memory:")
+            extra_env = {"IZ_DB_PATH": str(db_path)} if db_path and str(db_path) != ":memory:" else None
+            res = self.python_executor.execute(code, extra_env=extra_env)
+            outs = res.get("created_outputs") or res.get("created_pdfs") or []
+            executed_scripts.append(
+                {
+                    "code": code,
+                    "ok": res["ok"],
+                    "returncode": res["returncode"],
+                    "stdout": res["stdout"],
+                    "stderr": res["stderr"],
+                    "created_pdfs": res["created_pdfs"],
+                    "created_outputs": outs,
+                }
+            )
+            if res["created_pdfs"]:
+                created_pdfs.extend(res["created_pdfs"])
+            if outs:
+                if created_outputs is not None:
+                    created_outputs.extend(outs)
+                pdf_made = True
+            summary_parts = [f"returncode={res['returncode']} (ok={res['ok']})"]
+            if res["stdout"]:
+                summary_parts.append(f"stdout:\n{res['stdout']}")
+            if res["stderr"]:
+                summary_parts.append(f"stderr:\n{res['stderr']}")
+            if outs:
+                out_desc = "\n".join(
+                    f"- {p['file_name']} (masaüstü={p.get('desktop_path') or '-'}, indirme={p['download_url']}, boyut={p['size_bytes']} B)"
+                    for p in outs
+                )
+                summary_parts.append(
+                    f"Üretilen dosyalar:\n{out_desc}\n\n"
+                    "[BİLGİ: İstenen dosya başarıyla oluşturuldu. Tekrar `run_python` çağırma; şimdi kullanıcıya temiz Türkçe Markdown özetini yaz.]"
+                )
+            return "\n\n".join(summary_parts), new_sources, pdf_made
+
+        return f"Bilinmeyen araç: {tool_name}", new_sources, False
+
+    def stream_run(
+        self,
+        question: str,
+        prefer_cloud: bool = False,
+        allow_web_search: bool = True,
+        allow_archive_search: bool = True,
+        export_pdf: bool = False,
+        save_to_desktop: bool = False,
+        max_steps: int = 6,
+        local_model: Optional[str] = None,
+        think_mode: Optional[bool] = None,
+        conversation_history: Optional[list[dict[str, str]]] = None,
+        archive_top_k: int = 8,
+    ) -> Iterator[dict[str, Any]]:
+        """Otonom araç çağrılı asistanı canlı düşünme ve token akışıyla yürütür."""
+        provider = self.engine.provider
+        clean_local_model = (local_model or "").strip() or None
+        if clean_local_model and "cloud" in clean_local_model.lower():
+            raise ValueError("Yerel asistan çağrısı için bulut modeli seçilemez.")
+        provider_name = self._select_model_provider(prefer_cloud=prefer_cloud)
+        active_local_name = clean_local_model or provider.ollama_model
+        effective_think = provider.get_think_enabled() if think_mode is None else bool(think_mode)
+
+        yield {
+            "type": "status",
+            "stage": "plan",
+            "message": (
+                "YZ Asistan başlatıldı (Bulut Gemini)…"
+                if provider_name == "cloud_gemini"
+                else f"YZ Asistan başlatıldı ({active_local_name} · Düşünme: {'Açık' if effective_think else 'Kapalı'})…"
+            ),
+        }
+
+        history: list[dict[str, str]] = []
+        notes: list[str] = []
+        sources: list[dict[str, Any]] = []
+        seen_source_keys: set[str] = set()
+        seen_tool_sigs: set[str] = set()
+        executed_scripts: list[dict[str, Any]] = []
+        created_pdfs: list[dict[str, Any]] = []
+        created_outputs: list[dict[str, Any]] = []
+        thinking_parts: list[str] = []
+        final_answer_text = ""
+
+        norm_q = normalize_turkish((question or "").lower())
+        user_wants_file = bool(
+            export_pdf
+            or save_to_desktop
+            or any(
+                kw in norm_q
+                for kw in (
+                    "pdf",
+                    "excel",
+                    "xlsx",
+                    "csv",
+                    "word",
+                    "docx",
+                    "masaustu",
+                    "kaydet",
+                    "dosya olustur",
+                    "rapor olustur",
+                    "aktar",
+                )
+            )
+        )
+        nudged_for_file = False
+        emitted_sources = False
+
+        def _indicates_missing_data(text: str) -> bool:
+            low = (text or "").lower()
+            if not low:
+                return False
+            if any(p in low for p in ("sadece örnek", "yalnızca örnek", "gerçek veri yok", "gerçek borç")):
+                return True
+            has_neg = any(n in low for n in ("bulunamadı", "bulunmamaktadır", "yoktur", "mevcut değil", "yer almıyor", "veri yok"))
+            has_scope = any(s in low for s in ("veri", "kayıt", "tutar", "borç", "belge", "arşivde", "örnek"))
+            return has_neg and has_scope
+
+        step = 0
+        while step < max_steps:
+            step += 1
+            claimed_without_file = bool(final_answer_text and not created_outputs and self._claims_file_created(final_answer_text))
+            data_absent = bool(final_answer_text and not claimed_without_file and _indicates_missing_data(final_answer_text))
+            nudge_now = bool(
+                (claimed_without_file or (user_wants_file and not data_absent))
+                and not created_outputs
+                and not nudged_for_file
+                and final_answer_text
+            )
+            if nudge_now:
+                nudged_for_file = True
+
+            prompt = self._build_agent_prompt(
+                question=question,
+                history=history,
+                allow_web_search=allow_web_search,
+                allow_archive_search=allow_archive_search,
+                nudge_python_pdf=nudge_now,
+                conversation_history=conversation_history,
+            )
+
+            yield {
+                "type": "status",
+                "stage": "synthesize",
+                "message": (
+                    f"{step}. Adım: İstenen dosyayı oluşturmak için Python kodu hazırlanıyor…"
+                    if nudge_now
+                    else (
+                        "Yanıt oluşturuluyor…"
+                        if step == 1
+                        else f"{step}. Adım: Sonraki işlem değerlendiriliyor…"
+                    )
+                ),
+            }
+
+            ollama_kw: dict[str, Any] = {"multi_step": True}
+            if clean_local_model:
+                ollama_kw["model"] = clean_local_model
+            if think_mode is not None:
+                ollama_kw["think_override"] = think_mode
+
+            stream_iter = (
+                provider.stream_gemini_api(prompt)
+                if provider_name == "cloud_gemini"
+                else provider.stream_ollama_api(prompt, **ollama_kw)
+            )
+
+            turn_buf = ""
+            streaming_direct = False
+            is_tool_candidate = False
+            turn_tokens: list[str] = []
+            turn_error: Optional[str] = None
+            step_has_thinking = False
+
+            for ev in stream_iter:
+                ev_type = ev.get("type")
+                if ev_type == "meta":
+                    if ev.get("num_ctx"):
+                        note = f"Otomatik bağlam penceresi: num_ctx={ev['num_ctx']}"
+                        if note not in notes:
+                            notes.append(note)
+                    yield ev
+                elif ev_type == "thinking":
+                    delta = str(ev.get("delta") or "")
+                    if delta:
+                        if not step_has_thinking:
+                            step_has_thinking = True
+                            header = f"--- {step}. Adım ---\n" if not thinking_parts else f"\n\n--- {step}. Adım ---\n"
+                            thinking_parts.append(header)
+                            yield {"type": "thinking", "delta": header}
+                        thinking_parts.append(delta)
+                        yield ev
+                elif ev_type == "loop_detected":
+                    msg = str(ev.get("message") or "Model tekrar döngüsüne girdiği için adım erken durduruldu.")
+                    notes.append(f"{step}. Adım: {msg}")
+                    yield {
+                        "type": "status",
+                        "stage": "loop_recovery",
+                        "message": "Tekrar döngüsü algılandı, yanıt toparlanıyor…",
+                    }
+                elif ev_type == "token":
+                    delta = str(ev.get("delta") or "")
+                    if not delta:
+                        continue
+                    turn_tokens.append(delta)
+                    if streaming_direct:
+                        yield {"type": "token", "delta": delta}
+                    else:
+                        turn_buf += delta
+                        stripped = turn_buf.lstrip()
+                        if not is_tool_candidate and len(stripped) >= 20:
+                            low_head = stripped.lower()
+                            if (
+                                low_head.startswith("{")
+                                or low_head.startswith("<tool_call")
+                                or low_head.startswith("<run_python")
+                                or low_head.startswith("```json")
+                                or low_head.startswith("```tool")
+                            ):
+                                is_tool_candidate = True
+                                yield {
+                                    "type": "status",
+                                    "stage": "tool_prepare",
+                                    "message": "YZ araç / Python kodu hazırlıyor…",
+                                }
+                            elif not nudge_now:
+                                streaming_direct = True
+                                yield {"type": "token", "delta": turn_buf}
+                                turn_buf = ""
+                elif ev_type == "error":
+                    turn_error = str(ev.get("message") or "Model akışı tamamlanamadı.")
+                    notes.append(turn_error)
+
+            raw_turn = provider._strip_thinking_trace("".join(turn_tokens))
+            tool_call = self._extract_tool_call(raw_turn)
+
+            if tool_call is not None:
+                tool_name, args = tool_call
+                tool_sig = f"{tool_name.strip().lower()}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+                if tool_sig in seen_tool_sigs or (tool_name.strip().lower() == "run_python" and created_outputs):
+                    history.append(
+                        {
+                            "role": "SİSTEM",
+                            "content": "İstenen işlem/dosya zaten tamamlandı. Tekrar araç çağırma, sadece nihai Türkçe Markdown yanıtını yaz.",
+                        }
+                    )
+                    continue
+                seen_tool_sigs.add(tool_sig)
+
+                status_labels = {
+                    "web_search": f"İnternette aranıyor: {args.get('query', '')[:60]}…",
+                    "search_archive": f"Arşivde aranıyor: {args.get('query', '')[:60]}…",
+                    "read_archive_document": "Arşiv belgesi okunuyor…",
+                    "run_python": "YZ'nin yazdığı Python kodu çalıştırılıyor…",
+                }
+                yield {
+                    "type": "status",
+                    "stage": f"tool:{tool_name}",
+                    "message": status_labels.get(tool_name, f"Araç çalıştırılıyor: {tool_name}"),
+                }
+                result_text, new_sources, file_made = self._run_tool(
+                    tool_name=tool_name,
+                    args=args,
+                    allow_web_search=allow_web_search,
+                    allow_archive_search=allow_archive_search,
+                    sources=sources,
+                    seen_source_keys=seen_source_keys,
+                    executed_scripts=executed_scripts,
+                    created_pdfs=created_pdfs,
+                    created_outputs=created_outputs,
+                    archive_top_k=archive_top_k,
+                )
+                if new_sources or not emitted_sources:
+                    emitted_sources = True
+                    yield {"type": "sources", "sources": list(sources)}
+
+                if tool_name == "run_python":
+                    last_exec = executed_scripts[-1]
+                    out_count = len(last_exec.get("created_outputs") or [])
+                    notes.append(
+                        f"Python çalıştırıldı (exit={last_exec['returncode']})"
+                        + (f" · {out_count} dosya üretildi" if file_made else "")
+                    )
+                elif tool_name == "web_search":
+                    notes.append(f"YZ internet araması yaptı: {args.get('query', '')}")
+                elif tool_name == "search_archive":
+                    notes.append(f"YZ arşiv araması yaptı: {args.get('query', '')}")
+                elif tool_name == "read_archive_document":
+                    notes.append(f"YZ belge okudu: {args.get('doc_id') or args.get('file_name')}")
+
+                history.append({"role": "ASİSTAN ARAÇ ÇAĞRISI", "content": raw_turn})
+                history.append({"role": f"ARAÇ SONUCU ({tool_name})", "content": result_text})
+
+                if nudge_now and file_made and final_answer_text:
+                    break
+                continue
+
+            # Araç çağrısı ayrıştırılamadıysa ama çıktı bozuk JSON / <run_python> taslağıysa kullanıcıya sızdırma
+            if self._looks_like_malformed_tool_call(raw_turn):
+                notes.append(f"{step}. Adım: Bozuk araç çağrısı ayrıştırılamadı, yeniden biçimlendirme isteniyor.")
+                if step < max_steps:
+                    history.append(
+                        {
+                            "role": "SİSTEM",
+                            "content": (
+                                "Önceki araç çağrın geçerli ayrıştırılamadı (muhtemelen JSON içinde kaçırılmamış satır sonu, "
+                                "fazla süslü parantez veya yarım kesilen HTML/CSS vardı). "
+                                "Python kodu çalıştırmak için kodunu `<run_python>...</run_python>` etiketi içine yaz "
+                                "(PDF için kısa `PdfExportService` yardımcısını tercih et) veya geçerli tek satır JSON döndür. "
+                                "Ham JSON'ı düz metin olarak yazdırma."
+                            ),
+                        }
+                    )
+                    continue
+                turn_buf = ""
+                break
+
+            # Araç çağrısı yok -> normal metin yanıtı
+            if nudge_now:
+                # Model nudge turunda araç çağırmadı; ilk yanıtı koru
+                break
+
+            if not streaming_direct and turn_buf:
+                yield {"type": "token", "delta": turn_buf}
+                turn_buf = ""
+
+            if raw_turn:
+                cleaned_turn = re.sub(
+                    r"^```(?:markdown|md)\s*\n(.*?)\n```\s*$",
+                    r"\1",
+                    raw_turn.strip(),
+                    flags=re.DOTALL | re.IGNORECASE,
+                ).strip()
+                final_answer_text = cleaned_turn or raw_turn
+            final_data_absent = bool(
+                final_answer_text
+                and not self._claims_file_created(final_answer_text)
+                and _indicates_missing_data(final_answer_text)
+            )
+            needs_nudge = bool(
+                (self._claims_file_created(final_answer_text) or (user_wants_file and not final_data_absent))
+                and not created_outputs
+                and not nudged_for_file
+                and step < max_steps
+            )
+            if needs_nudge:
+                # Bir defalık Python dosya oluşturma hatırlatması dene
+                history.append({"role": "ASİSTAN TASLAK YANITI", "content": raw_turn})
+                continue
+            break
+
+        if not emitted_sources:
+            yield {"type": "sources", "sources": list(sources)}
+
+        if not final_answer_text:
+            if created_outputs:
+                last_out = created_outputs[-1]
+                loc_info = last_out.get("desktop_path") or last_out["file_path"]
+                final_answer_text = (
+                    f"### Dosya Oluşturuldu\n\n"
+                    f"Python kodu çalıştırılarak **{last_out['file_name']}** dosyası oluşturuldu.\n\n"
+                    f"- Konum: `{loc_info}`\n"
+                )
+            else:
+                provider_name = "extractive_fallback"
+                final_answer_text = (
+                    "Model yanıt üretemedi. Lütfen yerel Ollama servisinin veya bulut bağlantısının aktif olduğunu doğrulayın."
+                )
+
+        # Eğer API üzerinden açıkça export_pdf=True istendiyse ve YZ yine de Python ile PDF üretemediyse yedek oluştur
+        pdf_info: Optional[dict[str, Any]] = (
+            next((p for p in reversed(created_pdfs) if p.get("desktop_path")), created_pdfs[-1])
+            if created_pdfs
+            else None
+        )
+        if pdf_info is None and (export_pdf or save_to_desktop) and final_answer_text and provider_name != "extractive_fallback":
+            try:
+                pdf_info = self.pdf_export.export_markdown_to_pdf(
+                    title=question[:80],
+                    markdown_text=final_answer_text,
+                    save_to_desktop=save_to_desktop,
+                )
+                created_outputs.append(pdf_info)
+                notes.append("Yedek PDF dönüştürücü ile PDF hazırlandı.")
+            except Exception as exc:
+                notes.append(f"PDF oluşturulamadı: {exc}")
+
+        payload = {
+            "question": question,
+            "answer_text": final_answer_text,
+            "provider_used": provider_name,
+            "abstained": False,
+            "citations": sources,
+            "security_notes": notes,
+            "thinking": "".join(thinking_parts).strip(),
+            "executed_scripts": executed_scripts,
+            "pdf_export": pdf_info,
+            "file_exports": created_outputs,
+        }
+        yield {"type": "done", "payload": payload}
+
+    def run(
+        self,
+        question: str,
+        prefer_cloud: bool = False,
+        allow_web_search: bool = True,
+        allow_archive_search: bool = True,
+        export_pdf: bool = False,
+        save_to_desktop: bool = False,
+        local_model: Optional[str] = None,
+        think_mode: Optional[bool] = None,
+        conversation_history: Optional[list[dict[str, str]]] = None,
+        archive_top_k: int = 8,
+    ) -> dict[str, Any]:
+        """Otonom asistanı senkron olarak çalıştırır ve son çıktıyı döner."""
+        final_payload: dict[str, Any] = {}
+        for ev in self.stream_run(
+            question=question,
+            prefer_cloud=prefer_cloud,
+            allow_web_search=allow_web_search,
+            allow_archive_search=allow_archive_search,
+            export_pdf=export_pdf,
+            save_to_desktop=save_to_desktop,
+            local_model=local_model,
+            think_mode=think_mode,
+            conversation_history=conversation_history,
+            archive_top_k=archive_top_k,
+        ):
+            if ev.get("type") == "done":
+                final_payload = ev.get("payload") or {}
+        return final_payload

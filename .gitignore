@@ -1,0 +1,32 @@
+# Python & Sanal Ortam
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE & İşletim Sistemi
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Gizli Bilgiler & Ortam Değişkenleri
+.env
+.env.*
+*.pem
+*.key
+
+# Yerel Veritabanları, Qdrant İndeksleri ve Çalışma Alanı (3 GB Pilot / Modeller)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+istanbulzemin_archive.qdrant/
+work/
+exports/
+py_runs/
+*.log

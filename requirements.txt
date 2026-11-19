@@ -1,0 +1,10 @@
+# İstanbulzemin AI — Temel ve Test Bağımlılıkları (Faz 0)
+fastapi>=0.115.0
+uvicorn>=0.32.0
+pydantic>=2.9.0
+httpx>=0.27.0
+pypdf>=5.0.0
+python-docx>=1.1.2
+openpyxl>=3.1.5
+pytest>=8.3.0
+qdrant-client>=1.12.0

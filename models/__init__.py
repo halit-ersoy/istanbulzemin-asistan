@@ -1,0 +1,1 @@
+"""İstanbulzemin AI — Models Paketi."""

@@ -1,0 +1,203 @@
+{
+  "system_status": {
+    "phase": "Faz 0 — Mevcut Sistemi Doğrulama (Baseline)",
+    "architecture": "MVVM",
+    "allowed_roots": [
+      "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\data\\pilot_archive"
+    ],
+    "ollama_online": false,
+    "catalog": {
+      "total_documents": 19,
+      "indexed_documents": 14,
+      "unindexed_problematic_documents": 5,
+      "total_document_versions": 19,
+      "total_sections": 56,
+      "total_section_profiles": 56,
+      "total_document_profiles": 14,
+      "total_extracted_facts": 24,
+      "total_processing_jobs": 70,
+      "total_chunks": 46,
+      "total_cells": 70,
+      "by_health_status": {
+        "corrupted": 1,
+        "empty": 1,
+        "encrypted": 1,
+        "healthy": 14,
+        "partial_ocr": 1,
+        "unsupported": 1
+      }
+    }
+  },
+  "archive_inventory": {
+    "scanned_at": "2026-11-12T11:15:48.976955+00:00",
+    "root_paths": [
+      "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\data\\pilot_archive"
+    ],
+    "total_files": 19,
+    "total_size_bytes": 230062,
+    "supported_accessible_ratio": 0.7895,
+    "by_category": {
+      "excel": 3,
+      "text": 7,
+      "pdf": 2,
+      "cad": 1,
+      "word": 6
+    },
+    "size_by_category": {
+      "excel": 10594,
+      "text": 3883,
+      "pdf": 475,
+      "cad": 34,
+      "word": 215076
+    },
+    "by_extension": {
+      ".xlsx": 3,
+      ".md": 6,
+      ".txt": 1,
+      ".pdf": 2,
+      ".dwg": 1,
+      ".docx": 6
+    },
+    "by_health_status": {
+      "healthy": 14,
+      "empty": 1,
+      "corrupted": 1,
+      "unsupported": 1,
+      "encrypted": 1,
+      "partial_ocr": 1
+    },
+    "problematic_file_count": 5,
+    "problematic_files": [
+      {
+        "path": "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\data\\pilot_archive\\sorunlu_dosyalar\\Bos_Rapor_Taslagi.txt",
+        "name": "Bos_Rapor_Taslagi.txt",
+        "extension": ".txt",
+        "category": "text",
+        "size_bytes": 0,
+        "modified_at": "2026-11-12T11:15:48.960653+00:00",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "health_status": "empty",
+        "confidentiality": "internal",
+        "status_detail": "Dosya 0 bayt (boş).",
+        "page_or_sheet_count": 0
+      },
+      {
+        "path": "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\data\\pilot_archive\\sorunlu_dosyalar\\Bozuk_Sondaj_Logu.pdf",
+        "name": "Bozuk_Sondaj_Logu.pdf",
+        "extension": ".pdf",
+        "category": "pdf",
+        "size_bytes": 44,
+        "modified_at": "2026-11-12T11:15:48.961653+00:00",
+        "sha256": "fe7964d44697f5a3941268f8435b82ab509283c4c392268e88149f9eaf51811a",
+        "health_status": "corrupted",
+        "confidentiality": "internal",
+        "status_detail": "Geçersiz PDF başlığı (%PDF- bulunamadı).",
+        "page_or_sheet_count": 0
+      },
+      {
+        "path": "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\data\\pilot_archive\\sorunlu_dosyalar\\Iksa_Kesit_Plani.dwg",
+        "name": "Iksa_Kesit_Plani.dwg",
+        "extension": ".dwg",
+        "category": "cad",
+        "size_bytes": 34,
+        "modified_at": "2026-11-12T11:15:48.962654+00:00",
+        "sha256": "07a437243fb660a74e1d206322ca3c47915ef580f6c19908872fa5b4bd7bccb0",
+        "health_status": "unsupported",
+        "confidentiality": "internal",
+        "status_detail": "Uzantı (.dwg) Faz 0 metin çıkarıcı tarafından desteklenmiyor.",
+        "page_or_sheet_count": 0
+      },
+      {
+        "path": "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\data\\pilot_archive\\sorunlu_dosyalar\\Sifreli_Finans_Tablosu.xlsx",
+        "name": "Sifreli_Finans_Tablosu.xlsx",
+        "extension": ".xlsx",
+        "category": "excel",
+        "size_bytes": 29,
+        "modified_at": "2026-11-12T11:15:48.961653+00:00",
+        "sha256": "a80314b38ad8d78b47d00afcdce9d6ce127d97e46d6c8a0cb22328c54c59f914",
+        "health_status": "encrypted",
+        "confidentiality": "internal",
+        "status_detail": "Şifreli Excel dosyası (OLE2 Compound Document).",
+        "page_or_sheet_count": 0
+      },
+      {
+        "path": "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\data\\pilot_archive\\sorunlu_dosyalar\\Taranmis_Eski_Harita.pdf",
+        "name": "Taranmis_Eski_Harita.pdf",
+        "extension": ".pdf",
+        "category": "pdf",
+        "size_bytes": 431,
+        "modified_at": "2026-11-12T11:15:48.962654+00:00",
+        "sha256": "b3e44df802e407df3d586bb3d4b3a7db17bc868565f04a061077f7d8de3e44bd",
+        "health_status": "partial_ocr",
+        "confidentiality": "internal",
+        "status_detail": "Taranmış veya metin katmanı olmayan PDF (1 sayfa). OCR gerekli.",
+        "page_or_sheet_count": 1
+      }
+    ]
+  },
+  "baseline_evaluation": {
+    "evaluated_at": "2026-11-12T11:15:50.068350+00:00",
+    "total_questions": 120,
+    "hit_rate_at_1": 0.9815,
+    "hit_rate_at_5": 1.0,
+    "hit_rate_at_10": 1.0,
+    "mean_keyword_recall": 0.963,
+    "abstention_accuracy": 1.0,
+    "mean_latency_ms": 6.516,
+    "p95_latency_ms": 7.775,
+    "by_category": {
+      "exact_code": {
+        "count": 24,
+        "hit_rate_at_1": 1.0,
+        "hit_rate_at_5": 1.0,
+        "hit_rate_at_10": 1.0,
+        "mean_keyword_recall": 1.0,
+        "mean_latency_ms": 6.227
+      },
+      "contract_clause": {
+        "count": 24,
+        "hit_rate_at_1": 0.9167,
+        "hit_rate_at_5": 1.0,
+        "hit_rate_at_10": 1.0,
+        "mean_keyword_recall": 1.0,
+        "mean_latency_ms": 6.493
+      },
+      "technical_topic": {
+        "count": 24,
+        "hit_rate_at_1": 1.0,
+        "hit_rate_at_5": 1.0,
+        "hit_rate_at_10": 1.0,
+        "mean_keyword_recall": 0.9167,
+        "mean_latency_ms": 6.933
+      },
+      "excel_calc": {
+        "count": 18,
+        "hit_rate_at_1": 1.0,
+        "hit_rate_at_5": 1.0,
+        "hit_rate_at_10": 1.0,
+        "mean_keyword_recall": 1.0,
+        "mean_latency_ms": 6.471
+      },
+      "multi_doc": {
+        "count": 18,
+        "hit_rate_at_1": 1.0,
+        "hit_rate_at_5": 1.0,
+        "hit_rate_at_10": 1.0,
+        "mean_keyword_recall": 0.8889,
+        "mean_latency_ms": 6.904
+      },
+      "missing_info": {
+        "count": 12,
+        "hit_rate_at_1": 1.0,
+        "hit_rate_at_5": 1.0,
+        "hit_rate_at_10": 1.0,
+        "mean_keyword_recall": 1.0,
+        "mean_latency_ms": 5.794
+      }
+    },
+    "acceptance_targets_check": {
+      "hit_at_10_target_90pct": true,
+      "abstention_target_100pct": true
+    }
+  }
+}

@@ -1,0 +1,2 @@
+# Optional isolated PDF/OCR pilot environment; keep out of the main .venv.
+docling==2.150.0
