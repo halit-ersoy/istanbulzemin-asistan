@@ -433,6 +433,41 @@ class CatalogModel:
                 id INTEGER PRIMARY KEY, file_path TEXT NOT NULL, status TEXT NOT NULL,
                 detail TEXT NOT NULL, recorded_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS task_runs (
+                task_id TEXT PRIMARY KEY,
+                task_type TEXT NOT NULL,
+                session_id TEXT,
+                query TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                model_name TEXT,
+                model_digest TEXT,
+                source_versions_json TEXT NOT NULL DEFAULT '[]',
+                error_message TEXT,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                metrics_json TEXT NOT NULL DEFAULT '{}',
+                attempt_count INTEGER NOT NULL DEFAULT 1,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS task_steps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES task_runs(task_id) ON DELETE CASCADE,
+                step_name TEXT NOT NULL,
+                step_order INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                started_at TEXT,
+                finished_at TEXT,
+                duration_ms REAL,
+                input_json TEXT NOT NULL DEFAULT '{}',
+                output_json TEXT NOT NULL DEFAULT '{}',
+                error_message TEXT,
+                metrics_json TEXT NOT NULL DEFAULT '{}',
+                UNIQUE(task_id, step_name)
+            );
+            CREATE INDEX IF NOT EXISTS idx_task_runs_status ON task_runs(status, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, step_order);
             CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
             INSERT OR IGNORE INTO schema_migrations VALUES(2, datetime('now'));
             CREATE INDEX IF NOT EXISTS idx_sections_version ON sections(version_id);
@@ -786,12 +821,17 @@ class CatalogModel:
                 "icin", "olan", "ve", "veya", "hakkinda", "ilgili", "bul", "getir",
                 "ozetle", "acikla", "goster", "belge", "belgesi", "belgesindeki",
             }
-            q_tokens = [
+            q_tokens_all = [
                 tok for tok in re.findall(r"[a-z0-9%]+", norm_q)
                 if len(tok) >= 2 and tok not in q_stop
             ]
+            fname_norm = normalize_turkish(str(canonical.get("file_name") or "").lower())
+            fname_tokens = set(re.findall(r"[a-z0-9]+", fname_norm))
+            for fn_tok in list(fname_tokens):
+                fname_tokens.update(re.findall(r"[a-z]+|[0-9]+", fn_tok))
+            q_tokens = [tok for tok in q_tokens_all if tok not in fname_tokens] or q_tokens_all
             # Build candidate windows covering the entire full_text without overlap
-            win_size = min(1400, max(600, safe_limit // 3))
+            win_size = min(700, max(450, safe_limit // 5))
             windows: list[tuple[int, int]] = []
             pos = 0
             while pos < total_chars:
@@ -818,9 +858,18 @@ class CatalogModel:
 
             if scored_wins:
                 scored_wins.sort(key=lambda item: (-item[0], item[1]))
+                top_sc = scored_wins[0][0]
+                if top_sc >= 5.0:
+                    min_keep_sc = max(2.0, top_sc * 0.55)
+                elif top_sc >= 3.0:
+                    min_keep_sc = max(1.5, top_sc * 0.40)
+                else:
+                    min_keep_sc = 0.0
                 selected_wins: list[tuple[int, int]] = []
                 used_chars = 0
-                for _sc, ws, we in scored_wins:
+                for sc, ws, we in scored_wins:
+                    if selected_wins and sc < min_keep_sc:
+                        continue
                     w_len = we - ws
                     if selected_wins and used_chars + w_len > safe_limit:
                         continue
@@ -828,7 +877,6 @@ class CatalogModel:
                     used_chars += w_len
                     if used_chars >= safe_limit:
                         break
-                selected_wins.sort(key=lambda item: item[0])
 
                 # Expand adjacent neighbors for contiguous context when room allows
                 parts: list[str] = []
@@ -840,8 +888,8 @@ class CatalogModel:
                     matched_meta.append({"char_start": ws, "char_end": we, "page_number": ps})
 
                 text_out = "\n\n---\n\n".join(parts)
-                r_start = selected_wins[0][0]
-                r_end = selected_wins[-1][1]
+                r_start = min(ws for ws, _ in selected_wins)
+                r_end = max(we for _, we in selected_wins)
                 p_start, p_end = self._resolve_pages_for_range(r_start, r_end, sections, spans)
                 is_complete = len(selected_wins) == len(windows)
                 has_more_q = len(scored_wins) > len(selected_wins)

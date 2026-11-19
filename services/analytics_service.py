@@ -326,9 +326,17 @@ class AnalyticsService:
         # not turn a restricted question into an unrestricted total.
         vocabulary = " ".join([table.file_name, table.sheet_name, *table.headers, *recognized_values])
         known = set(re.findall(r"[a-z0-9]+", normalize_turkish(vocabulary)))
-        known.update("toplam ortalama maksimum minimum en yuksek dusuk kac adet sayi hesapla hesaplama ne kadar nedir tutar ve veya ile icin sadece yalnizca yalniz olan ait bana ver goster lutfen sayfa belge dosya tablo butun tum personel yil donem".split())
+        known.update("toplam ortalama maksimum minimum en yuksek dusuk kac adet sayi hesapla hesaplama ne kadar nedir tutar ve veya ile icin sadece yalnizca yalniz olan ait bana ver goster lutfen sayfa belge dosya tablo sutun genel ic rakam deger tl butun tum personel yil donem".split())
         known.update(years)
-        suffixes = ("i", "u", "a", "e", "in", "un", "nin", "nun", "lar", "ler", "lari", "leri", "larin", "lerin", "da", "de", "nda", "nde", "daki", "deki", "sinda", "sinde", "sindaki", "sindeki", "si", "sini")
+        suffixes = (
+            "i", "u", "a", "e", "in", "un", "ini", "unu", "nin", "nun", "inin", "unun",
+            "lar", "ler", "lari", "leri", "larin", "lerin",
+            "da", "de", "nda", "nde", "daki", "deki", "ndaki", "ndeki",
+            "inda", "inde", "indaki", "indeki",
+            "sinda", "sinde", "sindaki", "sindeki",
+            "sunda", "sunde", "sundaki", "sundeki",
+            "si", "sini", "su", "sunu", "sunun",
+        )
         unknown = [word for word in re.findall(r"[a-z0-9]+", q)
                    if word not in known and not any(word == base + suffix for base in known for suffix in suffixes)]
         if unknown:

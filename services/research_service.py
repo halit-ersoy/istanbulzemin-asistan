@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from typing import Any, Optional
 
@@ -38,6 +39,7 @@ from services.analytics_service import AnalyticsService
 from services.relation_service import RelationService
 from services.response_contract import finalize_contract_fields
 from services.retrieval_service import MultiLevelSearchResult, RetrievalService
+from services.task_registry_service import TaskRegistryService
 
 _ORIG_PROVIDER_SYNTH_BLOCKS = ProviderModel.synthesize_research_blocks
 _ORIG_PROVIDER_CALL_OLLAMA = ProviderModel.call_ollama_api
@@ -70,6 +72,7 @@ class ResearchService:
         self.provider = provider or ProviderModel(SecurityPolicy())
         self.analytics = analytics_service or AnalyticsService(catalog)
         self.relations = relation_service or RelationService(catalog)
+        self.task_registry = TaskRegistryService(catalog)
 
     def _is_provider_ready(self, plan: ResearchPlan) -> bool:
         p = self.provider
@@ -89,7 +92,14 @@ class ResearchService:
             return True
         return bool(self.ollama.is_available())
 
-    def execute_research(self, plan: ResearchPlan, prefer_cloud: Optional[bool] = None) -> ResearchResult:
+    def execute_research(
+        self,
+        plan: ResearchPlan,
+        prefer_cloud: Optional[bool] = None,
+        task_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+        resume_task_id: Optional[str] = None,
+    ) -> ResearchResult:
         """Soru yönlendirme planını yürütür ve kaynaklı araştırma sonucunu döner."""
         if prefer_cloud is not None:
             plan.prefer_cloud = prefer_cloud
@@ -105,6 +115,44 @@ class ResearchService:
             extra_coverage["active_filters"] = dict(plan.active_filters)
 
         strategy = plan.strategy
+        if strategy == ResearchStrategy.STRUCTURED_ANALYTICS and getattr(plan, "target_doc_ids", None):
+            t_ids = [int(i) for i in plan.target_doc_ids]
+            placeholders = ",".join("?" for _ in t_ids)
+            has_cells = self.catalog._conn.execute(
+                f"SELECT 1 FROM cells WHERE doc_id IN ({placeholders}) LIMIT 1",
+                tuple(t_ids),
+            ).fetchone()
+            if not has_cells:
+                strategy = ResearchStrategy.SECTION_DEEP_READ
+                plan.strategy = strategy
+        model_label = self.provider.gemini_model if plan.prefer_cloud else self.provider.ollama_model
+        resumed_completed: dict[str, dict[str, Any]] = {}
+        if resume_task_id:
+            resume_info = self.task_registry.prepare_resume(resume_task_id)
+            active_task_id = resume_task_id
+            resumed_completed = dict(resume_info.get("completed_steps") or {})
+        else:
+            active_task_id = self.task_registry.create_task(
+                task_type=f"research:{strategy.value}",
+                query=plan.query,
+                task_id=task_id,
+                model_name=model_label,
+                initial_status="running",
+            )
+
+        reg_ev = self.task_registry.get_cancel_event(active_task_id)
+        eff_ev = cancel_event if cancel_event is not None else reg_ev
+
+        def _is_cancelled() -> bool:
+            if eff_ev.is_set() or reg_ev.is_set():
+                return True
+            if self.task_registry.is_cancelled(active_task_id):
+                eff_ev.set()
+                return True
+            return False
+
+        extra_coverage["task_id"] = active_task_id
+
         # These prototype strategies have a fixed two-stage workflow. Refuse
         # insufficient budgets before retrieval instead of overrunning silently.
         two_step = {
@@ -116,6 +164,17 @@ class ResearchService:
         if plan.max_steps < (2 if strategy in two_step else 1):
             budget_msg = "Bu araştırma için adım bütçesi yetersiz; işlem başlatılmadı."
             budget_warn = "Araştırma adım sınırı artırılmalı."
+            self.task_registry.fail_step(active_task_id, "validate", budget_warn)
+            self.task_registry.fail_step(active_task_id, "publish", budget_warn)
+            self.task_registry.finish_task(
+                active_task_id,
+                status="failed",
+                error_message=budget_warn,
+                payload={"status": "failed", "answer_preview": budget_msg},
+                metrics={"elapsed_ms": round((time.perf_counter() - start_t) * 1000.0, 2)},
+                model_name=model_label,
+            )
+            extra_coverage["task_progress"] = self.task_registry.estimate_progress(active_task_id)
             contract = finalize_contract_fields(
                 mode=f"research:{strategy.value}",
                 knowledge_type="archive",
@@ -143,27 +202,82 @@ class ResearchService:
                 file_exports=contract["file_exports"],
             )
 
-        if strategy == ResearchStrategy.EXACT_DOCUMENT:
-            final_text = self._execute_exact_document(plan, steps_executed, sources_cited, unresolved)
-        elif strategy == ResearchStrategy.DOCUMENT_SUMMARY:
-            final_text = self._execute_document_summary(
-                plan, steps_executed, sources_cited, unresolved, extra_coverage=extra_coverage
+        if _is_cancelled():
+            cancel_msg = "Araştırma görevi kullanıcı isteğiyle iptal edildi."
+            self.task_registry.fail_step(active_task_id, "search", cancel_msg, cancelled=True)
+            self.task_registry.finish_task(
+                active_task_id,
+                status="cancelled",
+                error_message=cancel_msg,
+                metrics={"elapsed_ms": round((time.perf_counter() - start_t) * 1000.0, 2)},
+                model_name=model_label,
             )
-        elif strategy == ResearchStrategy.MULTI_DOCUMENT_COMPARE:
-            final_text = self._execute_multi_doc_compare(plan, steps_executed, sources_cited, unresolved)
-        elif strategy == ResearchStrategy.SECTION_DEEP_READ:
-            final_text = self._execute_section_deep_read(
-                plan, steps_executed, sources_cited, unresolved, extra_coverage=extra_coverage
+            extra_coverage["task_progress"] = self.task_registry.estimate_progress(active_task_id)
+            contract = finalize_contract_fields(
+                mode=f"research:{strategy.value}",
+                knowledge_type="archive",
+                answer_text=cancel_msg,
+                citations=[],
+                catalog=self.catalog,
+                warnings=[cancel_msg],
+                verified=False,
+                cancelled=True,
+                extra_coverage=extra_coverage or None,
             )
-        elif strategy == ResearchStrategy.STRUCTURED_ANALYTICS:
-            final_text = self._execute_structured_analytics(
-                plan, steps_executed, sources_cited, unresolved, calculations=calculations
+            return ResearchResult(
+                query=plan.query,
+                strategy=strategy,
+                plan=plan,
+                final_synthesis=cancel_msg,
+                unresolved_questions=[cancel_msg],
+                status=contract["status"],
+                coverage=contract["coverage"],
+                calculations=contract["calculations"],
+                warnings=contract["warnings"],
+                file_exports=contract["file_exports"],
             )
-        elif strategy == ResearchStrategy.ENTITY_RELATION:
-            final_text = self._execute_entity_relation(plan, steps_executed, sources_cited, unresolved)
-        else:
-            final_text = self._execute_hybrid_general(plan, steps_executed, sources_cited, unresolved)
 
+        if "search" not in resumed_completed:
+            self.task_registry.start_step(active_task_id, "search", input_data={"query": plan.query, "strategy": strategy.value})
+        if "read" not in resumed_completed:
+            self.task_registry.start_step(active_task_id, "read", input_data={"strategy": strategy.value})
+        self.task_registry.start_step(active_task_id, "produce", input_data={"strategy": strategy.value})
+
+        try:
+            if strategy == ResearchStrategy.EXACT_DOCUMENT:
+                final_text = self._execute_exact_document(plan, steps_executed, sources_cited, unresolved)
+            elif strategy == ResearchStrategy.DOCUMENT_SUMMARY:
+                final_text = self._execute_document_summary(
+                    plan, steps_executed, sources_cited, unresolved, extra_coverage=extra_coverage
+                )
+            elif strategy == ResearchStrategy.MULTI_DOCUMENT_COMPARE:
+                final_text = self._execute_multi_doc_compare(plan, steps_executed, sources_cited, unresolved)
+            elif strategy == ResearchStrategy.SECTION_DEEP_READ:
+                final_text = self._execute_section_deep_read(
+                    plan, steps_executed, sources_cited, unresolved, extra_coverage=extra_coverage
+                )
+            elif strategy == ResearchStrategy.STRUCTURED_ANALYTICS:
+                self.task_registry.start_step(active_task_id, "calculate", input_data={"strategy": strategy.value})
+                final_text = self._execute_structured_analytics(
+                    plan, steps_executed, sources_cited, unresolved, calculations=calculations
+                )
+            elif strategy == ResearchStrategy.ENTITY_RELATION:
+                final_text = self._execute_entity_relation(plan, steps_executed, sources_cited, unresolved)
+            else:
+                final_text = self._execute_hybrid_general(plan, steps_executed, sources_cited, unresolved)
+        except Exception as exc:
+            err_msg = f"Araştırma yürütme hatası: {type(exc).__name__}: {exc}"
+            self.task_registry.fail_step(active_task_id, "produce", err_msg)
+            self.task_registry.finish_task(
+                active_task_id,
+                status="failed",
+                error_message=err_msg,
+                metrics={"elapsed_ms": round((time.perf_counter() - start_t) * 1000.0, 2)},
+                model_name=model_label,
+            )
+            raise
+
+        is_cancelled = _is_cancelled()
         elapsed_ms = round((time.perf_counter() - start_t) * 1000.0, 2)
         has_resumable = bool(extra_coverage.get("resumable_task"))
         is_budget_exceeded = (len(steps_executed) > plan.max_steps) or has_resumable
@@ -175,6 +289,38 @@ class ResearchService:
         is_fallback = any("extractive_fallback" in (s.action or "").lower() for s in steps_executed)
         abstained = missing_ev and bool(unresolved)
 
+        if is_cancelled:
+            cancel_msg = "Araştırma görevi kullanıcı isteğiyle iptal edildi."
+            if cancel_msg not in unresolved:
+                unresolved.append(cancel_msg)
+            self.task_registry.fail_step(active_task_id, "produce", cancel_msg, cancelled=True)
+            self.task_registry.fail_step(active_task_id, "validate", cancel_msg, cancelled=True)
+            self.task_registry.fail_step(active_task_id, "publish", cancel_msg, cancelled=True)
+        else:
+            if "search" not in resumed_completed:
+                self.task_registry.complete_step(
+                    active_task_id,
+                    "search",
+                    output_data={"sources_count": len(sources_cited), "steps": [s.action for s in steps_executed[:2]]},
+                    source_versions=sources_cited,
+                )
+            if "read" not in resumed_completed:
+                self.task_registry.complete_step(
+                    active_task_id,
+                    "read",
+                    output_data={"sources_count": len(sources_cited), "resumable_task": extra_coverage.get("resumable_task")},
+                    source_versions=sources_cited,
+                )
+            if calculations:
+                self.task_registry.complete_step(active_task_id, "calculate", output_data={"calculations": calculations})
+            else:
+                self.task_registry.skip_step(active_task_id, "calculate", reason="Tablo hesaplaması gerekmedi.")
+            self.task_registry.complete_step(
+                active_task_id,
+                "produce",
+                output_data={"synthesis_chars": len(final_text or ""), "is_fallback": is_fallback},
+            )
+
         contract = finalize_contract_fields(
             mode=f"research:{strategy.value}",
             knowledge_type="archive",
@@ -184,14 +330,46 @@ class ResearchService:
             calculations=calculations,
             warnings=unresolved,
             abstained=abstained,
-            verified=(not unresolved and not missing_ev and not is_fallback and not has_resumable),
+            verified=(not unresolved and not missing_ev and not is_fallback and not has_resumable and not is_cancelled),
             missing_evidence=missing_ev,
             needs_clarification=needs_clarification,
             is_fallback=is_fallback,
             budget_exceeded=is_budget_exceeded,
+            cancelled=is_cancelled,
             evidence_char_count=len(final_text or ""),
             extra_coverage=extra_coverage or None,
         )
+
+        if not is_cancelled:
+            self.task_registry.start_step(active_task_id, "validate")
+            self.task_registry.complete_step(
+                active_task_id,
+                "validate",
+                output_data={"status": contract["status"], "verified": contract["coverage"].get("verified")},
+            )
+            self.task_registry.start_step(active_task_id, "publish")
+            self.task_registry.complete_step(
+                active_task_id,
+                "publish",
+                output_data={"status": contract["status"], "sources_count": len(contract["citations"])},
+            )
+
+        self.task_registry.finish_task(
+            active_task_id,
+            status=contract["status"],
+            error_message="; ".join(contract["warnings"]) if contract["status"] in {"failed", "cancelled"} else None,
+            payload={"status": contract["status"], "strategy": strategy.value, "answer_preview": (final_text or "")[:500]},
+            source_versions=contract["citations"],
+            metrics={
+                "elapsed_ms": elapsed_ms,
+                "steps_executed": len(steps_executed),
+                "sources_count": len(contract["citations"]),
+            },
+            model_name=model_label,
+        )
+        progress_snapshot = self.task_registry.estimate_progress(active_task_id)
+        contract["coverage"]["task_id"] = active_task_id
+        contract["coverage"]["task_progress"] = progress_snapshot
 
         return ResearchResult(
             query=plan.query,
@@ -241,14 +419,20 @@ class ResearchService:
 
         effective_q = " ".join(plan.ai_search_queries) if plan.ai_analysis_used and plan.ai_search_queries else query
         norm_q = normalize_turkish(effective_q.lower())
+        meta_stop = _QUERY_STOPWORDS | {
+            "var", "yok", "midir", "mudur", "mi", "mu", "yer", "aliyor",
+            "arsiv", "arsivde", "belge", "belgesi", "belgesinde", "belgesindeki", "belgenin",
+            "dosya", "dosyasi", "dosyasinda", "dosyasindeki", "dosyasina",
+            "gore", "olarak", "kadar", "bilgisi", "bilgisini", "icinde", "icindeki",
+            "aktif", "surum", "surumu", "surumunde", "son", "kismi",
+        }
         q_tokens = [
-            tok for tok in norm_q.replace("-", " ").split()
-            if len(tok) >= 3 and tok not in _QUERY_STOPWORDS
+            tok for tok in re.findall(r"[a-z0-9]+", norm_q)
+            if len(tok) >= 3 and tok not in meta_stop
         ]
 
         max_vec = 0.0
         any_lexical_or_fts = False
-        any_token_overlap = False
         uses_dense_qdrant = False
 
         vs = getattr(self.retrieval, "vector_store", None)
@@ -257,6 +441,7 @@ class ResearchService:
             if col_dim and col_dim != self.ollama.vector_dim:
                 uses_dense_qdrant = True
 
+        haystack_parts: list[str] = []
         for h in hits[:5]:
             meta = h.metadata or {}
             if meta.get("fts_matched") or float(meta.get("lexical_score") or 0.0) > 0.0:
@@ -268,25 +453,46 @@ class ResearchService:
                 col_dim = vs.collection_dim()
                 if col_dim and col_dim != self.ollama.vector_dim:
                     uses_dense_qdrant = True
+            haystack_parts.append(normalize_turkish(f"{h.file_name} {h.title} {h.content}".lower()))
 
-            haystack = normalize_turkish(f"{h.file_name} {h.title} {h.content}".lower())
-            if any(tok in haystack for tok in q_tokens):
-                any_token_overlap = True
+        haystack_all = " ".join(haystack_parts)
+        haystack_words = set(re.findall(r"[a-z0-9]+", haystack_all))
 
         if plan.target_documents and plan.strategy != ResearchStrategy.MULTI_DOCUMENT_COMPARE:
             code_matched = any(
-                normalize_turkish(code.lower()) in normalize_turkish(f"{h.file_name} {h.title} {h.content}".lower())
+                normalize_turkish(code.lower()) in haystack_all
                 for code in plan.target_documents
-                for h in hits[:5]
             )
             if not code_matched:
                 return False
 
-        if any_lexical_or_fts or any_token_overlap:
+        def _tok_in_haystack(tok: str) -> bool:
+            if tok in haystack_words:
+                return True
+            if len(tok) >= 5:
+                stem = tok[:5]
+                if any(len(w) >= 5 and (w.startswith(stem) or tok.startswith(w[:5])) for w in haystack_words):
+                    return True
+            return False
+
+        matched_tokens = [tok for tok in q_tokens if _tok_in_haystack(tok)]
+        any_token_overlap = bool(matched_tokens)
+        match_ratio = (len(matched_tokens) / len(q_tokens)) if q_tokens else 0.0
+
+        explicit_years = [t for t in q_tokens if re.fullmatch(r"(?:19|20)\d{2}", t)]
+        if explicit_years and not any(y in haystack_words for y in explicit_years):
+            if not (uses_dense_qdrant and max_vec >= 0.45):
+                return False
+
+        if q_tokens and len(q_tokens) >= 4 and match_ratio < 0.50:
+            if not (uses_dense_qdrant and max_vec >= 0.45):
+                return False
+
+        if any_token_overlap and (any_lexical_or_fts or match_ratio >= 0.50):
             return True
         if uses_dense_qdrant:
             return max_vec >= 0.35
-        return max_vec >= 0.16 or len(hits) > 0
+        return max_vec >= 0.30 and any_token_overlap
 
     @staticmethod
     def _effective_search_queries(plan: ResearchPlan) -> list[str]:

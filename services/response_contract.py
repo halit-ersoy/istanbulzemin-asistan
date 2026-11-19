@@ -8,11 +8,13 @@ STATUS_COMPLETED = "completed"
 STATUS_PARTIAL = "partial"
 STATUS_FAILED = "failed"
 STATUS_NEEDS_CLARIFICATION = "needs_clarification"
+STATUS_CANCELLED = "cancelled"
 VALID_STATUSES = {
     STATUS_COMPLETED,
     STATUS_PARTIAL,
     STATUS_FAILED,
     STATUS_NEEDS_CLARIFICATION,
+    STATUS_CANCELLED,
 }
 
 
@@ -189,8 +191,11 @@ def resolve_response_status(
     validation_rejected: bool = False,
     is_fallback: bool = False,
     budget_exceeded: bool = False,
+    cancelled: bool = False,
 ) -> str:
     """Ortak sonuç sözleşmesi durumunu belirler; hata/kesilme/reddedilme asla `completed` olmaz."""
+    if cancelled:
+        return STATUS_CANCELLED
     if not has_answer or validation_rejected or (stream_error and is_fallback) or (budget_exceeded and abstained):
         return STATUS_FAILED
     if needs_clarification:
@@ -221,6 +226,7 @@ def finalize_contract_fields(
     validation_rejected: bool = False,
     is_fallback: bool = False,
     budget_exceeded: bool = False,
+    cancelled: bool = False,
     evidence_char_count: int = 0,
     extra_coverage: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
@@ -240,12 +246,13 @@ def finalize_contract_fields(
         validation_rejected=validation_rejected,
         is_fallback=is_fallback,
         budget_exceeded=budget_exceeded,
+        cancelled=cancelled,
     )
     coverage = build_coverage(
         mode=mode,
         knowledge_type=knowledge_type,
         citations=enriched_cites,
-        verified=verified and not truncated and not stream_error and not validation_rejected,
+        verified=verified and not truncated and not stream_error and not validation_rejected and not cancelled,
         numeric_verified=numeric_verified,
         semantic_verified=semantic_verified,
         truncated=truncated or stream_error,

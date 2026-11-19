@@ -11,8 +11,11 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -22,7 +25,8 @@ from models.schemas import ConfidentialityLevel
 from services.answer_validation import verify_answer_claims
 from services.pdf_export_service import PdfExportService
 from services.python_executor_service import PythonExecutorService
-from services.response_contract import finalize_contract_fields
+from services.response_contract import enrich_citations, finalize_contract_fields
+from services.task_registry_service import TaskRegistryService
 from services.web_search_service import WebSearchService
 
 
@@ -38,6 +42,7 @@ class GeneralAssistantService:
     ) -> None:
         self.engine = engine
         self.web_search = web_search or WebSearchService()
+        self.task_registry = TaskRegistryService(self.engine.catalog)
         db_path = getattr(engine.catalog, "db_path", ":memory:")
         if db_path and str(db_path) != ":memory:":
             base_work = Path(db_path).resolve().parent
@@ -54,6 +59,17 @@ class GeneralAssistantService:
                 desktop_dir=self.pdf_export.desktop_dir,
                 work_root=base_work / "py_runs",
             )
+
+    @staticmethod
+    def _accepts_kwarg(fn: Any, kw: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kw:
+                return True
+        return False
 
     def _select_model_provider(self, prefer_cloud: bool) -> str:
         if not prefer_cloud:
@@ -380,6 +396,7 @@ class GeneralAssistantService:
         question: str = "",
         save_to_desktop: bool = False,
         doc_coverage_tracker: Optional[dict[tuple[int, Optional[int]], dict[str, Any]]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
         tname = tool_name.strip().lower()
@@ -649,14 +666,16 @@ class GeneralAssistantService:
                 for s in sources
             ]
 
-            res = self.python_executor.execute(
-                code,
-                extra_env=extra_env,
-                expected_outputs=expected_outputs,
-                expected_type=str(expected_type) if expected_type else None,
-                save_to_desktop=wants_desktop,
-                source_manifest=source_manifest,
-            )
+            py_kw: dict[str, Any] = {
+                "extra_env": extra_env,
+                "expected_outputs": expected_outputs,
+                "expected_type": str(expected_type) if expected_type else None,
+                "save_to_desktop": wants_desktop,
+                "source_manifest": source_manifest,
+            }
+            if cancel_event is not None and self._accepts_kwarg(self.python_executor.execute, "cancel_event"):
+                py_kw["cancel_event"] = cancel_event
+            res = self.python_executor.execute(code, **py_kw)
             outs = (res.get("created_outputs") or res.get("created_pdfs") or []) if res.get("ok") else []
             rejected = list(res.get("rejected_outputs") or [])
             exec_warnings = list(res.get("warnings") or [])
@@ -736,8 +755,12 @@ class GeneralAssistantService:
         conversation_history: Optional[list[dict[str, str]]] = None,
         archive_top_k: int = 8,
         prepared_context: Optional[Any] = None,
+        task_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+        resume_task_id: Optional[str] = None,
     ) -> Iterator[dict[str, Any]]:
         """Otonom araç çağrılı asistanı canlı düşünme ve token akışıyla yürütür."""
+        run_started_t = time.perf_counter()
         provider = self.engine.provider
         clean_local_model = (local_model or "").strip() or None
         if clean_local_model and "cloud" in clean_local_model.lower():
@@ -745,6 +768,7 @@ class GeneralAssistantService:
         provider_name = self._select_model_provider(prefer_cloud=prefer_cloud)
         active_local_name = clean_local_model or provider.ollama_model
         effective_think = provider.get_think_enabled() if think_mode is None else bool(think_mode)
+        model_label = provider.gemini_model if provider_name == "cloud_gemini" else active_local_name
 
         if prepared_context is not None and getattr(prepared_context, "needs_clarification", False):
             clar_q = str(
@@ -752,9 +776,17 @@ class GeneralAssistantService:
                 or "Devam sorunuz için hangi belge veya dönemi kastettiğinizi netleştirin."
             )
             ctx_used = dict(getattr(prepared_context, "context_used", None) or {})
+            clar_task_id = self.task_registry.create_task(
+                task_type="assistant",
+                query=question,
+                task_id=task_id,
+                model_name=model_label,
+                initial_status="running",
+            )
             yield {
                 "type": "status",
                 "stage": "clarification",
+                "task_id": clar_task_id,
                 "message": "Belirsiz referans için kısa netleştirme isteniyor…",
             }
             yield {"type": "sources", "sources": []}
@@ -768,9 +800,21 @@ class GeneralAssistantService:
                 abstained=True,
                 verified=False,
                 needs_clarification=True,
-                extra_coverage={"context_used": ctx_used},
+                extra_coverage={"context_used": ctx_used, "task_id": clar_task_id},
+            )
+            self.task_registry.complete_step(clar_task_id, "validate", output_data={"needs_clarification": True})
+            self.task_registry.complete_step(clar_task_id, "publish", output_data={"status": contract["status"]})
+            for opt_step in ("search", "read", "calculate", "produce"):
+                self.task_registry.skip_step(clar_task_id, opt_step, reason="Netleştirme aşamasında gerekmedi.")
+            self.task_registry.finish_task(
+                clar_task_id,
+                status="partial",
+                payload={"status": contract["status"], "answer_text": clar_q},
+                metrics={"elapsed_ms": round((time.perf_counter() - run_started_t) * 1000.0, 2)},
+                model_name="context_clarification",
             )
             payload = {
+                "task_id": clar_task_id,
                 "question": question,
                 "answer_text": clar_q,
                 "provider_used": "context_clarification",
@@ -795,9 +839,43 @@ class GeneralAssistantService:
             else ""
         ) or question
 
+        resumed_completed: dict[str, dict[str, Any]] = {}
+        if resume_task_id:
+            resume_info = self.task_registry.prepare_resume(resume_task_id)
+            active_task_id = resume_task_id
+            resumed_completed = dict(resume_info.get("completed_steps") or {})
+        else:
+            active_task_id = self.task_registry.create_task(
+                task_type="assistant",
+                query=effective_question,
+                task_id=task_id,
+                model_name=model_label,
+                initial_status="running",
+            )
+
+        registry_cancel_event = self.task_registry.get_cancel_event(active_task_id)
+        if cancel_event is not None:
+            effective_cancel_event = cancel_event
+            if registry_cancel_event.is_set():
+                effective_cancel_event.set()
+        else:
+            effective_cancel_event = registry_cancel_event
+
+        def _is_cancelled() -> bool:
+            if effective_cancel_event.is_set():
+                return True
+            if registry_cancel_event.is_set():
+                effective_cancel_event.set()
+                return True
+            if self.task_registry.is_cancelled(active_task_id):
+                effective_cancel_event.set()
+                return True
+            return False
+
         yield {
             "type": "status",
             "stage": "plan",
+            "task_id": active_task_id,
             "message": (
                 "YZ Asistan başlatıldı (Bulut Gemini)…"
                 if provider_name == "cloud_gemini"
@@ -807,6 +885,10 @@ class GeneralAssistantService:
 
         history: list[dict[str, str]] = []
         notes: list[str] = []
+        if resume_task_id and resumed_completed:
+            notes.append(
+                f"Görev {active_task_id} kaldığı yerden devam ettirildi (korunan adımlar: {', '.join(resumed_completed.keys())})."
+            )
         if prepared_context is not None and (getattr(prepared_context, "context_used", None) or {}).get("applied"):
             notes.append(f"Oturum bağlamı uygulandı: {effective_question[:160]}")
         sources: list[dict[str, Any]] = []
@@ -825,6 +907,43 @@ class GeneralAssistantService:
         stream_warnings: list[str] = []
         archive_tool_called = False
         web_tool_called = False
+        is_cancelled = False
+
+        # Önceki denemede tamamlanan search/read/calculate adımlarının verilerini geri yükle
+        for done_step_name in ("search", "read", "calculate"):
+            step_out = resumed_completed.get(done_step_name)
+            if not isinstance(step_out, dict):
+                continue
+            for src in step_out.get("sources") or []:
+                if not isinstance(src, dict):
+                    continue
+                s_key = (
+                    src.get("url")
+                    or f"doc:{src.get('doc_id')}:{src.get('chunk_index') or src.get('char_start')}"
+                )
+                if s_key not in seen_source_keys:
+                    seen_source_keys.add(s_key)
+                    sources.append(src)
+            for ev_item in step_out.get("evidence_entries") or []:
+                if isinstance(ev_item, dict):
+                    evidence_entries.append(ev_item)
+            for calc_item in step_out.get("calculations") or []:
+                if isinstance(calc_item, dict):
+                    calculations.append(calc_item)
+            if step_out.get("tool_sig"):
+                seen_tool_sigs.add(str(step_out["tool_sig"]))
+            if step_out.get("archive_tool_called"):
+                archive_tool_called = True
+            if step_out.get("web_tool_called"):
+                web_tool_called = True
+            if step_out.get("tool_call_raw") and step_out.get("result_text"):
+                history.append({"role": "ASİSTAN ARAÇ ÇAĞRISI", "content": str(step_out["tool_call_raw"])})
+                history.append(
+                    {
+                        "role": f"ARAÇ SONUCU ({step_out.get('tool_name') or done_step_name})",
+                        "content": str(step_out["result_text"]),
+                    }
+                )
 
         norm_q = normalize_turkish((effective_question or "").lower())
         user_wants_file = bool(
@@ -850,6 +969,7 @@ class GeneralAssistantService:
         nudged_for_file = False
         emitted_sources = False
         last_step_was_tool = False
+        completed_tool_steps: set[str] = set(resumed_completed.keys())
 
         def _indicates_missing_data(text: str) -> bool:
             low = (text or "").lower()
@@ -863,6 +983,9 @@ class GeneralAssistantService:
 
         step = 0
         while step < max_steps:
+            if _is_cancelled():
+                is_cancelled = True
+                break
             step += 1
             claimed_without_file = bool(final_answer_text and not created_outputs and self._claims_file_created(final_answer_text))
             data_absent = bool(final_answer_text and not claimed_without_file and _indicates_missing_data(final_answer_text))
@@ -888,6 +1011,7 @@ class GeneralAssistantService:
             yield {
                 "type": "status",
                 "stage": "synthesize",
+                "task_id": active_task_id,
                 "message": (
                     f"{step}. Adım: İstenen dosyayı oluşturmak için Python kodu hazırlanıyor…"
                     if nudge_now
@@ -904,9 +1028,15 @@ class GeneralAssistantService:
                 ollama_kw["model"] = clean_local_model
             if think_mode is not None:
                 ollama_kw["think_override"] = think_mode
+            if self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
+                ollama_kw["cancel_event"] = effective_cancel_event
+
+            gemini_kw: dict[str, Any] = {}
+            if self._accepts_kwarg(provider.stream_gemini_api, "cancel_event"):
+                gemini_kw["cancel_event"] = effective_cancel_event
 
             stream_iter = (
-                provider.stream_gemini_api(prompt)
+                provider.stream_gemini_api(prompt, **gemini_kw)
                 if provider_name == "cloud_gemini"
                 else provider.stream_ollama_api(prompt, **ollama_kw)
             )
@@ -919,6 +1049,13 @@ class GeneralAssistantService:
             step_has_thinking = False
 
             for ev in stream_iter:
+                if _is_cancelled() or ev.get("type") == "cancelled":
+                    is_cancelled = True
+                    msg = str(ev.get("message") or "Görev kullanıcı isteğiyle iptal edildi.")
+                    notes.append(msg)
+                    stream_warnings.append(msg)
+                    yield {"type": "status", "stage": "cancelled", "task_id": active_task_id, "message": msg}
+                    break
                 ev_type = ev.get("type")
                 if ev_type == "meta":
                     if ev.get("num_ctx"):
@@ -984,13 +1121,18 @@ class GeneralAssistantService:
                         stream_truncated = True
                     stream_warnings.append(turn_error)
 
+            if is_cancelled or _is_cancelled():
+                is_cancelled = True
+                break
+
             raw_turn = provider._strip_thinking_trace("".join(turn_tokens))
             tool_call = self._extract_tool_call(raw_turn)
 
             if tool_call is not None:
                 tool_name, args = tool_call
-                tool_sig = f"{tool_name.strip().lower()}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
-                if tool_sig in seen_tool_sigs or (tool_name.strip().lower() == "run_python" and created_outputs):
+                norm_tool = tool_name.strip().lower()
+                tool_sig = f"{norm_tool}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+                if tool_sig in seen_tool_sigs or (norm_tool == "run_python" and created_outputs):
                     history.append(
                         {
                             "role": "SİSTEM",
@@ -999,6 +1141,13 @@ class GeneralAssistantService:
                     )
                     continue
                 seen_tool_sigs.add(tool_sig)
+
+                registry_step = {
+                    "search_archive": "search",
+                    "web_search": "search",
+                    "read_archive_document": "read",
+                    "run_python": "produce",
+                }.get(norm_tool)
 
                 status_labels = {
                     "web_search": f"İnternette aranıyor: {args.get('query', '')[:60]}…",
@@ -1009,9 +1158,18 @@ class GeneralAssistantService:
                 yield {
                     "type": "status",
                     "stage": f"tool:{tool_name}",
+                    "task_id": active_task_id,
                     "message": status_labels.get(tool_name, f"Araç çalıştırılıyor: {tool_name}"),
                 }
                 last_step_was_tool = True
+                if registry_step:
+                    self.task_registry.start_step(
+                        active_task_id,
+                        registry_step,
+                        input_data={"tool_name": norm_tool, "args": args},
+                    )
+                prev_calc_len = len(calculations)
+                prev_ev_len = len(evidence_entries)
                 result_text, new_sources, file_made = self._run_tool(
                     tool_name=tool_name,
                     args=args,
@@ -1028,13 +1186,17 @@ class GeneralAssistantService:
                     question=effective_question,
                     save_to_desktop=save_to_desktop,
                     doc_coverage_tracker=doc_coverage_tracker,
+                    cancel_event=effective_cancel_event,
                 )
+                if new_sources:
+                    new_sources = enrich_citations(new_sources, self.engine.catalog)
+                    sources = enrich_citations(sources, self.engine.catalog)
                 if new_sources or not emitted_sources:
                     emitted_sources = True
                     yield {"type": "sources", "sources": list(sources)}
 
-                if tool_name == "run_python":
-                    last_exec = executed_scripts[-1]
+                if norm_tool == "run_python":
+                    last_exec = executed_scripts[-1] if executed_scripts else {"ok": False, "returncode": -1, "status": "failed"}
                     out_count = len(last_exec.get("created_outputs") or [])
                     notes.append(
                         f"Python çalıştırıldı (exit={last_exec['returncode']})"
@@ -1044,19 +1206,77 @@ class GeneralAssistantService:
                         if exec_w not in stream_warnings:
                             stream_warnings.append(exec_w)
                         notes.append(f"Dosya uyarısı: {exec_w}")
-                elif tool_name == "web_search":
-                    web_tool_called = True
-                    notes.append(f"YZ internet araması yaptı: {args.get('query', '')}")
-                elif tool_name == "search_archive":
-                    archive_tool_called = True
-                    notes.append(f"YZ arşiv araması yaptı: {args.get('query', '')}")
-                elif tool_name == "read_archive_document":
-                    archive_tool_called = True
-                    notes.append(f"YZ belge okudu: {args.get('doc_id') or args.get('file_name')}")
+                    if last_exec.get("status") == "cancelled" or _is_cancelled():
+                        is_cancelled = True
+                        self.task_registry.fail_step(
+                            active_task_id,
+                            "produce",
+                            "Python üretimi kullanıcı isteğiyle iptal edildi.",
+                            cancelled=True,
+                        )
+                        break
+                    if last_exec.get("ok"):
+                        if len(calculations) > prev_calc_len:
+                            self.task_registry.start_step(active_task_id, "calculate", input_data={"tool_name": "run_python"})
+                            self.task_registry.complete_step(
+                                active_task_id,
+                                "calculate",
+                                output_data={"calculations": calculations[prev_calc_len:]},
+                            )
+                            completed_tool_steps.add("calculate")
+                        self.task_registry.complete_step(
+                            active_task_id,
+                            "produce",
+                            output_data={
+                                "created_outputs": list(last_exec.get("created_outputs") or []),
+                                "task_dir": last_exec.get("task_dir"),
+                                "manifest_path": last_exec.get("manifest_path"),
+                            },
+                            source_versions=new_sources or sources,
+                        )
+                        completed_tool_steps.add("produce")
+                    else:
+                        fail_msg = "; ".join(last_exec.get("warnings") or []) or str(last_exec.get("stderr") or "Python başarısız.")
+                        self.task_registry.fail_step(
+                            active_task_id,
+                            "produce",
+                            fail_msg[:400],
+                            output_data={"rejected_outputs": list(last_exec.get("rejected_outputs") or [])},
+                        )
+                elif norm_tool in {"web_search", "search_archive", "read_archive_document"}:
+                    if norm_tool == "web_search":
+                        web_tool_called = True
+                        notes.append(f"YZ internet araması yaptı: {args.get('query', '')}")
+                    elif norm_tool == "search_archive":
+                        archive_tool_called = True
+                        notes.append(f"YZ arşiv araması yaptı: {args.get('query', '')}")
+                    elif norm_tool == "read_archive_document":
+                        archive_tool_called = True
+                        notes.append(f"YZ belge okudu: {args.get('doc_id') or args.get('file_name')}")
+                    if registry_step:
+                        self.task_registry.complete_step(
+                            active_task_id,
+                            registry_step,
+                            output_data={
+                                "tool_name": norm_tool,
+                                "tool_sig": tool_sig,
+                                "tool_call_raw": raw_turn,
+                                "result_text": result_text[:12000],
+                                "sources": list(new_sources),
+                                "evidence_entries": list(evidence_entries[prev_ev_len:]),
+                                "archive_tool_called": archive_tool_called,
+                                "web_tool_called": web_tool_called,
+                            },
+                            source_versions=new_sources,
+                        )
+                        completed_tool_steps.add(registry_step)
 
                 history.append({"role": "ASİSTAN ARAÇ ÇAĞRISI", "content": raw_turn})
                 history.append({"role": f"ARAÇ SONUCU ({tool_name})", "content": result_text})
 
+                if _is_cancelled():
+                    is_cancelled = True
+                    break
                 if nudge_now and file_made and final_answer_text:
                     break
                 continue
@@ -1168,7 +1388,16 @@ class GeneralAssistantService:
         budget_exceeded = bool(step >= max_steps and last_step_was_tool and not final_answer_text and not created_outputs)
         warnings: list[str] = list(stream_warnings)
 
-        if not final_answer_text:
+        self.task_registry.start_step(active_task_id, "validate")
+        if is_cancelled:
+            verified = False
+            is_fallback = True
+            if not any("iptal" in w.lower() for w in warnings):
+                warnings.append("Görev kullanıcı isteğiyle iptal edildi.")
+            if not final_answer_text:
+                final_answer_text = "Görev kullanıcı isteğiyle iptal edildi; tamamlanmamış kısmi çıktılar yayımlanmadı."
+            self.task_registry.fail_step(active_task_id, "validate", "Görev iptal edildi.", cancelled=True)
+        elif not final_answer_text:
             if created_outputs:
                 last_out = created_outputs[-1]
                 loc_info = last_out.get("desktop_path") or last_out["file_path"]
@@ -1177,6 +1406,7 @@ class GeneralAssistantService:
                     f"Python kodu çalıştırılarak **{last_out['file_name']}** dosyası oluşturuldu.\n\n"
                     f"- Konum: `{loc_info}`\n"
                 )
+                self.task_registry.complete_step(active_task_id, "validate", output_data={"verified": True, "file_created": True})
             elif budget_exceeded and evidence_entries:
                 is_fallback = True
                 verified = False
@@ -1192,6 +1422,7 @@ class GeneralAssistantService:
                     "Belirlenen adım bütçesi içinde belgenin yalnızca bir bölümü okunabildi:\n\n"
                     + snippets
                 )
+                self.task_registry.complete_step(active_task_id, "validate", output_data={"verified": False, "budget_exceeded": True})
             else:
                 is_fallback = True
                 verified = False
@@ -1200,6 +1431,7 @@ class GeneralAssistantService:
                 final_answer_text = (
                     "Model yanıt üretemedi. Lütfen yerel Ollama servisinin veya bulut bağlantısının aktif olduğunu doğrulayın."
                 )
+                self.task_registry.fail_step(active_task_id, "validate", "Model yanıt üretemedi.")
         else:
             missing_data = _indicates_missing_data(final_answer_text)
             if missing_data:
@@ -1207,6 +1439,7 @@ class GeneralAssistantService:
                 missing_evidence = True
                 verified = False
                 warnings.append("Kanıt eksikliği nedeniyle çekimser yanıt döndürüldü.")
+                self.task_registry.complete_step(active_task_id, "validate", output_data={"verified": False, "abstained": True})
             elif knowledge_type != "general":
                 report = verify_answer_claims(
                     final_answer_text,
@@ -1237,6 +1470,19 @@ class GeneralAssistantService:
                         + ("**Tespit edilen sorunlar:**\n" + "\n".join(f"- {w}" for w in report.warnings) + "\n\n" if report.warnings else "")
                         + ("**Dayanak kaynak kesitleri:**\n" + "\n".join(excerpt_lines) if excerpt_lines else "")
                     )
+                    self.task_registry.fail_step(
+                        active_task_id,
+                        "validate",
+                        "; ".join(report.warnings) or "Doğrulama katmanı reddetti.",
+                    )
+                else:
+                    self.task_registry.complete_step(
+                        active_task_id,
+                        "validate",
+                        output_data={"verified": True, "numeric_verified": numeric_verified, "semantic_verified": semantic_verified},
+                    )
+            else:
+                self.task_registry.complete_step(active_task_id, "validate", output_data={"verified": verified})
 
         if archive_tool_called and not has_arch_ev:
             missing_evidence = True
@@ -1253,12 +1499,14 @@ class GeneralAssistantService:
         )
         if (
             pdf_info is None
+            and not is_cancelled
             and (export_pdf or save_to_desktop)
             and final_answer_text
             and provider_name != "extractive_fallback"
             and not validation_rejected
         ):
             try:
+                self.task_registry.start_step(active_task_id, "produce", input_data={"tool_name": "pdf_export_fallback"})
                 pdf_info = self.pdf_export.export_markdown_to_pdf(
                     title=question[:80],
                     markdown_text=final_answer_text,
@@ -1266,10 +1514,13 @@ class GeneralAssistantService:
                 )
                 created_outputs.append(pdf_info)
                 notes.append("Yedek PDF dönüştürücü ile PDF hazırlandı.")
+                self.task_registry.complete_step(active_task_id, "produce", output_data={"created_outputs": [pdf_info]})
+                completed_tool_steps.add("produce")
             except Exception as exc:
                 notes.append(f"PDF oluşturulamadı: {exc}")
+                self.task_registry.fail_step(active_task_id, "produce", f"PDF oluşturulamadı: {exc}")
 
-        extra_coverage: dict[str, Any] = {}
+        extra_coverage: dict[str, Any] = {"task_id": active_task_id}
         if doc_coverage_list:
             extra_coverage["document_coverage"] = doc_coverage_list
         if resumable_task is not None:
@@ -1296,14 +1547,57 @@ class GeneralAssistantService:
             validation_rejected=validation_rejected,
             is_fallback=is_fallback,
             budget_exceeded=budget_exceeded,
+            cancelled=is_cancelled,
             evidence_char_count=sum(len(str(e.get("text") or "")) for e in evidence_entries),
             extra_coverage=extra_coverage or None,
         )
+
+        self.task_registry.start_step(active_task_id, "publish")
+        if contract["status"] in {"completed", "partial"}:
+            self.task_registry.complete_step(
+                active_task_id,
+                "publish",
+                output_data={"status": contract["status"], "file_exports": contract["file_exports"]},
+            )
+            for opt_step in ("search", "read", "calculate", "produce"):
+                self.task_registry.skip_step(active_task_id, opt_step, reason="Bu görevde gerekmedi.")
+        else:
+            self.task_registry.fail_step(
+                active_task_id,
+                "publish",
+                "; ".join(contract["warnings"]) or f"Görev durumu: {contract['status']}",
+                cancelled=is_cancelled,
+            )
+
+        elapsed_ms = round((time.perf_counter() - run_started_t) * 1000.0, 2)
+        self.task_registry.finish_task(
+            active_task_id,
+            status=contract["status"],
+            error_message="; ".join(contract["warnings"]) if contract["status"] in {"failed", "cancelled"} else None,
+            payload={
+                "status": contract["status"],
+                "provider_used": provider_name,
+                "file_exports": contract["file_exports"],
+                "answer_preview": (final_answer_text or "")[:500],
+            },
+            source_versions=contract["citations"],
+            metrics={
+                "elapsed_ms": elapsed_ms,
+                "steps_executed": step,
+                "sources_count": len(contract["citations"]),
+                "outputs_count": len(contract["file_exports"]),
+            },
+            model_name=model_label,
+        )
+        progress_snapshot = self.task_registry.estimate_progress(active_task_id)
+        contract["coverage"]["task_id"] = active_task_id
+        contract["coverage"]["task_progress"] = progress_snapshot
 
         if not emitted_sources:
             yield {"type": "sources", "sources": contract["citations"]}
 
         payload = {
+            "task_id": active_task_id,
             "question": question,
             "answer_text": final_answer_text,
             "provider_used": provider_name,
@@ -1318,6 +1612,7 @@ class GeneralAssistantService:
             "coverage": contract["coverage"],
             "calculations": contract["calculations"],
             "warnings": contract["warnings"],
+            "task_progress": progress_snapshot,
         }
         yield {"type": "done", "payload": payload}
 
@@ -1334,6 +1629,9 @@ class GeneralAssistantService:
         conversation_history: Optional[list[dict[str, str]]] = None,
         archive_top_k: int = 8,
         prepared_context: Optional[Any] = None,
+        task_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+        resume_task_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Otonom asistanı senkron olarak çalıştırır ve son çıktıyı döner."""
         final_payload: dict[str, Any] = {}
@@ -1349,6 +1647,9 @@ class GeneralAssistantService:
             conversation_history=conversation_history,
             archive_top_k=archive_top_k,
             prepared_context=prepared_context,
+            task_id=task_id,
+            cancel_event=cancel_event,
+            resume_task_id=resume_task_id,
         ):
             if ev.get("type") == "done":
                 final_payload = ev.get("payload") or {}

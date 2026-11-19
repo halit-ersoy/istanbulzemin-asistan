@@ -180,9 +180,10 @@ def _extract_entities_from_segment(seg: str) -> list[tuple[str, str]]:
 
 
 def _extract_significant_numbers(seg: str) -> list[str]:
-    # Strip dates like 01.09.2004 or 2024-01-01 and citation markers [1]
+    # Strip dates like 01.09.2004 or 2024-01-01, citation markers [1], and alphanumeric project/document codes (e.g. IZ-2025-S01)
     cleaned = re.sub(r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b", " ", seg)
     cleaned = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", cleaned)
+    cleaned = re.sub(r"\b[A-Za-zÇĞİÖŞÜçğıöşü0-9]*[A-Za-zÇĞİÖŞÜçğıöşü][A-Za-zÇĞİÖŞÜçğıöşü0-9]*(?:[-_][A-Za-zÇĞİÖŞÜçğıöşü0-9]+)+\b", " ", cleaned)
     cleaned = re.sub(r"\[\d+\]", " ", cleaned)
     out: list[str] = []
     for m in _UNIT_NUMBER_RE.finditer(cleaned):

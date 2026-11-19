@@ -15,6 +15,7 @@ import threading
 from models.engine_model import EngineModel
 from models.schemas import JobStatus, JobType, ProcessingJobRecord
 from services.deep_index_service import DeepIndexService
+from services.task_registry_service import TaskRegistryService
 from workers.indexing_worker import IndexingWorker
 
 
@@ -25,6 +26,7 @@ class JobsViewModel:
         self.engine = engine
         self.deep_index_service = engine.deep_index_service
         self.worker = engine.worker
+        self.task_registry = TaskRegistryService(engine.catalog)
         self.last_run_stats: dict[str, Any] = {}
         self._thread = None
         self._start_lock = threading.Lock()
@@ -45,10 +47,21 @@ class JobsViewModel:
 
         progress_percent = round((completed / total * 100), 1) if total > 0 else 0.0
 
-        # Tahmini kalan süre (ortalama 0.15 sn/iş varsayımı veya ölçülen hız)
+        # Ölçülen hız varsa tahmini kalan süreyi hesapla; ölçüm yoksa açıkça belirt
         speed = self.last_run_stats.get("processing_speed_jobs_per_sec")
         remaining_jobs = pending + running
-        est_seconds = round(remaining_jobs / speed, 1) if speed and speed > 0 else None
+        if remaining_jobs == 0 and total > 0 and failed == 0:
+            est_seconds: Optional[float] = 0.0
+            eta_measured = True
+            eta_note = "Etkin kuyruktaki tüm işler tamamlandı."
+        elif speed and speed > 0:
+            est_seconds = round(remaining_jobs / speed, 1)
+            eta_measured = True
+            eta_note = f"Ölçülen işleme hızına ({speed:.2f} iş/sn) göre hesaplandı."
+        else:
+            est_seconds = None
+            eta_measured = False
+            eta_note = "Henüz ölçülmüş işleme hızı yok; tahmini kalan süre hesaplanamadı."
 
         card_counts = {"model_generated": 0, "draft": 0, "legacy_unverified": 0}
         for table in ("document_profiles", "section_profiles"):
@@ -77,6 +90,8 @@ class JobsViewModel:
             "failed_count": failed,
             "progress_percent": progress_percent,
             "estimated_remaining_seconds": est_seconds,
+            "eta_measured": eta_measured,
+            "eta_note": eta_note,
             "last_speed_jobs_per_sec": speed,
             "last_run_stats": self.last_run_stats,
         }
@@ -254,3 +269,21 @@ class JobsViewModel:
             "enqueued_jobs": enqueued_total,
             "message": f"{enqueued_total} yeni derin analiz görevi kuyruğa eklendi.",
         }
+
+    def list_tasks(
+        self,
+        limit: int = 50,
+        status: Optional[str] = None,
+        task_type: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        return self.task_registry.list_tasks(limit=limit, status=status, task_type=task_type)
+
+    def get_task(self, task_id: str) -> Optional[dict[str, Any]]:
+        return self.task_registry.get_task(task_id)
+
+    def cancel_task(self, task_id: str, reason: str = "Kullanıcı isteğiyle iptal edildi.") -> Optional[dict[str, Any]]:
+        return self.task_registry.request_cancel(task_id, reason=reason)
+
+    def prepare_resume_task(self, task_id: str) -> dict[str, Any]:
+        return self.task_registry.prepare_resume(task_id)
+

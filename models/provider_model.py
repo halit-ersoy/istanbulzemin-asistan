@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -800,8 +801,12 @@ class ProviderModel:
         min_ctx: Optional[int] = None,
         multi_step: bool = False,
         think_override: Optional[bool] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Iterator[dict[str, Any]]:
         """Yerel Ollama /api/generate üzerinden düşünme + yanıt token'larını canlı akışla üretir."""
+        if cancel_event is not None and cancel_event.is_set():
+            yield {"type": "cancelled", "message": "Model isteği kullanıcı tarafından iptal edildi."}
+            return
         target_model, allow_think, num_ctx, num_predict, timeout_sec, keep_alive = self._resolve_ollama_runtime(
             model=model,
             prompt_chars=len(prompt or ""),
@@ -846,6 +851,9 @@ class ProviderModel:
                     yield {"type": "error", "message": f"Ollama HTTP {resp.status_code}"}
                     return
                 for raw_line in resp.iter_lines():
+                    if cancel_event is not None and cancel_event.is_set():
+                        yield {"type": "cancelled", "message": "Model isteği kullanıcı tarafından iptal edildi."}
+                        return
                     line = (raw_line or "").strip()
                     if not line:
                         continue
@@ -921,10 +929,21 @@ class ProviderModel:
                     pending = ""
                 yield {"type": "error", "truncated": True, "message": "Ollama akışı tamamlanmadan kesildi."}
         except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                yield {"type": "cancelled", "message": "Model isteği kullanıcı tarafından iptal edildi."}
+                return
             yield {"type": "error", "truncated": True, "message": f"Ollama akış hatası: {type(exc).__name__}"}
 
-    def stream_gemini_api(self, prompt: str, api_key: Optional[str] = None) -> Iterator[dict[str, Any]]:
+    def stream_gemini_api(
+        self,
+        prompt: str,
+        api_key: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Iterator[dict[str, Any]]:
         """Bulut Gemini yanıtını desteklenen arka uç üzerinden akışla (veya CLI fallback ile) üretir."""
+        if cancel_event is not None and cancel_event.is_set():
+            yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+            return
         self.last_cloud_backend = None
         key = api_key or self.gemini_api_key or os.getenv("GEMINI_API_KEY")
         if self.gemini_backend in {"auto", "rest"} and key:
@@ -947,6 +966,9 @@ class ProviderModel:
                         self.last_cloud_error = None
                         saw_bad_finish: Optional[str] = None
                         for raw_line in resp.iter_lines():
+                            if cancel_event is not None and cancel_event.is_set():
+                                yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                                return
                             line = (raw_line or "").strip()
                             if not line.startswith("data:"):
                                 continue
@@ -982,8 +1004,14 @@ class ProviderModel:
                         return
                     self.last_cloud_error = f"REST HTTP {resp.status_code}"
             except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                    return
                 self.last_cloud_error = f"REST akış hatası: {type(exc).__name__}"
 
+        if cancel_event is not None and cancel_event.is_set():
+            yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+            return
         # Antigravity CLI veya REST fallback
         yield {"type": "meta", "model": self.agy_model, "num_ctx": 200000}
         text = self._dispatch_gemini(prompt, api_key=api_key)

@@ -559,6 +559,49 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
     def enqueue_unindexed_jobs() -> dict[str, Any]:
         return main_vm.jobs_vm.enqueue_unindexed_documents()
 
+    @app.get("/api/tasks")
+    def list_tasks(
+        limit: int = 50,
+        status: Optional[str] = None,
+        task_type: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        return main_vm.jobs_vm.list_tasks(limit=limit, status=status, task_type=task_type)
+
+    @app.get("/api/tasks/{task_id}")
+    def get_task_detail(task_id: str) -> dict[str, Any]:
+        task = main_vm.jobs_vm.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Görev kaydı bulunamadı.")
+        return task
+
+    @app.post("/api/tasks/{task_id}/cancel")
+    def cancel_task(task_id: str) -> dict[str, Any]:
+        task = main_vm.jobs_vm.cancel_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="İptal edilecek görev bulunamadı.")
+        return task
+
+    @app.post("/api/tasks/{task_id}/retry")
+    def retry_task(task_id: str) -> dict[str, Any]:
+        try:
+            return main_vm.jobs_vm.prepare_resume_task(task_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/pilot/audit")
+    def audit_pilot_readonly() -> dict[str, Any]:
+        from services.pilot_audit_service import audit_pilot_catalog
+
+        db_path = getattr(main_vm.engine.catalog, "db_path", ":memory:")
+        if not db_path or str(db_path) == ":memory:":
+            raise HTTPException(status_code=400, detail="Bellek içi katalog salt-okunur dosya denetimi desteklemiyor.")
+        return audit_pilot_catalog(
+            sqlite_path=db_path,
+            archive_roots=main_vm.engine.security_policy.allowed_roots,
+            ollama=main_vm.engine.ollama,
+            check_qdrant_parity=True,
+        )
+
     return app
 
 

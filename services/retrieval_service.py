@@ -18,11 +18,40 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Optional
 
 from models.catalog_model import CatalogModel, normalize_turkish
 from models.ollama_model import OllamaModel
 from services.vector_store_service import VectorStoreService
+
+
+_RETRIEVAL_STOPWORDS = {
+    "ve", "veya", "ile", "icin", "olan", "bir", "bu", "su", "var", "yok",
+    "mi", "mu", "midir", "mudur", "nedir", "nelerdir", "nasil", "kac", "hangi",
+    "arsiv", "arsivde", "yer", "aliyor", "belge", "belgesi", "dosya", "dosyasi",
+}
+
+
+def _count_card_token_matches(query: str, normalized_card: str) -> float:
+    norm_q = normalize_turkish(query.lower())
+    q_tokens = [
+        t for t in re.findall(r"[a-z0-9]+", norm_q)
+        if len(t) >= 3 and t not in _RETRIEVAL_STOPWORDS
+    ]
+    if not q_tokens:
+        q_tokens = [t for t in re.findall(r"[a-z0-9]+", norm_q) if len(t) >= 3]
+    card_words = set(re.findall(r"[a-z0-9]+", normalized_card))
+    score = 0.0
+    for token in q_tokens:
+        if token in card_words:
+            score += 1.0
+        elif len(token) >= 5 and any(
+            len(w) >= 5 and (w.startswith(token[:5]) or token.startswith(w[:5]))
+            for w in card_words
+        ):
+            score += 0.75
+    return score
 
 
 class MultiLevelSearchResult:
@@ -228,8 +257,6 @@ class RetrievalService:
             aligned_q = self._align_query_vector(query, query_vector, self._detect_stored_dim(rows))
 
         scored: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
-        normalized_q = normalize_turkish(query.lower())
-        tokens = [t for t in normalized_q.split() if len(t) >= 3]
 
         for row in rows:
             pid = int(row["id"])
@@ -248,10 +275,7 @@ class RetrievalService:
             )
             normalized_card = normalize_turkish(full_card_text.lower())
 
-            lexical_score = 0.0
-            for token in tokens:
-                if token in normalized_card:
-                    lexical_score += 1.0
+            lexical_score = _count_card_token_matches(query, normalized_card)
 
             if use_qdrant:
                 vec_score = qdrant_scores.get(pid, 0.0)
@@ -337,8 +361,6 @@ class RetrievalService:
             aligned_q = self._align_query_vector(query, query_vector, self._detect_stored_dim(rows))
 
         scored: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
-        normalized_q = normalize_turkish(query.lower())
-        tokens = [t for t in normalized_q.split() if len(t) >= 3]
 
         for row in rows:
             pid = int(row["id"])
@@ -359,10 +381,7 @@ class RetrievalService:
             )
             normalized_card = normalize_turkish(card_text.lower())
 
-            lexical_score = 0.0
-            for token in tokens:
-                if token in normalized_card:
-                    lexical_score += 1.0
+            lexical_score = _count_card_token_matches(query, normalized_card)
 
             if use_qdrant:
                 vec_score = qdrant_scores.get(pid, 0.0)

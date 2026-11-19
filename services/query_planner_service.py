@@ -71,7 +71,11 @@ class QueryPlannerService:
         """Tireli ve rakam içeren proje/sözleşme kodlarını yakalar (örn. IZM-2024-101, ABC-204, SPT-N30).
         Yİ-ÜFE, E-DEVLET gibi salt harf kısaltmalarını proje kodu saymaz.
         """
-        pattern = r"\b[A-ZÇĞİÖŞÜ0-9]{1,8}-[A-ZÇĞİÖŞÜ0-9]{2,6}(?:-[A-ZÇĞİÖŞÜ0-9]{2,6})*\b"
+        pattern = (
+            r"(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])"
+            r"[A-ZÇĞİÖŞÜ0-9]{1,8}-[A-ZÇĞİÖŞÜ0-9]{2,6}(?:-[A-ZÇĞİÖŞÜ0-9]{2,6})*"
+            r"(?![A-Za-zÇĞİÖŞÜçğıöşü0-9])"
+        )
         matches = re.findall(pattern, text, re.IGNORECASE)
         codes = [m.upper() for m in matches if any(ch.isdigit() for ch in m)]
         return list(dict.fromkeys(codes))
@@ -114,7 +118,7 @@ class QueryPlannerService:
         # 1. Sayısal & Analitik (STRUCTURED_ANALYTICS) — yalnızca toplama/ortalama/simülasyon taleplerinde
         math_ops = [
             "toplam", "hesapla", "ortalama", "simule", "simulasyon",
-            "en yuksek", "en dusuk", "zam projeksiyon", "zam orani", "kac tl",
+            "en yuksek", "en dusuk", "zam projeksiyon", "zam orani", "kac adet",
         ]
         math_domains = [
             "maas", "maliyet", "zam", "tl", "fatura", "hakedis", "butce", "bordro",
