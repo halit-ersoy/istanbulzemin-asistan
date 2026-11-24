@@ -37,19 +37,20 @@ class IngestionService:
             return
         points = []
         chunk_rows = self.catalog._conn.execute(
-            "SELECT id, section_id, page_number, embedding_json FROM chunks WHERE doc_id = ? AND version_id = ?",
+            "SELECT id, section_id, page_number, embedding_json, embedding_model FROM chunks WHERE doc_id = ? AND version_id = ?",
             (doc_id, version_id),
         ).fetchall()
         for r in chunk_rows:
             if not r["embedding_json"]:
                 continue
+            mdl = r["embedding_model"] or embedding_model_label
             points.append({
                 "level": 3,
                 "record_id": int(r["id"]),
                 "doc_id": doc_id,
                 "version_id": version_id,
                 "vector": json.loads(r["embedding_json"]),
-                "embedding_model": embedding_model_label,
+                "embedding_model": mdl,
                 "payload": {
                     "chunk_id": int(r["id"]),
                     "section_id": r["section_id"] or "",
@@ -59,19 +60,20 @@ class IngestionService:
                 },
             })
         sec_rows = self.catalog._conn.execute(
-            "SELECT id, section_id, page_start, analysis_state, embedding_json FROM section_profiles WHERE doc_id = ? AND version_id = ?",
+            "SELECT id, section_id, page_start, analysis_state, embedding_json, embedding_model FROM section_profiles WHERE doc_id = ? AND version_id = ?",
             (doc_id, version_id),
         ).fetchall()
         for r in sec_rows:
             if not r["embedding_json"]:
                 continue
+            mdl = r["embedding_model"] or embedding_model_label
             points.append({
                 "level": 2,
                 "record_id": int(r["id"]),
                 "doc_id": doc_id,
                 "version_id": version_id,
                 "vector": json.loads(r["embedding_json"]),
-                "embedding_model": embedding_model_label,
+                "embedding_model": mdl,
                 "payload": {
                     "section_id": r["section_id"] or "",
                     "page_number": r["page_start"],
@@ -80,19 +82,20 @@ class IngestionService:
                 },
             })
         doc_rows = self.catalog._conn.execute(
-            "SELECT id, analysis_state, embedding_json FROM document_profiles WHERE doc_id = ? AND version_id = ?",
+            "SELECT id, analysis_state, embedding_json, embedding_model FROM document_profiles WHERE doc_id = ? AND version_id = ?",
             (doc_id, version_id),
         ).fetchall()
         for r in doc_rows:
             if not r["embedding_json"]:
                 continue
+            mdl = r["embedding_model"] or embedding_model_label
             points.append({
                 "level": 1,
                 "record_id": int(r["id"]),
                 "doc_id": doc_id,
                 "version_id": version_id,
                 "vector": json.loads(r["embedding_json"]),
-                "embedding_model": embedding_model_label,
+                "embedding_model": mdl,
                 "payload": {
                     "confidentiality": confidentiality,
                     "analysis_state": r["analysis_state"] or "draft",
@@ -129,7 +132,12 @@ class IngestionService:
                 record.status_detail = old['status_detail'] or ''
                 record.page_or_sheet_count = old['page_or_sheet_count']
                 record.confidentiality = ConfidentialityLevel(old['confidentiality'])
-                self._sync_doc_to_vector_store(old['id'], version['id'], record.confidentiality.value, "stored")
+                stored_mdl_row = self.catalog._conn.execute(
+                    "SELECT embedding_model FROM chunks WHERE doc_id = ? AND version_id = ? AND embedding_model IS NOT NULL LIMIT 1",
+                    (old['id'], version['id']),
+                ).fetchone()
+                stored_mdl = stored_mdl_row["embedding_model"] if stored_mdl_row else "stored"
+                self._sync_doc_to_vector_store(old['id'], version['id'], record.confidentiality.value, stored_mdl)
                 return {'doc_id': old['id'], 'changed': False, 'record': record}
             if extracted and extracted['pipeline_version'] == signature.replace('phase012-source-v4','phase012-source-v3',1):
                 from services.extraction_codec import decode_extraction
@@ -169,17 +177,78 @@ class IngestionService:
             from services.extraction_codec import link_heading_only_sections
             link_heading_only_sections(extraction)
             validate_extraction(extraction)
-        vectors, emb_model_used = self.ollama.embed_texts(
-            [c.text for c in extraction.chunks],
-            use_remote_if_available=use_remote_embeddings,
+        is_eg2 = bool(
+            hasattr(self.ollama, "is_embeddinggemma2_model")
+            and self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", ""))
         )
+        if is_eg2:
+            doc_titles = [
+                f"{record.name} - {c.section_title}".strip(" -") if c.section_title else record.name
+                for c in extraction.chunks
+            ]
+            vectors, emb_model_used = self.ollama.embed_texts(
+                [c.text for c in extraction.chunks],
+                use_remote_if_available=use_remote_embeddings,
+                input_role="document",
+                titles=doc_titles,
+            )
+        else:
+            vectors, emb_model_used = self.ollama.embed_texts(
+                [c.text for c in extraction.chunks],
+                use_remote_if_available=use_remote_embeddings,
+            )
+        live_digest = None
+        if not str(emb_model_used or "").startswith("deterministic-hash-"):
+            live_digest = getattr(self.ollama, "last_embed_model_digest", None)
+            if not live_digest and hasattr(self.ollama, "get_live_embedding_digest"):
+                live_digest = self.ollama.get_live_embedding_digest()
+        recorded_cat_digest = (
+            self.catalog.get_recorded_embedding_digest()
+            if hasattr(self.catalog, "get_recorded_embedding_digest")
+            else None
+        )
+        expected_opt_digest = (
+            getattr(self.vector_store, "expected_model_digest", None)
+            or getattr(self.ollama, "expected_model_digest", None)
+        )
+        if not str(emb_model_used or "").startswith("deterministic-hash-"):
+            if expected_opt_digest and live_digest and str(expected_opt_digest).strip() != str(live_digest).strip():
+                raise RuntimeError(
+                    f"Model ağırlık özeti (digest) profil beklentisiyle uyuşmuyor: "
+                    f"beklenen_profil_digest='{expected_opt_digest}', canlı_model_digest='{live_digest}'. Yazma durduruldu."
+                )
+            if recorded_cat_digest and live_digest and str(recorded_cat_digest).strip() != str(live_digest).strip():
+                raise RuntimeError(
+                    f"Model ağırlık özeti (digest) SQLite katalog kaydıyla uyuşmuyor: "
+                    f"katalog_digest='{recorded_cat_digest}', canlı_model_digest='{live_digest}'. Yazma durduruldu."
+                )
+            if expected_opt_digest and recorded_cat_digest and str(expected_opt_digest).strip() != str(recorded_cat_digest).strip():
+                raise RuntimeError(
+                    f"Model ağırlık özeti (digest) profil ve SQLite katalog arasında uyuşmuyor: "
+                    f"beklenen_profil_digest='{expected_opt_digest}', katalog_digest='{recorded_cat_digest}'. Yazma durduruldu."
+                )
         if self.vector_store and self.vector_store.enabled and vectors:
             current_dim = self.vector_store.collection_dim()
             if current_dim and self.vector_store.total_points() > 0 and any(len(v) != current_dim for v in vectors):
                 raise RuntimeError("Embedding boyutu mevcut indeksle uyuşmuyor; katalog sürümü korunuyor. Modeli kontrol edin.")
+            self.vector_store.validate_model_compatibility(
+                incoming_model=emb_model_used,
+                vector_dim=len(vectors[0]),
+                require_dense=is_eg2,
+                allow_recreate=False,
+                incoming_digest=live_digest,
+                catalog_digest=recorded_cat_digest,
+            )
         with self.catalog.atomic():
-            doc_id = self.catalog.upsert_document(record, extraction.chunks, extraction.cells,
-                vectors, extraction.sections, force_reindex=True)
+            doc_id = self.catalog.upsert_document(
+                record,
+                extraction.chunks,
+                extraction.cells,
+                vectors,
+                extraction.sections,
+                force_reindex=True,
+                embedding_model=emb_model_used,
+            )
             version = self.catalog.get_active_document_version(doc_id)
             self.catalog._conn.execute(
                 'INSERT INTO source_extractions VALUES(?,?,?,?,?)',
@@ -200,13 +269,15 @@ class IngestionService:
                 expected_dim = len(vectors[0])
                 for table in ("chunks", "section_profiles", "document_profiles"):
                     for row in self.catalog._conn.execute(
-                        f"SELECT embedding_json FROM {table} WHERE doc_id=? AND version_id=?",
+                        f"SELECT embedding_json, embedding_model FROM {table} WHERE doc_id=? AND version_id=?",
                         (doc_id, version['id']),
                     ).fetchall():
                         if row[0]:
                             vec = json.loads(row[0])
                             if len(vec) != expected_dim or not all(math.isfinite(float(v)) for v in vec):
                                 raise RuntimeError("Belge vektörleri tutarsız; önceki katalog sürümü korundu.")
+                        if row[1] and emb_model_used and not OllamaModel.embedding_models_match(row[1], emb_model_used):
+                            raise RuntimeError("Belge vektörleri farklı modellerle karıştı; önceki katalog sürümü korundu.")
         self._sync_doc_to_vector_store(doc_id, version['id'], record.confidentiality.value, emb_model_used)
         return {'doc_id': doc_id, 'changed': True, 'record': record}
 

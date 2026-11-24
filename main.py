@@ -1,28 +1,273 @@
-"""İstanbulzemin AI — Web ve API Sunucu Giriş Noktası (Faz 9)."""
+"""İstanbulzemin AI — Tek Komutla Çalışan Web ve API Başlatıcısı (Faz 9)."""
 
+from __future__ import annotations
+
+import argparse
 import os
 from pathlib import Path
-from models.settings_model import archive_roots
-from viewmodels.main_viewmodel import MainViewModel
-from views.web_view import create_app
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Optional
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
 
-# Kök dizin ve SQLite veritabanı
 ROOT_DIR = Path(__file__).resolve().parent
-DB_PATH = ROOT_DIR / "istanbulzemin_archive.db"
 
-# Semicolon-separated approved folders; no implicit disk-wide access.
-allowed_roots = archive_roots()
 
-main_vm = MainViewModel(
-    allowed_roots=allowed_roots,
-    db_path=DB_PATH,
-    allow_cloud_for_internal=os.getenv("ISTANBULZEMIN_ALLOW_CLOUD", "1") == "1",
-    allow_cloud_for_confidential=os.getenv("ISTANBULZEMIN_ALLOW_CLOUD_CONFIDENTIAL", "1") == "1",
-)
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        except Exception:
+            pass
 
-app = create_app(main_vm)
+
+def _venv_python_path() -> Path:
+    if os.name == "nt":
+        return ROOT_DIR / ".venv" / "Scripts" / "python.exe"
+    return ROOT_DIR / ".venv" / "bin" / "python"
+
+
+def _maybe_reexec_in_venv() -> None:
+    """Sistem Python'u ile çalıştırıldıysa otomatik olarak proje .venv Python'una geçer."""
+    if os.getenv("ISTANBULZEMIN_SKIP_VENV_REEXEC") == "1":
+        return
+    venv_py = _venv_python_path()
+    if not venv_py.exists():
+        return
+    try:
+        current_py = Path(sys.executable).resolve()
+        target_py = venv_py.resolve()
+    except Exception:
+        return
+    if current_py == target_py:
+        return
+    if sys.prefix != sys.base_prefix and Path(sys.prefix).resolve() == (ROOT_DIR / ".venv").resolve():
+        return
+    env = os.environ.copy()
+    env["ISTANBULZEMIN_SKIP_VENV_REEXEC"] = "1"
+    raise SystemExit(subprocess.call([str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]], cwd=str(ROOT_DIR), env=env))
+
+
+def _http_get_ok(url: str, timeout: float = 1.5, contains_text: Optional[str] = None) -> bool:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", 0) or 0)
+            if not (200 <= status < 300):
+                return False
+            if contains_text:
+                body = resp.read(32768).decode("utf-8", errors="ignore").lower()
+                return contains_text.lower() in body
+            return True
+    except Exception:
+        return False
+
+
+def _is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+    probe_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+    try:
+        with socket.create_connection((probe_host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _ensure_local_ollama(timeout_sec: float = 15.0) -> Optional[subprocess.Popen[Any]]:
+    """Yerel taşınabilir Ollama sunucusu kapalıysa otomatik olarak başlatır."""
+    if os.getenv("ISTANBULZEMIN_AUTO_START_OLLAMA", "1") == "0":
+        return None
+
+    base_url = os.getenv("ISTANBULZEMIN_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+    parsed = urllib.parse.urlparse(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 11434
+
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return None
+
+    version_url = f"{base_url}/api/version"
+    if _http_get_ok(version_url, timeout=1.5):
+        print(f"Yerel Ollama servisi zaten çalışıyor: {base_url}")
+        return None
+
+    ollama_exe = ROOT_DIR / "work" / "phase3" / "ollama" / ("ollama.exe" if os.name == "nt" else "ollama")
+    if not ollama_exe.exists():
+        print(f"Uyarı: Yerel Ollama yürütücüsü bulunamadı ({ollama_exe}); mevcut ortamla devam ediliyor.")
+        return None
+
+    from models.settings_model import resolve_ollama_models_dir
+
+    phase3_dir = ROOT_DIR / "work" / "phase3"
+    phase3_dir.mkdir(parents=True, exist_ok=True)
+    models_dir = resolve_ollama_models_dir()
+    stdout_path = phase3_dir / "ollama-stdout.log"
+    stderr_path = phase3_dir / "ollama-stderr.log"
+    pid_path = phase3_dir / "ollama.pid"
+
+    env = os.environ.copy()
+    env.setdefault("OLLAMA_HOST", f"{host}:{port}")
+    env.setdefault("OLLAMA_NO_CLOUD", "1")
+    env.setdefault("OLLAMA_MODELS", str(models_dir))
+    env.setdefault("OLLAMA_NUM_PARALLEL", "1")
+    env.setdefault("OLLAMA_MAX_LOADED_MODELS", "1")
+    env.setdefault("OLLAMA_FLASH_ATTENTION", "1")
+    env.setdefault("OLLAMA_KV_CACHE_TYPE", "q4_0")
+
+    print(f"Yerel Ollama servisi başlatılıyor: {base_url} ...")
+    stdout_f = open(stdout_path, "ab")
+    stderr_f = open(stderr_path, "ab")
+    try:
+        proc = subprocess.Popen(
+            [str(ollama_exe), "serve"],
+            cwd=str(ROOT_DIR),
+            env=env,
+            stdout=stdout_f,
+            stderr=stderr_f,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    finally:
+        stdout_f.close()
+        stderr_f.close()
+
+    try:
+        pid_path.write_text(str(proc.pid), encoding="utf-8")
+    except Exception:
+        pass
+
+    deadline = time.monotonic() + max(2.0, timeout_sec)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            print(f"Uyarı: Yerel Ollama erken kapandı (kod={proc.returncode}). Log: {stderr_path}")
+            return None
+        if _http_get_ok(version_url, timeout=1.0):
+            print(f"Yerel Ollama hazır (PID {proc.pid}): {base_url}")
+            return proc
+        time.sleep(0.35)
+
+    print(f"Uyarı: Yerel Ollama {timeout_sec:.0f}s içinde yanıt vermedi; sunucu başlatılmaya devam ediyor.")
+    return proc
+
+
+def _stop_spawned_ollama(proc: Optional[subprocess.Popen[Any]]) -> None:
+    if proc is None or os.getenv("ISTANBULZEMIN_KEEP_OLLAMA_ON_EXIT", "0") == "1":
+        return
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _open_browser_when_ready(url: str, timeout_sec: float = 180.0) -> None:
+    def _worker() -> None:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if _http_get_ok(url, timeout=1.5):
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
+                return
+            time.sleep(0.4)
+
+    t = threading.Thread(target=_worker, name="istanbulzemin-browser-open", daemon=True)
+    t.start()
+
+
+def build_app() -> tuple[Any, Any]:
+    from models.settings_model import archive_roots, resolve_runtime_profile
+    from viewmodels.main_viewmodel import MainViewModel
+    from views.web_view import create_app
+
+    active_profile = resolve_runtime_profile()
+    db_path = Path(active_profile["db_path"])
+    allowed_roots = archive_roots()
+
+    vm = MainViewModel(
+        allowed_roots=allowed_roots,
+        db_path=db_path,
+        qdrant_path=active_profile["qdrant_path"],
+        collection_name=active_profile["collection_name"],
+        embedding_model=active_profile["embedding_model"],
+        profile_name=active_profile["profile_name"],
+        allow_cloud_for_internal=os.getenv("ISTANBULZEMIN_ALLOW_CLOUD", "1") == "1",
+        allow_cloud_for_confidential=os.getenv("ISTANBULZEMIN_ALLOW_CLOUD_CONFIDENTIAL", "1") == "1",
+    )
+    return vm, create_app(vm)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    _configure_stdio()
+    _maybe_reexec_in_venv()
+
+    parser = argparse.ArgumentParser(description="İstanbulzemin AI Web Paneli Başlatıcısı")
+    parser.add_argument("--host", default=os.getenv("ISTANBULZEMIN_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.getenv("ISTANBULZEMIN_PORT", "8000")))
+    parser.add_argument("--no-browser", action="store_true", help="Tarayıcıyı otomatik açma")
+    parser.add_argument("--no-ollama", action="store_true", help="Yerel Ollama'yı otomatik başlatma")
+    args = parser.parse_args(argv)
+
+    browser_host = "127.0.0.1" if args.host in {"0.0.0.0", "::", ""} else args.host
+    app_url = f"http://{browser_host}:{args.port}"
+    open_browser = (not args.no_browser) and (os.getenv("ISTANBULZEMIN_NO_BROWSER", "0") != "1")
+
+    if _is_port_open(args.host, args.port):
+        if _http_get_ok(app_url, timeout=3.0, contains_text="stanbulzemin"):
+            print(f"İstanbulzemin AI zaten çalışıyor: {app_url}")
+            if open_browser:
+                try:
+                    webbrowser.open(app_url)
+                except Exception:
+                    pass
+            return 0
+        print(
+            f"Hata: {args.host}:{args.port} portu başka bir süreç tarafından kullanılıyor. "
+            f"Farklı bir port için `--port 8001` kullanabilirsiniz.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.no_ollama:
+        os.environ["ISTANBULZEMIN_AUTO_START_OLLAMA"] = "0"
+
+    ollama_proc: Optional[subprocess.Popen[Any]] = None
+    vm: Any = None
+    try:
+        ollama_proc = _ensure_local_ollama()
+        print("Arşiv kataloğu ve vektör indeksi yükleniyor (ilk açılış ~25-40 sn sürebilir)...")
+        vm, fastapi_app = build_app()
+        import uvicorn
+
+        print(f"İstanbulzemin AI Sistem Yönetim Merkezi başlatılıyor: {app_url}")
+        print("Kapatmak için bu pencerede Ctrl+C tuşlarına basın.")
+        if open_browser:
+            _open_browser_when_ready(app_url)
+        uvicorn.run(fastapi_app, host=args.host, port=args.port)
+        return 0
+    finally:
+        if vm is not None:
+            try:
+                vm.close()
+            except Exception:
+                pass
+        _stop_spawned_ollama(ollama_proc)
+
 
 if __name__ == "__main__":
-    import uvicorn
-    print("🚀 İstanbulzemin AI Sistem Yönetim Merkezi başlatılıyor: http://127.0.0.1:8000")
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    raise SystemExit(main())
+else:
+    main_vm, app = build_app()
+

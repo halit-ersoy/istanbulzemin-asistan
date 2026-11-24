@@ -1,0 +1,360 @@
+{
+  "workstream": "WS6",
+  "timestamp": "2026-11-20T12:52:03.356810+00:00",
+  "sla_target": {
+    "concurrent_users": 3,
+    "hybrid_search_p95_max_sec": 10.0,
+    "note": "Yalnızca hibrit arama süresi içindir; Gemini LLM yanıt süresi WS3 içinde ayrı ölçülmüştür."
+  },
+  "environment": {
+    "profile_name": "pilot_eg2",
+    "embedding_model": "embeddinggemma-2:270m",
+    "model_digest": "c21dd30c1e38444d3b4faa091407b6fa97221447b4965d74931d43d7f09bbbfd",
+    "qdrant_mode": "embedded (QdrantClient local path)",
+    "hardware": {
+      "captured_at": "2026-11-20T12:49:56.440871+00:00",
+      "platform": "Windows-11-10.0.26300-SP0",
+      "cpu_count": 20,
+      "total_ram_mb": 32472.7,
+      "available_ram_mb": 14044.9,
+      "ram_used_percent": 56.7,
+      "process_rss_mb": 155.58,
+      "disk_path": "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\work\\iz-test-eg2.db",
+      "disk_total_gb": 476.09,
+      "disk_used_gb": 417.33,
+      "disk_free_gb": 58.75,
+      "disk_free_mb": 60163.3
+    }
+  },
+  "live_3gb_inventory_measured": {
+    "read_only": true,
+    "total_files": 2807,
+    "indexed_files": 1753,
+    "unindexed_files": 1054,
+    "unindexed_explained_by_health": 1054,
+    "unexplained_missing_files": 0,
+    "total_source_bytes": 3118112554,
+    "total_source_gb": 2.904,
+    "total_pages_or_sheets": 10248,
+    "by_health_status": {
+      "healthy": 1706,
+      "partial_ocr": 545,
+      "unsupported": 499,
+      "empty": 30,
+      "corrupted": 27
+    },
+    "by_category": {
+      "pdf": 1838,
+      "excel": 475,
+      "word": 254,
+      "image": 132,
+      "unsupported": 56,
+      "archive": 51,
+      "text": 1
+    },
+    "by_extension": [
+      {
+        "extension": ".pdf",
+        "count": 1838,
+        "indexed": 1340,
+        "size_mb": 1135.2
+      },
+      {
+        "extension": ".xlsx",
+        "count": 286,
+        "indexed": 253,
+        "size_mb": 159.84
+      },
+      {
+        "extension": ".xls",
+        "count": 189,
+        "indexed": 0,
+        "size_mb": 22.57
+      },
+      {
+        "extension": ".docx",
+        "count": 183,
+        "indexed": 159,
+        "size_mb": 42.31
+      },
+      {
+        "extension": ".doc",
+        "count": 71,
+        "indexed": 0,
+        "size_mb": 5.3
+      },
+      {
+        "extension": ".jpg",
+        "count": 68,
+        "indexed": 0,
+        "size_mb": 35.63
+      },
+      {
+        "extension": ".jpeg",
+        "count": 48,
+        "indexed": 0,
+        "size_mb": 10.01
+      },
+      {
+        "extension": ".zip",
+        "count": 46,
+        "indexed": 0,
+        "size_mb": 206.37
+      },
+      {
+        "extension": ".png",
+        "count": 16,
+        "indexed": 0,
+        "size_mb": 2.97
+      },
+      {
+        "extension": ".imz",
+        "count": 7,
+        "indexed": 0,
+        "size_mb": 3.27
+      },
+      {
+        "extension": ".gif",
+        "count": 6,
+        "indexed": 0,
+        "size_mb": 0.25
+      },
+      {
+        "extension": ".art90",
+        "count": 6,
+        "indexed": 0,
+        "size_mb": 0.46
+      },
+      {
+        "extension": ".rar",
+        "count": 5,
+        "indexed": 0,
+        "size_mb": 60.11
+      },
+      {
+        "extension": ".exp",
+        "count": 5,
+        "indexed": 0,
+        "size_mb": 0.08
+      },
+      {
+        "extension": ".pptx",
+        "count": 4,
+        "indexed": 0,
+        "size_mb": 3.25
+      },
+      {
+        "extension": ".db",
+        "count": 4,
+        "indexed": 0,
+        "size_mb": 0.14
+      },
+      {
+        "extension": ".xlsm",
+        "count": 3,
+        "indexed": 0,
+        "size_mb": 5.34
+      },
+      {
+        "extension": ".vp3",
+        "count": 2,
+        "indexed": 0,
+        "size_mb": 0.01
+      },
+      {
+        "extension": ".svg",
+        "count": 2,
+        "indexed": 0,
+        "size_mb": 3.23
+      },
+      {
+        "extension": ".rtf",
+        "count": 2,
+        "indexed": 0,
+        "size_mb": 0.06
+      },
+      {
+        "extension": ".ppt",
+        "count": 2,
+        "indexed": 0,
+        "size_mb": 0.44
+      },
+      {
+        "extension": ".mp4",
+        "count": 2,
+        "indexed": 0,
+        "size_mb": 1036.42
+      },
+      {
+        "extension": ".bmp",
+        "count": 2,
+        "indexed": 0,
+        "size_mb": 5.68
+      },
+      {
+        "extension": ".22",
+        "count": 2,
+        "indexed": 0,
+        "size_mb": 0.21
+      },
+      {
+        "extension": ".tmp",
+        "count": 1,
+        "indexed": 0,
+        "size_mb": 0.09
+      },
+      {
+        "extension": ".tif",
+        "count": 1,
+        "indexed": 0,
+        "size_mb": 0.44
+      },
+      {
+        "extension": ".py",
+        "count": 1,
+        "indexed": 0,
+        "size_mb": 0.03
+      },
+      {
+        "extension": ".msi",
+        "count": 1,
+        "indexed": 0,
+        "size_mb": 143.5
+      },
+      {
+        "extension": ".log",
+        "count": 1,
+        "indexed": 1,
+        "size_mb": 0.01
+      },
+      {
+        "extension": ".lnk",
+        "count": 1,
+        "indexed": 0,
+        "size_mb": 0.0
+      },
+      {
+        "extension": ".inx",
+        "count": 1,
+        "indexed": 0,
+        "size_mb": 0.0
+      },
+      {
+        "extension": ".exe",
+        "count": 1,
+        "indexed": 0,
+        "size_mb": 90.43
+      }
+    ],
+    "table_counts": {
+      "document_versions": 2807,
+      "active_versions": 2807,
+      "chunks": 123616,
+      "cells": 1605833,
+      "sections": 32700,
+      "document_profiles": 1753,
+      "section_profiles": 32700,
+      "pending_jobs": 34453,
+      "completed_jobs": 0
+    },
+    "storage_measured_mb": {
+      "sqlite_mb": 3225.39,
+      "qdrant_mb": 1249.75,
+      "total_index_mb": 4475.14
+    }
+  },
+  "isolated_3user_concurrent_hybrid_measured": {
+    "isolated_copy_setup_sec": 7.19,
+    "qdrant_points_loaded": 158070,
+    "cold_first_query_ms": 15985.02,
+    "cold_hits": 5,
+    "concurrent_users": 3,
+    "total_hybrid_queries": 12,
+    "succeeded_hybrid_queries": 12,
+    "failed_hybrid_queries": 0,
+    "sqlite_lock_errors_count": 0,
+    "other_errors": [
+      "Unable to allocate 2.71 GiB for an array with shape (364190976,) and data type float64"
+    ],
+    "hybrid_p50_ms": 12283.31,
+    "hybrid_p95_ms": 40903.55,
+    "hybrid_max_ms": 40950.57,
+    "sla_p95_under_10s": false,
+    "background_indexing": {
+      "ingested": 0,
+      "errors": [
+        "Unable to allocate 2.71 GiB for an array with shape (364190976,) and data type float64"
+      ],
+      "duration_sec": 5.68
+    },
+    "new_bg_doc_searchable": false,
+    "fts_concurrent_probe": {
+      "total_queries": 16,
+      "succeeded_queries": 16,
+      "failed_queries": 0,
+      "lock_errors_count": 0,
+      "lock_errors": [],
+      "other_errors": [],
+      "error_rate": 0.0,
+      "p50_latency_ms": 22.41,
+      "p95_latency_ms": 96.29,
+      "max_latency_ms": 96.29,
+      "mean_latency_ms": 29.83,
+      "writer_errors": [],
+      "writer_stats": {
+        "note": "readonly_fts_lock_probe"
+      },
+      "concurrency_ok": true
+    }
+  },
+  "capacity_projection_400gb": {
+    "target_gb": 400.0,
+    "safety_factor": 1.25,
+    "is_projection": true,
+    "note": "Gerçek 400 GB canlı alım değildir; ölçülen alt küme partilerinden ekstrapole edilmiştir.",
+    "measured_subset": {
+      "batch_count": 1,
+      "files_processed": 2807,
+      "source_mb": 2973.6639,
+      "duration_sec": 1168.667,
+      "throughput_files_per_sec": 2.4,
+      "throughput_mb_per_sec": 2.544,
+      "chunks_created": 123616,
+      "ocr_candidates": 545,
+      "ocr_ratio": 0.1942,
+      "peak_process_rss_mb": 155.58,
+      "sqlite_size_mb": 3225.39,
+      "qdrant_size_mb": 1249.75
+    },
+    "projected_for_target_gb": {
+      "estimated_total_files": 386643,
+      "projected_sqlite_gb": 542.33,
+      "projected_qdrant_gb": 210.14,
+      "projected_total_storage_with_backup_gb": 1294.8,
+      "projected_chunks_millions": 17.03,
+      "projected_ingestion_hours": 44.75,
+      "projected_ocr_hours": 114.19,
+      "recommended_ram_gb": 16
+    },
+    "adaptive_batch_plan": {
+      "recommended_batch_files": 1933,
+      "recommended_batch_mb": 2048.0,
+      "estimated_batches_for_target": 200
+    },
+    "readiness": {
+      "disk_sufficient": false,
+      "ram_sufficient": true,
+      "blocking_warnings": [
+        "Mevcut boş disk (58.75 GB) tahmini indeks+yedek alanı (1294.8 GB) için yetersiz."
+      ]
+    }
+  },
+  "scale_tiers_status": {
+    "baseline_3gb_readiness": "kaldı",
+    "intermediate_load_20_50gb_plus2": "ölçülmedi",
+    "intermediate_load_reason": "20-50 GB temsili ara yük veri kümesi henüz sağlanmadı (yalnız 3.118 GB canlı pilot üzerinde ölçüldü).",
+    "target_scale_400gb_plus3": "ölçülmedi",
+    "target_scale_reason": "400 GB eşdeğer izole koşum yapılmadı; canlı 400 GB alım talimat gereği başlatılmadı ve mevcut boş disk alanı proje tahmini için yetersiz."
+  },
+  "status": "kaldı"
+}

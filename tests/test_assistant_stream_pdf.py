@@ -275,7 +275,8 @@ def test_streaming_assistant_and_pdf_endpoints_end_to_end(tmp_path: Path, monkey
 
         # Dashboard HTML'de stream her zaman açık olduğu için opt-stream checkbox'ı kaldırılmış ve assistant varsayılan olmalı
         html = client.get("/").text
-        assert 'value="assistant"' in html
+        assert 'id="query-mode"' not in html
+        assert 'id="local-model-select"' in html
         assert 'id="opt-stream"' not in html
         assert 'id="opt-pdf"' not in html
 
@@ -529,10 +530,10 @@ def test_local_model_listing_and_switching_with_thinking_toggle(tmp_path: Path, 
         # HTML ve statik varlıklar yeni model/düşünme kontrollerini içermeli
         html = client.get("/").text
         assert 'id="local-model-select"' in html
-        assert 'id="think-toggle"' in html
-        assert 'id="topbar-model-pill"' in html
+        assert 'id="think-toggle"' not in html
+        assert 'id="query-mode"' not in html
         assert ".think-switch" in client.get("/static/dashboard.css").text
-        assert "/api/models/local" in client.get("/static/dashboard.js").text
+        assert "/api/assistant/stream" in client.get("/static/dashboard.js").text
 
         # GET /api/models/local embedding ve cloud modellerini filtrelemeli
         res_get = client.get("/api/models/local")
@@ -639,7 +640,7 @@ def test_thinking_loop_guard_repeat_penalty_and_recovery(tmp_path: Path, monkeyp
         captured_payloads.append(json or {})
         return _FakeThinkThenAnswerStream(url, json=json, **kwargs)
 
-    monkeypatch.setattr(httpx, "stream", _fake_stream)
+    monkeypatch.setattr("httpx.stream", _fake_stream)
     events = list(provider.stream_ollama_api("Test sorusu", think_override=True))
     assert captured_payloads[0]["options"]["repeat_penalty"] >= 1.1
     assert not any(ev.get("type") == "loop_detected" for ev in events)
@@ -659,7 +660,7 @@ def test_thinking_loop_guard_repeat_penalty_and_recovery(tmp_path: Path, monkeyp
                 yield json.dumps({"response": repeated_sentence, "done": False})
             yield json.dumps({"response": "Son token", "done": True})
 
-    monkeypatch.setattr(httpx, "stream", lambda method, url, json=None, **kwargs: _FakeTokenLoopStream(url, json=json, **kwargs))
+    monkeypatch.setattr("httpx.stream", lambda method, url, json=None, **kwargs: _FakeTokenLoopStream(url, json=json, **kwargs))
     token_loop_events = list(provider.stream_ollama_api("Test sorusu", think_override=False))
     assert any(ev.get("type") == "loop_detected" and ev.get("channel") == "token" for ev in token_loop_events)
 
@@ -807,3 +808,239 @@ def test_stream_run_recovers_malformed_tool_json_without_leaking_and_creates_pdf
         assert "Kuzu Eti" in pdf_text
     finally:
         main_vm.close()
+
+
+def test_pdf_export_result_supports_os_pathlike_protocol(tmp_path: Path):
+    import os
+    import shutil
+
+    export_dir = tmp_path / "exports"
+    desktop_dir = tmp_path / "desktop"
+    svc = PdfExportService(export_dir=export_dir, desktop_dir=desktop_dir)
+
+    res = svc.export_markdown_to_pdf(
+        "PathLike PDF Test",
+        "### Ankraj Şartnamesi\n\n- TS EN 1537\n- 15.2 mm / 1860 MPa\n",
+        save_to_desktop=False,
+    )
+
+    assert isinstance(res, dict)
+    assert isinstance(res, os.PathLike)
+    assert os.fspath(res) == res["file_path"]
+    assert os.path.exists(res) is True
+
+    copied_path = tmp_path / "copied_by_pathlike.pdf"
+    shutil.copy2(res, copied_path)
+    assert copied_path.exists() is True
+    assert copied_path.read_bytes().startswith(b"%PDF")
+
+
+def test_oner_sir_ankraj_sartnamesi_hybrid_pdf_and_python_retry_cleanup(tmp_path: Path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "ÖNER ŞİR.md").write_text(
+        "# Personel Kartı\n"
+        "Dosya Adı: ÖNER ŞİR.docx\n"
+        "Adı Soyadı: Öner Şir\n"
+        "T.C. Kimlik No: 29215558984\n"
+        "Görevi: Jeoloji Mühendisi\n"
+        "Firma: İstanbul Zemin Mühendisliği\n",
+        encoding="utf-8",
+    )
+
+    main_vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "oner_sir_sartname.db")
+    try:
+        main_vm.scan_vm.run_archive_scan([archive])
+        desktop_dir = tmp_path / "Desktop"
+        main_vm.query_vm.assistant_service.pdf_export.desktop_dir = desktop_dir
+        main_vm.query_vm.assistant_service.python_executor.desktop_dir = desktop_dir
+
+        step_counter = {"n": 0}
+
+        def fake_stream(prompt, **kwargs):
+            step_counter["n"] += 1
+            step = step_counter["n"]
+            if step == 1:
+                yield {"type": "token", "delta": '{"tool": "search_archive", "args": {"query": "Öner Şir"}}'}
+            elif step == 2:
+                assert "29215558984" in prompt
+                assert "Jeoloji Mühendisi" in prompt
+                # İlk run_python adımında geçici TypeError simüle edilir
+                yield {
+                    "type": "token",
+                    "delta": "<run_python>\nraise TypeError('simulated dict path error')\n</run_python>",
+                }
+            elif step == 3:
+                # İkinci run_python adımında PdfExportResult hem dict hem PathLike (shutil.copy2(res, ...)) olarak kullanılır
+                py_code = (
+                    "import os, shutil\n"
+                    "from pathlib import Path\n"
+                    "from services.pdf_export_service import PdfExportService\n"
+                    "svc = PdfExportService(export_dir=Path(os.environ['IZ_EXPORT_DIR']), desktop_dir=Path(os.environ['IZ_DESKTOP_DIR']))\n"
+                    "md = (\n"
+                    "    '### Ankraj Yapım Şartnamesi (Öner Şir — Jeoloji Mühendisi)\\n\\n'\n"
+                    "    '| Parametre | Değer |\\n|---|---|\\n'\n"
+                    "    '| Standart | TS EN 1537 |\\n'\n"
+                    "    '| Halat Çapı | 15.2 mm |\\n'\n"
+                    "    '| Kopma Dayanımı | 1860 MPa |\\n'\n"
+                    "    '| Su/Çimento Oranı | 0.40 - 0.45 |\\n'\n"
+                    "    '| Germe Kademeleri | %25, %50, %75, %100, %125 |\\n'\n"
+                    ")\n"
+                    "res = svc.export_markdown_to_pdf(title='Ankraj_Yapim_Sartnamesi_Oner_Sir', markdown_text=md, save_to_desktop=False)\n"
+                    "out_pdf = Path(os.environ['IZ_DESKTOP_DIR']) / 'Ankraj_Yapim_Sartnamesi_Oner_Sir.pdf'\n"
+                    "shutil.copy2(res, out_pdf)\n"
+                    "print('OK_PATHLIKE:', os.path.exists(res), out_pdf)\n"
+                )
+                yield {"type": "token", "delta": f"<run_python>\n{py_code}\n</run_python>"}
+            else:
+                yield {
+                    "type": "token",
+                    "delta": (
+                        "### Ankraj Yapım Şartnamesi — Öner Şir (Jeoloji Mühendisi · İstanbul Zemin Mühendisliği)\n\n"
+                        "- **Standart:** TS EN 1537\n"
+                        "- **Öngerme Halatı:** 15.2 mm çap, 1860 MPa çekme dayanımı\n"
+                        "- **Enjeksiyon Su/Çimento Oranı:** 0.40 - 0.45\n"
+                        "- **Kabul / Germe Deneyi Kademeleri:** %25, %50, %75, %100, %125\n"
+                        "- **Personel T.C. Kimlik No:** 29215558984\n\n"
+                        "Şartname `Ankraj_Yapim_Sartnamesi_Oner_Sir.pdf` olarak hazırlandı."
+                    ),
+                }
+
+        main_vm.engine.provider.stream_ollama_api = fake_stream
+        app = create_app(main_vm)
+        client = TestClient(app)
+
+        res = client.post(
+            "/api/assistant/stream",
+            json={
+                "question": (
+                    "Oner Sir e verilmesi icin akras yapim sartnamesini olsustur ve pdf yap. "
+                    "gerekirse internetten bak. bu belge oner sir e santiyede takip etmesi icin verilecek."
+                ),
+                "prefer_cloud": False,
+                "allow_web_search": False,
+                "allow_archive_search": True,
+            },
+        )
+        assert res.status_code == 200
+        events = [json.loads(line) for line in res.text.splitlines() if line.strip()]
+        done_payload = next(ev for ev in events if ev.get("type") == "done")["payload"]
+
+        assert done_payload["status"] == "completed"
+        assert done_payload["abstained"] is False
+        assert done_payload["coverage"]["verified"] is True
+        assert "Doğrulama Uyarısı — Yanıt Yayınlanmadı" not in done_payload["answer_text"]
+        assert "1537" in done_payload["answer_text"]
+        assert "15.2" in done_payload["answer_text"]
+        assert "1860" in done_payload["answer_text"]
+        assert "29215558984" in done_payload["answer_text"]
+        assert "*******" not in done_payload["answer_text"]
+        assert not any("başarısız oldu" in w.lower() for w in (done_payload.get("warnings") or []))
+
+        assert done_payload["pdf_export"] is not None
+        assert len(done_payload.get("file_exports") or []) >= 1
+        pdf_path = Path(done_payload["pdf_export"]["file_path"])
+        assert pdf_path.exists()
+        doc = pymupdf.open(pdf_path)
+        pdf_text = "\n".join(page.get_text() for page in doc)
+        doc.close()
+        assert "TS EN 1537" in pdf_text
+        assert "15.2" in pdf_text
+        assert "1860" in pdf_text
+        assert "0.40" in pdf_text
+    finally:
+        main_vm.close()
+
+
+def test_open_tc_display_and_conflict_asks_user_without_suppressing_draft(tmp_path: Path):
+    from services.official_document_service import mask_tc_kimlik_no, redact_tc_numbers_in_text
+
+    assert mask_tc_kimlik_no("29215558984") == "29215558984"
+    assert redact_tc_numbers_in_text("TC: 29215558984") == "TC: 29215558984"
+
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "Sozlesme_Oner_Sir.md").write_text(
+        "# Personel ve Sözleşme Özeti\n"
+        "Adı Soyadı: Öner Şir\n"
+        "T.C. Kimlik No: 29215558984\n"
+        "Birim Bedel: 100 TL\n"
+        "Ek çalışma için izin verilmemiştir.\n",
+        encoding="utf-8",
+    )
+
+    main_vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "open_tc_and_conflict.db")
+    try:
+        main_vm.scan_vm.run_archive_scan([archive])
+        desktop_dir = tmp_path / "Desktop"
+        main_vm.query_vm.assistant_service.pdf_export.desktop_dir = desktop_dir
+        main_vm.query_vm.assistant_service.python_executor.desktop_dir = desktop_dir
+
+        step_counter = {"n": 0}
+
+        def fake_conflict_stream(prompt, **kwargs):
+            step_counter["n"] += 1
+            if step_counter["n"] == 1:
+                yield {"type": "token", "delta": '{"tool": "search_archive", "args": {"query": "Öner Şir izin"}}'}
+            elif step_counter["n"] == 2:
+                py_code = (
+                    "import os\n"
+                    "from pathlib import Path\n"
+                    "from services.pdf_export_service import PdfExportService\n"
+                    "svc = PdfExportService(export_dir=Path(os.environ['IZ_EXPORT_DIR']), desktop_dir=Path(os.environ['IZ_DESKTOP_DIR']))\n"
+                    "svc.export_markdown_to_pdf(title='Taslak_Cakisma_Raporu', markdown_text='Adı Soyadı: Öner Şir\\nT.C. Kimlik No: 29215558984\\nSözleşmede izin verilmiştir.', save_to_desktop=False)\n"
+                )
+                yield {"type": "token", "delta": f"<run_python>\n{py_code}\n</run_python>"}
+            else:
+                yield {
+                    "type": "token",
+                    "delta": (
+                        "Adı Soyadı: Öner Şir (T.C. Kimlik No: 29215558984). "
+                        "Sözleşmede ek çalışma için izin verilmiştir."
+                    ),
+                }
+
+        main_vm.engine.provider.stream_ollama_api = fake_conflict_stream
+        events = list(
+            main_vm.query_vm.assistant_service.stream_run(
+                question="Öner Şir sözleşmesinde izin durumunu özetle ve PDF oluştur",
+                prefer_cloud=False,
+                allow_web_search=False,
+                allow_archive_search=True,
+            )
+        )
+        done_payload = next(ev for ev in events if ev.get("type") == "done")["payload"]
+
+        assert done_payload["status"] == "needs_clarification"
+        assert done_payload["abstained"] is False
+        assert "Doğrulama Uyarısı — Yanıt Yayınlanmadı" not in done_payload["answer_text"]
+        assert "29215558984" in done_payload["answer_text"]
+        assert "*******" not in done_payload["answer_text"]
+        assert "izin verilmiştir" in done_payload["answer_text"].lower()
+        assert "Tercihiniz Bekleniyor" in done_payload["answer_text"]
+
+        # Üretilen PDF çakışma durumunda da korunup teslim edilmeli
+        assert done_payload["pdf_export"] is not None
+        pdf_path = Path(done_payload["pdf_export"]["file_path"])
+        assert pdf_path.exists()
+        doc = pymupdf.open(pdf_path)
+        pdf_text = "\n".join(page.get_text() for page in doc)
+        doc.close()
+        assert "29215558984" in pdf_text
+
+        # Çakışma soru kartı sunulmalı ve yanıtlanabilmeli
+        cards = done_payload.get("interactive_cards") or []
+        assert len(cards) == 1
+        assert cards[0]["field_id"] == "validation_conflict_choice"
+        ans_res = main_vm.query_vm.assistant_service.official_doc_service.answer_question(
+            document_id=cards[0]["document_id"],
+            question_id=cards[0]["question_id"],
+            selected_option_id="keep_draft",
+            action="select",
+        )
+        assert ans_res["completed"] is True
+        assert ans_res["payload"]["status"] == "completed"
+        assert "Taslak değerleriyle kalsın" in ans_res["payload"]["answer_text"]
+    finally:
+        main_vm.close()
+

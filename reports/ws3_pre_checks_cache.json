@@ -1,0 +1,206 @@
+{
+  "timestamp": "2026-11-20T13:39:24.111017+00:00",
+  "complete": true,
+  "ui_export_and_fallback": {
+    "ui_export_parity": {
+      "passed": true,
+      "checks": {
+        "msg_status_match": true,
+        "msg_provider_match": true,
+        "pdf_status_match": true,
+        "excel_status_match": true,
+        "has_citations": true,
+        "all_citations_have_version_and_sha": true
+      },
+      "missing_ver_sha_sample": [],
+      "status": "completed",
+      "provider_used": "cloud_gemini",
+      "citations_count": 6,
+      "pdf_status": "completed",
+      "excel_status": "completed",
+      "chat_msg_status": "completed",
+      "chat_msg_provider": "cloud_gemini"
+    },
+    "gemini_timeout_local_fallback": {
+      "passed": true,
+      "status": "completed",
+      "provider_used": "local_qwen3",
+      "fallback_from": "cloud_gemini",
+      "warnings": [
+        "Bulut Gemini yanıt vermedi (Simüle Gemini zaman aşımı (45s)); yerel model (local_qwen3) yedeğine geçildi."
+      ],
+      "duration_sec": 114.82
+    },
+    "visual_state_distinction": {
+      "passed": true
+    }
+  },
+  "synthetic_ws32": {
+    "all_passed": true,
+    "checks": [
+      {
+        "name": "10000_vs_100000_TL",
+        "reject_passed": true,
+        "accept_passed": true
+      },
+      {
+        "name": "wrong_pdf_page_vs_right_page",
+        "reject_passed": true,
+        "accept_passed": true
+      },
+      {
+        "name": "same_amount_different_excel_row",
+        "reject_passed": true,
+        "accept_passed": true
+      },
+      {
+        "name": "polarity_onaylandi_vs_onaylanmadi",
+        "reject_passed": true,
+        "accept_passed": true
+      }
+    ]
+  },
+  "pilot_q01_q03_q15": [
+    {
+      "id": "Q01",
+      "status": "completed",
+      "provider_used": "cloud_gemini",
+      "abstained": false,
+      "verified": true,
+      "validation_rejected": false,
+      "warnings": [],
+      "grounding": {
+        "retrieval_status": "passed",
+        "version_status": "passed",
+        "location_status": "passed",
+        "excerpt_status": "passed",
+        "claim_status": "passed",
+        "doc_hit": true,
+        "version_evaluated": true,
+        "version_hit": true,
+        "page_evaluated": true,
+        "page_hit": true,
+        "section_evaluated": true,
+        "section_hit": true,
+        "location_evaluated": true,
+        "location_hit": true,
+        "excerpt_evaluated": true,
+        "excerpt_verified": true,
+        "claim_evaluated": true,
+        "claim_verified": true,
+        "claim_details": {
+          "numeric_verified": true,
+          "semantic_verified": true,
+          "unsupported_numbers": [],
+          "attribution_errors": [],
+          "polarity_errors": []
+        },
+        "matched_doc_id": 176,
+        "matched_version_id": 176,
+        "matched_page": 1,
+        "matched_section": "TANIMLAR",
+        "excerpt_sha256": "0737033f91aac1c8",
+        "excerpt_char_len": 520,
+        "reasons": []
+      },
+      "failure_class": "passed",
+      "total_sec": 87.3,
+      "llm_sec": 10.44,
+      "answer_preview": "Verilen arşiv belgeleri incelendiğinde; sorulan **delme kazık tanımı** ile kazık numarası, üst/alt kot ve çap bilgilerini içeren **her kazık için tutulması gereken kayıtlar**, **FORE KAZIK TEKNİK ŞARTNAMESİ** dokümanında yer almaktadır.\n\n---\n\n### İlgili Belge ve Kaynak Bilgileri\n\n| Alan | Bilgi / İçerik | Kaynak Belge |\n| :--- | :--- | :--- |\n| **Belge Adı**"
+    },
+    {
+      "id": "Q03",
+      "status": "completed",
+      "provider_used": "cloud_gemini",
+      "abstained": false,
+      "verified": true,
+      "validation_rejected": false,
+      "warnings": [],
+      "grounding": {
+        "retrieval_status": "passed",
+        "version_status": "passed",
+        "location_status": "passed",
+        "excerpt_status": "passed",
+        "claim_status": "passed",
+        "doc_hit": true,
+        "version_evaluated": true,
+        "version_hit": true,
+        "page_evaluated": true,
+        "page_hit": true,
+        "section_evaluated": true,
+        "section_hit": true,
+        "location_evaluated": true,
+        "location_hit": true,
+        "excerpt_evaluated": true,
+        "excerpt_verified": true,
+        "claim_evaluated": true,
+        "claim_verified": true,
+        "claim_details": {
+          "numeric_verified": true,
+          "semantic_verified": true,
+          "unsupported_numbers": [],
+          "attribution_errors": [],
+          "polarity_errors": []
+        },
+        "matched_doc_id": 177,
+        "matched_version_id": 177,
+        "matched_page": 4,
+        "matched_section": "5.5. Benton൴t Çamuru Kullanılması",
+        "excerpt_sha256": "f8d2e925b1c55c56",
+        "excerpt_char_len": 520,
+        "reasons": []
+      },
+      "failure_class": "passed",
+      "total_sec": 85.18,
+      "llm_sec": 13.41,
+      "answer_preview": "Verilen arşiv kanıtlarına göre, fore kazık delgi işlerinde kullanılmamış (yeni karıştırılmış) ve kazık deliğine pompalanan bentonit çamurunun kalite, viskozite ve yoğunluk parametrelerinin deneylerle kontrol edilmesine ilişkin hükümler **iki farklı belgede** yer almaktadır:\n\n### İlgili Belgeler ve Bölümler\n\n| Belge Adı | Belge No / Sayfa | İlgili Bölüm | Açı"
+    },
+    {
+      "id": "Q15",
+      "status": "completed",
+      "provider_used": "cloud_gemini",
+      "abstained": false,
+      "verified": true,
+      "validation_rejected": false,
+      "warnings": [],
+      "grounding": {
+        "retrieval_status": "passed",
+        "version_status": "passed",
+        "location_status": "passed",
+        "excerpt_status": "passed",
+        "claim_status": "passed",
+        "doc_hit": true,
+        "version_evaluated": true,
+        "version_hit": true,
+        "page_evaluated": false,
+        "page_hit": null,
+        "section_evaluated": true,
+        "section_hit": true,
+        "location_evaluated": true,
+        "location_hit": true,
+        "excerpt_evaluated": true,
+        "excerpt_verified": true,
+        "claim_evaluated": true,
+        "claim_verified": true,
+        "claim_details": {
+          "numeric_verified": true,
+          "semantic_verified": true,
+          "unsupported_numbers": [],
+          "attribution_errors": [],
+          "polarity_errors": []
+        },
+        "matched_doc_id": 1307,
+        "matched_version_id": 1307,
+        "matched_page": null,
+        "matched_section": "DÖNER SERMAYE İŞLETME MÜDÜRLÜĞÜ",
+        "excerpt_sha256": "21d4838c74702f8e",
+        "excerpt_char_len": 520,
+        "reasons": []
+      },
+      "failure_class": "passed",
+      "total_sec": 85.37,
+      "llm_sec": 10.68,
+      "answer_preview": "İlgili talep, **doc_id=\"1307\"** numaralı **\"İTÜ Kalibrasyon.docx\"** arşiv belgesinde yer almaktadır.\n\n---\n\n### Belge ve Talep Bilgileri\n\n| Alan | Bilgi |\n| :--- | :--- |\n| **Kaynak Belge** | `İTÜ Kalibrasyon.docx` (doc_id=\"1307\") |\n| **Muhatap Kurum** | İstanbul Teknik Üniversitesi / Döner Sermaye İşletme Müdürlüğü |\n| **İlgili Birim** | İTÜ - İnşaat Fakülte"
+    }
+  ]
+}

@@ -95,15 +95,31 @@ class IndexingWorker:
             max_seconds is not None and time.monotonic() - start_time >= max_seconds)
 
         from services.migration_scale_service import collect_hardware_snapshot
+        try:
+            from services.profile_switch_service import is_db_write_gated, wait_or_reject_if_write_gated
+        except ImportError:
+            is_db_write_gated = lambda _p: False
+            wait_or_reject_if_write_gated = lambda _p: None
 
         probe_target = disk_check_path or (
             self.service.catalog.db_path if self.service.catalog.db_path != ":memory:" else None
         )
 
         try:
-            if model_digest:
+            if probe_target:
+                try:
+                    wait_or_reject_if_write_gated(probe_target)
+                except Exception as gate_exc:
+                    if is_db_write_gated(probe_target):
+                        blocked_reason = f"profile_switch_in_progress: {gate_exc}"
+                    else:
+                        raise
+            if not blocked_reason and model_digest:
                 self.service.prepare_model_version(model_digest)
-            while not self._stop_event.is_set():
+            while not blocked_reason and not self._stop_event.is_set():
+                if probe_target and is_db_write_gated(probe_target):
+                    blocked_reason = "profile_switch_in_progress: Profil geçişi başladı; işçi güvenli şekilde duraklatıldı."
+                    break
                 if max_seconds is not None and (time.monotonic() - start_time) >= max_seconds:
                     break
                 if max_jobs is not None and total_processed >= max_jobs:

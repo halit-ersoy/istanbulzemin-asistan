@@ -178,7 +178,11 @@ def build_report_manifest(
         base_passed.append("Çıktı dosyası oluşturuldu ve SHA-256 özeti kaydedildi")
     if norm_sources:
         base_passed.append(f"{len(norm_sources)} kaynak sürüm/konum kaydı bağlandı")
-    clean_calcs = [dict(c) for c in (calculations or []) if isinstance(c, dict)]
+    clean_calcs = [
+        dict(c)
+        for c in (calculations or [])
+        if isinstance(c, dict) and str(c.get("operation") or "").upper() != "PYTHON_EXEC"
+    ]
     if clean_calcs and all(c.get("verified", True) for c in clean_calcs):
         base_passed.append(f"{len(clean_calcs)} hesaplama kaydı doğrulandı")
 

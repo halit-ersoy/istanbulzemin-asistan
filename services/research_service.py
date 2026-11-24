@@ -324,6 +324,14 @@ class ResearchService:
                 output_data={"synthesis_chars": len(final_text or ""), "is_fallback": is_fallback},
             )
 
+        r_status = getattr(self.retrieval, "last_retrieval_status", None)
+        if isinstance(r_status, dict) and r_status.get("mode") != "uninitialized":
+            extra_coverage["retrieval_status"] = dict(r_status)
+        contract_warnings = list(unresolved)
+        if isinstance(r_status, dict) and r_status.get("warning_message"):
+            if r_status["warning_message"] not in contract_warnings:
+                contract_warnings.append(r_status["warning_message"])
+
         contract = finalize_contract_fields(
             mode=f"research:{strategy.value}",
             knowledge_type="archive",
@@ -331,7 +339,7 @@ class ResearchService:
             citations=sources_cited,
             catalog=self.catalog,
             calculations=calculations,
-            warnings=unresolved,
+            warnings=contract_warnings,
             abstained=abstained,
             verified=(not unresolved and not missing_ev and not is_fallback and not has_resumable and not is_cancelled),
             missing_evidence=missing_ev,
@@ -438,8 +446,9 @@ class ResearchService:
         any_lexical_or_fts = False
         uses_dense_qdrant = False
 
+        r_stat = getattr(self.retrieval, "last_retrieval_status", {}) or {}
         vs = getattr(self.retrieval, "vector_store", None)
-        if vs is not None and vs.enabled:
+        if not r_stat.get("fallback_reason") and vs is not None and vs.enabled:
             col_dim = vs.collection_dim()
             if col_dim and col_dim != self.ollama.vector_dim:
                 uses_dense_qdrant = True

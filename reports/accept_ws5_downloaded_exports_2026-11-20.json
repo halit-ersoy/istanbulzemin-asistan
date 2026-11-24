@@ -1,0 +1,77 @@
+{
+  "workstream": "WS5",
+  "timestamp": "2026-11-20T12:15:22.945261+00:00",
+  "environment": "isolated_temp_pilot_db_copy + FastAPI TestClient",
+  "approved_query_baseline": {
+    "question": "Bos Dekorasyon tarafından 07-11-2026 tarihinde kesilen ilk e-Arşiv faturasında (11 Bos dekorasyon 07 11 26 1.pdf) mal hizmet toplam tutarı, KDV tutarı ve ödenecek toplam tutar kaç TL'dir?",
+    "status": "completed",
+    "provider_used": "python_analytics",
+    "citations_count": 2,
+    "primary_file": "11 Bos dekorasyon 07 11 26 1.pdf"
+  },
+  "pdf_checks": {
+    "http_export_status": 200,
+    "http_download_status": 200,
+    "sha256_match": true,
+    "verified_badge": true,
+    "page_count": 5,
+    "orientations": [
+      "landscape",
+      "portrait"
+    ],
+    "has_portrait_and_landscape": true,
+    "valid_layout": true,
+    "layout_issues": [],
+    "turkish_chars_preserved": true,
+    "approved_amounts_present": true,
+    "approved_source_present": true,
+    "repeated_table_headers_pages": 2,
+    "repeated_table_headers_ok": true,
+    "rendered_pngs": [
+      "reports/ws5_rendered_pdf/ws5_downloaded_report_page_01.png",
+      "reports/ws5_rendered_pdf/ws5_downloaded_report_page_02.png",
+      "reports/ws5_rendered_pdf/ws5_downloaded_report_page_03.png",
+      "reports/ws5_rendered_pdf/ws5_downloaded_report_page_04.png",
+      "reports/ws5_rendered_pdf/ws5_downloaded_report_page_05.png"
+    ]
+  },
+  "excel_checks": {
+    "http_export_status": 200,
+    "http_download_status": 200,
+    "sha256_match": true,
+    "verified_badge": true,
+    "sheets": [
+      "Özet",
+      "Veriler",
+      "Hesaplamalar",
+      "Kaynaklar",
+      "Kontroller"
+    ],
+    "five_sheets_ok": true,
+    "leading_zero_preserved": true,
+    "leading_zero_value": "0048105",
+    "leading_zero_numfmt": "@",
+    "turkish_date_value": "2026-11-07 00:00:00",
+    "turkish_date_numfmt": "dd.mm.yyyy",
+    "turkish_date_ok": true,
+    "turkish_numeric_numfmt": "#,##0.00 \"TL\"",
+    "missing_not_zero": true,
+    "sum_formula": "=SUM(E4:E5)",
+    "pct_formula_row1": "=ROUND((C4/D4)*100, 2)",
+    "pct_values": [
+      83.33,
+      16.67
+    ],
+    "pct_sum_cached": 100,
+    "source_col_sum_cached": 4800,
+    "formulas_and_values_ok": true,
+    "formula_errors": [],
+    "approved_source_in_kaynaklar": true
+  },
+  "negative_gates": {
+    "partial_pdf_rejected_422": true,
+    "partial_xlsx_rejected_422": true,
+    "formula_error_rejected_422": true
+  },
+  "status": "geçti"
+}

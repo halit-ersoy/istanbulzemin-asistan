@@ -609,3 +609,44 @@ def test_b07_concurrent_same_session_message_ordering(tmp_path: Path):
         assert {msgs[0]["content"], msgs[2]["content"]} == {"Soru Bir", "Soru İki"}
     finally:
         vm.close()
+
+
+def test_b07_natural_question_not_hijacked_by_shared_filename_words(tmp_path: Path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "FORE KAZIK TEKNİK ŞARTNAMESİ.pdf.txt").write_text("placeholder", encoding="utf-8")
+    (archive / "Gelir İdaresi Sözleşmesi Araç Satış Düzeni - 2015-08-04.md").write_text(
+        "Vergi özelgesi metni.", encoding="utf-8"
+    )
+    (archive / "Görev Tanımı.md").write_text("Personel görev tanımı metni.", encoding="utf-8")
+    (archive / "FORE KAZIK TEKNİK ŞARTNAMESİ.md").write_text(
+        "Delme kazık tanımı ve tutulması zorunlu kayıtlar (kazık numarası, üst/alt kot, çap) bu belgededir.",
+        encoding="utf-8",
+    )
+
+    vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "b07_no_hijack.db")
+    try:
+        vm.engine.scan_and_index([archive])
+        svc = ConversationContextService(vm.engine.catalog)
+        q_nat = (
+            "Sondaj veya kazı ile açılan kazık yuvasının betonla doldurulmasıyla yapılan delme kazık tanımı "
+            "ve her kazık için tutulması zorunlu kayıtlar (kazık numarası, üst/alt kot, çap) hangi teknik şartnamededir?"
+        )
+        prep = svc.prepare(session_id="sess-nat-1", current_query=q_nat, prior_messages=[])
+        assert prep.target_doc_ids == []
+        assert prep.resolved_query == q_nat
+
+        # Açıkça dosya adı yazıldığında yine hedeflenmeli
+        prep_explicit = svc.prepare(
+            session_id="sess-nat-2",
+            current_query="FORE KAZIK TEKNİK ŞARTNAMESİ.md içindeki kazık tanımı nedir?",
+            prior_messages=[],
+        )
+        assert len(prep_explicit.target_doc_ids) == 1
+        assert prep_explicit.target_file_names == ["FORE KAZIK TEKNİK ŞARTNAMESİ.md"]
+
+        # ISO tarihler proje kodu sayılmamalı
+        assert vm.engine.query_planner._extract_project_codes("Belge 2015-08-04 ve IZM-2024-101") == ["IZM-2024-101"]
+    finally:
+        vm.close()
+

@@ -1763,6 +1763,17 @@ def build_corporate_excel_report(
     # ------------------------------------------------------------------
     # Sayfa 2: Veriler
     # ------------------------------------------------------------------
+    _STANDARD_ROW_KEYS = {
+        "item", "label", "unit", "value", "kind", "source_ref", "source_detail",
+        "note", "multiplier", "calc_note",
+    }
+    extra_cols: list[str] = []
+    for item in rows_input:
+        for k in item.keys():
+            ks = str(k).strip()
+            if ks and ks not in _STANDARD_ROW_KEYS and ks not in extra_cols:
+                extra_cols.append(ks)
+
     veriler_headers = [
         "Sıra",
         "Kalem / Konu",
@@ -1772,6 +1783,7 @@ def build_corporate_excel_report(
         "Kaynak ID",
         "Belge / Sürüm / Hücre Konumu",
         "Veri Durumu / Not",
+        *extra_cols,
     ]
     ws_veriler.append(veriler_headers)
     missing_fields: list[str] = []
@@ -1802,12 +1814,32 @@ def build_corporate_excel_report(
                 else "Kaynak konumu belirtilmedi"
             )
         )
-        ws_veriler.append([idx, label, unit, cell_val, v_kind, s_ref, s_det, status_note])
+        row_cells: list[Any] = [idx, label, unit, cell_val, v_kind, s_ref, s_det, status_note]
+        extra_formats: dict[int, str] = {}
+        for offset_col, ek in enumerate(extra_cols, start=9):
+            ev = item.get(ek)
+            if isinstance(ev, str):
+                s_ev = ev.strip()
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s_ev) and ("tarih" in ek.casefold() or "date" in ek.casefold()):
+                    try:
+                        ev = date.fromisoformat(s_ev)
+                        extra_formats[offset_col] = "dd.mm.yyyy"
+                    except ValueError:
+                        pass
+                elif s_ev.isascii() and s_ev.isdigit() and len(s_ev) >= 2 and s_ev.startswith("0"):
+                    extra_formats[offset_col] = "@"
+            elif isinstance(ev, (date, datetime)):
+                extra_formats[offset_col] = "dd.mm.yyyy"
+            row_cells.append(ev)
+
+        ws_veriler.append(row_cells)
         cur_row = ws_veriler.max_row
         data_row_map[label] = cur_row
         if isinstance(cell_val, (int, float)) and not isinstance(cell_val, bool):
             ws_veriler.cell(cur_row, 4).number_format = _currency_number_format(unit)
             veriler_numeric_rows.append(cur_row)
+        for c_i, fmt_str in extra_formats.items():
+            ws_veriler.cell(cur_row, c_i).number_format = fmt_str
 
     style_worksheet(
         ws_veriler,
@@ -2013,6 +2045,8 @@ def build_corporate_excel_report(
     if has_any_calc_formula:
         ws_ozet.cell(ws_ozet.max_row, 2).number_format = _currency_number_format(currency_or_unit)
     ws_ozet.append(["Kayıtlı Kaynak Sayısı", len(norm_sources), "Adet", "Kaynaklar sayfası ile eşleşir"])
+    if isinstance(coverage, dict) and coverage.get("provider_used"):
+        ws_ozet.append(["Yanıt Sağlayıcısı", str(coverage.get("provider_used")), "Model / Yol", "Sohbet ve dışa aktarım tutarlılık kaydı"])
     ws_ozet.append(["Eksik / Uyarı Sayısı", len(missing_fields) + len(clean_warnings), "Adet", "Kontroller sayfasında listelenir"])
     ws_ozet.append(["", "", "", ""])
     ws_ozet.append(["Renk Anahtarı (Legend)", "Durum Sınıfı", "Örnek Etiket", "Anlamı"])
@@ -2112,6 +2146,12 @@ def build_corporate_excel_report(
         },
         expected_type="xlsx",
     )
+    if recalc_report.get("formula_errors"):
+        val_res["valid"] = False
+        err_list = list(val_res.get("errors") or [])
+        for fe in recalc_report["formula_errors"]:
+            err_list.append(f"Formül hatası ({fe.get('sheet')}!{fe.get('cell')}): {fe.get('error')}")
+        val_res["errors"] = err_list
 
     manifest = build_report_manifest(
         report_title=report_title,
@@ -2133,6 +2173,7 @@ def build_corporate_excel_report(
         "file_name": out_path.name,
         "size_bytes": out_path.stat().st_size if out_path.exists() else 0,
         "sha256": manifest["file"]["sha256"],
+        "status": status,
         "sheets": ["Özet", "Veriler", "Hesaplamalar", "Kaynaklar", "Kontroller"],
         "recalculated": bool(recalc_report.get("recalculated", False)),
         "formula_count": int(recalc_report.get("formula_count", 0)),

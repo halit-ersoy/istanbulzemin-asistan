@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import os
+import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.datastructures import Headers, URL
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict
@@ -42,13 +46,23 @@ class AssistantRequest(BaseModel):
     local_model: Optional[str] = Field(default=None, max_length=120)
     think_mode: Optional[bool] = None
     session_id: Optional[str] = Field(default=None, max_length=80)
-    archive_top_k: int = Field(default=8, ge=1, le=50)
+    archive_top_k: Optional[int] = Field(default=None, ge=1, le=50)
 
 
 class LocalModelConfigRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     model: Optional[str] = Field(default=None, max_length=120)
     think_enabled: Optional[bool] = None
+
+
+class LocalModelPullRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    reference: str = Field(min_length=1, max_length=600)
+
+
+class LocalModelDeleteRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    model: str = Field(min_length=1, max_length=240)
 
 
 class ChatCreateRequest(BaseModel):
@@ -82,6 +96,18 @@ class PdfExportRequest(BaseModel):
     units: list[str] = Field(default_factory=list)
     appendices: list[dict[str, Any]] = Field(default_factory=list)
     enforce_verified: bool = False
+    layout_mode: Optional[str] = Field(default=None, max_length=32)
+    document_type: Optional[str] = Field(default=None, max_length=32)
+    file_name: Optional[str] = Field(default=None, max_length=120)
+    corporate_template: Optional[bool] = None
+    user_request: Optional[str] = Field(default=None, max_length=2000)
+    headerless: Optional[bool] = None
+    table_only: Optional[bool] = None
+    compact_single_page: Optional[bool] = None
+    include_sources: Optional[bool] = None
+    official_letter_date: Optional[str] = Field(default=None, max_length=80)
+    form_template_requires_date: Optional[bool] = None
+    document_id: Optional[str] = Field(default=None, max_length=80)
 
 
 class ExcelExportRequest(BaseModel):
@@ -165,27 +191,176 @@ class RestoreBackupRequest(BaseModel):
     manifest_path: str
 
 
+class OrgProfileCreateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    legal_name: str = Field(min_length=2, max_length=250)
+    address: str = Field(default="", max_length=500)
+    signatory_name: str = Field(default="", max_length=160)
+    signatory_title: str = Field(default="", max_length=160)
+    require_tc_kimlik: bool = False
+    is_default: bool = False
+
+
+class OrgProfileUpdateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    legal_name: Optional[str] = Field(default=None, min_length=2, max_length=250)
+    address: Optional[str] = Field(default=None, max_length=500)
+    signatory_name: Optional[str] = Field(default=None, max_length=160)
+    signatory_title: Optional[str] = Field(default=None, max_length=160)
+    require_tc_kimlik: Optional[bool] = None
+    is_default: Optional[bool] = None
+
+
+class OfficialDocumentAnswerRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    selected_option_id: Optional[str] = Field(default=None, max_length=120)
+    free_text: Optional[str] = Field(default=None, max_length=600)
+    action: Optional[str] = Field(default=None, max_length=40)
+    idempotency_key: Optional[str] = Field(default=None, max_length=120)
+
+
+class BulkResumeRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    save_to_desktop: bool = False
+
+
+
+class _LocalAccessSecurityMiddleware:
+    """Pure ASGI loopback/Origin koruması ve güvenlik başlıkları (akış tamponlamasız)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+
+        url = URL(scope=scope)
+        host = url.hostname
+        if host not in {"localhost", "127.0.0.1", "::1", "testserver"}:
+            resp = JSONResponse({"detail": "Bu pilot yalnızca yerel erişime açıktır."}, status_code=403)
+            await resp(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        origin = headers.get("origin")
+        if origin and urlsplit(origin).netloc != url.netloc:
+            resp = JSONResponse({"detail": "Farklı kaynaktan erişim reddedildi."}, status_code=403)
+            await resp(scope, receive, send)
+            return
+
+        sec_headers: dict[bytes, bytes] = {
+            b"x-content-type-options": b"nosniff",
+            b"referrer-policy": b"same-origin",
+            b"content-security-policy": (
+                b"default-src 'self'; script-src 'self'; style-src 'self'; "
+                b"img-src 'self' data:; frame-ancestors 'none'"
+            ),
+        }
+        req_path = str(scope.get("path") or "")
+        if req_path in {"", "/"} or req_path.startswith("/static/"):
+            sec_headers[b"cache-control"] = b"no-cache, must-revalidate"
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers = [
+                    (k, v)
+                    for k, v in (message.get("headers") or ())
+                    if k.lower() not in sec_headers
+                ]
+                raw_headers.extend(sec_headers.items())
+                message["headers"] = raw_headers
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+            return True
+    return False
+
+
+def _ndjson_streaming_response(
+    make_iter: Callable[[threading.Event], Iterator[dict[str, Any]]],
+) -> StreamingResponse:
+    cancel_event = threading.Event()
+
+    async def _async_ndjson():
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+
+        def _worker() -> None:
+            gen = None
+            try:
+                gen = make_iter(cancel_event)
+                for event in gen:
+                    if cancel_event.is_set() and event.get("type") not in {"cancelled", "done"}:
+                        break
+                    line = json.dumps(event, ensure_ascii=False) + "\n"
+                    try:
+                        loop.call_soon_threadsafe(queue.put_nowait, line)
+                    except RuntimeError:
+                        break
+            except Exception as exc:
+                if not cancel_event.is_set():
+                    err_line = (
+                        json.dumps(
+                            {
+                                "type": "error",
+                                "error_code": type(exc).__name__,
+                                "message": str(exc) or "Akış sırasında beklenmeyen bir hata oluştu.",
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                    try:
+                        loop.call_soon_threadsafe(queue.put_nowait, err_line)
+                    except RuntimeError:
+                        pass
+            finally:
+                if gen is not None and hasattr(gen, "close"):
+                    try:
+                        gen.close()
+                    except Exception:
+                        pass
+                try:
+                    loop.call_soon_threadsafe(queue.put_nowait, None)
+                except RuntimeError:
+                    pass
+
+        worker = threading.Thread(target=_worker, name="iz-ndjson-stream", daemon=True)
+        worker.start()
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            cancel_event.set()
+
+    return StreamingResponse(
+        _async_ndjson(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 def create_app(main_vm: MainViewModel) -> FastAPI:
     app = FastAPI(
         title="İstanbulzemin AI — Kurumsal Araştırma Asistanı ve Yönetim Paneli",
         version="0.9.0-faz9",
     )
     app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
-
-    @app.middleware("http")
-    async def local_access(request: Request, call_next):
-        # No authenticated multi-user deployment exists yet. Fail closed off loopback.
-        host = request.url.hostname
-        if host not in {"localhost", "127.0.0.1", "::1", "testserver"}:
-            return JSONResponse({"detail": "Bu pilot yalnızca yerel erişime açıktır."}, status_code=403)
-        origin = request.headers.get("origin")
-        if origin and urlsplit(origin).netloc != request.url.netloc:
-            return JSONResponse({"detail": "Farklı kaynaktan erişim reddedildi."}, status_code=403)
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "same-origin"
-        response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
-        return response
+    app.add_middleware(_LocalAccessSecurityMiddleware)
 
     @app.exception_handler(ValueError)
     async def invalid_value(request, exc):
@@ -195,11 +370,47 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
     async def denied(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=403)
 
+    from services.profile_switch_service import ProfileSwitchConflictError, ProfileSwitchInProgressError
+
+    @app.exception_handler(ProfileSwitchInProgressError)
+    async def switch_in_progress(request, exc):
+        return JSONResponse(
+            {"detail": str(exc), "error_code": "profile_switch_in_progress"},
+            status_code=503,
+        )
+
+    @app.exception_handler(ProfileSwitchConflictError)
+    async def switch_conflict(request, exc):
+        return JSONResponse(
+            {"detail": str(exc), "error_code": "profile_switch_conflict"},
+            status_code=409,
+        )
+
+    @app.get("/service-worker.js", include_in_schema=False)
+    def app_service_worker() -> FileResponse:
+        return FileResponse(
+            Path(__file__).parent / "static" / "service-worker.js",
+            media_type="application/javascript",
+            headers={"Cache-Control": "no-cache"},
+        )
+
     @app.get("/", response_class=HTMLResponse)
     def index_dashboard() -> HTMLResponse:
+        import hashlib
+
         template_path = Path(__file__).parent / "templates" / "index.html"
+        static_dir = Path(__file__).parent / "static"
         if template_path.exists():
-            return HTMLResponse(content=template_path.read_text(encoding="utf-8"))
+            html = template_path.read_text(encoding="utf-8")
+            for asset_name in ("dashboard.css", "dashboard.js", "install.js"):
+                asset_path = static_dir / asset_name
+                if asset_path.exists():
+                    digest = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:12]
+                    html = html.replace(f"/static/{asset_name}", f"/static/{asset_name}?v={digest}")
+            return HTMLResponse(
+                content=html,
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            )
         return HTMLResponse(content="<h1>İstanbulzemin AI — Sistem Yönetim Merkezi</h1>")
 
     @app.get("/api/status")
@@ -216,6 +427,41 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             model=req.model,
             think_enabled=req.think_enabled,
         )
+
+    @app.post("/api/models/local/pull")
+    def pull_local_model(req: LocalModelPullRequest) -> dict[str, Any]:
+        try:
+            return main_vm.pull_local_model(req.reference)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/models/local/pull/stream")
+    async def pull_local_model_stream(req: LocalModelPullRequest) -> StreamingResponse:
+        # Bulut / geçersiz referans hatalarını akış başlamadan 422 ile yakala
+        main_vm.engine.ollama.normalize_model_pull_reference(req.reference)
+
+        def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            return main_vm.stream_pull_local_model(req.reference, cancel_event=cancel_event)
+
+        return _ndjson_streaming_response(_make_iter)
+
+    @app.post("/api/models/local/delete")
+    def delete_local_model_post(req: LocalModelDeleteRequest) -> dict[str, Any]:
+        try:
+            return main_vm.delete_local_model(req.model)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.delete("/api/models/local/{model_name:path}")
+    def delete_local_model_by_path(model_name: str) -> dict[str, Any]:
+        try:
+            return main_vm.delete_local_model(model_name)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/scan")
     def scan_archive(req: ScanRequest) -> dict[str, Any]:
@@ -236,23 +482,21 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.post("/api/query/stream")
-    def query_archive_stream(req: QueryRequest) -> StreamingResponse:
-        def _ndjson_iter():
-            for event in main_vm.query_vm.stream_ask(
-                question=req.question,
-                top_k=req.top_k,
-                prefer_cloud=req.prefer_cloud,
-                local_model=req.local_model,
-                think_mode=req.think_mode,
-                session_id=req.session_id,
-            ):
-                yield json.dumps(event, ensure_ascii=False) + "\n"
+    async def query_archive_stream(req: QueryRequest) -> StreamingResponse:
+        def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            kw: dict[str, Any] = {
+                "question": req.question,
+                "top_k": req.top_k,
+                "prefer_cloud": req.prefer_cloud,
+                "local_model": req.local_model,
+                "think_mode": req.think_mode,
+                "session_id": req.session_id,
+            }
+            if _accepts_kwarg(main_vm.query_vm.stream_ask, "cancel_event"):
+                kw["cancel_event"] = cancel_event
+            return main_vm.query_vm.stream_ask(**kw)
 
-        return StreamingResponse(
-            _ndjson_iter(),
-            media_type="application/x-ndjson",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return _ndjson_streaming_response(_make_iter)
 
     @app.post("/api/assistant/ask")
     def ask_general_assistant(req: AssistantRequest) -> dict[str, Any]:
@@ -270,27 +514,25 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.post("/api/assistant/stream")
-    def stream_general_assistant(req: AssistantRequest) -> StreamingResponse:
-        def _ndjson_iter():
-            for event in main_vm.query_vm.stream_assistant(
-                question=req.question,
-                prefer_cloud=req.prefer_cloud,
-                allow_web_search=req.allow_web_search,
-                allow_archive_search=req.allow_archive_search,
-                export_pdf=req.export_pdf,
-                save_to_desktop=req.save_to_desktop,
-                local_model=req.local_model,
-                think_mode=req.think_mode,
-                session_id=req.session_id,
-                archive_top_k=req.archive_top_k,
-            ):
-                yield json.dumps(event, ensure_ascii=False) + "\n"
+    async def stream_general_assistant(req: AssistantRequest) -> StreamingResponse:
+        def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            kw: dict[str, Any] = {
+                "question": req.question,
+                "prefer_cloud": req.prefer_cloud,
+                "allow_web_search": req.allow_web_search,
+                "allow_archive_search": req.allow_archive_search,
+                "export_pdf": req.export_pdf,
+                "save_to_desktop": req.save_to_desktop,
+                "local_model": req.local_model,
+                "think_mode": req.think_mode,
+                "session_id": req.session_id,
+                "archive_top_k": req.archive_top_k,
+            }
+            if _accepts_kwarg(main_vm.query_vm.stream_assistant, "cancel_event"):
+                kw["cancel_event"] = cancel_event
+            return main_vm.query_vm.stream_assistant(**kw)
 
-        return StreamingResponse(
-            _ndjson_iter(),
-            media_type="application/x-ndjson",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return _ndjson_streaming_response(_make_iter)
 
     @app.get("/api/chats")
     def list_chats() -> list[dict[str, Any]]:
@@ -346,6 +588,18 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             units=req.units,
             appendices=req.appendices,
             enforce_verified=req.enforce_verified,
+            layout_mode=req.layout_mode,
+            document_type=req.document_type,
+            file_name=req.file_name,
+            corporate_template=req.corporate_template,
+            user_request=req.user_request,
+            headerless=req.headerless,
+            table_only=req.table_only,
+            compact_single_page=req.compact_single_page,
+            include_sources=req.include_sources,
+            official_letter_date=req.official_letter_date,
+            form_template_requires_date=req.form_template_requires_date,
+            document_id=req.document_id,
         )
 
     @app.post("/api/export/excel")
@@ -417,12 +671,12 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.post("/api/research/stream")
-    def research_archive_stream(req: ResearchRequest) -> StreamingResponse:
-        def _ndjson_iter():
-            yield json.dumps(
-                {"type": "status", "stage": "research", "message": "Planlı araştırma adımları yürütülüyor…"},
-                ensure_ascii=False,
-            ) + "\n"
+    async def research_archive_stream(req: ResearchRequest) -> StreamingResponse:
+        def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            yield {"type": "status", "stage": "research", "message": "Planlı araştırma adımları yürütülüyor…"}
+            if cancel_event.is_set():
+                yield {"type": "cancelled", "message": "Araştırma isteği iptal edildi."}
+                return
             res = main_vm.query_vm.research(
                 query=req.query,
                 max_steps=req.max_steps,
@@ -431,17 +685,10 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
                 think_mode=req.think_mode,
                 session_id=req.session_id,
             )
-            yield json.dumps(
-                {"type": "sources", "sources": res.get("sources_cited") or []},
-                ensure_ascii=False,
-            ) + "\n"
-            yield json.dumps({"type": "done", "payload": res}, ensure_ascii=False) + "\n"
+            yield {"type": "sources", "sources": res.get("sources_cited") or []}
+            yield {"type": "done", "payload": res}
 
-        return StreamingResponse(
-            _ndjson_iter(),
-            media_type="application/x-ndjson",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return _ndjson_streaming_response(_make_iter)
 
     @app.post("/api/analytics/calculate")
     def calculate_metric(req: CalculateMetricRequest) -> dict[str, Any]:
@@ -560,9 +807,9 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             raise HTTPException(404, str(exc))
 
     @app.get("/api/archive/trace/{level}/{item_id}")
-    def source_trace(level: int, item_id: int):
+    def source_trace(level: int, item_id: int, source_kind: Optional[str] = None):
         try:
-            return main_vm.source_vm.trace(level, item_id)
+            return main_vm.source_vm.trace(level, item_id, source_kind=source_kind)
         except LookupError as exc:
             raise HTTPException(404, str(exc))
 
@@ -674,6 +921,101 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
     @app.get("/api/migration/ledger")
     def list_migration_ledger(limit: int = 20) -> list[dict[str, Any]]:
         return main_vm.engine.catalog.list_migration_ledger(limit=limit)
+
+    # ------------------------------------------------------------------------
+    # Kurum Profilleri ve Resmî Belge Etkileşimli Soru Kartı Uç Noktaları
+    # ------------------------------------------------------------------------
+
+    @app.get("/api/org-profiles")
+    def list_org_profiles() -> list[dict[str, Any]]:
+        return main_vm.query_vm.list_org_profiles()
+
+    @app.post("/api/org-profiles")
+    def create_org_profile(req: OrgProfileCreateRequest) -> dict[str, Any]:
+        return main_vm.query_vm.create_org_profile(
+            legal_name=req.legal_name,
+            address=req.address,
+            signatory_name=req.signatory_name,
+            signatory_title=req.signatory_title,
+            require_tc_kimlik=req.require_tc_kimlik,
+            is_default=req.is_default,
+        )
+
+    @app.put("/api/org-profiles/{profile_id}")
+    def update_org_profile(profile_id: int, req: OrgProfileUpdateRequest) -> dict[str, Any]:
+        updated = main_vm.query_vm.update_org_profile(
+            profile_id,
+            legal_name=req.legal_name,
+            address=req.address,
+            signatory_name=req.signatory_name,
+            signatory_title=req.signatory_title,
+            require_tc_kimlik=req.require_tc_kimlik,
+            is_default=req.is_default,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Kurum profili bulunamadı.")
+        return updated
+
+    @app.delete("/api/org-profiles/{profile_id}")
+    def delete_org_profile(profile_id: int) -> dict[str, Any]:
+        ok = main_vm.query_vm.delete_org_profile(profile_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Kurum profili bulunamadı.")
+        return {"deleted": True, "profile_id": profile_id}
+
+    @app.get("/api/official-documents/{document_id}")
+    def get_official_document(document_id: str) -> dict[str, Any]:
+        doc = main_vm.query_vm.get_official_document(document_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Resmî belge taslağı bulunamadı.")
+        return doc
+
+    @app.post("/api/official-documents/{document_id}/questions/{question_id}/answer")
+    def answer_official_document_question(
+        document_id: str,
+        question_id: str,
+        req: OfficialDocumentAnswerRequest,
+    ):
+        try:
+            res = main_vm.query_vm.answer_official_document_question(
+                document_id=document_id,
+                question_id=question_id,
+                selected_option_id=req.selected_option_id,
+                free_text=req.free_text,
+                action=req.action,
+                idempotency_key=req.idempotency_key,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if res.get("valid") is False:
+            return JSONResponse(content=res, status_code=422)
+        return res
+
+    @app.get("/api/bulk-research/{task_id}")
+    def get_bulk_research_status(task_id: str) -> dict[str, Any]:
+        info = main_vm.query_vm.get_bulk_research_state(task_id)
+        if info is None:
+            raise HTTPException(status_code=404, detail="Toplu araştırma görevi bulunamadı.")
+        return info
+
+    @app.post("/api/bulk-research/{task_id}/resume")
+    async def resume_bulk_research_stream(
+        task_id: str,
+        req: Optional[BulkResumeRequest] = Body(default=None),
+    ) -> StreamingResponse:
+        info = main_vm.query_vm.get_bulk_research_state(task_id)
+        if info is None:
+            raise HTTPException(status_code=404, detail="Toplu araştırma görevi bulunamadı.")
+        save_desktop = bool(req.save_to_desktop) if req is not None else False
+
+        def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            return main_vm.query_vm.stream_resume_bulk_research(
+                task_id,
+                save_to_desktop=save_desktop,
+                cancel_event=cancel_event,
+            )
+
+        return _ndjson_streaming_response(_make_iter)
 
     return app
 

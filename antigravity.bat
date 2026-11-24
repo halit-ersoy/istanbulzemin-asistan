@@ -10,7 +10,7 @@ if "%ISTANBULZEMIN_LLM_MODEL%"=="" set ISTANBULZEMIN_LLM_MODEL=qwen3:4b-instruct
 if exist "%~dp0work\phase3\ollama\ollama.exe" (
     powershell -NoProfile -Command "try { Invoke-WebRequest -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 1 -UseBasicParsing | Out-Null; exit 0 } catch { exit 1 }" > nul 2>&1
     if errorlevel 1 (
-        if "%OLLAMA_MODELS%"=="" set "OLLAMA_MODELS=%~dp0work\phase3\ollama-models"
+        if "%OLLAMA_MODELS%"=="" set "OLLAMA_MODELS=D:\SourceFiles\models"
         if "%OLLAMA_NUM_PARALLEL%"=="" set "OLLAMA_NUM_PARALLEL=1"
         if "%OLLAMA_MAX_LOADED_MODELS%"=="" set "OLLAMA_MAX_LOADED_MODELS=1"
         if "%OLLAMA_FLASH_ATTENTION%"=="" set "OLLAMA_FLASH_ATTENTION=1"

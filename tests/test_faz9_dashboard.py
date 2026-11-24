@@ -298,7 +298,7 @@ def test_faz9_07_status_and_html_reflect_live_vector_and_cloud_state(tmp_path: P
         assert "Entegrasyon bekliyor" not in html_text
         assert 'id="search-backend"' in html_text
         assert 'id="backup-verify-form"' in html_text
-        assert 'value="research_cloud"' in html_text
+        assert 'id="local-model-select"' in html_text
 
         status_res = client.get("/api/status")
         assert status_res.status_code == 200
@@ -518,7 +518,7 @@ def test_faz9_10_deep_analysis_model_and_thinking_selection(tmp_path: Path, monk
             sent_payloads.append(json)
             return _FakeResp()
 
-        monkeypatch.setattr(httpx, "post", _fake_post)
+        monkeypatch.setattr("httpx.post", _fake_post)
         out = main_vm.engine.ollama.generate_structured_json("Özetle", {"type": "object"})
         assert out["summary"] == "Test özeti"
         assert sent_payloads[0]["model"] == "qwen3.5:4b"
@@ -538,7 +538,8 @@ def test_faz9_10_deep_analysis_model_and_thinking_selection(tmp_path: Path, monk
             main_vm.jobs_vm.worker.is_running = False
 
         # /api/jobs/start opsiyonel model ve think_enabled alabilmeli
-        monkeypatch.setattr(main_vm.jobs_vm.worker, "run_worker_cycle", lambda **kw: {"total_processed": 0})
+        _patch_attr = lambda obj, name, val: monkeypatch.setattr(obj, name, val)
+        _patch_attr(main_vm.jobs_vm.worker, "run_worker_cycle", lambda **kw: {"total_processed": 0})
         start_res = client.post("/api/jobs/start", json={"model": "qwen3:4b-instruct", "think_enabled": False})
         assert start_res.status_code == 200
         sbody = start_res.json()
@@ -604,7 +605,8 @@ def test_faz9_11_persistent_chat_sessions_and_multiturn_history(tmp_path: Path, 
                 },
             }
 
-        monkeypatch.setattr(main_vm.query_vm.assistant_service, "stream_run", _fake_stream_run)
+        _patch_attr = lambda obj, name, val: monkeypatch.setattr(obj, name, val)
+        _patch_attr(main_vm.query_vm.assistant_service, "stream_run", _fake_stream_run)
 
         # İlk soru
         r1 = client.post(
@@ -688,9 +690,8 @@ def test_faz9_13_configurable_source_limit_across_assistant_and_query(tmp_path: 
         client = TestClient(app)
 
         html_text = client.get("/").text
-        assert 'id="source-limit-select"' in html_text
-        assert 'value="25"' in html_text
-        assert 'value="50"' in html_text
+        assert 'id="source-limit-select"' not in html_text
+        assert 'id="query-mode"' not in html_text
 
         # 1. EngineModel._prepare_answer_hits top_k=14 ile 8 sınırına takılmamalı
         hits, _, _, _ = main_vm.engine._prepare_answer_hits("fore kazık temel etüt raporu", top_k=14, prefer_cloud=False)
@@ -706,7 +707,8 @@ def test_faz9_13_configurable_source_limit_across_assistant_and_query(tmp_path: 
             else:
                 yield {"type": "token", "delta": "Toplam belgeler listelendi."}
 
-        monkeypatch.setattr(main_vm.engine.provider, "stream_ollama_api", _fake_assistant_stream)
+        _patch_attr = lambda obj, name, val: monkeypatch.setattr(obj, name, val)
+        _patch_attr(main_vm.engine.provider, "stream_ollama_api", _fake_assistant_stream)
         res = client.post(
             "/api/assistant/ask",
             json={
@@ -720,5 +722,15 @@ def test_faz9_13_configurable_source_limit_across_assistant_and_query(tmp_path: 
         assert res.status_code == 200
         payload = res.json()
         assert len(payload["citations"]) >= 12
+
+        # The normal chat request omits a count and must discover the same archive.
+        step_idx["n"] = 0
+        automatic = client.post("/api/assistant/ask", json={
+            "question": "Arşivdeki fore kazık raporlarını araştır",
+            "prefer_cloud": False,
+            "allow_web_search": False,
+        })
+        assert automatic.status_code == 200
+        assert len({c["doc_id"] for c in automatic.json()["citations"]}) >= 12
     finally:
         main_vm.close()

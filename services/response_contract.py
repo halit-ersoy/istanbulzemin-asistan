@@ -34,6 +34,7 @@ def enrich_citations(
     doc_meta_cache: dict[int, dict[str, Any]] = {}
     ver_meta_cache: dict[int, dict[str, Any]] = {}
     chunk_meta_cache: dict[tuple[int, int], dict[str, Any]] = {}
+    cell_rows_cache: dict[tuple[int, int], list[dict[str, Any]]] = {}
 
     if catalog is not None and getattr(catalog, "_conn", None) is not None:
         conn = catalog._conn
@@ -42,7 +43,7 @@ def enrich_citations(
             placeholders = ",".join("?" for _ in doc_ids)
             rows = conn.execute(
                 f"""
-                SELECT d.id AS doc_id, d.sha256 AS doc_sha256,
+                SELECT d.id AS doc_id, d.file_name AS file_name, d.sha256 AS doc_sha256,
                        v.id AS version_id, v.sha256 AS version_sha256
                 FROM documents d
                 LEFT JOIN document_versions v ON v.doc_id = d.id AND v.is_active = 1
@@ -52,6 +53,7 @@ def enrich_citations(
             ).fetchall()
             for r in rows:
                 doc_meta_cache[int(r["doc_id"])] = {
+                    "file_name": str(r["file_name"] or ""),
                     "version_id": int(r["version_id"]) if r["version_id"] is not None else None,
                     "sha256": r["version_sha256"] or r["doc_sha256"],
                 }
@@ -79,7 +81,8 @@ def enrich_citations(
             placeholders = ",".join("?" for _ in unique_dids)
             c_rows = conn.execute(
                 f"""
-                SELECT c.doc_id, c.chunk_index, c.version_id, c.section_id, c.char_start, c.char_end
+                SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.version_id, c.section_id,
+                       c.page_number, c.char_start, c.char_end, c.text
                 FROM chunks c
                 JOIN document_versions v ON v.id = c.version_id AND v.is_active = 1
                 WHERE c.doc_id IN ({placeholders})
@@ -88,11 +91,35 @@ def enrich_citations(
             ).fetchall()
             for r in c_rows:
                 chunk_meta_cache[(int(r["doc_id"]), int(r["chunk_index"]))] = {
+                    "chunk_id": int(r["chunk_id"]) if r["chunk_id"] is not None else None,
                     "version_id": int(r["version_id"]) if r["version_id"] is not None else None,
                     "section_id": r["section_id"],
+                    "page_number": r["page_number"],
                     "char_start": int(r["char_start"]) if r["char_start"] is not None else None,
                     "char_end": int(r["char_end"]) if r["char_end"] is not None else None,
+                    "text": str(r["text"] or ""),
                 }
+
+    def _load_cells(did: int, vid: Optional[int]) -> list[dict[str, Any]]:
+        if catalog is None or getattr(catalog, "_conn", None) is None or vid is None:
+            return []
+        key = (did, int(vid))
+        if key not in cell_rows_cache:
+            try:
+                rows = catalog._conn.execute(
+                    """
+                    SELECT sheet_name, cell_address, row_index, raw_value, cached_value, column_header
+                    FROM cells
+                    WHERE doc_id = ? AND version_id = ?
+                    ORDER BY sheet_name ASC, row_index ASC, col_index ASC
+                    LIMIT 400
+                    """,
+                    (did, int(vid)),
+                ).fetchall()
+                cell_rows_cache[key] = [dict(r) for r in rows]
+            except Exception:
+                cell_rows_cache[key] = []
+        return cell_rows_cache[key]
 
     enriched: list[dict[str, Any]] = []
     for raw in citations:
@@ -114,6 +141,8 @@ def enrich_citations(
                         item["sha256"] = v_meta["sha256"]
 
                 d_meta = doc_meta_cache.get(did, {})
+                if not item.get("file_name") and d_meta.get("file_name"):
+                    item["file_name"] = d_meta["file_name"]
                 if item.get("version_id") is None and d_meta.get("version_id") is not None:
                     item["version_id"] = d_meta["version_id"]
                 if not item.get("sha256") and d_meta.get("sha256"):
@@ -125,9 +154,71 @@ def enrich_citations(
                         c_meta = chunk_meta_cache.get((did, int(c_idx)), {})
                     except (TypeError, ValueError):
                         c_meta = {}
-                    for k in ("version_id", "section_id", "char_start", "char_end"):
+                    for k in ("chunk_id", "version_id", "section_id", "page_number", "char_start", "char_end"):
                         if item.get(k) is None and c_meta.get(k) is not None:
                             item[k] = c_meta[k]
+                    if not item.get("snippet") and c_meta.get("text"):
+                        item["snippet"] = str(c_meta["text"])[:400]
+                    if item.get("source_id") is None and c_meta.get("chunk_id") is not None:
+                        item["source_id"] = c_meta["chunk_id"]
+                    if item.get("level") is None and c_meta.get("chunk_id") is not None:
+                        item["level"] = 3
+
+                fname_low = str(item.get("file_name") or d_meta.get("file_name") or "").lower()
+                is_excel = fname_low.endswith((".xlsx", ".xls", ".csv")) or bool(item.get("sheet_name") or item.get("cell_address"))
+                if is_excel and (not item.get("sheet_name") or not item.get("cell_address") or item.get("source_value") is None):
+                    cells_list = _load_cells(did, item.get("version_id"))
+                    if cells_list:
+                        want_sheet = str(item.get("sheet_name") or item.get("section_title") or "").strip().casefold()
+                        want_cell = str(item.get("cell_address") or "").strip().casefold()
+                        snip_txt = str(item.get("snippet") or item.get("excerpt") or "").casefold()
+                        matched_cell: Optional[dict[str, Any]] = None
+                        if want_cell:
+                            for cr in cells_list:
+                                if str(cr.get("cell_address") or "").strip().casefold() == want_cell and (
+                                    not want_sheet or want_sheet in str(cr.get("sheet_name") or "").casefold()
+                                ):
+                                    matched_cell = cr
+                                    break
+                        if matched_cell is None:
+                            for cr in cells_list:
+                                sh = str(cr.get("sheet_name") or "")
+                                if want_sheet and want_sheet not in sh.casefold():
+                                    continue
+                                val = str(cr.get("cached_value") if cr.get("cached_value") not in (None, "") else cr.get("raw_value") or "").strip()
+                                if val and len(val) >= 2 and val.casefold() in snip_txt and int(cr.get("row_index") or 0) > 0:
+                                    matched_cell = cr
+                                    break
+                        if matched_cell is None and want_sheet:
+                            for cr in cells_list:
+                                if want_sheet in str(cr.get("sheet_name") or "").casefold():
+                                    matched_cell = cr
+                                    break
+                        if matched_cell is None:
+                            matched_cell = next((cr for cr in cells_list if int(cr.get("row_index") or 0) > 0), cells_list[0])
+                        if matched_cell is not None:
+                            if not item.get("sheet_name") and matched_cell.get("sheet_name"):
+                                item["sheet_name"] = matched_cell["sheet_name"]
+                            if not item.get("cell_address") and matched_cell.get("cell_address"):
+                                item["cell_address"] = matched_cell["cell_address"]
+                            if item.get("source_value") is None:
+                                item["source_value"] = (
+                                    matched_cell.get("cached_value")
+                                    if matched_cell.get("cached_value") not in (None, "")
+                                    else matched_cell.get("raw_value")
+                                )
+
+        if item.get("source_id") is None and item.get("chunk_id") is not None:
+            item["source_id"] = item["chunk_id"]
+        if item.get("level") is None and item.get("source_id") is not None:
+            item["level"] = 3
+
+        raw_excerpt = str(item.get("excerpt") or "").strip()
+        raw_snippet = str(item.get("snippet") or "").strip()
+        if not raw_excerpt and raw_snippet:
+            item["excerpt"] = raw_snippet
+        elif not raw_snippet and raw_excerpt:
+            item["snippet"] = raw_excerpt
 
         if not item.get("source_type"):
             item["source_type"] = "web" if item.get("url") and not item.get("doc_id") else "archive"
@@ -138,7 +229,10 @@ def enrich_citations(
         item.setdefault("section_id", None)
         item.setdefault("char_start", None)
         item.setdefault("char_end", None)
+        item.setdefault("sheet_name", None)
         item.setdefault("cell_address", None)
+        item.setdefault("source_value", None)
+        item.setdefault("excerpt", str(item.get("snippet") or ""))
         enriched.append(item)
 
     return enriched
@@ -154,6 +248,7 @@ def build_coverage(
     semantic_verified: bool = True,
     truncated: bool = False,
     missing_evidence: bool = False,
+    validation_rejected: bool = False,
     evidence_char_count: int = 0,
     extra_coverage: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
@@ -170,6 +265,7 @@ def build_coverage(
         "semantic_verified": bool(semantic_verified),
         "truncated": bool(truncated),
         "missing_evidence": bool(missing_evidence),
+        "validation_rejected": bool(validation_rejected),
         "evidence_char_count": int(max(0, evidence_char_count)),
     }
     if extra_coverage:
@@ -250,7 +346,9 @@ def build_structured_chat_sections(
                 "source_type": c.get("source_type") or "archive",
                 "page_number": c.get("page_number"),
                 "section_id": c.get("section_id"),
+                "sheet_name": c.get("sheet_name"),
                 "cell_address": c.get("cell_address"),
+                "source_value": c.get("source_value"),
                 "url": c.get("url"),
                 "accessed_at": c.get("accessed_at"),
             }
@@ -373,9 +471,16 @@ def finalize_contract_fields(
         semantic_verified=semantic_verified,
         truncated=truncated or stream_error,
         missing_evidence=missing_evidence,
+        validation_rejected=validation_rejected,
         evidence_char_count=evidence_char_count,
         extra_coverage=extra_coverage,
     )
+    if status == STATUS_COMPLETED and coverage.get("verified"):
+        coverage["response_tier"] = "verified"
+    elif status in {STATUS_FAILED, STATUS_CANCELLED}:
+        coverage["response_tier"] = "failed"
+    else:
+        coverage["response_tier"] = "partial"
     coverage["response_sections"] = build_structured_chat_sections(
         answer_text=answer_text,
         status=status,

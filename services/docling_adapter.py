@@ -21,8 +21,10 @@ class DoclingAdapter:
     def convert(self, path, needs_ocr=False, page_numbers=None):
         if not self.python_path or not Path(self.python_path).is_file():
             raise RuntimeError('Docling Python ortamı ayarlanmamış: ISTANBULZEMIN_DOCLING_PYTHON')
+        from models.settings_model import resolve_docling_cache_dir
+
         project = Path(__file__).resolve().parents[1]
-        cache = project / 'work' / 'docling-cache'
+        cache = resolve_docling_cache_dir()
         cache.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, HF_HOME=str(cache / 'huggingface'), TORCH_HOME=str(cache / 'torch'),
                    HF_HUB_DISABLE_TELEMETRY='1', DO_NOT_TRACK='1', PYTHONUTF8='1')

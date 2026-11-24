@@ -27,6 +27,8 @@ from urllib.parse import urlparse
 
 from qdrant_client import QdrantClient, models
 
+from models.ollama_model import OllamaModel
+
 _REGISTRY_LOCK = threading.RLock()
 _LOCAL_CLIENT_REGISTRY: dict[str, tuple[QdrantClient, int]] = {}
 
@@ -53,23 +55,63 @@ class VectorStoreService:
         db_path: Path | str = ":memory:",
         qdrant_url: Optional[str] = None,
         collection_name: str = "istanbulzemin_archive",
+        qdrant_path: Optional[Path | str] = None,
+        embedding_model: Optional[str] = None,
+        expected_model_digest: Optional[str] = None,
     ) -> None:
         self.db_path = str(db_path)
-        self.collection_base = collection_name
-        self.collection_name = collection_name
+        self.collection_base = str(collection_name or "istanbulzemin_archive").strip() or "istanbulzemin_archive"
+        self.collection_name = self.collection_base
+        self.expected_embedding_model: Optional[str] = (
+            str(embedding_model).strip() if embedding_model and str(embedding_model).strip() else None
+        )
+        self.expected_model_digest: Optional[str] = (
+            str(expected_model_digest).strip() if expected_model_digest and str(expected_model_digest).strip() else None
+        )
         env_url = qdrant_url or os.environ.get("ISTANBULZEMIN_QDRANT_URL")
         self.qdrant_url = env_url.rstrip("/") if env_url else None
-        self.storage_path: Optional[Path] = None
+        self.storage_path: Optional[Path] = Path(qdrant_path).resolve() if qdrant_path else None
         self._shared_registry_key: Optional[str] = None
         self._client: Optional[QdrantClient] = None
         self.enabled: bool = False
         self.mode: str = "unavailable"
         self.error_detail: Optional[str] = None
         self._closed: bool = False
+        self._collection_meta: dict[str, dict[str, Any]] = {}
 
         self._connect()
         if self.enabled:
+            self._load_collection_metadata()
             self._discover_active_collection()
+
+    def _metadata_file(self) -> Optional[Path]:
+        if self.storage_path is None:
+            return None
+        return self.storage_path / "collection_metadata.json"
+
+    def _load_collection_metadata(self) -> None:
+        meta_file = self._metadata_file()
+        if meta_file and meta_file.is_file():
+            try:
+                loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self._collection_meta = loaded
+            except Exception:
+                self._collection_meta = {}
+
+    def _save_collection_metadata(self, col_name: str, meta: dict[str, Any]) -> None:
+        existing = dict(self._collection_meta.get(col_name) or {})
+        for k, v in meta.items():
+            if v is not None:
+                existing[k] = v
+        self._collection_meta[col_name] = existing
+        meta_file = self._metadata_file()
+        if meta_file:
+            meta_file.parent.mkdir(parents=True, exist_ok=True)
+            meta_file.write_text(
+                json.dumps(self._collection_meta, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
 
     def _connect(self) -> None:
         if self.qdrant_url:
@@ -87,7 +129,7 @@ class VectorStoreService:
                 self.error_detail = f"Uzak Qdrant bağlantısı kurulamadı: {exc}"
             return
 
-        if self.db_path == ":memory:":
+        if self.db_path == ":memory:" and self.storage_path is None:
             try:
                 self._client = QdrantClient(location=":memory:")
                 self.enabled = True
@@ -98,7 +140,7 @@ class VectorStoreService:
                 self.error_detail = f"Bellek içi Qdrant başlatılamadı: {exc}"
             return
 
-        qdrant_dir = Path(self.db_path).resolve().with_suffix(".qdrant")
+        qdrant_dir = self.storage_path or Path(self.db_path).resolve().with_suffix(".qdrant")
         qdrant_dir.mkdir(parents=True, exist_ok=True)
         self.storage_path = qdrant_dir
         key = str(qdrant_dir)
@@ -136,6 +178,12 @@ class VectorStoreService:
             ]
             if not cols:
                 return
+            if self.expected_embedding_model:
+                for name in cols:
+                    meta_mdl = (self._collection_meta.get(name) or {}).get("embedding_model")
+                    if meta_mdl and OllamaModel.embedding_models_match(meta_mdl, self.expected_embedding_model):
+                        self.collection_name = name
+                        return
             non_empty: list[tuple[int, str]] = []
             for name in cols:
                 cnt = int(self._client.count(name, exact=True).count)
@@ -177,6 +225,187 @@ class VectorStoreService:
         except Exception:
             return None
 
+    def collection_embedding_model(self, collection_name: Optional[str] = None) -> Optional[str]:
+        col = collection_name or self.collection_name
+        meta = self._collection_meta.get(col) or {}
+        if meta.get("embedding_model"):
+            return str(meta["embedding_model"])
+        if not self.enabled or self._client is None:
+            return None
+        try:
+            if not self._client.collection_exists(col):
+                return None
+            points, _ = self._client.scroll(
+                collection_name=col,
+                limit=5,
+                with_payload=True,
+                with_vectors=False,
+            )
+            found_models = {
+                str(pt.payload.get("embedding_model")).strip()
+                for pt in (points or [])
+                if getattr(pt, "payload", None)
+                and pt.payload.get("embedding_model")
+                and str(pt.payload.get("embedding_model")).strip() != "stored"
+            }
+            if len(found_models) == 1:
+                mdl = next(iter(found_models))
+                self._collection_meta.setdefault(col, {})["embedding_model"] = mdl
+                return mdl
+            if len(found_models) > 1:
+                return f"mixed:{','.join(sorted(found_models))}"
+        except Exception:
+            return None
+        return None
+
+    def collection_model_digest(self, collection_name: Optional[str] = None) -> Optional[str]:
+        col = collection_name or self.collection_name
+        meta = self._collection_meta.get(col) or {}
+        raw = meta.get("model_digest")
+        return str(raw).strip() if raw and str(raw).strip() else None
+
+    def collection_metadata(self, collection_name: Optional[str] = None) -> dict[str, Any]:
+        col = collection_name or self.collection_name
+        meta = dict(self._collection_meta.get(col) or {})
+        if not meta.get("embedding_model"):
+            inferred = self.collection_embedding_model(col)
+            if inferred:
+                meta["embedding_model"] = inferred
+        if not meta.get("vector_dim") and col == self.collection_name:
+            meta["vector_dim"] = self.collection_dim()
+        return meta
+
+    def validate_model_compatibility(
+        self,
+        incoming_model: Optional[str],
+        vector_dim: int,
+        require_dense: bool = False,
+        allow_recreate: bool = False,
+        incoming_digest: Optional[str] = None,
+        catalog_digest: Optional[str] = None,
+    ) -> None:
+        """Aynı boyuttaki farklı modeller ve aynı model etiketi altındaki farklı ağırlık özetleri (digest) dahil model uyumsuzluğunu veya hash kaçağını durdurur."""
+        clean_in = str(incoming_model).strip() if incoming_model else None
+        if clean_in == "stored":
+            clean_in = None
+
+        is_hash_in = bool(clean_in and clean_in.startswith("deterministic-hash-"))
+        expected_is_eg2 = bool(
+            self.expected_embedding_model
+            and OllamaModel.is_embeddinggemma2_model(self.expected_embedding_model)
+        )
+        active_bound = None
+        if self.enabled and self._client is not None and self.total_points() > 0:
+            active_bound = self.collection_embedding_model(self.collection_name)
+
+        if is_hash_in:
+            if (
+                require_dense
+                or expected_is_eg2
+                or (
+                    not allow_recreate
+                    and active_bound
+                    and not str(active_bound).startswith("deterministic-hash-")
+                )
+            ):
+                raise RuntimeError(
+                    f"Aday/yoğun dizin için deterministik hash vektörü kabul edilmez (gelen={clean_in})."
+                )
+
+        target_name = self._target_collection_name(vector_dim)
+        bound_in_meta = (self._collection_meta.get(target_name) or {}).get("embedding_model")
+        allow_legacy_recreate = bool(
+            (
+                allow_recreate
+                or (
+                    bound_in_meta
+                    and clean_in
+                    and OllamaModel.embedding_models_match(bound_in_meta, clean_in)
+                    and self.total_points() == 0
+                )
+            )
+            and not require_dense
+            and not expected_is_eg2
+            and self.expected_embedding_model == "embeddinggemma"
+        )
+        if self.expected_embedding_model and clean_in and not is_hash_in and not allow_legacy_recreate:
+            if not OllamaModel.embedding_models_match(self.expected_embedding_model, clean_in):
+                raise RuntimeError(
+                    f"Hedef profil modeli uyuşmuyor: beklenen='{self.expected_embedding_model}', gelen='{clean_in}'. Yazma durduruldu."
+                )
+
+        clean_in_digest = str(incoming_digest).strip() if incoming_digest and str(incoming_digest).strip() else None
+        clean_cat_digest = str(catalog_digest).strip() if catalog_digest and str(catalog_digest).strip() else None
+        clean_exp_digest = (
+            str(self.expected_model_digest).strip()
+            if self.expected_model_digest and str(self.expected_model_digest).strip()
+            else None
+        )
+
+        # Profilde beklenen digest ile canlı model digest kontrolü (koleksiyon yeniden oluşturulsa bile geçerlidir)
+        if not is_hash_in:
+            if clean_exp_digest and clean_in_digest and clean_exp_digest != clean_in_digest:
+                raise RuntimeError(
+                    f"Model ağırlık özeti (digest) profil beklentisiyle uyuşmuyor: "
+                    f"beklenen_profil_digest='{clean_exp_digest}', canlı_model_digest='{clean_in_digest}'. Yazma durduruldu."
+                )
+            if not allow_recreate and clean_cat_digest and clean_in_digest and clean_cat_digest != clean_in_digest:
+                raise RuntimeError(
+                    f"Model ağırlık özeti (digest) SQLite katalog kaydıyla uyuşmuyor: "
+                    f"katalog_digest='{clean_cat_digest}', canlı_model_digest='{clean_in_digest}'. Yazma durduruldu."
+                )
+            if not allow_recreate and clean_exp_digest and clean_cat_digest and clean_exp_digest != clean_cat_digest:
+                raise RuntimeError(
+                    f"Model ağırlık özeti (digest) profil ve SQLite katalog arasında uyuşmuyor: "
+                    f"beklenen_profil_digest='{clean_exp_digest}', katalog_digest='{clean_cat_digest}'. Yazma durduruldu."
+                )
+
+        if allow_recreate or not self.enabled or self._client is None:
+            return
+
+        target_name = self._target_collection_name(vector_dim)
+        if not self._client.collection_exists(target_name):
+            return
+        existing_count = int(self._client.count(target_name, exact=True).count)
+        if existing_count <= 0:
+            return
+
+        bound_model = self.collection_embedding_model(target_name)
+        if bound_model and clean_in:
+            if not OllamaModel.embedding_models_match(bound_model, clean_in):
+                raise RuntimeError(
+                    f"Qdrant koleksiyonu ({target_name}, boyut={vector_dim}) '{bound_model}' modeline bağlı; "
+                    f"'{clean_in}' vektörleri yazılamaz."
+                )
+        elif bound_model is None and clean_in and OllamaModel.is_embeddinggemma2_model(clean_in):
+            raise RuntimeError(
+                f"Etiketsiz mevcut Qdrant koleksiyonuna ({target_name}, boyut={vector_dim}) "
+                f"'{clean_in}' vektörleri yazılamaz; ayrı aday koleksiyon kullanın."
+            )
+
+        bound_digest = self.collection_model_digest(target_name)
+        if bound_digest and not is_hash_in:
+            if clean_in_digest and bound_digest != clean_in_digest:
+                raise RuntimeError(
+                    f"Qdrant koleksiyonu ({target_name}) model ağırlık özeti (digest) uyuşmuyor: "
+                    f"indeks_digest='{bound_digest}', canlı_model_digest='{clean_in_digest}'. Yazma durduruldu."
+                )
+            if clean_exp_digest and bound_digest != clean_exp_digest:
+                raise RuntimeError(
+                    f"Qdrant koleksiyonu ({target_name}) model ağırlık özeti (digest) profille uyuşmuyor: "
+                    f"indeks_digest='{bound_digest}', beklenen_profil_digest='{clean_exp_digest}'. Yazma durduruldu."
+                )
+            if clean_cat_digest and bound_digest != clean_cat_digest:
+                raise RuntimeError(
+                    f"Qdrant koleksiyonu ({target_name}) ve SQLite katalog model ağırlık özeti (digest) uyuşmuyor: "
+                    f"qdrant_digest='{bound_digest}', katalog_digest='{clean_cat_digest}'. Yazma durduruldu."
+                )
+
+    def _target_collection_name(self, vector_dim: int) -> str:
+        if self.collection_base.endswith(f"_d{vector_dim}"):
+            return self.collection_base
+        return f"{self.collection_base}_d{vector_dim}"
+
     def total_points(self) -> int:
         if not self.enabled or self._client is None:
             return 0
@@ -206,11 +435,25 @@ class VectorStoreService:
         except Exception:
             return 0
 
-    def ensure_collection(self, vector_dim: int, recreate: bool = False) -> bool:
+    def ensure_collection(
+        self,
+        vector_dim: int,
+        recreate: bool = False,
+        embedding_model: Optional[str] = None,
+        model_digest: Optional[str] = None,
+        query_format: Optional[str] = None,
+        document_format: Optional[str] = None,
+    ) -> bool:
         if not self.enabled or self._client is None or vector_dim <= 0:
             return False
+        self.validate_model_compatibility(
+            incoming_model=embedding_model,
+            vector_dim=vector_dim,
+            require_dense=False,
+            allow_recreate=recreate,
+        )
         try:
-            target_name = f"{self.collection_base}_d{vector_dim}"
+            target_name = self._target_collection_name(vector_dim)
             if recreate:
                 for col in self._client.get_collections().collections:
                     if col.name == self.collection_base or col.name.startswith(f"{self.collection_base}_d"):
@@ -218,9 +461,29 @@ class VectorStoreService:
                             collection_name=col.name,
                             points_selector=models.FilterSelector(filter=models.Filter()),
                         )
+                        self._collection_meta.pop(col.name, None)
 
             if self._client.collection_exists(target_name):
                 self.collection_name = target_name
+                if embedding_model and embedding_model != "stored":
+                    formats = OllamaModel.embedding_input_formats(embedding_model)
+                    existing_meta = self._collection_meta.get(target_name) or {}
+                    effective_digest = (
+                        model_digest
+                        or existing_meta.get("model_digest")
+                        or self.expected_model_digest
+                    )
+                    self._save_collection_metadata(
+                        target_name,
+                        {
+                            "embedding_model": embedding_model,
+                            "normalized_model": OllamaModel.normalize_embedding_model_name(embedding_model),
+                            "model_digest": effective_digest,
+                            "vector_dim": vector_dim,
+                            "query_format": query_format or formats["query"],
+                            "document_format": document_format or formats["document"],
+                        },
+                    )
                 return True
 
             current_dim = self.collection_dim()
@@ -235,13 +498,40 @@ class VectorStoreService:
                 ),
             )
             self.collection_name = target_name
+            mdl_to_store = embedding_model if (embedding_model and embedding_model != "stored") else self.expected_embedding_model
+            if mdl_to_store:
+                formats = OllamaModel.embedding_input_formats(mdl_to_store)
+                effective_digest = model_digest or self.expected_model_digest
+                self._save_collection_metadata(
+                    target_name,
+                    {
+                        "embedding_model": mdl_to_store,
+                        "normalized_model": OllamaModel.normalize_embedding_model_name(mdl_to_store),
+                        "model_digest": effective_digest,
+                        "vector_dim": vector_dim,
+                        "query_format": query_format or formats["query"],
+                        "document_format": document_format or formats["document"],
+                    },
+                )
             return True
+        except RuntimeError:
+            raise
         except Exception as exc:
             self.error_detail = f"Koleksiyon hazırlanamadı: {exc}"
             return False
 
-    def recreate_collection(self, vector_dim: int) -> bool:
-        return self.ensure_collection(vector_dim=vector_dim, recreate=True)
+    def recreate_collection(
+        self,
+        vector_dim: int,
+        embedding_model: Optional[str] = None,
+        model_digest: Optional[str] = None,
+    ) -> bool:
+        return self.ensure_collection(
+            vector_dim=vector_dim,
+            recreate=True,
+            embedding_model=embedding_model,
+            model_digest=model_digest,
+        )
 
     def upsert_points(
         self,
@@ -255,6 +545,7 @@ class VectorStoreService:
 
         valid_items: list[dict[str, Any]] = []
         target_dim: Optional[int] = None
+        incoming_models: set[str] = set()
         for item in items:
             vec = item.get("vector")
             if not isinstance(vec, list) or not vec:
@@ -263,17 +554,37 @@ class VectorStoreService:
                 target_dim = len(vec)
             if len(vec) != target_dim:
                 continue
+            mdl = item.get("embedding_model")
+            if mdl and str(mdl).strip() and str(mdl).strip() != "stored":
+                incoming_models.add(str(mdl).strip())
             valid_items.append(item)
 
         if not valid_items or target_dim is None:
             return 0
 
-        if not self.ensure_collection(target_dim, recreate=False):
-            if recreate_on_dim_mismatch:
-                if not self.ensure_collection(target_dim, recreate=True):
+        if len(incoming_models) > 1:
+            normalized_set = {OllamaModel.normalize_embedding_model_name(m) for m in incoming_models}
+            if len(normalized_set) > 1:
+                raise RuntimeError(f"Tek toplu yazım içinde modeller karıştırılamaz: {sorted(incoming_models)}")
+        incoming_model = next(iter(incoming_models), None)
+
+        target_col_name = self._target_collection_name(target_dim)
+        already_verified = (
+            getattr(self, "_verified_collection_key", None)
+            == (target_col_name, target_dim, OllamaModel.normalize_embedding_model_name(incoming_model))
+        )
+        if not already_verified:
+            if not self.ensure_collection(target_dim, recreate=False, embedding_model=incoming_model):
+                if recreate_on_dim_mismatch:
+                    if not self.ensure_collection(target_dim, recreate=True, embedding_model=incoming_model):
+                        return 0
+                else:
                     return 0
-            else:
-                return 0
+            self._verified_collection_key = (
+                self.collection_name,
+                target_dim,
+                OllamaModel.normalize_embedding_model_name(incoming_model),
+            )
 
         points: list[models.PointStruct] = []
         for item in valid_items:
@@ -288,8 +599,9 @@ class VectorStoreService:
                 "is_active": bool(item.get("is_active", True)),
                 "embedding_dim": target_dim,
             })
-            if item.get("embedding_model"):
-                payload["embedding_model"] = str(item["embedding_model"])
+            item_mdl = item.get("embedding_model") or incoming_model
+            if item_mdl and str(item_mdl).strip() != "stored":
+                payload["embedding_model"] = str(item_mdl)
             points.append(
                 models.PointStruct(
                     id=self.point_id(level, record_id),
@@ -397,18 +709,123 @@ class VectorStoreService:
             })
         return hits
 
+    @staticmethod
+    def _build_point_from_row(
+        level: int,
+        row: dict[str, Any],
+        vec: list[float],
+        embedding_model_label: Optional[str],
+    ) -> dict[str, Any]:
+        id_key = "chunk_id" if level == 3 and "chunk_id" in row else "id"
+        payload: dict[str, Any] = {
+            "confidentiality": row.get("confidentiality") or "internal",
+        }
+        if level == 1:
+            payload["analysis_state"] = row.get("analysis_state") or "draft"
+        elif level == 2:
+            payload["section_id"] = row.get("section_id") or ""
+            payload["page_number"] = row.get("page_start")
+            payload["analysis_state"] = row.get("analysis_state") or "draft"
+        else:
+            payload["chunk_id"] = int(row[id_key])
+            payload["page_number"] = row.get("page_number")
+            payload["section_id"] = row.get("section_id") or ""
+            payload["analysis_state"] = "indexed"
+
+        eff_mdl = row.get("embedding_model") or embedding_model_label
+        return {
+            "level": level,
+            "record_id": int(row[id_key]),
+            "doc_id": int(row["doc_id"]),
+            "version_id": int(row.get("version_id") or 1),
+            "vector": [float(x) for x in vec],
+            "embedding_model": eff_mdl,
+            "payload": payload,
+        }
+
     def sync_from_catalog(
         self,
         catalog: Any,
         force_recreate: bool = False,
         embedding_model_label: Optional[str] = None,
+        page_size: int = 256,
     ) -> dict[str, Any]:
-        """SQLite katalogundaki aktif 3 seviye vektörleri Qdrant ile senkronize eder."""
+        """SQLite katalogundaki aktif 3 seviye vektörleri sayfalı olarak Qdrant ile senkronize eder."""
         if not self.enabled:
             return {"synced": 0, "skipped": 0, "vector_dim": None, "enabled": False}
 
-        candidates: list[dict[str, Any]] = []
+        cat_meta = catalog.get_active_embedding_metadata() if hasattr(catalog, "get_active_embedding_metadata") else {}
+        if cat_meta.get("mixed_models"):
+            raise RuntimeError(
+                f"Katalogda birden fazla embedding modeli karışmış ({cat_meta.get('observed_models')}); "
+                "kontrollü yeniden indeksleme gerekli."
+            )
+        effective_label = embedding_model_label or cat_meta.get("effective_model")
+        if (
+            not force_recreate
+            and self.expected_embedding_model
+            and effective_label
+            and str(effective_label).strip() != "stored"
+            and not str(effective_label).startswith("deterministic-hash-")
+            and not OllamaModel.embedding_models_match(self.expected_embedding_model, effective_label)
+        ):
+            return {
+                "synced": 0,
+                "skipped": 0,
+                "vector_dim": self.collection_dim(),
+                "embedding_model": effective_label,
+                "skipped_reason": "model_mismatch_awaiting_reindex",
+                "enabled": True,
+            }
+
+        # For small catalogs or tests with mocked get_active_* methods, keep fast path;
+        # for larger catalogs use paginated keyset iteration.
         dim_counts: dict[int, int] = {}
+        sample_dims = cat_meta.get("observed_dims") or []
+        total_active = sum(
+            catalog.get_embedding_level_stats(lvl)["active_rows"]
+            for lvl in (1, 2, 3)
+        ) if hasattr(catalog, "iter_active_embedding_pages") and hasattr(catalog, "get_embedding_level_stats") else 0
+
+        if total_active > 500 and len(sample_dims) == 1:
+            target_dim = int(sample_dims[0])
+            if force_recreate:
+                self.recreate_collection(target_dim, embedding_model=effective_label)
+            else:
+                self.validate_model_compatibility(
+                    incoming_model=effective_label,
+                    vector_dim=target_dim,
+                    allow_recreate=False,
+                )
+            synced = 0
+            skipped = 0
+            for lvl in (1, 2, 3):
+                for page in catalog.iter_active_embedding_pages(lvl, page_size=page_size):
+                    batch_items: list[dict[str, Any]] = []
+                    for row in page:
+                        raw = row.get("embedding_json")
+                        if not raw:
+                            continue
+                        try:
+                            vec = json.loads(raw)
+                        except Exception:
+                            skipped += 1
+                            continue
+                        if not isinstance(vec, list) or len(vec) != target_dim:
+                            skipped += 1
+                            continue
+                        batch_items.append(self._build_point_from_row(lvl, row, vec, effective_label))
+                    if batch_items:
+                        synced += self.upsert_points(batch_items, recreate_on_dim_mismatch=False, batch_size=page_size)
+            return {
+                "synced": synced,
+                "skipped": skipped,
+                "vector_dim": target_dim,
+                "embedding_model": effective_label,
+                "enabled": True,
+            }
+
+        candidates: list[dict[str, Any]] = []
 
         def _collect(level: int, rows: list[dict[str, Any]], id_key: str) -> None:
             for row in rows:
@@ -423,30 +840,7 @@ class VectorStoreService:
                     continue
                 dim = len(vec)
                 dim_counts[dim] = dim_counts.get(dim, 0) + 1
-                payload: dict[str, Any] = {
-                    "confidentiality": row.get("confidentiality") or "internal",
-                }
-                if level == 1:
-                    payload["analysis_state"] = row.get("analysis_state") or "draft"
-                elif level == 2:
-                    payload["section_id"] = row.get("section_id") or ""
-                    payload["page_number"] = row.get("page_start")
-                    payload["analysis_state"] = row.get("analysis_state") or "draft"
-                else:
-                    payload["chunk_id"] = int(row[id_key])
-                    payload["page_number"] = row.get("page_number")
-                    payload["section_id"] = row.get("section_id") or ""
-                    payload["analysis_state"] = "indexed"
-
-                candidates.append({
-                    "level": level,
-                    "record_id": int(row[id_key]),
-                    "doc_id": int(row["doc_id"]),
-                    "version_id": int(row.get("version_id") or 1),
-                    "vector": [float(x) for x in vec],
-                    "embedding_model": embedding_model_label,
-                    "payload": payload,
-                })
+                candidates.append(self._build_point_from_row(level, row, vec, effective_label))
 
         _collect(1, catalog.get_active_document_profile_rows(), "id")
         _collect(2, catalog.get_active_section_profile_rows(), "id")
@@ -465,19 +859,21 @@ class VectorStoreService:
         skipped = len(candidates) - len(matching)
 
         if force_recreate:
-            self.recreate_collection(target_dim)
+            self.recreate_collection(target_dim, embedding_model=effective_label)
 
         written = self.upsert_points(matching, recreate_on_dim_mismatch=force_recreate)
         return {
             "synced": written,
             "skipped": skipped,
             "vector_dim": target_dim,
+            "embedding_model": effective_label,
             "enabled": True,
         }
 
     def status(self) -> dict[str, Any]:
         col_dim = self.collection_dim()
         total = self.total_points()
+        meta = self.collection_metadata()
         return {
             "backend": "qdrant",
             "enabled": self.enabled,
@@ -485,6 +881,10 @@ class VectorStoreService:
             "location": str(self.storage_path) if self.storage_path else (self.qdrant_url or ":memory:"),
             "collection_name": self.collection_name,
             "vector_dim": col_dim,
+            "embedding_model": meta.get("embedding_model"),
+            "model_digest": meta.get("model_digest"),
+            "query_format": meta.get("query_format"),
+            "document_format": meta.get("document_format"),
             "points_count": total,
             "level_counts": {
                 "level1": self.count_level_points(1) if total else 0,
@@ -519,6 +919,32 @@ class VectorStoreService:
         self._client = None
 
 
+def _format_row_text_and_title(level: int, row: dict[str, Any]) -> tuple[str, Optional[str]]:
+    if level == 1:
+        text = (
+            f"{row.get('subject') or ''} {row.get('purpose') or ''} {row.get('scope') or ''} "
+            f"{row.get('overall_summary') or ''} "
+            f"{' '.join(str(x) for x in json.loads(row.get('key_entities_json') or '[]'))} "
+            f"{' '.join(str(x) for x in json.loads(row.get('related_project_codes_json') or '[]'))}"
+        ).strip()[:2000]
+        title = str(row.get("file_name") or row.get("subject") or "").strip() or None
+        return text, title
+    if level == 2:
+        text = (
+            f"{row.get('section_title') or ''} {row.get('section_path') or ''} {row.get('summary') or ''} "
+            f"{' '.join(str(x) for x in json.loads(row.get('key_concepts_json') or '[]'))} "
+            f"{' '.join(str(x) for x in json.loads(row.get('key_amounts_json') or '[]'))} "
+            f"{' '.join(str(x) for x in json.loads(row.get('key_dates_json') or '[]'))}"
+        ).strip()[:1500]
+        title = str(row.get("section_title") or row.get("file_name") or "").strip() or None
+        return text, title
+    text = str(row.get("text") or "")
+    fname = str(row.get("file_name") or "").strip()
+    sec = str(row.get("section_title") or "").strip()
+    title = f"{fname} - {sec}".strip(" -") if (fname or sec) else None
+    return text, title
+
+
 def sync_catalog_vectors(
     catalog: Any,
     ollama: Any,
@@ -527,125 +953,504 @@ def sync_catalog_vectors(
     batch_size: int = 32,
     use_remote_if_available: bool = True,
     require_dense: bool = False,
+    resume: bool = False,
+    checkpoint_per_batch: Optional[bool] = None,
+    job_key: Optional[str] = None,
+    page_size: int = 256,
+    model_digest: Optional[str] = None,
+    stop_after_batches: Optional[int] = None,
+    progress_callback: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Eksik veya tüm aktif L1/L2/L3 kayıtları için vektör üretir, SQLite ve Qdrant'ı senkronize eder."""
+    """Eksik veya tüm aktif L1/L2/L3 kayıtları için vektör üretir, SQLite ve Qdrant'ı senkronize eder.
+
+    Büyük kataloglarda veya `resume=True` / `checkpoint_per_batch=True` modunda sayfalayarak
+    ve SQLite + Qdrant eşleşmesini her grupta doğrulayarak kesintiden devam edilebilir biçimde çalışır.
+    """
     if vector_store is not None and not vector_store.enabled:
-        raise RuntimeError('Qdrant erişilemiyor; vektör yenileme başlatılmadı.')
+        raise RuntimeError("Qdrant erişilemiyor; vektör yenileme başlatılmadı.")
+
+    is_eg2 = OllamaModel.is_embeddinggemma2_model(getattr(ollama, "embedding_model", ""))
+    effective_require_dense = bool(require_dense or is_eg2)
+    readiness = ollama.embedding_readiness() if hasattr(ollama, "embedding_readiness") else {}
+    live_digest = (
+        ollama.get_live_embedding_digest(force_refresh=True)
+        if hasattr(ollama, "get_live_embedding_digest")
+        else readiness.get("model_digest")
+    )
+    resolved_digest = model_digest or live_digest or readiness.get("model_digest")
+    expected_profile_digest = (
+        getattr(vector_store, "expected_model_digest", None)
+        or getattr(ollama, "expected_model_digest", None)
+    )
+    recorded_cat_digest = (
+        catalog.get_recorded_embedding_digest()
+        if hasattr(catalog, "get_recorded_embedding_digest")
+        else None
+    )
+    formats = OllamaModel.embedding_input_formats(getattr(ollama, "embedding_model", ""))
+
+    if expected_profile_digest and resolved_digest and str(expected_profile_digest).strip() != str(resolved_digest).strip():
+        raise RuntimeError(
+            f"Model ağırlık özeti (digest) profil beklentisiyle uyuşmuyor: "
+            f"beklenen_profil_digest='{expected_profile_digest}', canlı_model_digest='{resolved_digest}'. "
+            f"Yeniden indeksleme başlatılmadı."
+        )
+    if not reindex_all and recorded_cat_digest and resolved_digest and str(recorded_cat_digest).strip() != str(resolved_digest).strip():
+        raise RuntimeError(
+            f"Model ağırlık özeti (digest) SQLite katalog kaydıyla uyuşmuyor: "
+            f"katalog_digest='{recorded_cat_digest}', canlı_model_digest='{resolved_digest}'. "
+            f"Yazma durduruldu."
+        )
+
+    level_stats = {
+        lvl: catalog.get_embedding_level_stats(lvl)
+        for lvl in (1, 2, 3)
+    }
+    total_active_count = sum(level_stats[lvl]["active_rows"] for lvl in (1, 2, 3))
+    use_paginated = (
+        bool(resume)
+        or (checkpoint_per_batch is True)
+        or (checkpoint_per_batch is None and total_active_count > 500)
+    )
+
+    cat_meta = catalog.get_active_embedding_metadata() if hasattr(catalog, "get_active_embedding_metadata") else {}
+    protect_dense = any(d != ollama.vector_dim for d in (cat_meta.get("observed_dims") or []))
+
+    chosen_model: Optional[str] = None
+    chosen_dim: Optional[int] = None
+
+    def validate_batch(rows_count: int, vectors: list[list[float]], label: str) -> None:
+        nonlocal chosen_model, chosen_dim
+        if len(vectors) != rows_count or not vectors:
+            raise RuntimeError("Embedding çıktısı eksik; mevcut indeks korunuyor.")
+        dim = len(vectors[0])
+        if not dim or any(len(v) != dim for v in vectors):
+            raise RuntimeError("Embedding boyutları tutarsız; mevcut indeks korunuyor.")
+        for v in vectors:
+            sq = 0.0
+            for x in v:
+                fx = float(x)
+                if not math.isfinite(fx):
+                    raise RuntimeError("Embedding sonlu olmayan sayı içeriyor; mevcut indeks korunuyor.")
+                sq += fx * fx
+            if sq <= 1e-12:
+                raise RuntimeError("Embedding sıfır normlu vektör içeriyor; mevcut indeks korunuyor.")
+        if (effective_require_dense or protect_dense) and str(label).startswith("deterministic-hash-"):
+            raise RuntimeError("Yerel embedding modeli erişilemiyor; gerçek vektörler hash yedeğiyle değiştirilmeyecek.")
+        if chosen_model is not None and (chosen_model != label or chosen_dim != dim):
+            raise RuntimeError("İşlem sırasında embedding modeli değişti; mevcut indeks korunuyor.")
+        chosen_model, chosen_dim = label, dim
+
+    # Probe once upfront when reindexing, requiring dense, or any missing vectors exist
+    needs_probe = bool(reindex_all or effective_require_dense or resume or use_paginated)
+    if not needs_probe:
+        probe_check = catalog._conn.execute(
+            """
+            SELECT 1 FROM chunks c
+            JOIN document_versions v ON v.id = c.version_id
+            JOIN documents d ON d.id = c.doc_id
+            WHERE v.is_active = 1 AND d.is_deleted = 0 AND d.is_indexed = 1 AND c.embedding_json IS NULL
+            LIMIT 1
+            """
+        ).fetchone()
+        needs_probe = probe_check is not None
+
+    probe_model = f"deterministic-hash-{ollama.vector_dim}"
+    target_dim: Optional[int] = None
+    if needs_probe and total_active_count > 0:
+        probe_vecs, probe_model = ollama.embed_texts(
+            ["istanbulzemin"], use_remote_if_available=use_remote_if_available, batch_size=1
+        )
+        validate_batch(1, probe_vecs, probe_model)
+        target_dim = len(probe_vecs[0])
+    elif not use_paginated:
+        l1_rows = catalog.get_active_document_profile_rows()
+        l2_rows = catalog.get_active_section_profile_rows()
+        l3_rows = catalog.get_all_indexed_chunks_with_embeddings()
+        if any(not r.get("embedding_json") for r in l1_rows + l2_rows + l3_rows):
+            probe_vecs, probe_model = ollama.embed_texts(
+                ["istanbulzemin"], use_remote_if_available=use_remote_if_available, batch_size=1
+            )
+            validate_batch(1, probe_vecs, probe_model)
+            target_dim = len(probe_vecs[0])
+
+    if not resolved_digest:
+        resolved_digest = getattr(ollama, "last_embed_model_digest", None)
+
+    # Validate target Qdrant collection compatibility BEFORE mutating SQLite or Qdrant
+    if vector_store is not None and target_dim is not None:
+        allow_recreate_target = bool(reindex_all and not resume)
+        vector_store.validate_model_compatibility(
+            incoming_model=probe_model,
+            vector_dim=target_dim,
+            require_dense=effective_require_dense,
+            allow_recreate=allow_recreate_target,
+            incoming_digest=resolved_digest,
+            catalog_digest=None if reindex_all else recorded_cat_digest,
+        )
+
+    if use_paginated and total_active_count > 0 and target_dim is not None:
+        import time as _time
+        run_t0 = _time.perf_counter()
+        active_job_key = job_key or f"reindex:{probe_model}:d{target_dim}:{vector_store.collection_base if vector_store else 'sqlite'}"
+        cp = catalog.get_vector_reindex_checkpoint(active_job_key) if resume else None
+
+        start_level = 1
+        start_after_id = 0
+        processed_counts = {1: 0, 2: 0, 3: 0}
+        resumed_from_checkpoint = False
+        prior_duration_sec = 0.0
+        prior_run_count = 0
+        duration_estimated = False
+
+        if resume and cp is not None:
+            if not OllamaModel.embedding_models_match(cp.get("target_model"), probe_model) or cp.get("target_dim") != target_dim:
+                raise RuntimeError(
+                    f"Kaldığı yerden devam (resume) reddedildi: checkpoint='{cp.get('target_model')}@{cp.get('target_dim')}', "
+                    f"aktif='{probe_model}@{target_dim}'."
+                )
+            cp_digest = str(cp.get("model_digest") or "").strip() or None
+            if cp_digest and resolved_digest and cp_digest != str(resolved_digest).strip():
+                raise RuntimeError(
+                    f"Kaldığı yerden devam (resume) reddedildi: checkpoint model_digest='{cp_digest}', "
+                    f"canlı_model_digest='{resolved_digest}'."
+                )
+            prior_duration_sec = float(cp.get("cumulative_duration_sec") or 0.0)
+            prior_run_count = int(cp.get("run_count") or 0)
+            prior_processed_sum = (
+                int(cp.get("processed_l1") or 0)
+                + int(cp.get("processed_l2") or 0)
+                + int(cp.get("processed_l3") or 0)
+            )
+            if prior_processed_sum > 0 and prior_duration_sec <= 0.0:
+                duration_estimated = True
+            if cp.get("status") == "completed" and not reindex_all:
+                start_level = 4
+                processed_counts = {
+                    1: int(cp.get("processed_l1") or 0),
+                    2: int(cp.get("processed_l2") or 0),
+                    3: int(cp.get("processed_l3") or 0),
+                }
+                resumed_from_checkpoint = True
+            else:
+                start_level = int(cp.get("current_level") or 1)
+                start_after_id = int(cp.get("last_record_id") or 0)
+                processed_counts = {
+                    1: int(cp.get("processed_l1") or 0),
+                    2: int(cp.get("processed_l2") or 0),
+                    3: int(cp.get("processed_l3") or 0),
+                }
+                resumed_from_checkpoint = True
+
+        this_run_number = prior_run_count + 1
+
+        # Ensure collection exists BEFORE writing; never delete completed collection on resume!
+        if vector_store is not None:
+            if reindex_all and not resumed_from_checkpoint and not resume:
+                if not vector_store.recreate_collection(
+                    target_dim,
+                    embedding_model=probe_model,
+                    model_digest=resolved_digest,
+                ):
+                    raise RuntimeError("Qdrant aday koleksiyonu oluşturulamadı.")
+            else:
+                if not vector_store.ensure_collection(
+                    target_dim,
+                    recreate=False,
+                    embedding_model=probe_model,
+                    model_digest=resolved_digest,
+                    query_format=formats["query"],
+                    document_format=formats["document"],
+                ):
+                    raise RuntimeError("Qdrant hedef koleksiyonu hazırlanamadı.")
+
+        table_by_level = {1: "document_profiles", 2: "section_profiles", 3: "chunks"}
+        updated_now = {"level1": 0, "level2": 0, "level3": 0}
+        skipped_matching = {"level1": 0, "level2": 0, "level3": 0}
+        batches_executed = 0
+
+        for lvl in (1, 2, 3):
+            if lvl < start_level:
+                continue
+            lvl_key = f"level{lvl}"
+            table_name = table_by_level[lvl]
+            after_id = start_after_id if lvl == start_level else 0
+
+            for page in catalog.iter_active_embedding_pages(lvl, page_size=max(batch_size, page_size), after_id=after_id):
+                for b_start in range(0, len(page), max(1, batch_size)):
+                    batch_rows = page[b_start:b_start + max(1, batch_size)]
+                    if not reindex_all and not resumed_from_checkpoint:
+                        todo_rows = [
+                            r for r in batch_rows
+                            if not (
+                                r.get("embedding_json")
+                                and r.get("embedding_dim") == target_dim
+                                and OllamaModel.embedding_models_match(r.get("embedding_model"), probe_model)
+                            )
+                        ]
+                        skipped_matching[lvl_key] += len(batch_rows) - len(todo_rows)
+                    else:
+                        todo_rows = batch_rows
+
+                    if todo_rows:
+                        formatted_pairs = [_format_row_text_and_title(lvl, r) for r in todo_rows]
+                        texts = [p[0] for p in formatted_pairs]
+                        titles = [p[1] for p in formatted_pairs]
+                        embed_kwargs: dict[str, Any] = {
+                            "use_remote_if_available": use_remote_if_available,
+                            "batch_size": min(max(1, batch_size), 64),
+                        }
+                        if is_eg2:
+                            embed_kwargs["input_role"] = "document"
+                            embed_kwargs["titles"] = titles
+                        vecs, batch_model_used = ollama.embed_texts(texts, **embed_kwargs)
+                        validate_batch(len(todo_rows), vecs, batch_model_used)
+
+                        pairs = [(int(r["record_id"]), vec) for r, vec in zip(todo_rows, vecs)]
+                        if vector_store is not None:
+                            q_items = [
+                                VectorStoreService._build_point_from_row(lvl, r, vec, batch_model_used)
+                                for r, vec in zip(todo_rows, vecs)
+                            ]
+                            for qi in q_items:
+                                qi["embedding_model"] = batch_model_used
+                            written_q = vector_store.upsert_points(
+                                q_items,
+                                recreate_on_dim_mismatch=False,
+                                batch_size=max(1, batch_size),
+                            )
+                            if written_q != len(q_items):
+                                raise RuntimeError(
+                                    f"Qdrant grup yazımı eksik ({written_q}/{len(q_items)}); checkpoint ilerletilmedi."
+                                )
+
+                        written_sql = catalog.update_embeddings_batch(
+                            table_name,
+                            pairs,
+                            embedding_model=batch_model_used,
+                        )
+                        if written_sql != len(pairs):
+                            raise RuntimeError(
+                                f"SQLite grup yazımı eksik ({written_sql}/{len(pairs)}); checkpoint ilerletilmedi."
+                            )
+                        updated_now[lvl_key] += written_sql
+
+                    processed_counts[lvl] = min(
+                        level_stats[lvl]["active_rows"],
+                        processed_counts[lvl] + len(batch_rows),
+                    )
+                    last_id = int(batch_rows[-1]["record_id"])
+                    elapsed_so_far = max(0.0, _time.perf_counter() - run_t0)
+                    catalog.upsert_vector_reindex_checkpoint(
+                        job_key=active_job_key,
+                        target_model=probe_model,
+                        model_digest=resolved_digest,
+                        target_dim=target_dim,
+                        query_format=formats["query"],
+                        document_format=formats["document"],
+                        collection_name=vector_store.collection_name if vector_store else None,
+                        current_level=lvl,
+                        last_record_id=last_id,
+                        processed_l1=processed_counts[1],
+                        processed_l2=processed_counts[2],
+                        processed_l3=processed_counts[3],
+                        status="in_progress",
+                        cumulative_duration_sec=round(prior_duration_sec + elapsed_so_far, 4),
+                        run_count=this_run_number,
+                    )
+                    batches_executed += 1
+                    if progress_callback is not None:
+                        progress_callback(lvl, processed_counts[lvl], level_stats[lvl]["active_rows"])
+                    if stop_after_batches is not None and batches_executed >= int(stop_after_batches):
+                        raise InterruptedError(
+                            f"İndeksleme {batches_executed} gruptan sonra kontrollü olarak durduruldu (L{lvl} id={last_id})."
+                        )
+
+        run_duration_sec = round(max(0.0001, _time.perf_counter() - run_t0), 4)
+        total_cumulative_duration_sec = round(prior_duration_sec + run_duration_sec, 4)
+
+        catalog.record_embedding_profile_version(
+            embedding_model=probe_model,
+            embedding_digest=resolved_digest,
+            embedding_dim=target_dim,
+            query_format=formats["query"],
+            document_format=formats["document"],
+        )
+        catalog.upsert_vector_reindex_checkpoint(
+            job_key=active_job_key,
+            target_model=probe_model,
+            model_digest=resolved_digest,
+            target_dim=target_dim,
+            query_format=formats["query"],
+            document_format=formats["document"],
+            collection_name=vector_store.collection_name if vector_store else None,
+            current_level=3,
+            last_record_id=processed_counts[3],
+            processed_l1=processed_counts[1],
+            processed_l2=processed_counts[2],
+            processed_l3=processed_counts[3],
+            status="completed",
+            cumulative_duration_sec=total_cumulative_duration_sec,
+            run_count=this_run_number,
+        )
+
+        # Verify SQLite and Qdrant parity across all active L1/L2/L3 records
+        post_stats = {
+            lvl: catalog.get_embedding_level_stats(lvl, target_model=probe_model, target_dim=target_dim)
+            for lvl in (1, 2, 3)
+        }
+        qdrant_sync: dict[str, Any] = {
+            "synced": 0,
+            "skipped": sum(skipped_matching.values()),
+            "vector_dim": target_dim,
+            "embedding_model": probe_model,
+            "enabled": bool(vector_store is not None and vector_store.enabled),
+        }
+        parity: dict[str, Any] = {}
+        for lvl in (1, 2, 3):
+            expected_active = post_stats[lvl]["active_rows"]
+            sql_matched = post_stats[lvl]["already_matched"]
+            q_cnt = vector_store.count_level_points(lvl, active_only=True) if (vector_store and vector_store.enabled) else expected_active
+            qdrant_sync["synced"] += q_cnt if (vector_store and vector_store.enabled) else 0
+            parity[f"level{lvl}"] = {
+                "expected_active": expected_active,
+                "inactive_rows": post_stats[lvl]["inactive_rows"],
+                "empty_text_rows": post_stats[lvl]["empty_text_rows"],
+                "sqlite_matched": sql_matched,
+                "qdrant_active": q_cnt,
+                "parity_ok": (sql_matched == expected_active) and (q_cnt == expected_active),
+            }
+            if not parity[f"level{lvl}"]["parity_ok"]:
+                raise RuntimeError(
+                    f"L{lvl} indeks eşleşme hatası: beklenen={expected_active}, sqlite={sql_matched}, qdrant={q_cnt}"
+                )
+
+        run_updated_records = sum(int(v) for v in updated_now.values())
+        unique_completed_records = sum(int(post_stats[lvl]["already_matched"]) for lvl in (1, 2, 3))
+        total_active_records = sum(int(post_stats[lvl]["active_rows"]) for lvl in (1, 2, 3))
+        run_rps = round(run_updated_records / max(0.001, run_duration_sec), 2) if run_updated_records > 0 else 0.0
+        cum_rps = (
+            round(unique_completed_records / max(0.001, total_cumulative_duration_sec), 2)
+            if (unique_completed_records > 0 and not duration_estimated)
+            else None
+        )
+
+        return {
+            "updated": updated_now,
+            "run_updated_records": run_updated_records,
+            "run_duration_sec": round(run_duration_sec, 3),
+            "run_records_per_sec": run_rps,
+            "job_totals": {
+                "unique_completed_records": unique_completed_records,
+                "total_active_records": total_active_records,
+                "cumulative_duration_sec": round(total_cumulative_duration_sec, 3),
+                "cumulative_records_per_sec": cum_rps,
+                "run_count": this_run_number,
+                "duration_estimated": duration_estimated,
+            },
+            "total_active": {f"level{lvl}": post_stats[lvl]["active_rows"] for lvl in (1, 2, 3)},
+            "inactive": {f"level{lvl}": post_stats[lvl]["inactive_rows"] for lvl in (1, 2, 3)},
+            "empty_text": {f"level{lvl}": post_stats[lvl]["empty_text_rows"] for lvl in (1, 2, 3)},
+            "embedding_model": probe_model,
+            "model_digest": resolved_digest,
+            "vector_dim": target_dim,
+            "query_format": formats["query"],
+            "document_format": formats["document"],
+            "resumed_from_checkpoint": resumed_from_checkpoint,
+            "checkpoint_job_key": active_job_key,
+            "parity": parity,
+            "qdrant": qdrant_sync,
+        }
+
+    # --- Legacy / small single-transaction atomic path (preserves full rollback on mid-batch failure) ---
     l1_rows = catalog.get_active_document_profile_rows()
     l2_rows = catalog.get_active_section_profile_rows()
     l3_rows = catalog.get_all_indexed_chunks_with_embeddings()
 
-    def _needs_embed(raw_emb: Any, target_dim: Optional[int]) -> bool:
+    def _needs_embed(row: dict[str, Any], t_dim: Optional[int]) -> bool:
+        raw_emb = row.get("embedding_json")
         if reindex_all or not raw_emb:
             return True
-        if target_dim is None:
+        if t_dim is None:
             return False
+        if row.get("embedding_model") and probe_model and not OllamaModel.embedding_models_match(row.get("embedding_model"), probe_model):
+            return True
         try:
             vec = json.loads(raw_emb)
-            return not isinstance(vec, list) or len(vec) != target_dim
+            return not isinstance(vec, list) or len(vec) != t_dim
         except Exception:
             return True
 
-    existing_dims = {len(json.loads(r['embedding_json'])) for r in l1_rows + l2_rows + l3_rows if r.get('embedding_json')}
-    protect_dense = any(dim != ollama.vector_dim for dim in existing_dims)
+    l1_todo = [r for r in l1_rows if _needs_embed(r, target_dim)]
+    l2_todo = [r for r in l2_rows if _needs_embed(r, target_dim)]
+    l3_todo = [r for r in l3_rows if _needs_embed(r, target_dim)]
+
     pending_writes = []
-    chosen_model = None
-    chosen_dim = None
-
-    def validate_batch(rows, vectors, label):
-        nonlocal chosen_model, chosen_dim
-        if len(vectors) != len(rows) or not vectors:
-            raise RuntimeError('Embedding çıktısı eksik; mevcut indeks korunuyor.')
-        dim = len(vectors[0])
-        if not dim or any(len(v) != dim for v in vectors):
-            raise RuntimeError('Embedding boyutları tutarsız; mevcut indeks korunuyor.')
-        if any(not math.isfinite(float(x)) for v in vectors for x in v):
-            raise RuntimeError('Embedding sonlu olmayan sayı içeriyor; mevcut indeks korunuyor.')
-        if (require_dense or protect_dense) and label.startswith('deterministic-hash-'):
-            raise RuntimeError('Yerel embedding modeli erişilemiyor; gerçek vektörler hash yedeğiyle değiştirilmeyecek.')
-        if chosen_model is not None and (chosen_model != label or chosen_dim != dim):
-            raise RuntimeError('İşlem sırasında embedding modeli değişti; mevcut indeks korunuyor.')
-        chosen_model, chosen_dim = label, dim
-
-    target_dim: Optional[int] = None
-    probe_model = f"deterministic-hash-{ollama.vector_dim}"
-    if reindex_all or require_dense or any(not r.get('embedding_json') for r in l1_rows + l2_rows + l3_rows):
-        probe_vecs, probe_model = ollama.embed_texts(
-            ["istanbulzemin"], use_remote_if_available=use_remote_if_available, batch_size=1
-        )
-        validate_batch([None], probe_vecs, probe_model)
-        if probe_vecs:
-            target_dim = len(probe_vecs[0])
-
-    l1_todo = [r for r in l1_rows if _needs_embed(r.get("embedding_json"), target_dim)]
-    l2_todo = [r for r in l2_rows if _needs_embed(r.get("embedding_json"), target_dim)]
-    l3_todo = [r for r in l3_rows if _needs_embed(r.get("embedding_json"), target_dim)]
-
     updated = {"level1": 0, "level2": 0, "level3": 0}
     model_used = probe_model
 
-    if l1_todo:
-        texts = [
-            (
-                f"{r.get('subject') or ''} {r.get('purpose') or ''} {r.get('scope') or ''} "
-                f"{r.get('overall_summary') or ''} "
-                f"{' '.join(str(x) for x in json.loads(r.get('key_entities_json') or '[]'))} "
-                f"{' '.join(str(x) for x in json.loads(r.get('related_project_codes_json') or '[]'))}"
-            ).strip()[:2000]
-            for r in l1_todo
-        ]
-        vecs, model_used = ollama.embed_texts(
-            texts, use_remote_if_available=use_remote_if_available, batch_size=batch_size
-        )
-        pairs = [(int(r["id"]), vec) for r, vec in zip(l1_todo, vecs)]
-        validate_batch(l1_todo, vecs, model_used)
-        pending_writes.append(("level1", "document_profiles", pairs))
-
-    if l2_todo:
-        texts = [
-            (
-                f"{r.get('section_title') or ''} {r.get('section_path') or ''} {r.get('summary') or ''} "
-                f"{' '.join(str(x) for x in json.loads(r.get('key_concepts_json') or '[]'))} "
-                f"{' '.join(str(x) for x in json.loads(r.get('key_amounts_json') or '[]'))} "
-                f"{' '.join(str(x) for x in json.loads(r.get('key_dates_json') or '[]'))}"
-            ).strip()[:1500]
-            for r in l2_todo
-        ]
-        vecs, model_used = ollama.embed_texts(
-            texts, use_remote_if_available=use_remote_if_available, batch_size=batch_size
-        )
-        pairs = [(int(r["id"]), vec) for r, vec in zip(l2_todo, vecs)]
-        validate_batch(l2_todo, vecs, model_used)
-        pending_writes.append(("level2", "section_profiles", pairs))
-
-    if l3_todo:
-        texts = [str(r.get("text") or "") for r in l3_todo]
-        vecs, model_used = ollama.embed_texts(
-            texts, use_remote_if_available=use_remote_if_available, batch_size=batch_size
-        )
-        pairs = [(int(r["chunk_id"]), vec) for r, vec in zip(l3_todo, vecs)]
-        validate_batch(l3_todo, vecs, model_used)
-        pending_writes.append(("level3", "chunks", pairs))
+    for lvl, table_name, todo_rows, id_col in (
+        (1, "document_profiles", l1_todo, "id"),
+        (2, "section_profiles", l2_todo, "id"),
+        (3, "chunks", l3_todo, "chunk_id"),
+    ):
+        if not todo_rows:
+            continue
+        formatted_pairs = [_format_row_text_and_title(lvl, r) for r in todo_rows]
+        texts = [p[0] for p in formatted_pairs]
+        titles = [p[1] for p in formatted_pairs]
+        embed_kwargs = {"use_remote_if_available": use_remote_if_available, "batch_size": batch_size}
+        if is_eg2:
+            embed_kwargs["input_role"] = "document"
+            embed_kwargs["titles"] = titles
+        vecs, model_used = ollama.embed_texts(texts, **embed_kwargs)
+        validate_batch(len(todo_rows), vecs, model_used)
+        pairs = [(int(r[id_col]), vec) for r, vec in zip(todo_rows, vecs)]
+        pending_writes.append((f"level{lvl}", table_name, pairs))
 
     with catalog.atomic():
-        for level, table, pairs in pending_writes:
-            updated[level] = catalog.update_embeddings_batch(table, pairs)
+        for level_key, table, pairs in pending_writes:
+            updated[level_key] = catalog.update_embeddings_batch(table, pairs, embedding_model=model_used)
+        if pending_writes:
+            catalog.record_embedding_profile_version(
+                embedding_model=model_used,
+                embedding_digest=resolved_digest,
+                embedding_dim=chosen_dim,
+                query_format=formats["query"],
+                document_format=formats["document"],
+            )
 
     qdrant_sync = {"synced": 0, "skipped": 0, "vector_dim": None, "enabled": False}
     if vector_store is not None and vector_store.enabled:
+        sync_label = model_used if (l1_todo or l2_todo or l3_todo) else None
         qdrant_sync = vector_store.sync_from_catalog(
             catalog,
             force_recreate=reindex_all,
-            embedding_model_label=model_used if (l1_todo or l2_todo or l3_todo) else None,
+            embedding_model_label=sync_label,
         )
         expected = len(l1_rows) + len(l2_rows) + len(l3_rows)
-        if qdrant_sync['synced'] != expected or qdrant_sync['skipped']:
-            raise RuntimeError('Qdrant senkronizasyonu eksik; SQLite vektörleri korunuyor, indeks yeniden kurulmalı.')
+        if qdrant_sync["synced"] != expected or qdrant_sync["skipped"]:
+            raise RuntimeError("Qdrant senkronizasyonu eksik; SQLite vektörleri korunuyor, indeks yeniden kurulmalı.")
 
+    run_updated_records = sum(int(v) for v in updated.values())
+    total_active_records = len(l1_rows) + len(l2_rows) + len(l3_rows)
     return {
         "updated": updated,
+        "run_updated_records": run_updated_records,
+        "job_totals": {
+            "unique_completed_records": total_active_records,
+            "total_active_records": total_active_records,
+            "run_count": 1,
+            "duration_estimated": False,
+        },
         "total_active": {"level1": len(l1_rows), "level2": len(l2_rows), "level3": len(l3_rows)},
+        "inactive": {f"level{lvl}": level_stats[lvl]["inactive_rows"] for lvl in (1, 2, 3)},
+        "empty_text": {f"level{lvl}": level_stats[lvl]["empty_text_rows"] for lvl in (1, 2, 3)},
         "embedding_model": model_used,
+        "model_digest": resolved_digest,
+        "vector_dim": chosen_dim or qdrant_sync.get("vector_dim"),
+        "query_format": formats["query"],
+        "document_format": formats["document"],
         "qdrant": qdrant_sync,
     }
 

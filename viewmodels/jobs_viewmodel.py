@@ -280,7 +280,38 @@ class JobsViewModel:
         return self.task_registry.list_tasks(limit=limit, status=status, task_type=task_type)
 
     def get_task(self, task_id: str) -> Optional[dict[str, Any]]:
-        return self.task_registry.get_task(task_id)
+        task = self.task_registry.get_task(task_id)
+        bulk_plan = self.engine.catalog.get_bulk_research_plan(task_id)
+        if task is None and bulk_plan is None:
+            return None
+        if task is None and bulk_plan is not None:
+            task = {
+                "task_id": task_id,
+                "task_type": "bulk_research",
+                "status": bulk_plan.get("status"),
+                "query": bulk_plan.get("user_request"),
+            }
+        if isinstance(task, dict) and bulk_plan is not None:
+            ds = bulk_plan.get("dataset") if isinstance(bulk_plan.get("dataset"), dict) else {}
+            task = dict(task)
+            task["bulk_progress"] = {
+                "task_id": task_id,
+                "entity_type": bulk_plan.get("entity_type"),
+                "inclusion_criterion": bulk_plan.get("inclusion_criterion"),
+                "status": bulk_plan.get("status"),
+                "phase": bulk_plan.get("phase"),
+                "total_accessible_docs": int(bulk_plan.get("total_accessible_docs") or 0),
+                "candidate_docs_total": int(bulk_plan.get("candidate_docs_total") or 0),
+                "scanned_docs_count": int(bulk_plan.get("scanned_docs_count") or 0),
+                "unreadable_docs_count": int(bulk_plan.get("unreadable_docs_count") or 0),
+                "inspected_records_count": int(bulk_plan.get("inspected_records_count") or 0),
+                "re_search_count": int(bulk_plan.get("re_search_count") or 0),
+                "dataset_version": int(bulk_plan.get("dataset_version") or 0),
+                "dataset_summary": ds.get("summary") if isinstance(ds, dict) else None,
+                "output_file": bulk_plan.get("output_file"),
+                "error_message": bulk_plan.get("error_message"),
+            }
+        return task
 
     def cancel_task(self, task_id: str, reason: str = "Kullanıcı isteğiyle iptal edildi.") -> Optional[dict[str, Any]]:
         return self.task_registry.request_cancel(task_id, reason=reason)

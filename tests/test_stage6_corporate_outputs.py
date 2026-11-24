@@ -491,3 +491,57 @@ def test_stage6_12_4_and_12_5_chat_sections_manifest_and_export_enforcement(tmp_
     css_resp = client.get("/static/dashboard.css")
     assert css_resp.status_code == 200
     assert ".evidence-chip" in css_resp.text
+
+
+def test_ws5_excel_formula_error_marks_invalid_and_blocks_verified_export(tmp_path: Path):
+    """WS5 / WS3.1: #DIV/0! vb. formül hatası validation['valid']=False yapmalı ve /api/export/excel 422 ile reddetmelidir."""
+    bad_xlsx = tmp_path / "hatali_formul.xlsx"
+    res = build_corporate_excel_report(
+        bad_xlsx,
+        report_title="Formül Hatası Testi",
+        status="completed",
+        data_rows=[{"item": "Sıfıra Bölme Testi", "unit": "TL", "value": 1000}],
+        calculation_specs=[
+            {
+                "item": "Bölme Hatası Kalemi",
+                "source_ref_cell": "=Veriler!D4",
+                "assumption": 0,
+                "formula": "=C{ROW}/D{ROW}",
+                "unit": "Oran",
+            }
+        ],
+        citations=[{"doc_id": 1, "version_id": 1, "sha256": "aaa111", "file_name": "ornek.md"}],
+    )
+    assert res["formula_errors"]
+    assert res["validation"]["valid"] is False
+    assert res["verified_badge"] is False
+
+    archive = tmp_path / "arch_err"
+    archive.mkdir()
+    (archive / "ornek.md").write_text("# Örnek\nBedel: 100.000 TL\n", encoding="utf-8")
+    vm = _make_isolated_vm(tmp_path, archive)
+    try:
+        app = create_app(vm)
+        client = TestClient(app)
+        resp_bad = client.post(
+            "/api/export/excel",
+            json={
+                "title": "Hatalı Formül API",
+                "status": "completed",
+                "data_rows": [{"item": "Sıfıra Bölme", "unit": "TL", "value": 1000}],
+                "calculation_specs": [
+                    {
+                        "item": "Bölme Hatası",
+                        "source_ref_cell": "=Veriler!D4",
+                        "assumption": 0,
+                        "formula": "=C{ROW}/D{ROW}",
+                    }
+                ],
+                "citations": [{"doc_id": 1, "version_id": 1, "sha256": "aaa111", "file_name": "ornek.md"}],
+                "enforce_verified": True,
+            },
+        )
+        assert resp_bad.status_code == 422
+    finally:
+        vm.close()
+

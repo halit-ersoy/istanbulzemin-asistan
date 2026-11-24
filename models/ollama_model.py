@@ -5,14 +5,22 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import threading
 from urllib.parse import urlparse
 import math
 import re
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import httpx
 
 from models.catalog_model import normalize_turkish
+from models.settings_model import resolve_ollama_models_dir
+
+_ORIGINAL_HTTPX_POST = httpx.post
 
 
 class LocalModelUnavailable(RuntimeError):
@@ -29,6 +37,7 @@ class OllamaModel:
         embedding_model: str = "embeddinggemma",
         vector_dim: int = 512,
         timeout_sec: float = 300.0,
+        expected_model_digest: Optional[str] = None,
     ) -> None:
         self.base_url = os.environ.get("ISTANBULZEMIN_OLLAMA_URL", base_url).rstrip("/")
         parsed = urlparse(self.base_url)
@@ -43,6 +52,104 @@ class OllamaModel:
         self.vector_dim = vector_dim
         self.timeout_sec = timeout_sec
         self.deep_think_enabled: bool = False
+        self.expected_model_digest: Optional[str] = (
+            str(expected_model_digest).strip() if expected_model_digest and str(expected_model_digest).strip() else None
+        )
+        self.last_embedding_dim: Optional[int] = None
+        self.last_embed_model_used: Optional[str] = None
+        self.last_embed_model_digest: Optional[str] = None
+        self.last_embed_used_fallback: bool = False
+        self._cached_live_digest: Optional[str] = None
+        self._cached_live_digest_model: Optional[str] = None
+        self._cached_live_digest_at: float = 0.0
+        self._model_ctx_cache: dict[str, int] = {}
+
+    @staticmethod
+    def is_embeddinggemma2_model(model_name: Optional[str]) -> bool:
+        low = str(model_name or "").strip().lower()
+        return "embeddinggemma-2" in low or "embeddinggemma2" in low
+
+    @staticmethod
+    def normalize_embedding_model_name(model_name: Optional[str]) -> str:
+        clean = str(model_name or "").strip().lower()
+        if not clean:
+            return ""
+        if ":" not in clean and not clean.startswith("deterministic-hash-"):
+            return f"{clean}:latest"
+        return clean
+
+    @classmethod
+    def embedding_models_match(cls, model_a: Optional[str], model_b: Optional[str]) -> bool:
+        a = cls.normalize_embedding_model_name(model_a)
+        b = cls.normalize_embedding_model_name(model_b)
+        if not a or not b:
+            return False
+        return a == b
+
+    @classmethod
+    def embedding_input_formats(cls, model_name: Optional[str]) -> dict[str, str]:
+        if cls.is_embeddinggemma2_model(model_name):
+            return {
+                "query": "task: search result | query: {query}",
+                "document": "title: {title} | text: {content}",
+            }
+        return {
+            "query": "{query}",
+            "document": "{content}",
+        }
+
+    def format_embedding_inputs(
+        self,
+        texts: list[str],
+        input_role: str = "document",
+        titles: Optional[list[Optional[str]]] = None,
+    ) -> list[str]:
+        """Girdileri aktif modele uygun öneklerle yalnızca bir kez biçimlendirir."""
+        if not self.is_embeddinggemma2_model(self.embedding_model):
+            return [t if (t and t.strip()) else " " for t in texts]
+
+        role = "query" if str(input_role).strip().lower() == "query" else "document"
+        formatted: list[str] = []
+        for idx, raw in enumerate(texts):
+            body = str(raw or "").strip() or " "
+            low_body = body.lstrip().lower()
+            if role == "query":
+                if low_body.startswith("task:") and "| query:" in low_body:
+                    formatted.append(body)
+                else:
+                    formatted.append(f"task: search result | query: {body}")
+            else:
+                if (low_body.startswith("title:") and "| text:" in low_body) or (
+                    low_body.startswith("task:") and "| query:" in low_body
+                ):
+                    formatted.append(body)
+                else:
+                    raw_title = titles[idx] if (titles is not None and idx < len(titles)) else None
+                    clean_title = " ".join(str(raw_title or "").split())[:180] or "none"
+                    formatted.append(f"title: {clean_title} | text: {body}")
+        return formatted
+
+    @staticmethod
+    def _validate_dense_vectors(vectors: list[list[float]]) -> int:
+        if not vectors:
+            raise ValueError("Ollama boş vektör listesi döndürdü.")
+        expected_dim: Optional[int] = None
+        for vec in vectors:
+            if not isinstance(vec, list) or not vec:
+                raise ValueError("Ollama boş vektör döndürdü.")
+            if expected_dim is None:
+                expected_dim = len(vec)
+            elif len(vec) != expected_dim:
+                raise ValueError("Ollama tutarsız vektör boyutu döndürdü.")
+            sq_norm = 0.0
+            for val in vec:
+                fval = float(val)
+                if not math.isfinite(fval):
+                    raise ValueError("Ollama sonlu olmayan embedding değeri döndürdü.")
+                sq_norm += fval * fval
+            if sq_norm <= 1e-12:
+                raise ValueError("Ollama sıfır normlu embedding vektörü döndürdü.")
+        return int(expected_dim or 0)
 
     @staticmethod
     def _model_matches(installed_name: str, target_model: str) -> bool:
@@ -78,22 +185,66 @@ class OllamaModel:
             for m in models
         )
 
+    def get_live_embedding_digest(self, force_refresh: bool = False, cache_ttl_sec: float = 5.0) -> Optional[str]:
+        """Aktif embedding modelinin canlı Ollama digest değerini (TTL önbellekli olarak) döner."""
+        import time
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._cached_live_digest is not None
+            and self._cached_live_digest_model == self.embedding_model
+            and (now - self._cached_live_digest_at) <= max(0.0, cache_ttl_sec)
+        ):
+            return self._cached_live_digest
+
+        models = self._fetch_tags(timeout=2.5)
+        if not models:
+            return None
+        match = next(
+            (
+                m for m in models
+                if self._model_matches(str(m.get("name") or m.get("model") or ""), self.embedding_model)
+            ),
+            None,
+        )
+        digest = str(match.get("digest")).strip() if (match and match.get("digest")) else None
+        self._cached_live_digest = digest
+        self._cached_live_digest_model = self.embedding_model
+        self._cached_live_digest_at = now
+        return digest
+
+    def invalidate_digest_cache(self) -> None:
+        self._cached_live_digest = None
+        self._cached_live_digest_model = None
+        self._cached_live_digest_at = 0.0
+
     def embedding_readiness(self) -> dict[str, Any]:
-        """Yerel embedding modelinin (embeddinggemma) hazır olup olmadığını raporlar."""
+        """Yerel embedding modelinin ve profil meta bilgisinin hazır olup olmadığını raporlar."""
+        import time
+        formats = self.embedding_input_formats(self.embedding_model)
+        base_profile = {
+            "model": self.embedding_model,
+            "normalized_model": self.normalize_embedding_model_name(self.embedding_model),
+            "expected_model_digest": self.expected_model_digest,
+            "query_format": formats["query"],
+            "document_format": formats["document"],
+            "uses_task_prefixes": self.is_embeddinggemma2_model(self.embedding_model),
+            "output_dim": getattr(self, "last_embedding_dim", None),
+        }
         if not self.is_available():
             return {
+                **base_profile,
                 "ready": False,
                 "service_available": False,
-                "model": self.embedding_model,
                 "model_digest": None,
                 "message": "Yerel Ollama servisine erişilemiyor.",
             }
         models = self._fetch_tags(timeout=5.0)
         if models is None:
             return {
+                **base_profile,
                 "ready": False,
                 "service_available": False,
-                "model": self.embedding_model,
                 "model_digest": None,
                 "message": "Yerel Ollama servisine erişilemiyor.",
             }
@@ -104,13 +255,53 @@ class OllamaModel:
             ),
             None,
         )
+        live_digest = str(match.get("digest")).strip() if (match and match.get("digest")) else None
+        self._cached_live_digest = live_digest
+        self._cached_live_digest_model = self.embedding_model
+        self._cached_live_digest_at = time.monotonic()
         return {
+            **base_profile,
             "ready": match is not None,
             "service_available": True,
-            "model": self.embedding_model,
-            "model_digest": match.get("digest") if match else None,
+            "model_digest": live_digest,
+            "size_bytes": match.get("size") if match else None,
             "message": "Yerel embedding modeli hazır." if match else "Seçilen embedding modeli yerelde yüklü değil.",
         }
+
+    def probe_embedding_profile(self, sample_texts: Optional[list[str]] = None) -> dict[str, Any]:
+        """Küçük bir embedding isteğiyle model digest'ini, gerçek çıktı boyutunu ve norm/sonluluk kontrolünü doğrular."""
+        readiness = self.embedding_readiness()
+        samples = sample_texts or ["Sondaj logu", "Zemin etüt raporu"]
+        if not readiness["ready"]:
+            return {**readiness, "probe_ok": False, "error": readiness["message"]}
+        try:
+            vectors, model_used = self.embed_texts(
+                samples,
+                use_remote_if_available=True,
+                batch_size=len(samples),
+                input_role="document",
+            )
+            if model_used.startswith("deterministic-hash-"):
+                return {**readiness, "probe_ok": False, "error": "Yerel model yerine hash yedeğine düşüldü."}
+            dim = self._validate_dense_vectors(vectors)
+            self.last_embedding_dim = dim
+            self.last_embedding_profile = {
+                "model": self.embedding_model,
+                "model_digest": readiness.get("model_digest"),
+                "output_dim": dim,
+                "query_format": readiness["query_format"],
+                "document_format": readiness["document_format"],
+            }
+            return {
+                **readiness,
+                "output_dim": dim,
+                "probe_ok": True,
+                "sample_count": len(vectors),
+                "finite_ok": True,
+                "nonzero_norm_ok": True,
+            }
+        except Exception as exc:
+            return {**readiness, "probe_ok": False, "error": str(exc)}
 
     def readiness(self) -> dict[str, Any]:
         """Report local service and model availability without consuming queued jobs."""
@@ -126,6 +317,7 @@ class OllamaModel:
                 (m for m in models if self._model_matches(str(m.get("name") or m.get("model") or ""), self.embedding_model)),
                 None,
             )
+            formats = self.embedding_input_formats(self.embedding_model)
             return {
                 "ready": match is not None,
                 "service_available": True,
@@ -134,9 +326,12 @@ class OllamaModel:
                 "embedding_model": self.embedding_model,
                 "embedding_ready": emb_match is not None,
                 "embedding_digest": emb_match.get("digest") if emb_match else None,
+                "embedding_query_format": formats["query"],
+                "embedding_document_format": formats["document"],
                 "message": "Yerel model hazır." if match else "Seçilen model yerelde yüklü değil.",
             }
         except (httpx.HTTPError, ValueError):
+            formats = self.embedding_input_formats(self.embedding_model)
             return {
                 "ready": False,
                 "service_available": False,
@@ -144,6 +339,8 @@ class OllamaModel:
                 "embedding_model": self.embedding_model,
                 "embedding_ready": False,
                 "embedding_digest": None,
+                "embedding_query_format": formats["query"],
+                "embedding_document_format": formats["document"],
                 "message": "Yerel Ollama servisine erişilemiyor.",
             }
 
@@ -163,11 +360,91 @@ class OllamaModel:
         embed_hints = ("embed", "nomic-embed", "bge-", "mxbai-embed", "embeddinggemma")
         return not any(h in low for h in embed_hints)
 
+    @staticmethod
+    def infer_family_max_context(model_name: Optional[str]) -> int:
+        """Model ailesine göre güvenli varsayılan maksimum bağlam uzunluğunu döner."""
+        low = str(model_name or "").strip().lower()
+        if "qwen3.6" in low or "35b-a3b" in low or "qwen35moe" in low:
+            return 262144
+        if "qwen3.5" in low or "qwen3" in low:
+            return 131072
+        return 65536
+
+    @staticmethod
+    def _extract_context_length_from_show(show_payload: dict[str, Any]) -> Optional[int]:
+        """Ollama /api/show yanıtındaki model_info içinden *.context_length değerini ayıklar."""
+        if not isinstance(show_payload, dict):
+            return None
+        model_info = show_payload.get("model_info")
+        if isinstance(model_info, dict):
+            for k, v in model_info.items():
+                k_low = str(k or "").strip().lower()
+                if k_low == "context_length" or k_low.endswith(".context_length"):
+                    try:
+                        val = int(v)
+                        if val > 0:
+                            return val
+                    except (TypeError, ValueError):
+                        continue
+        direct = show_payload.get("context_length")
+        if direct is not None:
+            try:
+                val = int(direct)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        return None
+
+    def get_model_max_context(
+        self,
+        model_name: Optional[str] = None,
+        force_refresh: bool = False,
+    ) -> int:
+        """Modelin doğal maksimum bağlam uzunluğunu (/api/show + önbellek) döner."""
+        target = str(model_name or self.llm_model or "").strip()
+        if not target:
+            return 65536
+        cache_key = target.lower()
+        if not force_refresh and cache_key in self._model_ctx_cache:
+            return self._model_ctx_cache[cache_key]
+
+        fallback_ctx = self.infer_family_max_context(target)
+        resolved: Optional[int] = None
+        try:
+            resp = httpx.post(
+                f"{self.base_url}/api/show",
+                json={"model": target},
+                timeout=httpx.Timeout(2.0, connect=1.0),
+                trust_env=False,
+            )
+            if resp.status_code == 200:
+                resolved = self._extract_context_length_from_show(resp.json())
+        except Exception:
+            resolved = None
+
+        final_ctx = resolved if (resolved and resolved >= 2048) else fallback_ctx
+        self._model_ctx_cache[cache_key] = final_ctx
+        return final_ctx
+
+    def _resolve_model_max_context_runtime(self, model_name: Optional[str] = None) -> int:
+        """Çalışma zamanında veya pytest altında yan etkisiz maksimum bağlam çözümü."""
+        target = str(model_name or self.llm_model or "").strip()
+        if not target:
+            return 65536
+        cache_key = target.lower()
+        if cache_key in self._model_ctx_cache:
+            return self._model_ctx_cache[cache_key]
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return self.infer_family_max_context(target)
+        return self.get_model_max_context(target)
+
     def list_local_llm_models(self) -> list[dict[str, Any]]:
         """Yerel Ollama'da kurulu sohbet/akıl yürütme modellerini (embedding ve bulut hariç) listeler."""
         raw_models = self._fetch_tags(timeout=2.5)
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
+        use_live_show = (not os.getenv("PYTEST_CURRENT_TEST")) or (httpx.post is not _ORIGINAL_HTTPX_POST)
         if raw_models:
             for entry in raw_models:
                 if not isinstance(entry, dict) or not self._is_chat_llm_entry(entry):
@@ -179,6 +456,14 @@ class OllamaModel:
                 details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
                 caps = [str(c).lower() for c in (entry.get("capabilities") or []) if c]
                 size_bytes = int(entry.get("size") or 0)
+                entry_ctx = entry.get("max_context") or entry.get("context_length")
+                if entry_ctx:
+                    try:
+                        max_ctx = max(2048, int(entry_ctx))
+                    except (TypeError, ValueError):
+                        max_ctx = self.get_model_max_context(name) if use_live_show else self._resolve_model_max_context_runtime(name)
+                else:
+                    max_ctx = self.get_model_max_context(name) if use_live_show else self._resolve_model_max_context_runtime(name)
                 items.append(
                     {
                         "name": name,
@@ -187,10 +472,13 @@ class OllamaModel:
                         "parameter_size": str(details.get("parameter_size") or ""),
                         "quantization": str(details.get("quantization_level") or ""),
                         "family": str(details.get("family") or ""),
+                        "max_context": max_ctx,
+                        "context_length": max_ctx,
                         "supports_thinking": ("thinking" in caps) or ("qwen3" in name.lower()) or ("deepseek-r1" in name.lower()),
                     }
                 )
         if self.llm_model and self.llm_model not in seen and "cloud" not in self.llm_model.lower():
+            fallback_ctx = self._resolve_model_max_context_runtime(self.llm_model)
             items.append(
                 {
                     "name": self.llm_model,
@@ -199,6 +487,8 @@ class OllamaModel:
                     "parameter_size": "",
                     "quantization": "",
                     "family": "",
+                    "max_context": fallback_ctx,
+                    "context_length": fallback_ctx,
                     "supports_thinking": "qwen3" in self.llm_model.lower(),
                 }
             )
@@ -210,6 +500,8 @@ class OllamaModel:
         texts: list[str],
         use_remote_if_available: bool = True,
         batch_size: int = 64,
+        input_role: str = "document",
+        titles: Optional[list[Optional[str]]] = None,
     ) -> tuple[list[list[float]], str]:
         """Metin listesi için toplu yoğun vektör üretir; model yoksa deterministik hash yedeğine düşer."""
         if not texts:
@@ -221,58 +513,102 @@ class OllamaModel:
                 safe_batch = max(1, batch_size)
                 expected_dim: Optional[int] = None
                 keep_alive = os.getenv("ISTANBULZEMIN_OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
-                for start in range(0, len(texts), safe_batch):
-                    chunk = [t if (t and t.strip()) else " " for t in texts[start:start + safe_batch]]
-                    resp = httpx.post(
-                        f"{self.base_url}/api/embed",
-                        json={"model": self.embedding_model, "input": chunk, "keep_alive": keep_alive},
-                        timeout=httpx.Timeout(self.timeout_sec, connect=5.0),
-                        trust_env=False,
-                    )
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        embs = data.get("embeddings")
-                        if not isinstance(embs, list) or len(embs) != len(chunk):
-                            raise ValueError("Ollama /api/embed eksik vektör döndürdü.")
-                        for vec in embs:
-                            if not isinstance(vec, list) or not vec:
-                                raise ValueError("Ollama /api/embed boş vektör döndürdü.")
-                            float_vec = [float(x) for x in vec]
-                            if expected_dim is None:
-                                expected_dim = len(float_vec)
-                            elif len(float_vec) != expected_dim:
-                                raise ValueError("Ollama /api/embed tutarsız boyut döndürdü.")
-                            all_vectors.append(float_vec)
-                    elif resp.status_code == 404 and "model" not in resp.text.lower():
-                        # Eski Ollama sürümleri için tekli /api/embeddings yedeği
-                        for item in chunk:
-                            single = httpx.post(
-                                f"{self.base_url}/api/embeddings",
-                                json={"model": self.embedding_model, "prompt": item, "keep_alive": keep_alive},
+                prepared_inputs = self.format_embedding_inputs(texts, input_role=input_role, titles=titles)
+                def _embed_chunk(chunk_items: list[str]) -> list[list[float]]:
+                    nonlocal expected_dim
+                    last_err: Optional[Exception] = None
+                    for attempt in range(2):
+                        try:
+                            resp = httpx.post(
+                                f"{self.base_url}/api/embed",
+                                json={"model": self.embedding_model, "input": chunk_items, "keep_alive": keep_alive},
                                 timeout=httpx.Timeout(self.timeout_sec, connect=5.0),
                                 trust_env=False,
                             )
-                            single.raise_for_status()
-                            vec = single.json().get("embedding")
-                            if not isinstance(vec, list) or not vec:
-                                raise ValueError("Ollama /api/embeddings boş vektör döndürdü.")
-                            all_vectors.append([float(x) for x in vec])
-                    else:
-                        raise ValueError(f"Ollama embed HTTP {resp.status_code}")
+                            if resp.status_code == 200:
+                                data = resp.json()
+                                embs = data.get("embeddings")
+                                if not isinstance(embs, list) or len(embs) != len(chunk_items):
+                                    raise ValueError("Ollama /api/embed eksik vektör döndürdü.")
+                                batch_vecs = [[float(x) for x in vec] for vec in embs]
+                                batch_dim = self._validate_dense_vectors(batch_vecs)
+                                if expected_dim is None:
+                                    expected_dim = batch_dim
+                                elif batch_dim != expected_dim:
+                                    raise ValueError("Ollama /api/embed tutarsız boyut döndürdü.")
+                                return batch_vecs
+                            if resp.status_code == 404 and "model" not in resp.text.lower():
+                                out_vecs: list[list[float]] = []
+                                for item in chunk_items:
+                                    single = httpx.post(
+                                        f"{self.base_url}/api/embeddings",
+                                        json={"model": self.embedding_model, "prompt": item, "keep_alive": keep_alive},
+                                        timeout=httpx.Timeout(self.timeout_sec, connect=5.0),
+                                        trust_env=False,
+                                    )
+                                    single.raise_for_status()
+                                    vec = single.json().get("embedding")
+                                    if not isinstance(vec, list) or not vec:
+                                        raise ValueError("Ollama /api/embeddings boş vektör döndürdü.")
+                                    float_vec = [float(x) for x in vec]
+                                    self._validate_dense_vectors([float_vec])
+                                    out_vecs.append(float_vec)
+                                return out_vecs
+                            last_err = ValueError(f"Ollama embed HTTP {resp.status_code}: {resp.text[:200]}")
+                        except Exception as exc:
+                            last_err = exc
+                    if len(chunk_items) > 16:
+                        mid = max(1, len(chunk_items) // 2)
+                        return _embed_chunk(chunk_items[:mid]) + _embed_chunk(chunk_items[mid:])
+                    if len(chunk_items) > 1:
+                        out_vecs = []
+                        for single_item in chunk_items:
+                            out_vecs.extend(_embed_chunk([single_item]))
+                        return out_vecs
+                    raise last_err or ValueError("Ollama embed başarısız.")
+
+                for start in range(0, len(prepared_inputs), safe_batch):
+                    chunk = prepared_inputs[start:start + safe_batch]
+                    all_vectors.extend(_embed_chunk(chunk))
 
                 if len(all_vectors) == len(texts):
+                    self.last_embedding_dim = len(all_vectors[0]) if all_vectors else None
+                    self.last_embed_model_used = self.embedding_model
+                    self.last_embed_model_digest = self.get_live_embedding_digest()
+                    self.last_embed_used_fallback = False
                     return all_vectors, self.embedding_model
             except Exception:
                 pass
 
+        fallback_label = f"deterministic-hash-{self.vector_dim}"
+        self.last_embed_model_used = fallback_label
+        self.last_embed_model_digest = None
+        self.last_embed_used_fallback = True
         return (
             [self._deterministic_hash_embedding(t, self.vector_dim) for t in texts],
-            f"deterministic-hash-{self.vector_dim}",
+            fallback_label,
         )
 
-    def embed_text(self, text: str, use_remote_if_available: bool = True) -> list[float]:
+    def embed_text(
+        self,
+        text: str,
+        use_remote_if_available: bool = True,
+        input_role: str = "document",
+        title: Optional[str] = None,
+    ) -> list[float]:
         """Metin için yoğun vektör üretir; Ollama/embedding modeli kapalıysa deterministik n-gram hashing vektörü döner."""
-        vectors, _ = self.embed_texts([text], use_remote_if_available=use_remote_if_available, batch_size=1)
+        if self.is_embeddinggemma2_model(self.embedding_model):
+            vectors, model_used = self.embed_texts(
+                [text],
+                use_remote_if_available=use_remote_if_available,
+                batch_size=1,
+                input_role=input_role,
+                titles=[title] if title is not None else None,
+            )
+        else:
+            vectors, model_used = self.embed_texts([text], use_remote_if_available=use_remote_if_available, batch_size=1)
+        self.last_embed_model_used = model_used
+        self.last_embed_used_fallback = str(model_used or "").startswith("deterministic-hash-")
         return vectors[0]
 
     @staticmethod
@@ -316,6 +652,383 @@ class OllamaModel:
             return 0.0
         return dot / (n1 * n2)
 
+    @staticmethod
+    def _extract_gguf_quant(parts: list[str]) -> Optional[str]:
+        """GGUF dosya adından veya alt klasör adından quantization etiketini ayıklar."""
+        quant_pattern = re.compile(
+            r"(?:^|[-_.])((?:UD-)?(?:I?Q[1-8]_[A-Z0-9_]+|Q[458]_[01]|B?FP?16))(?:[-_.]|$)",
+            re.IGNORECASE,
+        )
+        for seg in reversed(parts):
+            cleaned = re.sub(r"\.gguf$", "", str(seg or "").strip(), flags=re.IGNORECASE)
+            cleaned = re.sub(r"-\d{5}-of-\d{5}$", "", cleaned, flags=re.IGNORECASE)
+            if not cleaned:
+                continue
+            m = quant_pattern.search(cleaned)
+            if m:
+                return m.group(1).upper()
+        return None
+
+    @classmethod
+    def normalize_model_pull_reference(cls, raw_input: str) -> str:
+        """HuggingFace bağlantısı, CLI komutu veya Ollama model adını geçerli yerel pull referansına dönüştürür."""
+        raw = str(raw_input or "").strip().strip('"').strip("'")
+        if not raw:
+            raise ValueError("Model bağlantısı veya adı boş olamaz.")
+        if any(ch in raw for ch in ("\r", "\n", ";", "&", "|", "`", "$", "<", ">")):
+            raise ValueError("Model referansında geçersiz kontrol karakteri bulunuyor.")
+
+        candidate = raw
+        if any(ch.isspace() for ch in raw):
+            try:
+                tokens = shlex.split(raw)
+            except ValueError:
+                tokens = raw.split()
+            extracted: Optional[str] = None
+            for idx, tok in enumerate(tokens):
+                low_tok = tok.lower()
+                if low_tok in {"-hf", "--hf-repo", "--hf"} and idx + 1 < len(tokens):
+                    hf_arg = tokens[idx + 1].strip().strip('"').strip("'")
+                    if hf_arg and not hf_arg.startswith(("http://", "https://", "hf.co/", "huggingface.co/")):
+                        hf_arg = f"hf.co/{hf_arg.lstrip('/')}"
+                    extracted = hf_arg
+                    break
+            if extracted is None and tokens:
+                first_cmd = Path(tokens[0]).name.lower()
+                if first_cmd in {"ollama", "ollama.exe"}:
+                    start_idx = 2 if (len(tokens) >= 2 and tokens[1].lower() in {"run", "pull", "create"}) else 1
+                    for tok in tokens[start_idx:]:
+                        if tok.startswith("-"):
+                            continue
+                        extracted = tok.strip().strip('"').strip("'")
+                        break
+            if extracted is None:
+                for tok in tokens:
+                    if "huggingface.co/" in tok.lower() or "hf.co/" in tok.lower():
+                        extracted = tok.strip().strip('"').strip("'")
+                        break
+            if not extracted:
+                raise ValueError("Yapıştırılan komut içinden geçerli bir model referansı ayrıştırılamadı.")
+            candidate = extracted
+
+        if "cloud" in candidate.lower():
+            raise ValueError("Yerel model deposuna bulut (:cloud) modeli indirilemez.")
+
+        low_cand = candidate.lower()
+        if low_cand.startswith(("http://", "https://", "huggingface.co/", "www.huggingface.co/", "hf.co/")):
+            url_str = candidate if "://" in candidate else f"https://{candidate}"
+            parsed = urlparse(url_str)
+            host = (parsed.hostname or "").lower()
+            if host not in {"huggingface.co", "www.huggingface.co", "hf.co"}:
+                raise ValueError("Yalnızca HuggingFace (huggingface.co / hf.co) bağlantıları desteklenir.")
+            path_parts = [p for p in (parsed.path or "").split("/") if p]
+            if len(path_parts) < 2:
+                raise ValueError("HuggingFace bağlantısı en az 'kullanici/depo' biçiminde olmalıdır.")
+            owner = path_parts[0]
+            raw_repo = path_parts[1]
+            tag: Optional[str] = None
+            if ":" in raw_repo:
+                repo, tag_part = raw_repo.split(":", 1)
+                tag = tag_part.strip() or None
+            else:
+                repo = raw_repo
+            if len(path_parts) >= 4 and path_parts[2].lower() in {"blob", "resolve"}:
+                file_parts = path_parts[4:] if len(path_parts) >= 5 else [path_parts[3]]
+                detected_quant = cls._extract_gguf_quant(file_parts)
+                if detected_quant:
+                    tag = detected_quant
+            normalized = f"hf.co/{owner}/{repo}" + (f":{tag}" if tag else "")
+        else:
+            normalized = candidate.strip()
+            if not re.fullmatch(r"[A-Za-z0-9._/@:-]+", normalized):
+                raise ValueError("Geçersiz model referansı biçimi.")
+
+        if "cloud" in normalized.lower():
+            raise ValueError("Yerel model deposuna bulut (:cloud) modeli indirilemez.")
+        return normalized
+
+    @staticmethod
+    def _resolve_ollama_executable() -> Optional[Path]:
+        project_exe = Path(__file__).resolve().parents[1] / "work" / "phase3" / "ollama" / (
+            "ollama.exe" if os.name == "nt" else "ollama"
+        )
+        if project_exe.exists() and project_exe.is_file():
+            return project_exe
+        found = shutil.which("ollama")
+        return Path(found) if found else None
+
+    def _stream_pull_via_cli(
+        self,
+        normalized_ref: str,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Iterator[dict[str, Any]]:
+        """OLLAMA_NO_CLOUD=0 ve D:\\SourceFiles\\models ortamıyla `ollama.exe pull` alt sürecinden akış okur."""
+        exe_path = self._resolve_ollama_executable()
+        if exe_path is None:
+            yield {
+                "type": "error",
+                "model": normalized_ref,
+                "message": "Yerel ollama yürütücüsü bulunamadığı için indirme başlatılamadı.",
+                "done": True,
+            }
+            return
+
+        env = os.environ.copy()
+        env["OLLAMA_NO_CLOUD"] = "0"
+        env["OLLAMA_MODELS"] = str(resolve_ollama_models_dir())
+        parsed = urlparse(self.base_url)
+        if parsed.netloc:
+            env.setdefault("OLLAMA_HOST", parsed.netloc)
+
+        proc = subprocess.Popen(
+            [str(exe_path), "pull", normalized_ref],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            last_pct = 0.0
+            if proc.stdout is not None:
+                buf = ""
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        proc.terminate()
+                        yield {"type": "cancelled", "model": normalized_ref, "message": "Model indirme iptal edildi.", "done": True}
+                        return
+                    ch = proc.stdout.read(1)
+                    if ch == "" and proc.poll() is not None:
+                        break
+                    if not ch:
+                        continue
+                    if ch in ("\r", "\n"):
+                        line = buf.strip()
+                        buf = ""
+                        if not line:
+                            continue
+                        pct_match = re.search(r"(\d+(?:\.\d+)?)%", line)
+                        if pct_match:
+                            last_pct = min(100.0, float(pct_match.group(1)))
+                        yield {
+                            "type": "progress",
+                            "status": line[:160],
+                            "model": normalized_ref,
+                            "completed": 0,
+                            "total": 0,
+                            "percent": round(last_pct, 1),
+                            "done": False,
+                        }
+                    else:
+                        buf += ch
+            rc = proc.wait()
+            if rc != 0:
+                yield {
+                    "type": "error",
+                    "model": normalized_ref,
+                    "message": f"Model indirme başarısız oldu (ollama pull çıkış kodu={rc}).",
+                    "done": True,
+                }
+                return
+            self._model_ctx_cache.pop(normalized_ref.lower(), None)
+            models = self.list_local_llm_models()
+            yield {
+                "type": "done",
+                "status": "success",
+                "model": normalized_ref,
+                "completed": 0,
+                "total": 0,
+                "percent": 100.0,
+                "done": True,
+                "models": models,
+            }
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+    def stream_pull_model(
+        self,
+        raw_ref: str,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Iterator[dict[str, Any]]:
+        """HuggingFace veya Ollama model referansını yerel depoya akışlı (NDJSON olaylarıyla) indirir."""
+        normalized_ref = self.normalize_model_pull_reference(raw_ref)
+        if cancel_event is not None and cancel_event.is_set():
+            yield {"type": "cancelled", "model": normalized_ref, "message": "Model indirme iptal edildi.", "done": True}
+            return
+
+        yield {
+            "type": "status",
+            "status": "İndirme başlatılıyor…",
+            "model": normalized_ref,
+            "completed": 0,
+            "total": 0,
+            "percent": 0.0,
+            "done": False,
+        }
+
+        last_completed = 0
+        last_total = 0
+        last_percent = 0.0
+        saw_error = False
+        needs_cli_fallback = False
+
+        try:
+            with httpx.stream(
+                "POST",
+                f"{self.base_url}/api/pull",
+                json={"model": normalized_ref, "stream": True},
+                timeout=httpx.Timeout(None, connect=10.0),
+                trust_env=False,
+            ) as resp:
+                if resp.status_code != 200:
+                    err_text = ""
+                    try:
+                        err_text = resp.read().decode("utf-8", errors="ignore")
+                    except Exception:
+                        err_text = f"HTTP {resp.status_code}"
+                    if "no_cloud" in err_text.lower() or "cloud" in err_text.lower():
+                        needs_cli_fallback = True
+                    else:
+                        yield {
+                            "type": "error",
+                            "model": normalized_ref,
+                            "message": f"Model indirilemedi ({resp.status_code}): {err_text[:240]}",
+                            "done": True,
+                        }
+                        return
+                else:
+                    for raw_line in resp.iter_lines():
+                        if cancel_event is not None and cancel_event.is_set():
+                            yield {"type": "cancelled", "model": normalized_ref, "message": "Model indirme iptal edildi.", "done": True}
+                            return
+                        line = (raw_line or "").strip()
+                        if not line:
+                            continue
+                        try:
+                            chunk = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(chunk, dict) and chunk.get("error"):
+                            err_msg = str(chunk.get("error") or "Model indirme hatası")
+                            if "no_cloud" in err_msg.lower() or "cloud models" in err_msg.lower():
+                                needs_cli_fallback = True
+                                break
+                            saw_error = True
+                            yield {
+                                "type": "error",
+                                "model": normalized_ref,
+                                "message": err_msg,
+                                "done": True,
+                            }
+                            return
+                        status = str(chunk.get("status") or "")
+                        completed = int(chunk.get("completed") or 0)
+                        total = int(chunk.get("total") or 0)
+                        if completed > 0:
+                            last_completed = completed
+                        if total > 0:
+                            last_total = total
+                        if total > 0:
+                            last_percent = round(min(100.0, (completed / total) * 100.0), 1)
+                        elif status.lower() == "success":
+                            last_percent = 100.0
+                        yield {
+                            "type": "progress",
+                            "status": status,
+                            "model": normalized_ref,
+                            "completed": completed,
+                            "total": total,
+                            "percent": last_percent,
+                            "digest": chunk.get("digest"),
+                            "done": False,
+                        }
+        except Exception as exc:
+            yield {
+                "type": "error",
+                "model": normalized_ref,
+                "message": f"Model indirme bağlantısı kesildi: {exc}",
+                "done": True,
+            }
+            return
+
+        if needs_cli_fallback:
+            yield from self._stream_pull_via_cli(normalized_ref, cancel_event=cancel_event)
+            return
+
+        if saw_error:
+            return
+
+        self._model_ctx_cache.pop(normalized_ref.lower(), None)
+        models = self.list_local_llm_models()
+        yield {
+            "type": "done",
+            "status": "success",
+            "model": normalized_ref,
+            "completed": last_total or last_completed,
+            "total": last_total,
+            "percent": 100.0,
+            "done": True,
+            "models": models,
+        }
+
+    def pull_model(
+        self,
+        raw_ref: str,
+        stream: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Any:
+        """Modeli yerel depoya indirir (stream=True iken iterator, aksi halde nihai sözlük döner)."""
+        if stream:
+            return self.stream_pull_model(raw_ref, cancel_event=cancel_event)
+        final_event: Optional[dict[str, Any]] = None
+        for ev in self.stream_pull_model(raw_ref, cancel_event=cancel_event):
+            if ev.get("type") == "error":
+                raise RuntimeError(str(ev.get("message") or "Model indirilemedi."))
+            if ev.get("type") == "cancelled":
+                raise RuntimeError(str(ev.get("message") or "Model indirme iptal edildi."))
+            final_event = ev
+        if final_event is None:
+            raise RuntimeError("Model indirme akışı beklenmedik şekilde sonlandı.")
+        return final_event
+
+    def delete_model(self, model_name: str) -> dict[str, Any]:
+        """Kurulu yerel modeli Ollama API (`/api/delete`) üzerinden siler."""
+        target = str(model_name or "").strip()
+        if not target:
+            raise ValueError("Silinecek model adı boş olamaz.")
+        if "cloud" in target.lower():
+            raise ValueError("Bulut modeli yerel depodan silinemez.")
+
+        resp = httpx.request(
+            "DELETE",
+            f"{self.base_url}/api/delete",
+            json={"model": target},
+            timeout=httpx.Timeout(30.0, connect=5.0),
+            trust_env=False,
+        )
+        if resp.status_code == 404:
+            raise LookupError(f"Silinecek model bulunamadı: {target}")
+        if resp.status_code != 200:
+            detail = ""
+            try:
+                detail = str(resp.json().get("error") or resp.text)
+            except Exception:
+                detail = resp.text
+            raise RuntimeError(f"Model silinemedi ({resp.status_code}): {detail[:200]}")
+
+        self._model_ctx_cache.pop(target.lower(), None)
+        return {
+            "deleted": True,
+            "model": target,
+            "models": self.list_local_llm_models(),
+        }
+
     def generate_structured_json(
         self,
         prompt: str,
@@ -328,8 +1041,44 @@ class OllamaModel:
                 raise LocalModelUnavailable("Yerel Ollama servisine erişilemiyor; kuyruk beklemede.")
             keep_alive = os.getenv("ISTANBULZEMIN_OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
             use_think = bool(getattr(self, "deep_think_enabled", False))
-            num_predict = 8192 if use_think else 4096
+            base_predict = 8192 if use_think else 4096
+            num_predict = base_predict
+            env_ctx = os.getenv("ISTANBULZEMIN_OLLAMA_NUM_CTX", "").strip()
+            max_model_ctx = self._resolve_model_max_context_runtime(self.llm_model)
+            if env_ctx:
+                try:
+                    num_ctx = max(2048, int(env_ctx))
+                except ValueError:
+                    num_ctx = 16384
+            else:
+                low_model = (self.llm_model or "").lower()
+                is_qwen36_moe = ("qwen3.6" in low_model) or ("35b-a3b" in low_model)
+                est_prompt_tokens = max(0, int(len(prompt or "") / 2.4))
+                needed_tokens = est_prompt_tokens + base_predict + 1024
+                floor_ctx = 65536 if is_qwen36_moe else 16384
+                target_ctx = max(floor_ctx, needed_tokens)
+                tiers = (16384, 32768, 65536, 131072, 262144)
+                allowed_tiers = tuple(t for t in tiers if t <= max_model_ctx)
+                if not allowed_tiers:
+                    num_ctx = max(4096, max_model_ctx)
+                else:
+                    num_ctx = next(
+                        (t for t in allowed_tiers if t >= target_ctx),
+                        max(allowed_tiers[-1], min(target_ctx, max_model_ctx)),
+                    )
+            if num_ctx >= 131072:
+                num_predict = max(num_predict, 12288)
+            elif num_ctx >= 65536:
+                num_predict = max(num_predict, 8192)
             req_timeout = max(self.timeout_sec, 180.0) if use_think else self.timeout_sec
+            if num_ctx >= 262144:
+                req_timeout = max(req_timeout, 600.0)
+            elif num_ctx >= 131072:
+                req_timeout = max(req_timeout, 420.0)
+            elif num_ctx >= 65536:
+                req_timeout = max(req_timeout, 300.0)
+            elif num_ctx >= 32768:
+                req_timeout = max(req_timeout, 240.0)
             resp = httpx.post(
                 f"{self.base_url}/api/generate",
                 json={
@@ -341,7 +1090,7 @@ class OllamaModel:
                         "temperature": 0.35 if use_think else 0,
                         "repeat_penalty": 1.12,
                         "repeat_last_n": 128,
-                        "num_ctx": 16384,
+                        "num_ctx": num_ctx,
                         "num_predict": num_predict,
                     },
                 },
@@ -361,3 +1110,7 @@ class OllamaModel:
             if fallback_data is not None:
                 return fallback_data
             raise RuntimeError(f"Yerel model analizi tamamlanmadı ({type(exc).__name__}). Ollama servisini ve {self.llm_model} modelini kontrol edin.") from exc
+
+
+normalize_model_pull_reference = OllamaModel.normalize_model_pull_reference
+

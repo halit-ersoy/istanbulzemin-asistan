@@ -31,16 +31,22 @@ def get_default_vm(
     allow_cloud: Optional[bool] = None,
     allow_confidential_cloud: Optional[bool] = None,
     gemini_backend: Optional[str] = None,
+    profile: Optional[str] = None,
 ) -> MainViewModel:
     project = Path(__file__).resolve().parents[1]
-    from models.settings_model import archive_roots
+    from models.settings_model import archive_roots, resolve_runtime_profile
     roots = archive_roots()
+    explicit_db: Optional[Path] = None
     if db_path:
-        resolved_db = Path(db_path)
-        if not resolved_db.is_absolute():
-            resolved_db = (project / resolved_db).resolve()
-    else:
-        resolved_db = project / "istanbulzemin_archive.db"
+        explicit_db = Path(db_path)
+        if not explicit_db.is_absolute():
+            explicit_db = (project / explicit_db).resolve()
+
+    prof = resolve_runtime_profile(profile_name=profile, db_path=explicit_db)
+    resolved_db = Path(prof["db_path"])
+    effective_profile_name = profile if profile else (
+        prof["profile_name"] if prof["profile_name"] not in {"custom", "default", "memory"} else None
+    )
 
     cloud_enabled = (
         allow_cloud
@@ -55,6 +61,10 @@ def get_default_vm(
     vm = MainViewModel(
         allowed_roots=roots,
         db_path=resolved_db,
+        qdrant_path=prof["qdrant_path"],
+        collection_name=prof["collection_name"],
+        embedding_model=prof["embedding_model"],
+        profile_name=effective_profile_name,
         allow_cloud_for_internal=cloud_enabled,
         allow_cloud_for_confidential=confidential_cloud_enabled,
     )
@@ -71,12 +81,14 @@ def cli_ask(
     allow_cloud: Optional[bool] = None,
     allow_confidential_cloud: Optional[bool] = None,
     gemini_backend: Optional[str] = None,
+    profile: Optional[str] = None,
 ) -> None:
     vm = get_default_vm(
         db_path=db_path,
         allow_cloud=allow_cloud,
         allow_confidential_cloud=allow_confidential_cloud,
         gemini_backend=gemini_backend,
+        profile=profile,
     )
     prefer_cloud = (provider.lower() != "local")
     try:
@@ -111,6 +123,11 @@ def cli_ask(
         else:
             print("  (Doğrudan eşleşen kanıt bulunamadı)")
 
+        if res.get("warnings"):
+            print("\n⚠️ Uyarılar / Arama Modu Notları:")
+            for w in res["warnings"]:
+                print(f"  - {w}")
+
         if res.get("security_notes"):
             print("\n🛡️ Güvenlik Notları:")
             for sn in res["security_notes"]:
@@ -128,12 +145,14 @@ def cli_research(
     allow_cloud: Optional[bool] = None,
     allow_confidential_cloud: Optional[bool] = None,
     gemini_backend: Optional[str] = None,
+    profile: Optional[str] = None,
 ) -> None:
     vm = get_default_vm(
         db_path=db_path,
         allow_cloud=allow_cloud,
         allow_confidential_cloud=allow_confidential_cloud,
         gemini_backend=gemini_backend,
+        profile=profile,
     )
     prefer_cloud = (provider.lower() != "local")
     try:
@@ -172,6 +191,11 @@ def cli_research(
         else:
             print("  (Doğrudan eşleşen kanıt bulunamadı)")
 
+        if res.get("warnings"):
+            print("\n⚠️ Arama / Sistem Uyarıları:")
+            for w in res["warnings"]:
+                print(f"  - {w}")
+
         if res.get("unresolved_questions"):
             print("\n⚠️ Eksik / Çözümlenmemiş Noktalar:")
             for uq in res["unresolved_questions"]:
@@ -187,6 +211,7 @@ def cli_scan(
     pdf_backend: Optional[str] = None,
     link_relations: bool = False,
     fast: bool = False,
+    profile: Optional[str] = None,
 ) -> None:
     p = Path(directory_path).resolve()
     if not p.exists():
@@ -194,7 +219,7 @@ def cli_scan(
         return
 
     project = Path(__file__).resolve().parents[1]
-    from models.settings_model import archive_roots
+    from models.settings_model import archive_roots, resolve_runtime_profile
     roots: list[Path] = []
     seen_roots: set[str] = set()
     for root in [*archive_roots(), p]:
@@ -203,22 +228,35 @@ def cli_scan(
             seen_roots.add(key)
             roots.append(Path(root).resolve())
 
+    explicit_db: Optional[Path] = None
     if db_path:
-        resolved_db = Path(db_path)
-        if not resolved_db.is_absolute():
-            resolved_db = (project / resolved_db).resolve()
-    else:
-        resolved_db = (project / "istanbulzemin_archive.db").resolve()
+        explicit_db = Path(db_path)
+        if not explicit_db.is_absolute():
+            explicit_db = (project / explicit_db).resolve()
 
-    vm = MainViewModel(allowed_roots=roots, db_path=resolved_db)
+    prof = resolve_runtime_profile(profile_name=profile, db_path=explicit_db)
+    resolved_db = Path(prof["db_path"])
+
+    vm = MainViewModel(
+        allowed_roots=roots,
+        db_path=resolved_db,
+        qdrant_path=prof["qdrant_path"],
+        collection_name=prof["collection_name"],
+        embedding_model=prof["embedding_model"],
+        profile_name=prof["profile_name"],
+    )
     try:
         if pdf_backend:
             vm.engine.structure_service.pdf_backend = pdf_backend
         import time as _time
         print(f"\n🚀 Arşiv Taranıyor: {p}")
+        print(f"   Aktif Profil    : {prof['profile_name']}")
         print(f"   Katalog DB      : {resolved_db}")
+        print(f"   Qdrant Hedefi   : {prof['qdrant_path']} ({prof['collection_name']})")
         print(f"   PDF Arka Ucu    : {vm.engine.structure_service.pdf_backend}")
-        print(f"   Vektör Modu     : {'Hızlı Yerel 512d (--fast)' if fast else 'Ollama Embedding (embeddinggemma)'}")
+        print(
+            f"   Vektör Modu     : {'Hızlı Yerel 512d (--fast)' if fast else f'Ollama Embedding ({vm.engine.ollama.embedding_model})'}"
+        )
         print("Lütfen bekleyiniz (önce klasör envanteri çıkarılıyor)...\n", flush=True)
 
         start_ts = _time.monotonic()
@@ -263,15 +301,21 @@ def cli_scan(
         vm.close()
 
 
-def cli_status(db_path: Optional[str] = None) -> None:
-    vm = get_default_vm(db_path=db_path)
+def cli_status(db_path: Optional[str] = None, profile: Optional[str] = None) -> None:
+    vm = get_default_vm(db_path=db_path, profile=profile)
     try:
         status = vm.get_system_status()
         cloud = status.get("cloud_provider", {})
+        vec = status.get("vector_store", {})
         print("=" * 70)
         print("  İSTANBULZEMİN AI — ANTIGRAVITY SİSTEM DURUMU")
         print("=" * 70)
         print(f"  Mimari            : {status.get('architecture')}")
+        print(f"  Aktif Profil      : {status.get('profile_name')}")
+        print(f"  Katalog DB        : {status.get('db_path')}")
+        print(f"  Qdrant Konumu     : {status.get('qdrant_path')} ({status.get('collection_name')})")
+        print(f"  Embedding Modeli  : {status.get('embedding_model')} (hazır={'evet' if status.get('embedding_ready') else 'hayır'}, boyut={vec.get('vector_dim')})")
+        print(f"  İndeks Modeli     : {vec.get('embedding_model') or '(etiketsiz)'} · nokta={vec.get('points_count', 0)}")
         print(f"  Ollama Yerel Model: {'✅ Çevrimiçi' if status.get('ollama_online') else '❌ Çevrimdışı (Kapalı)'}")
         if cloud.get("ready"):
             print(f"  Gemini Bulut      : ✅ Hazır ({cloud.get('active_backend')} · {cloud.get('model')})")
@@ -377,6 +421,7 @@ def main() -> None:
     ask_p.add_argument("--provider", type=str, default=default_provider, choices=["cloud", "local"], help="Model seçimi (cloud: Gemini, local: Ollama)")
     ask_p.add_argument("--top-k", type=int, default=5, help="Dönecek maksimum kanıt sayısı")
     ask_p.add_argument("--db", type=str, default=None, help="Kullanılacak SQLite katalog dosyası")
+    ask_p.add_argument("--profile", type=str, default=None, help="Çalışma profili adı (embedding-profile.json)")
     ask_p.add_argument("--allow-cloud", action="store_true", help="Kurum içi (INTERNAL) belgeler için bulut aktarımını aç")
     ask_p.add_argument("--allow-confidential-cloud", action="store_true", help="Özel/gizli (CONFIDENTIAL) ve PII içeren veriler için de bulut aktarımını aç")
     ask_p.add_argument("--gemini-backend", type=str, default=None, choices=["auto", "rest", "antigravity_cli"], help="Gemini arka ucu seçimi")
@@ -387,6 +432,7 @@ def main() -> None:
     res_p.add_argument("--provider", type=str, default=default_provider, choices=["cloud", "local"], help="Model seçimi (cloud: Gemini, local: Ollama)")
     res_p.add_argument("--max-steps", type=int, default=5, help="Maksimum araştırma adımı")
     res_p.add_argument("--db", type=str, default=None, help="Kullanılacak SQLite katalog dosyası")
+    res_p.add_argument("--profile", type=str, default=None, help="Çalışma profili adı (embedding-profile.json)")
     res_p.add_argument("--allow-cloud", action="store_true", help="Kurum içi (INTERNAL) belgeler için bulut aktarımını aç")
     res_p.add_argument("--allow-confidential-cloud", action="store_true", help="Özel/gizli (CONFIDENTIAL) ve PII içeren veriler için de bulut aktarımını aç")
     res_p.add_argument("--gemini-backend", type=str, default=None, choices=["auto", "rest", "antigravity_cli"], help="Gemini arka ucu seçimi")
@@ -402,6 +448,7 @@ def main() -> None:
     scan_p = subparsers.add_parser("scan", help="Belirtilen klasörü veya arşivi tarar ve indeksler")
     scan_p.add_argument("path", type=str, help="Taranacak dizin yolu")
     scan_p.add_argument("--db", type=str, default=None, help="Kullanılacak SQLite katalog dosyası")
+    scan_p.add_argument("--profile", type=str, default=None, help="Çalışma profili adı (embedding-profile.json)")
     scan_p.add_argument("--pdf-backend", type=str, default=None, choices=["native", "auto", "docling"], help="PDF çıkarıcı arka ucu (hızlı toplu indeks için native önerilir)")
     scan_p.add_argument("--link-relations", action="store_true", help="Tarama sonrası Faz 7 belge ilişkilerini otomatik kur")
     scan_p.add_argument("--fast", action="store_true", help="Yavaş Ollama embedding HTTP çağrılarını atlayıp hızlı yerel 512d vektörlerle indeksle")
@@ -409,6 +456,7 @@ def main() -> None:
     # status
     stat_p = subparsers.add_parser("status", help="Sistem, katalog ve model durumunu gösterir")
     stat_p.add_argument("--db", type=str, default=None, help="Kullanılacak SQLite katalog dosyası")
+    stat_p.add_argument("--profile", type=str, default=None, help="Çalışma profili adı (embedding-profile.json)")
 
     # salary
     sal_p = subparsers.add_parser("salary", help="Bordro tablosu üzerinden maaş ve şirket maliyet simülasyonu yapar")
@@ -421,6 +469,7 @@ def main() -> None:
     srv_p = subparsers.add_parser("serve", help="Web yönetim panelini ve API sunucusunu başlatır")
     srv_p.add_argument("--port", type=int, default=8000, help="HTTP portu")
     srv_p.add_argument("--db", type=str, default=None, help="Kullanılacak SQLite katalog dosyası")
+    srv_p.add_argument("--profile", type=str, default=None, help="Çalışma profili adı (embedding-profile.json)")
     srv_p.add_argument("--allow-cloud", action="store_true", help="Kurum içi (INTERNAL) belgeler için bulut aktarımını aç")
     srv_p.add_argument("--allow-confidential-cloud", action="store_true", help="Özel/gizli (CONFIDENTIAL) ve PII içeren veriler için de bulut aktarımını aç")
 
@@ -435,6 +484,7 @@ def main() -> None:
             allow_cloud=True if args.allow_cloud else None,
             allow_confidential_cloud=True if args.allow_confidential_cloud else None,
             gemini_backend=args.gemini_backend,
+            profile=args.profile,
         )
     elif args.command == "research":
         cli_research(
@@ -445,6 +495,7 @@ def main() -> None:
             allow_cloud=True if args.allow_cloud else None,
             allow_confidential_cloud=True if args.allow_confidential_cloud else None,
             gemini_backend=args.gemini_backend,
+            profile=args.profile,
         )
     elif args.command == "relations":
         cli_relations(
@@ -460,9 +511,10 @@ def main() -> None:
             pdf_backend=args.pdf_backend,
             link_relations=args.link_relations,
             fast=args.fast,
+            profile=args.profile,
         )
     elif args.command == "status":
-        cli_status(db_path=args.db)
+        cli_status(db_path=args.db, profile=args.profile)
     elif args.command == "salary":
         cli_salary(args.doc_id, args.inflation, args.bonus, db_path=args.db)
     elif args.command == "serve":
@@ -472,6 +524,7 @@ def main() -> None:
             db_path=args.db,
             allow_cloud=True if args.allow_cloud else None,
             allow_confidential_cloud=True if args.allow_confidential_cloud else None,
+            profile=args.profile,
         )
         app = create_app(vm)
         print(f"🚀 İstanbulzemin AI Sistem Yönetim Merkezi başlatılıyor: http://127.0.0.1:{args.port}")

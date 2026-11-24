@@ -1,0 +1,108 @@
+{
+  "profile": {
+    "profile_name": "pilot_eg2",
+    "source_db": null,
+    "target_db": "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\work\\iz-test-eg2.db",
+    "target_qdrant": "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\work\\iz-test-eg2.qdrant",
+    "collection_name": "istanbulzemin_archive_eg2",
+    "embedding_model": "embeddinggemma-2:270m",
+    "resume": true,
+    "reindex_all": false
+  },
+  "embedding_readiness": {
+    "model": "embeddinggemma-2:270m",
+    "normalized_model": "embeddinggemma-2:270m",
+    "query_format": "task: search result | query: {query}",
+    "document_format": "title: {title} | text: {content}",
+    "uses_task_prefixes": true,
+    "output_dim": null,
+    "ready": true,
+    "service_available": true,
+    "model_digest": "c21dd30c1e38444d3b4faa091407b6fa97221447b4965d74931d43d7f09bbbfd",
+    "size_bytes": 303957438,
+    "message": "Yerel embedding modeli hazır."
+  },
+  "duration_sec": 451.013,
+  "records_per_sec": 350.48,
+  "sync": {
+    "updated": {
+      "level1": 0,
+      "level2": 0,
+      "level3": 13472
+    },
+    "total_active": {
+      "level1": 1753,
+      "level2": 32700,
+      "level3": 123616
+    },
+    "inactive": {
+      "level1": 0,
+      "level2": 0,
+      "level3": 0
+    },
+    "empty_text": {
+      "level1": 0,
+      "level2": 0,
+      "level3": 0
+    },
+    "embedding_model": "embeddinggemma-2:270m",
+    "model_digest": "c21dd30c1e38444d3b4faa091407b6fa97221447b4965d74931d43d7f09bbbfd",
+    "vector_dim": 768,
+    "query_format": "task: search result | query: {query}",
+    "document_format": "title: {title} | text: {content}",
+    "resumed_from_checkpoint": true,
+    "checkpoint_job_key": "reindex:embeddinggemma-2:270m:d768:istanbulzemin_archive_eg2",
+    "parity": {
+      "level1": {
+        "expected_active": 1753,
+        "inactive_rows": 0,
+        "empty_text_rows": 0,
+        "sqlite_matched": 1753,
+        "qdrant_active": 1753,
+        "parity_ok": true
+      },
+      "level2": {
+        "expected_active": 32700,
+        "inactive_rows": 0,
+        "empty_text_rows": 0,
+        "sqlite_matched": 32700,
+        "qdrant_active": 32700,
+        "parity_ok": true
+      },
+      "level3": {
+        "expected_active": 123616,
+        "inactive_rows": 0,
+        "empty_text_rows": 0,
+        "sqlite_matched": 123616,
+        "qdrant_active": 123616,
+        "parity_ok": true
+      }
+    },
+    "qdrant": {
+      "synced": 158069,
+      "skipped": 0,
+      "vector_dim": 768,
+      "embedding_model": "embeddinggemma-2:270m",
+      "enabled": true
+    }
+  },
+  "vector_store": {
+    "backend": "qdrant",
+    "enabled": true,
+    "mode": "embedded",
+    "location": "C:\\Users\\halit\\IdeaProjects\\istanbulzemin-asistan\\work\\iz-test-eg2.qdrant",
+    "collection_name": "istanbulzemin_archive_eg2_d768",
+    "vector_dim": 768,
+    "embedding_model": "embeddinggemma-2:270m",
+    "model_digest": "c21dd30c1e38444d3b4faa091407b6fa97221447b4965d74931d43d7f09bbbfd",
+    "query_format": "task: search result | query: {query}",
+    "document_format": "title: {title} | text: {content}",
+    "points_count": 158069,
+    "level_counts": {
+      "level1": 1753,
+      "level2": 32700,
+      "level3": 123616
+    },
+    "error_detail": null
+  }
+}

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -18,7 +19,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from models.schemas import (
     BaselineQualityReport,
@@ -119,6 +120,10 @@ class CatalogModel:
         self._conn.execute("PRAGMA busy_timeout = 30000;")
         self._write_lock = self._conn.operation_lock
         self._close_hooks: list[Any] = []
+        self._is_closed = False
+        self._reloaded_catalog: Optional["CatalogModel"] = None
+        self._bound_profile_file: Optional[Path] = None
+        self._bound_profile_name: Optional[str] = None
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -415,15 +420,38 @@ class CatalogModel:
             if "analysis_state" not in columns:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN analysis_state TEXT NOT NULL DEFAULT 'draft'")
                 self._conn.execute(f"UPDATE {table} SET analysis_state='legacy_unverified'")
+        for table in ("chunks", "section_profiles", "document_profiles"):
+            tcols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            if "embedding_model" not in tcols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN embedding_model TEXT")
+            if "embedding_dim" not in tcols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN embedding_dim INTEGER")
+        idx_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(index_versions)")}
+        for col_name, col_def in (
+            ("embedding_digest", "TEXT"),
+            ("embedding_dim", "INTEGER"),
+            ("query_format", "TEXT"),
+            ("document_format", "TEXT"),
+        ):
+            if col_name not in idx_cols:
+                self._conn.execute(f"ALTER TABLE index_versions ADD COLUMN {col_name} {col_def}")
         chat_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(chat_messages)")}
         for col_name, col_def in (
             ("status", "TEXT NOT NULL DEFAULT 'completed'"),
             ("coverage_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("calculations_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("warnings_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("interactive_cards_json", "TEXT NOT NULL DEFAULT '[]'"),
         ):
             if col_name not in chat_cols:
                 self._conn.execute(f"ALTER TABLE chat_messages ADD COLUMN {col_name} {col_def}")
+        sess_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(chat_sessions)")}
+        for col_name, col_def in (
+            ("title_source", "TEXT NOT NULL DEFAULT 'provisional'"),
+            ("title_locked", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col_name not in sess_cols:
+                self._conn.execute(f"ALTER TABLE chat_sessions ADD COLUMN {col_name} {col_def}")
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS source_extractions (
                 version_id INTEGER PRIMARY KEY REFERENCES document_versions(id) ON DELETE CASCADE,
@@ -477,6 +505,27 @@ class CatalogModel:
             CREATE INDEX IF NOT EXISTS idx_jobs_identity ON processing_jobs(doc_id,version_id,index_version_id,section_db_id,job_type);
             CREATE INDEX IF NOT EXISTS idx_section_profiles_version ON section_profiles(doc_id,version_id);
             CREATE INDEX IF NOT EXISTS idx_facts_version ON extracted_facts(doc_id,version_id);
+            CREATE TABLE IF NOT EXISTS vector_reindex_checkpoints (
+                job_key TEXT PRIMARY KEY,
+                target_model TEXT NOT NULL,
+                model_digest TEXT,
+                target_dim INTEGER,
+                query_format TEXT,
+                document_format TEXT,
+                collection_name TEXT,
+                current_level INTEGER NOT NULL DEFAULT 1,
+                last_record_id INTEGER NOT NULL DEFAULT 0,
+                processed_l1 INTEGER NOT NULL DEFAULT 0,
+                processed_l2 INTEGER NOT NULL DEFAULT 0,
+                processed_l3 INTEGER NOT NULL DEFAULT 0,
+                cumulative_duration_sec REAL NOT NULL DEFAULT 0.0,
+                run_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'in_progress',
+                error_message TEXT,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            );
             CREATE TABLE IF NOT EXISTS migration_ledger (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 migration_id TEXT NOT NULL UNIQUE,
@@ -500,15 +549,246 @@ class CatalogModel:
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_migration_ledger_created ON migration_ledger(created_at DESC);
+            CREATE TABLE IF NOT EXISTS organization_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                legal_name TEXT NOT NULL,
+                address TEXT NOT NULL DEFAULT '',
+                signatory_name TEXT NOT NULL DEFAULT '',
+                signatory_title TEXT NOT NULL DEFAULT '',
+                require_tc_kimlik INTEGER NOT NULL DEFAULT 0,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_org_profiles_default ON organization_profiles(is_default DESC, id ASC);
+            CREATE TABLE IF NOT EXISTS official_document_drafts (
+                document_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                session_id TEXT,
+                document_type TEXT NOT NULL DEFAULT 'official_letter',
+                user_request TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'collecting',
+                fields_json TEXT NOT NULL DEFAULT '{}',
+                provenance_json TEXT NOT NULL DEFAULT '{}',
+                options_context_json TEXT NOT NULL DEFAULT '{}',
+                citations_json TEXT NOT NULL DEFAULT '[]',
+                pdf_export_json TEXT,
+                save_to_desktop INTEGER NOT NULL DEFAULT 0,
+                require_tc_kimlik INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_official_drafts_session ON official_document_drafts(session_id, updated_at);
+            CREATE TABLE IF NOT EXISTS official_document_questions (
+                question_id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL REFERENCES official_document_drafts(document_id) ON DELETE CASCADE,
+                task_id TEXT NOT NULL,
+                session_id TEXT,
+                field_id TEXT NOT NULL,
+                prompt_text TEXT NOT NULL,
+                field_label TEXT NOT NULL,
+                options_json TEXT NOT NULL DEFAULT '[]',
+                allow_free_text INTEGER NOT NULL DEFAULT 1,
+                free_text_placeholder TEXT NOT NULL DEFAULT '',
+                is_sensitive INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                display_answer TEXT,
+                answered_source TEXT,
+                idempotency_key TEXT,
+                response_payload_json TEXT,
+                message_id INTEGER,
+                created_at TEXT NOT NULL,
+                answered_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_official_questions_doc ON official_document_questions(document_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_official_questions_session ON official_document_questions(session_id, status);
+
+            -- Kanıtlı Toplu Araştırma ve Geçici Bilgi Deposu (Göreve Özel & Yeniden Açılabilir)
+            CREATE TABLE IF NOT EXISTS bulk_research_plans (
+                task_id TEXT PRIMARY KEY,
+                session_id TEXT,
+                user_request TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                inclusion_criterion TEXT NOT NULL,
+                criterion_label TEXT NOT NULL,
+                filters_json TEXT NOT NULL DEFAULT '{}',
+                requested_columns_json TEXT NOT NULL DEFAULT '[]',
+                output_type TEXT NOT NULL DEFAULT 'xlsx',
+                status TEXT NOT NULL DEFAULT 'planning',
+                phase TEXT NOT NULL DEFAULT 'plan',
+                data_snapshot_at TEXT NOT NULL,
+                total_accessible_docs INTEGER NOT NULL DEFAULT 0,
+                candidate_docs_total INTEGER NOT NULL DEFAULT 0,
+                scanned_docs_count INTEGER NOT NULL DEFAULT 0,
+                unreadable_docs_count INTEGER NOT NULL DEFAULT 0,
+                re_search_count INTEGER NOT NULL DEFAULT 0,
+                inspected_records_count INTEGER NOT NULL DEFAULT 0,
+                dataset_version INTEGER NOT NULL DEFAULT 0,
+                dataset_json TEXT,
+                output_file_json TEXT,
+                clarification_question_id TEXT,
+                clarification_document_id TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_bulk_plans_session ON bulk_research_plans(session_id, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_bulk_plans_status ON bulk_research_plans(status, updated_at);
+
+            CREATE TABLE IF NOT EXISTS bulk_document_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES bulk_research_plans(task_id) ON DELETE CASCADE,
+                doc_id INTEGER NOT NULL,
+                version_id INTEGER,
+                sha256 TEXT,
+                file_name TEXT NOT NULL,
+                health_status TEXT NOT NULL,
+                discovery_source TEXT NOT NULL DEFAULT 'scan',
+                priority_score REAL NOT NULL DEFAULT 0.0,
+                scan_status TEXT NOT NULL DEFAULT 'pending',
+                last_offset INTEGER NOT NULL DEFAULT 0,
+                total_units INTEGER NOT NULL DEFAULT 0,
+                extracted_count INTEGER NOT NULL DEFAULT 0,
+                locations_summary TEXT NOT NULL DEFAULT '',
+                error_reason TEXT,
+                updated_at TEXT NOT NULL,
+                UNIQUE(task_id, doc_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_bulk_queue_task_status ON bulk_document_queue(task_id, scan_status, doc_id);
+
+            CREATE TABLE IF NOT EXISTS bulk_entity_candidates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES bulk_research_plans(task_id) ON DELETE CASCADE,
+                candidate_key TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                distinguishing_context TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'candidate',
+                status_label TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                fields_json TEXT NOT NULL DEFAULT '{}',
+                pass2_checked INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                UNIQUE(task_id, candidate_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_bulk_cand_task ON bulk_entity_candidates(task_id, status);
+
+            CREATE TABLE IF NOT EXISTS bulk_evidence_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES bulk_research_plans(task_id) ON DELETE CASCADE,
+                evidence_fingerprint TEXT NOT NULL,
+                candidate_key TEXT NOT NULL,
+                doc_id INTEGER NOT NULL,
+                version_id INTEGER,
+                file_name TEXT NOT NULL,
+                location_label TEXT NOT NULL,
+                page_number INTEGER,
+                sheet_name TEXT,
+                row_index INTEGER,
+                section_title TEXT,
+                role_in_doc TEXT NOT NULL DEFAULT 'participant',
+                fact_type TEXT NOT NULL,
+                fact_value TEXT NOT NULL,
+                event_date TEXT NOT NULL DEFAULT '',
+                expiry_date TEXT NOT NULL DEFAULT '',
+                project_or_site TEXT NOT NULL DEFAULT '',
+                company_name TEXT NOT NULL DEFAULT '',
+                is_signed INTEGER,
+                is_template_or_blank INTEGER NOT NULL DEFAULT 0,
+                excerpt TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(task_id, evidence_fingerprint)
+            );
+            CREATE INDEX IF NOT EXISTS idx_bulk_ev_task_cand ON bulk_evidence_records(task_id, candidate_key);
         """)
+        cp_cols = {
+            r[1]
+            for r in self._conn.execute("PRAGMA table_info(vector_reindex_checkpoints)").fetchall()
+        }
+        for col_name, col_def in (
+            ("cumulative_duration_sec", "REAL NOT NULL DEFAULT 0.0"),
+            ("run_count", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col_name not in cp_cols:
+                self._conn.execute(f"ALTER TABLE vector_reindex_checkpoints ADD COLUMN {col_name} {col_def}")
         self._conn.commit()
+
+    def _resolve_active_catalog(self) -> "CatalogModel":
+        cur = self
+        seen: set[int] = set()
+        while getattr(cur, "_reloaded_catalog", None) is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            cur = cur._reloaded_catalog
+        return cur
+
+    def bind_active_profile(self, profile_file: Optional[Path | str], profile_name: Optional[str]) -> None:
+        if profile_file and profile_name and str(profile_name).strip() not in {"custom", "default", "memory"}:
+            self._bound_profile_file = Path(profile_file).resolve()
+            self._bound_profile_name = str(profile_name).strip()
+        else:
+            self._bound_profile_file = None
+            self._bound_profile_name = None
+
+    def _verify_bound_profile_still_active(self) -> None:
+        target = self._resolve_active_catalog()
+        pfile = getattr(target, "_bound_profile_file", None)
+        pname = getattr(target, "_bound_profile_name", None)
+        if not pfile or not pname:
+            return
+        try:
+            from services.profile_switch_service import ProfileSwitchInProgressError, is_write_gate_bypassed
+            if is_write_gate_bypassed():
+                return
+            if Path(pfile).is_file():
+                cfg = None
+                for _attempt in range(3):
+                    try:
+                        cfg = json.loads(Path(pfile).read_text(encoding="utf-8"))
+                        break
+                    except Exception:
+                        import time as _t
+                        _t.sleep(0.01)
+                if isinstance(cfg, dict):
+                    cur_active = str(cfg.get("active_profile") or "").strip()
+                    if cur_active and cur_active != pname:
+                        raise ProfileSwitchInProgressError(
+                            f"Aktif embedding profili değişti ('{pname}' -> '{cur_active}'); "
+                            f"eski süreç yeni hedefe yeniden bağlanmadan yazamaz ({target.db_path})."
+                        )
+        except ImportError:
+            pass
+
+    def _prepare_write_target(self) -> "CatalogModel":
+        """Yazma kapısı varsa bekler ve süreç yeniden yüklendiyse aktif kataloğa yönlendirir."""
+        self._check_profile_switch_write_gate()
+        self._verify_bound_profile_still_active()
+        return self._resolve_active_catalog()
+
+    def _check_profile_switch_write_gate(self) -> None:
+        if not self.db_path or str(self.db_path) == ":memory:":
+            return
+        try:
+            from services.profile_switch_service import wait_or_reject_if_write_gated
+            wait_or_reject_if_write_gated(self.db_path)
+        except ImportError:
+            pass
 
     @contextmanager
     def atomic(self):
         """One file's metadata/content/profiles/jobs commit together or not at all."""
+        self._check_profile_switch_write_gate()
+        self._verify_bound_profile_still_active()
         with self._write_lock:
+            if getattr(self, "_is_closed", False):
+                from services.profile_switch_service import ProfileSwitchInProgressError
+                raise ProfileSwitchInProgressError(
+                    f"Katalog bağlantısı profil değişimi nedeniyle kapatıldı ({self.db_path}); lütfen aktif profil üzerinden yeniden deneyin."
+                )
             outer = self._conn.atomic_depth == 0
             if outer:
+                self._check_profile_switch_write_gate()
+                self._verify_bound_profile_still_active()
                 self._conn.execute("BEGIN IMMEDIATE")
             self._conn.atomic_depth += 1
             try:
@@ -1082,6 +1362,9 @@ class CatalogModel:
         return int(cur.lastrowid)
 
     def upsert_document(self, *args, **kwargs):
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.upsert_document(*args, **kwargs)
         with self.atomic():
             return self._upsert_document(*args, **kwargs)
 
@@ -1093,6 +1376,7 @@ class CatalogModel:
         embeddings: Optional[list[list[float]]] = None,
         sections: Optional[list[DocumentSection]] = None,
         force_reindex: bool = False,
+        embedding_model: Optional[str] = None,
     ) -> int:
         """Belgeyi, sürümünü (`document_versions`), bölümlerini (`sections`), parçalarını (`chunks`) ve hücrelerini kaydeder.
 
@@ -1221,14 +1505,18 @@ class CatalogModel:
 
             for idx, ch in enumerate(chunks):
                 norm_txt = normalize_turkish(ch.text)
-                emb_json = json.dumps(embeddings[idx]) if embeddings and idx < len(embeddings) else None
+                emb_vec = embeddings[idx] if embeddings and idx < len(embeddings) else None
+                emb_json = json.dumps(emb_vec) if emb_vec is not None else None
+                emb_dim = len(emb_vec) if isinstance(emb_vec, list) and emb_vec else None
+                emb_mdl = str(embedding_model) if (emb_vec is not None and embedding_model) else None
                 cur.execute(
                     """
                     INSERT INTO chunks (
                         doc_id, version_id, chunk_index, text, normalized_text,
                         char_start, char_end, page_number, section_title,
-                        section_id, section_path, element_type, is_table, embedding_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        section_id, section_path, element_type, is_table,
+                        embedding_json, embedding_model, embedding_dim
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         doc_id,
@@ -1245,6 +1533,8 @@ class CatalogModel:
                         ch.element_type,
                         1 if ch.is_table else 0,
                         emb_json,
+                        emb_mdl,
+                        emb_dim,
                     ),
                 )
                 chunk_id = int(cur.lastrowid)
@@ -1513,6 +1803,8 @@ class CatalogModel:
                 c.section_id,
                 c.section_title,
                 c.embedding_json,
+                c.embedding_model,
+                c.embedding_dim,
                 d.file_path,
                 d.file_name,
                 d.confidentiality
@@ -1573,92 +1865,108 @@ class CatalogModel:
         self,
         card: SectionProfileCard,
         embedding: Optional[list[float]] = None,
+        embedding_model: Optional[str] = None,
     ) -> int:
         """Seviye 2 Bölüm Anlam Kartını (`section_profiles`) kaydeder."""
-        cur = self._conn.cursor()
-        norm_sum = normalize_turkish(f"{card.section_path} {card.summary} {' '.join(card.key_concepts)}")
-        emb_json = json.dumps(embedding) if embedding else None
-        cur.execute(
-            """
-            INSERT INTO section_profiles (
-                doc_id, version_id, index_version_id, section_db_id,
-                section_id, section_title, section_path,
-                page_start, page_end, char_start, char_end,
-                summary, normalized_summary,
-                key_concepts_json, key_amounts_json, key_dates_json,
-                exceptions_notes_json, source_chunk_ids_json,
-                embedding_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                card.doc_id,
-                card.version_id,
-                card.index_version_id,
-                card.section_db_id,
-                card.section_id,
-                card.section_title,
-                card.section_path,
-                card.page_start,
-                card.page_end,
-                card.char_start,
-                card.char_end,
-                card.summary,
-                norm_sum,
-                json.dumps(card.key_concepts, ensure_ascii=False),
-                json.dumps(card.key_amounts, ensure_ascii=False),
-                json.dumps(card.key_dates, ensure_ascii=False),
-                json.dumps(card.exceptions_and_notes, ensure_ascii=False),
-                json.dumps(card.source_chunk_ids),
-                emb_json,
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
-        self._conn.commit()
-        return int(cur.lastrowid)
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.save_section_profile(card, embedding=embedding, embedding_model=embedding_model)
+        with self.atomic():
+            cur = self._conn.cursor()
+            norm_sum = normalize_turkish(f"{card.section_path} {card.summary} {' '.join(card.key_concepts)}")
+            emb_json = json.dumps(embedding) if embedding else None
+            emb_dim = len(embedding) if isinstance(embedding, list) and embedding else None
+            emb_mdl = str(embedding_model) if (embedding and embedding_model) else None
+            cur.execute(
+                """
+                INSERT INTO section_profiles (
+                    doc_id, version_id, index_version_id, section_db_id,
+                    section_id, section_title, section_path,
+                    page_start, page_end, char_start, char_end,
+                    summary, normalized_summary,
+                    key_concepts_json, key_amounts_json, key_dates_json,
+                    exceptions_notes_json, source_chunk_ids_json,
+                    embedding_json, embedding_model, embedding_dim, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    card.doc_id,
+                    card.version_id,
+                    card.index_version_id,
+                    card.section_db_id,
+                    card.section_id,
+                    card.section_title,
+                    card.section_path,
+                    card.page_start,
+                    card.page_end,
+                    card.char_start,
+                    card.char_end,
+                    card.summary,
+                    norm_sum,
+                    json.dumps(card.key_concepts, ensure_ascii=False),
+                    json.dumps(card.key_amounts, ensure_ascii=False),
+                    json.dumps(card.key_dates, ensure_ascii=False),
+                    json.dumps(card.exceptions_and_notes, ensure_ascii=False),
+                    json.dumps(card.source_chunk_ids),
+                    emb_json,
+                    emb_mdl,
+                    emb_dim,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            return int(cur.lastrowid)
 
     def save_document_profile(
         self,
         card: DocumentProfileCard,
         embedding: Optional[list[float]] = None,
+        embedding_model: Optional[str] = None,
     ) -> int:
         """Seviye 1 Belge Anlam Kartını (`document_profiles`) kaydeder."""
-        cur = self._conn.cursor()
-        norm_sum = normalize_turkish(
-            f"{card.subject} {card.purpose} {card.scope} {card.overall_summary} "
-            f"{' '.join(card.key_entities)} {' '.join(card.related_project_codes)}"
-        )
-        emb_json = json.dumps(embedding) if embedding else None
-        cur.execute(
-            """
-            INSERT INTO document_profiles (
-                doc_id, version_id, index_version_id,
-                document_type, subject, purpose, scope,
-                overall_summary, normalized_summary,
-                key_entities_json, related_project_codes_json,
-                section_map_json, section_profile_ids_json,
-                embedding_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                card.doc_id,
-                card.version_id,
-                card.index_version_id,
-                card.document_type,
-                card.subject,
-                card.purpose,
-                card.scope,
-                card.overall_summary,
-                norm_sum,
-                json.dumps(card.key_entities, ensure_ascii=False),
-                json.dumps(card.related_project_codes, ensure_ascii=False),
-                json.dumps(card.section_map, ensure_ascii=False),
-                json.dumps(card.section_profile_ids),
-                emb_json,
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
-        self._conn.commit()
-        return int(cur.lastrowid)
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.save_document_profile(card, embedding=embedding, embedding_model=embedding_model)
+        with self.atomic():
+            cur = self._conn.cursor()
+            norm_sum = normalize_turkish(
+                f"{card.subject} {card.purpose} {card.scope} {card.overall_summary} "
+                f"{' '.join(card.key_entities)} {' '.join(card.related_project_codes)}"
+            )
+            emb_json = json.dumps(embedding) if embedding else None
+            emb_dim = len(embedding) if isinstance(embedding, list) and embedding else None
+            emb_mdl = str(embedding_model) if (embedding and embedding_model) else None
+            cur.execute(
+                """
+                INSERT INTO document_profiles (
+                    doc_id, version_id, index_version_id,
+                    document_type, subject, purpose, scope,
+                    overall_summary, normalized_summary,
+                    key_entities_json, related_project_codes_json,
+                    section_map_json, section_profile_ids_json,
+                    embedding_json, embedding_model, embedding_dim, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    card.doc_id,
+                    card.version_id,
+                    card.index_version_id,
+                    card.document_type,
+                    card.subject,
+                    card.purpose,
+                    card.scope,
+                    card.overall_summary,
+                    norm_sum,
+                    json.dumps(card.key_entities, ensure_ascii=False),
+                    json.dumps(card.related_project_codes, ensure_ascii=False),
+                    json.dumps(card.section_map, ensure_ascii=False),
+                    json.dumps(card.section_profile_ids),
+                    emb_json,
+                    emb_mdl,
+                    emb_dim,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            return int(cur.lastrowid)
 
     def get_all_document_profiles(self) -> list[DocumentProfileCard]:
         """Tüm kayıtlı Seviye 1 Belge Anlam Kartlarını çeker."""
@@ -1794,87 +2102,589 @@ class CatalogModel:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def update_embeddings_batch(self, table: str, pairs: list[tuple[int, list[float]]]) -> int:
-        """Seçilen tabloda (chunks / section_profiles / document_profiles) embedding_json alanlarını toplu günceller."""
+    def update_embeddings_batch(
+        self,
+        table: str,
+        pairs: list[tuple[int, list[float]]],
+        embedding_model: Optional[str] = None,
+    ) -> int:
+        """Seçilen tabloda (chunks / section_profiles / document_profiles) embedding_json, embedding_model ve embedding_dim alanlarını toplu günceller."""
         if table not in {"chunks", "section_profiles", "document_profiles"}:
             raise ValueError(f"Geçersiz vektör tablosu: {table}")
         if not pairs:
             return 0
-        payload = [(json.dumps(vec), int(row_id)) for row_id, vec in pairs]
         with self.atomic():
-            self._conn.executemany(f"UPDATE {table} SET embedding_json = ? WHERE id = ?", payload)
+            if embedding_model is not None:
+                mdl = str(embedding_model)
+                payload = [(json.dumps(vec), mdl, len(vec), int(row_id)) for row_id, vec in pairs]
+                self._conn.executemany(
+                    f"UPDATE {table} SET embedding_json = ?, embedding_model = ?, embedding_dim = ? WHERE id = ?",
+                    payload,
+                )
+            else:
+                payload = [(json.dumps(vec), len(vec), int(row_id)) for row_id, vec in pairs]
+                self._conn.executemany(
+                    f"UPDATE {table} SET embedding_json = ?, embedding_dim = ? WHERE id = ?",
+                    payload,
+                )
         return len(payload)
+
+    def record_embedding_profile_version(
+        self,
+        embedding_model: str,
+        embedding_digest: Optional[str] = None,
+        embedding_dim: Optional[int] = None,
+        query_format: Optional[str] = None,
+        document_format: Optional[str] = None,
+    ) -> int:
+        """Aktif `index_versions` kaydında embedding model kimliği, digest, gerçek boyut ve girdi biçimlerini saklar."""
+        idx_id = self.ensure_default_index_version()
+        with self.atomic():
+            cur_row = self._conn.execute(
+                "SELECT id FROM index_versions WHERE is_current = 1 ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            target_id = int(cur_row["id"]) if cur_row else idx_id
+            self._conn.execute(
+                """
+                UPDATE index_versions
+                SET embedding_model = ?,
+                    embedding_digest = COALESCE(?, embedding_digest),
+                    embedding_dim = COALESCE(?, embedding_dim),
+                    query_format = COALESCE(?, query_format),
+                    document_format = COALESCE(?, document_format)
+                WHERE id = ?
+                """,
+                (
+                    str(embedding_model),
+                    embedding_digest,
+                    int(embedding_dim) if embedding_dim is not None else None,
+                    query_format,
+                    document_format,
+                    target_id,
+                ),
+            )
+        return target_id
+
+    def get_active_embedding_metadata(self) -> dict[str, Any]:
+        """Katalogdaki aktif L1/L2/L3 kayıtlarının ve `index_versions` satırının embedding kimlik özetini döner."""
+        cur = self._conn.cursor()
+        idx_row = cur.execute(
+            """
+            SELECT id, version_tag, embedding_model, embedding_digest, embedding_dim, query_format, document_format
+            FROM index_versions
+            WHERE is_current = 1
+            ORDER BY id DESC LIMIT 1
+            """
+        ).fetchone()
+        idx_info = dict(idx_row) if idx_row else {}
+
+        observed_models: set[str] = set()
+        observed_dims: set[int] = set()
+        has_untagged_vectors = False
+
+        for query_sql in (
+            """
+            SELECT DISTINCT c.embedding_model, c.embedding_dim
+            FROM chunks c
+            JOIN document_versions v ON v.id = c.version_id
+            JOIN documents d ON d.id = c.doc_id
+            WHERE v.is_active = 1 AND d.is_deleted = 0 AND d.is_indexed = 1 AND c.embedding_json IS NOT NULL
+            LIMIT 10
+            """,
+            """
+            SELECT DISTINCT p.embedding_model, p.embedding_dim
+            FROM document_profiles p
+            JOIN document_versions v ON v.id = p.version_id
+            JOIN documents d ON d.id = p.doc_id
+            WHERE v.is_active = 1 AND d.is_deleted = 0 AND p.embedding_json IS NOT NULL
+            LIMIT 10
+            """,
+        ):
+            for r in cur.execute(query_sql).fetchall():
+                mdl = r["embedding_model"]
+                dim = r["embedding_dim"]
+                if mdl:
+                    observed_models.add(str(mdl))
+                else:
+                    has_untagged_vectors = True
+                if dim is not None:
+                    observed_dims.add(int(dim))
+
+        if not observed_dims:
+            sample = cur.execute(
+                """
+                SELECT c.embedding_json FROM chunks c
+                JOIN document_versions v ON v.id = c.version_id
+                JOIN documents d ON d.id = c.doc_id
+                WHERE v.is_active = 1 AND d.is_deleted = 0 AND d.is_indexed = 1 AND c.embedding_json IS NOT NULL
+                LIMIT 1
+                """
+            ).fetchone()
+            if sample and sample["embedding_json"]:
+                try:
+                    vec = json.loads(sample["embedding_json"])
+                    if isinstance(vec, list) and vec:
+                        observed_dims.add(len(vec))
+                except Exception:
+                    pass
+
+        effective_model: Optional[str] = None
+        if len(observed_models) == 1 and not has_untagged_vectors:
+            effective_model = next(iter(observed_models))
+        elif len(observed_models) == 1 and has_untagged_vectors:
+            effective_model = next(iter(observed_models))
+        elif not observed_models and has_untagged_vectors:
+            idx_m = str(idx_info.get("embedding_model") or "").strip()
+            # Guard against legacy pilot bug where index_versions said deterministic-hash-512 while vectors are 768d.
+            if idx_m and not (idx_m.startswith("deterministic-hash-") and observed_dims and 512 not in observed_dims):
+                effective_model = idx_m
+            elif observed_dims and 512 not in observed_dims:
+                effective_model = "legacy-untagged-dense"
+
+        return {
+            "effective_model": effective_model,
+            "observed_models": sorted(observed_models),
+            "observed_dims": sorted(observed_dims),
+            "mixed_models": len(observed_models) > 1 or (bool(observed_models) and has_untagged_vectors),
+            "has_untagged_vectors": has_untagged_vectors,
+            "index_version": idx_info,
+        }
+
+    def get_recorded_embedding_digest(self) -> Optional[str]:
+        """Katalogda `index_versions` veya tamamlanmış `vector_reindex_checkpoints` içinde kayıtlı digest değerini döner.
+
+        Eski kataloglarda kayıtlı digest yoksa otomatik doldurma YAPMAZ (`None` döner).
+        """
+        cur = self._conn.cursor()
+        row = cur.execute(
+            """
+            SELECT embedding_digest
+            FROM index_versions
+            WHERE is_current = 1 AND embedding_digest IS NOT NULL AND trim(embedding_digest) != ''
+            ORDER BY id DESC LIMIT 1
+            """
+        ).fetchone()
+        if row and row["embedding_digest"]:
+            return str(row["embedding_digest"]).strip()
+        try:
+            cp_row = cur.execute(
+                """
+                SELECT model_digest
+                FROM vector_reindex_checkpoints
+                WHERE status = 'completed' AND model_digest IS NOT NULL AND trim(model_digest) != ''
+                ORDER BY updated_at DESC LIMIT 1
+                """
+            ).fetchone()
+            if cp_row and cp_row["model_digest"]:
+                return str(cp_row["model_digest"]).strip()
+        except sqlite3.OperationalError:
+            pass
+        return None
+
+    def get_embedding_level_stats(
+        self,
+        level: int,
+        target_model: Optional[str] = None,
+        target_dim: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Seviye 1/2/3 için toplam, aktif, pasif, boş metin ve hedef modelle eşleşen kayıt sayılarını hesaplar."""
+        cur = self._conn.cursor()
+        if level == 1:
+            total = int(cur.execute("SELECT COUNT(*) FROM document_profiles").fetchone()[0])
+            active = int(
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM document_profiles p
+                    JOIN document_versions v ON v.id = p.version_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0
+                    """
+                ).fetchone()[0]
+            )
+            empty_cnt = int(
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM document_profiles p
+                    JOIN document_versions v ON v.id = p.version_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0
+                      AND trim(coalesce(p.subject,'') || coalesce(p.purpose,'') || coalesce(p.scope,'') || coalesce(p.overall_summary,'')) = ''
+                    """
+                ).fetchone()[0]
+            )
+            matched_rows = (
+                cur.execute(
+                    """
+                    SELECT p.embedding_model, p.embedding_dim, COUNT(*) AS cnt
+                    FROM document_profiles p
+                    JOIN document_versions v ON v.id = p.version_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0 AND p.embedding_json IS NOT NULL
+                    GROUP BY p.embedding_model, p.embedding_dim
+                    """
+                ).fetchall()
+            )
+        elif level == 2:
+            total = int(cur.execute("SELECT COUNT(*) FROM section_profiles").fetchone()[0])
+            active = int(
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM section_profiles p
+                    JOIN document_versions v ON v.id = p.version_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0
+                    """
+                ).fetchone()[0]
+            )
+            empty_cnt = int(
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM section_profiles p
+                    JOIN document_versions v ON v.id = p.version_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0
+                      AND trim(coalesce(p.section_title,'') || coalesce(p.section_path,'') || coalesce(p.summary,'')) = ''
+                    """
+                ).fetchone()[0]
+            )
+            matched_rows = (
+                cur.execute(
+                    """
+                    SELECT p.embedding_model, p.embedding_dim, COUNT(*) AS cnt
+                    FROM section_profiles p
+                    JOIN document_versions v ON v.id = p.version_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0 AND p.embedding_json IS NOT NULL
+                    GROUP BY p.embedding_model, p.embedding_dim
+                    """
+                ).fetchall()
+            )
+        elif level == 3:
+            total = int(cur.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+            active = int(
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM chunks c
+                    JOIN document_versions v ON v.id = c.version_id
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0 AND d.is_indexed = 1
+                    """
+                ).fetchone()[0]
+            )
+            empty_cnt = int(
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM chunks c
+                    JOIN document_versions v ON v.id = c.version_id
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0 AND d.is_indexed = 1
+                      AND trim(coalesce(c.text,'')) = ''
+                    """
+                ).fetchone()[0]
+            )
+            matched_rows = (
+                cur.execute(
+                    """
+                    SELECT c.embedding_model, c.embedding_dim, COUNT(*) AS cnt
+                    FROM chunks c
+                    JOIN document_versions v ON v.id = c.version_id
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0 AND d.is_indexed = 1 AND c.embedding_json IS NOT NULL
+                    GROUP BY c.embedding_model, c.embedding_dim
+                    """
+                ).fetchall()
+            )
+        else:
+            raise ValueError(f"Geçersiz seviye: {level}")
+
+        already_matched = 0
+        if target_model and target_dim:
+            norm_target = str(target_model).strip().lower()
+            if ":" not in norm_target and not norm_target.startswith("deterministic-hash-"):
+                norm_target = f"{norm_target}:latest"
+            for r in matched_rows:
+                rm = str(r["embedding_model"] or "").strip().lower()
+                if rm and ":" not in rm and not rm.startswith("deterministic-hash-"):
+                    rm = f"{rm}:latest"
+                if rm == norm_target and r["embedding_dim"] == int(target_dim):
+                    already_matched += int(r["cnt"])
+
+        return {
+            "level": level,
+            "total_rows": total,
+            "active_rows": active,
+            "inactive_rows": max(0, total - active),
+            "empty_text_rows": empty_cnt,
+            "already_matched": already_matched,
+        }
+
+    def iter_active_embedding_pages(
+        self,
+        level: int,
+        page_size: int = 256,
+        after_id: int = 0,
+    ):
+        """Anahtar tabanlı (keyset) sayfalama ile L1/L2/L3 aktif kayıtlarını bellek dostu şekilde üretir."""
+        last_id = max(0, int(after_id))
+        safe_page = max(1, int(page_size))
+        while True:
+            if level == 1:
+                rows = self._conn.execute(
+                    """
+                    SELECT p.*, p.id AS record_id, d.file_path, d.file_name, d.confidentiality
+                    FROM document_profiles p
+                    JOIN document_versions v ON v.id = p.version_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0 AND p.id > ?
+                    ORDER BY p.id ASC
+                    LIMIT ?
+                    """,
+                    (last_id, safe_page),
+                ).fetchall()
+            elif level == 2:
+                rows = self._conn.execute(
+                    """
+                    SELECT p.*, p.id AS record_id, d.file_path, d.file_name, d.confidentiality
+                    FROM section_profiles p
+                    JOIN document_versions v ON v.id = p.version_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0 AND p.id > ?
+                    ORDER BY p.id ASC
+                    LIMIT ?
+                    """,
+                    (last_id, safe_page),
+                ).fetchall()
+            elif level == 3:
+                rows = self._conn.execute(
+                    """
+                    SELECT c.id AS chunk_id, c.id AS record_id, c.doc_id, c.version_id, c.chunk_index,
+                           c.text, c.page_number, c.section_id, c.section_title,
+                           c.embedding_json, c.embedding_model, c.embedding_dim,
+                           d.file_path, d.file_name, d.confidentiality
+                    FROM chunks c
+                    JOIN document_versions v ON v.id = c.version_id
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE v.is_active = 1 AND d.is_deleted = 0 AND d.is_indexed = 1 AND c.id > ?
+                    ORDER BY c.id ASC
+                    LIMIT ?
+                    """,
+                    (last_id, safe_page),
+                ).fetchall()
+            else:
+                raise ValueError(f"Geçersiz seviye: {level}")
+
+            if not rows:
+                break
+            page = [dict(r) for r in rows]
+            last_id = int(page[-1]["record_id"])
+            yield page
+
+    def get_vector_reindex_checkpoint(self, job_key: str) -> Optional[dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM vector_reindex_checkpoints WHERE job_key = ?",
+            (str(job_key),),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def upsert_vector_reindex_checkpoint(
+        self,
+        job_key: str,
+        target_model: str,
+        model_digest: Optional[str],
+        target_dim: Optional[int],
+        query_format: Optional[str],
+        document_format: Optional[str],
+        collection_name: Optional[str],
+        current_level: int,
+        last_record_id: int,
+        processed_l1: int,
+        processed_l2: int,
+        processed_l3: int,
+        status: str = "in_progress",
+        error_message: Optional[str] = None,
+        cumulative_duration_sec: Optional[float] = None,
+        run_count: Optional[int] = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        completed_at = now if status == "completed" else None
+        with self.atomic():
+            self._conn.execute(
+                """
+                INSERT INTO vector_reindex_checkpoints (
+                    job_key, target_model, model_digest, target_dim,
+                    query_format, document_format, collection_name,
+                    current_level, last_record_id,
+                    processed_l1, processed_l2, processed_l3,
+                    cumulative_duration_sec, run_count,
+                    status, error_message, started_at, updated_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_key) DO UPDATE SET
+                    target_model=excluded.target_model,
+                    model_digest=COALESCE(excluded.model_digest, vector_reindex_checkpoints.model_digest),
+                    target_dim=COALESCE(excluded.target_dim, vector_reindex_checkpoints.target_dim),
+                    query_format=COALESCE(excluded.query_format, vector_reindex_checkpoints.query_format),
+                    document_format=COALESCE(excluded.document_format, vector_reindex_checkpoints.document_format),
+                    collection_name=COALESCE(excluded.collection_name, vector_reindex_checkpoints.collection_name),
+                    current_level=excluded.current_level,
+                    last_record_id=excluded.last_record_id,
+                    processed_l1=excluded.processed_l1,
+                    processed_l2=excluded.processed_l2,
+                    processed_l3=excluded.processed_l3,
+                    cumulative_duration_sec=COALESCE(excluded.cumulative_duration_sec, vector_reindex_checkpoints.cumulative_duration_sec),
+                    run_count=COALESCE(excluded.run_count, vector_reindex_checkpoints.run_count),
+                    status=excluded.status,
+                    error_message=excluded.error_message,
+                    updated_at=excluded.updated_at,
+                    completed_at=COALESCE(excluded.completed_at, vector_reindex_checkpoints.completed_at)
+                """,
+                (
+                    str(job_key),
+                    str(target_model),
+                    model_digest,
+                    target_dim,
+                    query_format,
+                    document_format,
+                    collection_name,
+                    int(current_level),
+                    int(last_record_id),
+                    int(processed_l1),
+                    int(processed_l2),
+                    int(processed_l3),
+                    float(cumulative_duration_sec) if cumulative_duration_sec is not None else 0.0,
+                    int(run_count) if run_count is not None else 1,
+                    str(status),
+                    error_message,
+                    now,
+                    now,
+                    completed_at,
+                ),
+            )
+
+    @staticmethod
+    def clone_sqlite_candidate(source_path: Path | str, target_path: Path | str, overwrite: bool = False) -> dict[str, Any]:
+        """WAL modundaki canlı SQLite kataloğunu Online Backup API ile güvenli bir aday kopyaya çoğaltır.
+
+        Kaynak ve hedef yolun aynı olmasını kesinlikle reddeder.
+        """
+        src = Path(source_path).resolve()
+        dst = Path(target_path).resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"Kaynak katalog bulunamadı: {src}")
+        if src == dst or (dst.exists() and os.path.samefile(src, dst)):
+            raise ValueError(f"Kaynak ve hedef katalog yolu aynı olamaz: {src}")
+        if dst.exists() and not overwrite:
+            raise FileExistsError(f"Hedef aday katalog zaten var (--overwrite veya --resume kullanın): {dst}")
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        for sidecar in (Path(str(dst) + "-wal"), Path(str(dst) + "-shm")):
+            if sidecar.exists() and overwrite:
+                sidecar.unlink()
+
+        src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30)
+        dst_conn = sqlite3.connect(str(dst), timeout=30)
+        try:
+            src_conn.backup(dst_conn)
+            dst_conn.commit()
+            check = dst_conn.execute("PRAGMA quick_check;").fetchone()
+            if not check or check[0] != "ok":
+                raise RuntimeError(f"Aday SQLite bütünlük denetimi başarısız: {check}")
+        finally:
+            dst_conn.close()
+            src_conn.close()
+
+        cat = CatalogModel(dst)
+        try:
+            l1 = cat.get_embedding_level_stats(1)
+            l2 = cat.get_embedding_level_stats(2)
+            l3 = cat.get_embedding_level_stats(3)
+            meta = cat.get_active_embedding_metadata()
+        finally:
+            cat.close()
+
+        return {
+            "source_db": str(src),
+            "target_db": str(dst),
+            "size_bytes": dst.stat().st_size,
+            "levels": {"level1": l1, "level2": l2, "level3": l3},
+            "source_embedding_metadata": meta,
+        }
 
     def save_extracted_fact(self, fact: ExtractedFactRecord) -> int:
         """Kaynaklı bilgi ve varlık adayını (`extracted_facts`) kaydeder."""
-        cur = self._conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO extracted_facts (
-                doc_id, version_id, section_db_id, chunk_id,
-                fact_type, fact_key, fact_value, unit,
-                page_number, char_start, char_end,
-                evidence_quote, confidence, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                fact.doc_id,
-                fact.version_id,
-                fact.section_db_id,
-                fact.chunk_id,
-                fact.fact_type.value,
-                fact.fact_key,
-                fact.fact_value,
-                fact.unit,
-                fact.page_number,
-                fact.char_start,
-                fact.char_end,
-                fact.evidence_quote,
-                fact.confidence,
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
-        self._conn.commit()
-        return int(cur.lastrowid)
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.save_extracted_fact(fact)
+        with self.atomic():
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO extracted_facts (
+                    doc_id, version_id, section_db_id, chunk_id,
+                    fact_type, fact_key, fact_value, unit,
+                    page_number, char_start, char_end,
+                    evidence_quote, confidence, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fact.doc_id,
+                    fact.version_id,
+                    fact.section_db_id,
+                    fact.chunk_id,
+                    fact.fact_type.value,
+                    fact.fact_key,
+                    fact.fact_value,
+                    fact.unit,
+                    fact.page_number,
+                    fact.char_start,
+                    fact.char_end,
+                    fact.evidence_quote,
+                    fact.confidence,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            return int(cur.lastrowid)
 
     def enqueue_processing_job(self, job: ProcessingJobRecord) -> int:
         """Kalıcı iş kuyruğuna (`processing_jobs`) yeni görev ekler veya mevcut görevi döner."""
-        cur = self._conn.cursor()
-        existing = cur.execute(
-            """
-            SELECT id FROM processing_jobs
-            WHERE doc_id = ? AND version_id = ? AND index_version_id = ?
-              AND COALESCE(section_db_id, -1) = COALESCE(?, -1) AND job_type = ?
-            """,
-            (job.doc_id, job.version_id, job.index_version_id, job.section_db_id, job.job_type.value),
-        ).fetchone()
-        if existing:
-            return int(existing["id"])
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.enqueue_processing_job(job)
+        with self.atomic():
+            cur = self._conn.cursor()
+            existing = cur.execute(
+                """
+                SELECT id FROM processing_jobs
+                WHERE doc_id = ? AND version_id = ? AND index_version_id = ?
+                  AND COALESCE(section_db_id, -1) = COALESCE(?, -1) AND job_type = ?
+                """,
+                (job.doc_id, job.version_id, job.index_version_id, job.section_db_id, job.job_type.value),
+            ).fetchone()
+            if existing:
+                return int(existing["id"])
 
-        cur.execute(
-            """
-            INSERT INTO processing_jobs (
-                doc_id, version_id, index_version_id, section_db_id,
-                job_type, status, attempt_count, max_retries,
-                error_message, started_at, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                job.doc_id,
-                job.version_id,
-                job.index_version_id,
-                job.section_db_id,
-                job.job_type.value,
-                job.status.value,
-                job.attempt_count,
-                job.max_retries,
-                job.error_message,
-                job.started_at,
-                job.completed_at,
-            ),
-        )
-        self._conn.commit()
-        return int(cur.lastrowid)
+            cur.execute(
+                """
+                INSERT INTO processing_jobs (
+                    doc_id, version_id, index_version_id, section_db_id,
+                    job_type, status, attempt_count, max_retries,
+                    error_message, started_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job.doc_id,
+                    job.version_id,
+                    job.index_version_id,
+                    job.section_db_id,
+                    job.job_type.value,
+                    job.status.value,
+                    job.attempt_count,
+                    job.max_retries,
+                    job.error_message,
+                    job.started_at,
+                    job.completed_at,
+                ),
+            )
+            return int(cur.lastrowid)
 
     def update_job_status(
         self,
@@ -1883,31 +2693,39 @@ class CatalogModel:
         error_message: Optional[str] = None,
         increment_attempt: bool = False,
     ) -> None:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.update_job_status(
+                job_id=job_id,
+                status=status,
+                error_message=error_message,
+                increment_attempt=increment_attempt,
+            )
         now_iso = datetime.now(timezone.utc).isoformat()
-        cur = self._conn.cursor()
-        if increment_attempt:
-            cur.execute(
-                """
-                UPDATE processing_jobs
-                SET status = ?, attempt_count = attempt_count + 1,
-                    error_message = ?,
-                    started_at = COALESCE(started_at, ?),
-                    completed_at = CASE WHEN ? IN ('completed', 'failed', 'skipped') THEN ? ELSE completed_at END
-                WHERE id = ?
-                """,
-                (status.value, error_message, now_iso, status.value, now_iso, job_id),
-            )
-        else:
-            cur.execute(
-                """
-                UPDATE processing_jobs
-                SET status = ?, error_message = ?,
-                    completed_at = CASE WHEN ? IN ('completed', 'failed', 'skipped') THEN ? ELSE completed_at END
-                WHERE id = ?
-                """,
-                (status.value, error_message, status.value, now_iso, job_id),
-            )
-        self._conn.commit()
+        with self.atomic():
+            cur = self._conn.cursor()
+            if increment_attempt:
+                cur.execute(
+                    """
+                    UPDATE processing_jobs
+                    SET status = ?, attempt_count = attempt_count + 1,
+                        error_message = ?,
+                        started_at = COALESCE(started_at, ?),
+                        completed_at = CASE WHEN ? IN ('completed', 'failed', 'skipped') THEN ? ELSE completed_at END
+                    WHERE id = ?
+                    """,
+                    (status.value, error_message, now_iso, status.value, now_iso, job_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE processing_jobs
+                    SET status = ?, error_message = ?,
+                        completed_at = CASE WHEN ? IN ('completed', 'failed', 'skipped') THEN ? ELSE completed_at END
+                    WHERE id = ?
+                    """,
+                    (status.value, error_message, status.value, now_iso, job_id),
+                )
 
     def get_pending_jobs(
         self,
@@ -1989,10 +2807,32 @@ class CatalogModel:
         rollback_plan: Optional[list[str]] = None,
         notes: Optional[str] = None,
     ) -> dict[str, Any]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.record_migration_ledger(
+                migration_id=migration_id,
+                stage_name=stage_name,
+                status=status,
+                index_version_tag=index_version_tag,
+                llm_model=llm_model,
+                embedding_model=embedding_model,
+                chunking_strategy=chunking_strategy,
+                prompt_template_version=prompt_template_version,
+                pipeline_version=pipeline_version,
+                data_snapshot_id=data_snapshot_id,
+                data_snapshot_sha256=data_snapshot_sha256,
+                manifest_path=manifest_path,
+                llm_digest=llm_digest,
+                embedding_dim=embedding_dim,
+                scope_summary=scope_summary,
+                rollback_plan=rollback_plan,
+                notes=notes,
+            )
         now = datetime.now(timezone.utc).isoformat()
         scope_json = json.dumps(scope_summary or {}, ensure_ascii=False)
         rollback_json = json.dumps(rollback_plan or [], ensure_ascii=False)
         with self._write_lock:
+            self._check_profile_switch_write_gate()
             self._conn.execute(
                 """
                 INSERT INTO migration_ledger (
@@ -2137,8 +2977,51 @@ class CatalogModel:
             source_chunks=chunks_data,
         )
 
+    def trace_from_chunk(self, chunk_id: int) -> Optional[SourceTraceabilityChain]:
+        """L3 metin parçasından (`chunks`) doğrudan orijinal belgeye, sürüme ve sayfaya geri döner."""
+        cur = self._conn.cursor()
+        c_row = cur.execute(
+            """
+            SELECT c.*, d.file_path, d.file_name, dv.sha256, dv.version_number
+            FROM chunks c
+            JOIN documents d ON c.doc_id = d.id
+            JOIN document_versions dv ON c.version_id = dv.id
+            WHERE c.id = ?
+            """,
+            (chunk_id,),
+        ).fetchone()
+        if not c_row:
+            return None
+        page_num = int(c_row["page_number"]) if c_row["page_number"] is not None else 0
+        chunk_dict = {
+            "id": int(c_row["id"]),
+            "chunk_index": int(c_row["chunk_index"] or 0),
+            "page_number": c_row["page_number"],
+            "char_start": int(c_row["char_start"] or 0),
+            "char_end": int(c_row["char_end"] or 0),
+            "section_id": c_row["section_id"],
+            "section_path": c_row["section_path"] or c_row["section_title"],
+            "text": c_row["text"],
+        }
+        return SourceTraceabilityChain(
+            level=3,
+            card_or_fact_id=int(c_row["id"]),
+            doc_id=int(c_row["doc_id"]),
+            file_path=str(c_row["file_path"]),
+            file_name=str(c_row["file_name"]),
+            sha256=c_row["sha256"],
+            version_number=int(c_row["version_number"]),
+            page_start=page_num,
+            page_end=page_num,
+            char_start=int(c_row["char_start"] or 0),
+            char_end=int(c_row["char_end"] or 0),
+            section_id=c_row["section_id"],
+            section_path=c_row["section_path"] or c_row["section_title"],
+            source_chunks=[chunk_dict],
+        )
+
     def trace_from_extracted_fact(self, fact_id: int) -> Optional[SourceTraceabilityChain]:
-        """Faz 2 Tamamlanma Kriteri: Çıkarılan kaynaklı bilgiden (`extracted_facts`) orijinal dosyaya, bölüme ve parçaya geri döner."""
+        """Faz 2 Tamamlanma Kriteri: Çıkarılan kaynaklı bilgiden (`extracted_facts`) veya doğrudan L3 parçasından (`chunks`) orijinal dosyaya, bölüme ve parçaya geri döner."""
         cur = self._conn.cursor()
         row = cur.execute(
             """
@@ -2153,7 +3036,7 @@ class CatalogModel:
             (fact_id,),
         ).fetchone()
         if not row:
-            return None
+            return self.trace_from_chunk(fact_id)
 
         chunks_data: list[dict[str, Any]] = []
         if row["chunk_id"] is not None:
@@ -2408,7 +3291,11 @@ class CatalogModel:
         clean = " ".join((text or "").strip().split())
         if not clean:
             return "Yeni sohbet"
-        return clean if len(clean) <= 64 else clean[:61].rstrip() + "…"
+        try:
+            from services.chat_title_service import build_provisional_title
+            return build_provisional_title(clean)
+        except Exception:
+            return clean if len(clean) <= 64 else clean[:61].rstrip() + "…"
 
     @staticmethod
     def _json_loads_list(raw: Optional[str]) -> list[Any]:
@@ -2437,11 +3324,37 @@ class CatalogModel:
         mode: str = "assistant",
         model_name: Optional[str] = None,
     ) -> dict[str, Any]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.create_chat_session(
+                session_id=session_id,
+                title=title,
+                mode=mode,
+                model_name=model_name,
+            )
         sid = (session_id or "").strip() or uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
-        clean_title = self._derive_chat_title(title or "") if title else "Yeni sohbet"
+        raw_explicit = " ".join((title or "").strip().split())
+        is_explicit_user_title = bool(raw_explicit and raw_explicit.lower() != "yeni sohbet")
+        if is_explicit_user_title:
+            clean_title = raw_explicit[:120]
+            title_source = "user"
+            title_locked = 1
+        else:
+            clean_title = "Yeni sohbet"
+            title_source = "provisional"
+            title_locked = 0
         clean_mode = (mode or "assistant").strip() or "assistant"
         with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.create_chat_session(
+                    session_id=session_id,
+                    title=title,
+                    mode=mode,
+                    model_name=model_name,
+                )
             existing = self._conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
             if existing:
                 row_dict = dict(existing)
@@ -2450,15 +3363,17 @@ class CatalogModel:
                 return row_dict
             self._conn.execute(
                 """
-                INSERT INTO chat_sessions (id, title, mode, model_name, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO chat_sessions (id, title, title_source, title_locked, mode, model_name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (sid, clean_title, clean_mode, model_name, now, now),
+                (sid, clean_title, title_source, title_locked, clean_mode, model_name, now, now),
             )
             self._conn.commit()
         return {
             "id": sid,
             "title": clean_title,
+            "title_source": title_source,
+            "title_locked": bool(title_locked),
             "mode": clean_mode,
             "model_name": model_name,
             "created_at": now,
@@ -2470,7 +3385,7 @@ class CatalogModel:
     def list_chat_sessions(self, limit: int = 100) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             """
-            SELECT s.id, s.title, s.mode, s.model_name, s.created_at, s.updated_at,
+            SELECT s.id, s.title, s.title_source, s.title_locked, s.mode, s.model_name, s.created_at, s.updated_at,
                    COUNT(m.id) AS message_count,
                    COALESCE((SELECT content FROM chat_messages lm WHERE lm.session_id = s.id ORDER BY lm.id DESC LIMIT 1), '') AS last_content
             FROM chat_sessions s
@@ -2484,6 +3399,7 @@ class CatalogModel:
         items: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)
+            d["title_locked"] = bool(d.get("title_locked"))
             preview = " ".join(str(d.pop("last_content", "") or "").split())
             d["preview"] = preview if len(preview) <= 90 else preview[:87].rstrip() + "…"
             items.append(d)
@@ -2497,6 +3413,8 @@ class CatalogModel:
         if not row:
             return None
         session = dict(row)
+        session["title_locked"] = bool(session.get("title_locked"))
+        session.setdefault("title_source", "provisional")
         msg_rows = self._conn.execute(
             "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
             (sid,),
@@ -2522,6 +3440,7 @@ class CatalogModel:
                     "coverage": self._json_loads_dict(mr["coverage_json"]) if "coverage_json" in mr_keys else {},
                     "calculations": self._json_loads_list(mr["calculations_json"]) if "calculations_json" in mr_keys else [],
                     "warnings": self._json_loads_list(mr["warnings_json"]) if "warnings_json" in mr_keys else [],
+                    "interactive_cards": self._json_loads_list(mr["interactive_cards_json"]) if "interactive_cards_json" in mr_keys else [],
                     "created_at": mr["created_at"],
                 }
             )
@@ -2530,6 +3449,9 @@ class CatalogModel:
         return session
 
     def rename_chat_session(self, session_id: str, title: str) -> Optional[dict[str, Any]]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.rename_chat_session(session_id=session_id, title=title)
         sid = (session_id or "").strip()
         clean_title = " ".join((title or "").strip().split())
         if not clean_title:
@@ -2537,8 +3459,12 @@ class CatalogModel:
         clean_title = clean_title[:120]
         now = datetime.now(timezone.utc).isoformat()
         with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.rename_chat_session(session_id=session_id, title=title)
             cur = self._conn.execute(
-                "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?",
+                "UPDATE chat_sessions SET title = ?, title_source = 'user', title_locked = 1, updated_at = ? WHERE id = ?",
                 (clean_title, now, sid),
             )
             self._conn.commit()
@@ -2546,9 +3472,68 @@ class CatalogModel:
                 return None
         return self.get_chat_session(sid)
 
+    def update_auto_chat_title(
+        self,
+        session_id: str,
+        title: str,
+        *,
+        title_source: str = "auto_fallback",
+    ) -> Optional[dict[str, Any]]:
+        """Otomatik (yerel model veya yedek) sohbet başlığını günceller; kullanıcının elle verdiği başlığı ASLA ezmez."""
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.update_auto_chat_title(
+                session_id=session_id,
+                title=title,
+                title_source=title_source,
+            )
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+        try:
+            from services.chat_title_service import scrub_sensitive_title_text
+            clean_title = scrub_sensitive_title_text(title)
+        except Exception:
+            clean_title = " ".join((title or "").strip().split())
+        if not clean_title:
+            return self.get_chat_session(sid)
+        clean_title = clean_title[:120]
+        clean_src = str(title_source or "auto_fallback").strip() or "auto_fallback"
+        now = datetime.now(timezone.utc).isoformat()
+        with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.update_auto_chat_title(
+                    session_id=session_id,
+                    title=title,
+                    title_source=title_source,
+                )
+            row = self._conn.execute(
+                "SELECT id, title, title_source, title_locked FROM chat_sessions WHERE id = ?",
+                (sid,),
+            ).fetchone()
+            if not row:
+                return None
+            if bool(row["title_locked"]) or str(row["title_source"] or "") == "user":
+                return self.get_chat_session(sid)
+            self._conn.execute(
+                "UPDATE chat_sessions SET title = ?, title_source = ?, updated_at = ? WHERE id = ?",
+                (clean_title, clean_src, now, sid),
+            )
+            self._conn.commit()
+        return self.get_chat_session(sid)
+
     def delete_chat_session(self, session_id: str) -> bool:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.delete_chat_session(session_id=session_id)
         sid = (session_id or "").strip()
         with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.delete_chat_session(session_id=session_id)
             cur = self._conn.execute("DELETE FROM chat_sessions WHERE id = ?", (sid,))
             self._conn.commit()
             return cur.rowcount > 0
@@ -2571,22 +3556,75 @@ class CatalogModel:
         coverage: Optional[dict[str, Any]] = None,
         calculations: Optional[list[dict[str, Any]]] = None,
         warnings: Optional[list[str]] = None,
+        interactive_cards: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.append_chat_message(
+                session_id=session_id,
+                role=role,
+                content=content,
+                mode=mode,
+                meta=meta,
+                provider_used=provider_used,
+                thinking=thinking,
+                citations=citations,
+                notes=notes,
+                executed_scripts=executed_scripts,
+                file_exports=file_exports,
+                model_name=model_name,
+                status=status,
+                coverage=coverage,
+                calculations=calculations,
+                warnings=warnings,
+                interactive_cards=interactive_cards,
+            )
         sid = (session_id or "").strip() or uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
         clean_role = "user" if role == "user" else "assistant"
         clean_status = str(status or "completed").strip() or "completed"
+        clean_cards = list(interactive_cards or [])
         with self._write_lock:
-            sess = self._conn.execute("SELECT id, title, mode, model_name FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.append_chat_message(
+                    session_id=session_id,
+                    role=role,
+                    content=content,
+                    mode=mode,
+                    meta=meta,
+                    provider_used=provider_used,
+                    thinking=thinking,
+                    citations=citations,
+                    notes=notes,
+                    executed_scripts=executed_scripts,
+                    file_exports=file_exports,
+                    model_name=model_name,
+                    status=status,
+                    coverage=coverage,
+                    calculations=calculations,
+                    warnings=warnings,
+                    interactive_cards=interactive_cards,
+                )
+            sess = self._conn.execute(
+                "SELECT id, title, title_source, title_locked, mode, model_name FROM chat_sessions WHERE id = ?",
+                (sid,),
+            ).fetchone()
             if not sess:
                 init_title = self._derive_chat_title(content) if clean_role == "user" else "Yeni sohbet"
                 self._conn.execute(
-                    "INSERT INTO chat_sessions (id, title, mode, model_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO chat_sessions (id, title, title_source, title_locked, mode, model_name, created_at, updated_at) VALUES (?, ?, 'provisional', 0, ?, ?, ?, ?)",
                     (sid, init_title, (mode or "assistant"), model_name, now, now),
                 )
             else:
                 new_title = sess["title"]
-                if clean_role == "user" and (not new_title or new_title == "Yeni sohbet"):
+                is_locked = bool(sess["title_locked"]) or str(sess["title_source"] or "") == "user"
+                if (
+                    clean_role == "user"
+                    and not is_locked
+                    and (not new_title or new_title == "Yeni sohbet")
+                ):
                     new_title = self._derive_chat_title(content)
                 self._conn.execute(
                     "UPDATE chat_sessions SET title = ?, mode = COALESCE(?, mode), model_name = COALESCE(?, model_name), updated_at = ? WHERE id = ?",
@@ -2597,8 +3635,8 @@ class CatalogModel:
                 INSERT INTO chat_messages (
                     session_id, role, content, mode, meta, provider_used, thinking,
                     citations_json, notes_json, executed_scripts_json, file_exports_json,
-                    status, coverage_json, calculations_json, warnings_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, coverage_json, calculations_json, warnings_json, interactive_cards_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sid,
@@ -2616,6 +3654,7 @@ class CatalogModel:
                     json.dumps(coverage or {}, ensure_ascii=False),
                     json.dumps(calculations or [], ensure_ascii=False),
                     json.dumps(warnings or [], ensure_ascii=False),
+                    json.dumps(clean_cards, ensure_ascii=False),
                     now,
                 ),
             )
@@ -2638,8 +3677,36 @@ class CatalogModel:
             "coverage": coverage or {},
             "calculations": calculations or [],
             "warnings": warnings or [],
+            "interactive_cards": clean_cards,
             "created_at": now,
         }
+
+    def update_chat_message_cards(
+        self,
+        message_id: int,
+        interactive_cards: list[dict[str, Any]],
+        status: Optional[str] = None,
+    ) -> bool:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.update_chat_message_cards(message_id, interactive_cards, status=status)
+        with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.update_chat_message_cards(message_id, interactive_cards, status=status)
+            if status is not None:
+                cur = self._conn.execute(
+                    "UPDATE chat_messages SET interactive_cards_json = ?, status = ? WHERE id = ?",
+                    (json.dumps(interactive_cards or [], ensure_ascii=False), str(status), int(message_id)),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE chat_messages SET interactive_cards_json = ? WHERE id = ?",
+                    (json.dumps(interactive_cards or [], ensure_ascii=False), int(message_id)),
+                )
+            self._conn.commit()
+            return cur.rowcount > 0
 
     def get_recent_chat_history(self, session_id: str, limit_messages: int = 8) -> list[dict[str, str]]:
         sid = (session_id or "").strip()
@@ -2651,23 +3718,43 @@ class CatalogModel:
         ).fetchall()
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
-    def get_session_context_messages(self, session_id: str, limit_messages: int = 12) -> list[dict[str, Any]]:
-        """Yalnızca ilgili oturuma ait yapısal mesaj geçmişini (atıflar + kapsama dahil) kronolojik sırada döner."""
+    def get_session_context_messages(
+        self,
+        session_id: str,
+        limit_messages: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """Yalnızca ilgili oturuma ait yapısal mesaj geçmişini (atıflar, çıktılar ve soru kartları dahil) kronolojik sırada döner."""
         sid = (session_id or "").strip()
         if not sid:
             return []
-        rows = self._conn.execute(
-            """
-            SELECT id, role, content, citations_json, coverage_json, calculations_json, status, created_at
-            FROM chat_messages
-            WHERE session_id = ?
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (sid, max(1, int(limit_messages))),
-        ).fetchall()
+        if limit_messages is not None and int(limit_messages) > 0:
+            rows = self._conn.execute(
+                """
+                SELECT id, role, content, citations_json, coverage_json, calculations_json,
+                       file_exports_json, interactive_cards_json, status, created_at
+                FROM chat_messages
+                WHERE session_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (sid, max(1, int(limit_messages))),
+            ).fetchall()
+            ordered_rows = list(reversed(rows))
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT id, role, content, citations_json, coverage_json, calculations_json,
+                       file_exports_json, interactive_cards_json, status, created_at
+                FROM chat_messages
+                WHERE session_id = ?
+                ORDER BY id ASC
+                """,
+                (sid,),
+            ).fetchall()
+            ordered_rows = list(rows)
         items: list[dict[str, Any]] = []
-        for r in reversed(rows):
+        for r in ordered_rows:
+            r_keys = r.keys() if hasattr(r, "keys") else ()
             items.append(
                 {
                     "id": r["id"],
@@ -2676,17 +3763,1322 @@ class CatalogModel:
                     "citations": self._json_loads_list(r["citations_json"]),
                     "coverage": self._json_loads_dict(r["coverage_json"]),
                     "calculations": self._json_loads_list(r["calculations_json"]),
+                    "file_exports": self._json_loads_list(r["file_exports_json"]) if "file_exports_json" in r_keys else [],
+                    "interactive_cards": self._json_loads_list(r["interactive_cards_json"]) if "interactive_cards_json" in r_keys else [],
                     "status": r["status"] or "completed",
                     "created_at": r["created_at"],
                 }
             )
         return items
 
+    def list_session_document_drafts(self, session_id: str) -> list[dict[str, Any]]:
+        """Verilen oturuma (`session_id`) ait tüm resmî/genel belge taslaklarını kronolojik sırada döner."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return []
+        rows = self._conn.execute(
+            "SELECT * FROM official_document_drafts WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
+            (sid,),
+        ).fetchall()
+        return [self._draft_row_to_dict(r) for r in rows]
+
+    def list_session_document_questions(self, session_id: str) -> list[dict[str, Any]]:
+        """Verilen oturuma (`session_id`) ait tüm soru kartlarını ve verilen yanıtları kronolojik sırada döner."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return []
+        rows = self._conn.execute(
+            "SELECT * FROM official_document_questions WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
+            (sid,),
+        ).fetchall()
+        return [self._question_row_to_dict(r) for r in rows]
+
+    # =========================================================================
+    # Kurum Profilleri (Resmî Belge Düzenleyen Firma ve Yetkili Bilgileri)
+    # =========================================================================
+
+    @staticmethod
+    def _org_profile_row_to_dict(row: Any) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "legal_name": str(row["legal_name"] or "").strip(),
+            "address": str(row["address"] or "").strip(),
+            "signatory_name": str(row["signatory_name"] or "").strip(),
+            "signatory_title": str(row["signatory_title"] or "").strip(),
+            "require_tc_kimlik": bool(row["require_tc_kimlik"]),
+            "is_default": bool(row["is_default"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_organization_profiles(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM organization_profiles ORDER BY is_default DESC, id ASC"
+        ).fetchall()
+        return [self._org_profile_row_to_dict(r) for r in rows]
+
+    def get_organization_profile(self, profile_id: int) -> Optional[dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM organization_profiles WHERE id = ?",
+            (int(profile_id),),
+        ).fetchone()
+        return self._org_profile_row_to_dict(row) if row else None
+
+    def create_organization_profile(
+        self,
+        legal_name: str,
+        address: str = "",
+        signatory_name: str = "",
+        signatory_title: str = "",
+        require_tc_kimlik: bool = False,
+        is_default: bool = False,
+    ) -> dict[str, Any]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.create_organization_profile(
+                legal_name=legal_name,
+                address=address,
+                signatory_name=signatory_name,
+                signatory_title=signatory_title,
+                require_tc_kimlik=require_tc_kimlik,
+                is_default=is_default,
+            )
+        clean_name = " ".join((legal_name or "").strip().split())
+        if not clean_name:
+            raise ValueError("Kurumun tam ticari unvanı boş olamaz.")
+        now = datetime.now(timezone.utc).isoformat()
+        with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.create_organization_profile(
+                    legal_name=legal_name,
+                    address=address,
+                    signatory_name=signatory_name,
+                    signatory_title=signatory_title,
+                    require_tc_kimlik=require_tc_kimlik,
+                    is_default=is_default,
+                )
+            if is_default:
+                self._conn.execute("UPDATE organization_profiles SET is_default = 0")
+            cur = self._conn.execute(
+                """
+                INSERT INTO organization_profiles (
+                    legal_name, address, signatory_name, signatory_title,
+                    require_tc_kimlik, is_default, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_name,
+                    (address or "").strip(),
+                    " ".join((signatory_name or "").strip().split()),
+                    " ".join((signatory_title or "").strip().split()),
+                    1 if require_tc_kimlik else 0,
+                    1 if is_default else 0,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            pid = int(cur.lastrowid)
+        return self.get_organization_profile(pid) or {}
+
+    def update_organization_profile(
+        self,
+        profile_id: int,
+        legal_name: Optional[str] = None,
+        address: Optional[str] = None,
+        signatory_name: Optional[str] = None,
+        signatory_title: Optional[str] = None,
+        require_tc_kimlik: Optional[bool] = None,
+        is_default: Optional[bool] = None,
+    ) -> Optional[dict[str, Any]]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.update_organization_profile(
+                profile_id=profile_id,
+                legal_name=legal_name,
+                address=address,
+                signatory_name=signatory_name,
+                signatory_title=signatory_title,
+                require_tc_kimlik=require_tc_kimlik,
+                is_default=is_default,
+            )
+        existing = self.get_organization_profile(profile_id)
+        if not existing:
+            return None
+        new_name = " ".join((legal_name if legal_name is not None else existing["legal_name"]).strip().split())
+        if not new_name:
+            raise ValueError("Kurumun tam ticari unvanı boş olamaz.")
+        new_addr = (address if address is not None else existing["address"]).strip()
+        new_sig_name = " ".join((signatory_name if signatory_name is not None else existing["signatory_name"]).strip().split())
+        new_sig_title = " ".join((signatory_title if signatory_title is not None else existing["signatory_title"]).strip().split())
+        new_req_tc = bool(require_tc_kimlik) if require_tc_kimlik is not None else bool(existing["require_tc_kimlik"])
+        new_def = bool(is_default) if is_default is not None else bool(existing["is_default"])
+        now = datetime.now(timezone.utc).isoformat()
+        with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.update_organization_profile(
+                    profile_id=profile_id,
+                    legal_name=legal_name,
+                    address=address,
+                    signatory_name=signatory_name,
+                    signatory_title=signatory_title,
+                    require_tc_kimlik=require_tc_kimlik,
+                    is_default=is_default,
+                )
+            if new_def:
+                self._conn.execute("UPDATE organization_profiles SET is_default = 0 WHERE id != ?", (int(profile_id),))
+            self._conn.execute(
+                """
+                UPDATE organization_profiles
+                SET legal_name = ?, address = ?, signatory_name = ?, signatory_title = ?,
+                    require_tc_kimlik = ?, is_default = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_name,
+                    new_addr,
+                    new_sig_name,
+                    new_sig_title,
+                    1 if new_req_tc else 0,
+                    1 if new_def else 0,
+                    now,
+                    int(profile_id),
+                ),
+            )
+            self._conn.commit()
+        return self.get_organization_profile(profile_id)
+
+    def delete_organization_profile(self, profile_id: int) -> bool:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.delete_organization_profile(profile_id)
+        with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.delete_organization_profile(profile_id)
+            cur = self._conn.execute("DELETE FROM organization_profiles WHERE id = ?", (int(profile_id),))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # =========================================================================
+    # Kalıcı Resmî Belge Taslakları ve Etkileşimli Soru Kartları
+    # =========================================================================
+
+    def _draft_row_to_dict(self, row: Any) -> dict[str, Any]:
+        return {
+            "document_id": str(row["document_id"]),
+            "task_id": str(row["task_id"]),
+            "session_id": row["session_id"],
+            "document_type": str(row["document_type"] or "official_letter"),
+            "user_request": str(row["user_request"] or ""),
+            "status": str(row["status"] or "collecting"),
+            "fields": self._json_loads_dict(row["fields_json"]),
+            "provenance": self._json_loads_dict(row["provenance_json"]),
+            "options_context": self._json_loads_dict(row["options_context_json"]),
+            "citations": self._json_loads_list(row["citations_json"]),
+            "pdf_export": self._json_loads_dict(row["pdf_export_json"]) if row["pdf_export_json"] else None,
+            "save_to_desktop": bool(row["save_to_desktop"]),
+            "require_tc_kimlik": bool(row["require_tc_kimlik"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _question_row_to_dict(self, row: Any) -> dict[str, Any]:
+        return {
+            "question_id": str(row["question_id"]),
+            "document_id": str(row["document_id"]),
+            "task_id": str(row["task_id"]),
+            "session_id": row["session_id"],
+            "field_id": str(row["field_id"]),
+            "prompt_text": str(row["prompt_text"]),
+            "field_label": str(row["field_label"]),
+            "options": self._json_loads_list(row["options_json"]),
+            "allow_free_text": bool(row["allow_free_text"]),
+            "free_text_placeholder": str(row["free_text_placeholder"] or ""),
+            "is_sensitive": bool(row["is_sensitive"]),
+            "status": str(row["status"] or "pending"),
+            "display_answer": row["display_answer"],
+            "answered_source": row["answered_source"],
+            "idempotency_key": row["idempotency_key"],
+            "response_payload": self._json_loads_dict(row["response_payload_json"]) if row["response_payload_json"] else None,
+            "message_id": row["message_id"],
+            "created_at": row["created_at"],
+            "answered_at": row["answered_at"],
+        }
+
+    def create_official_document_draft(
+        self,
+        *,
+        document_id: str,
+        task_id: str,
+        session_id: Optional[str],
+        document_type: str,
+        user_request: str,
+        status: str,
+        fields: dict[str, Any],
+        provenance: dict[str, Any],
+        options_context: Optional[dict[str, Any]] = None,
+        citations: Optional[list[dict[str, Any]]] = None,
+        pdf_export: Optional[dict[str, Any]] = None,
+        save_to_desktop: bool = False,
+        require_tc_kimlik: bool = False,
+    ) -> dict[str, Any]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.create_official_document_draft(
+                document_id=document_id,
+                task_id=task_id,
+                session_id=session_id,
+                document_type=document_type,
+                user_request=user_request,
+                status=status,
+                fields=fields,
+                provenance=provenance,
+                options_context=options_context,
+                citations=citations,
+                pdf_export=pdf_export,
+                save_to_desktop=save_to_desktop,
+                require_tc_kimlik=require_tc_kimlik,
+            )
+        now = datetime.now(timezone.utc).isoformat()
+        with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.create_official_document_draft(
+                    document_id=document_id,
+                    task_id=task_id,
+                    session_id=session_id,
+                    document_type=document_type,
+                    user_request=user_request,
+                    status=status,
+                    fields=fields,
+                    provenance=provenance,
+                    options_context=options_context,
+                    citations=citations,
+                    pdf_export=pdf_export,
+                    save_to_desktop=save_to_desktop,
+                    require_tc_kimlik=require_tc_kimlik,
+                )
+            self._conn.execute(
+                """
+                INSERT INTO official_document_drafts (
+                    document_id, task_id, session_id, document_type, user_request, status,
+                    fields_json, provenance_json, options_context_json, citations_json,
+                    pdf_export_json, save_to_desktop, require_tc_kimlik, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    document_id,
+                    task_id,
+                    session_id,
+                    document_type,
+                    user_request,
+                    status,
+                    json.dumps(fields or {}, ensure_ascii=False),
+                    json.dumps(provenance or {}, ensure_ascii=False),
+                    json.dumps(options_context or {}, ensure_ascii=False),
+                    json.dumps(citations or [], ensure_ascii=False),
+                    json.dumps(pdf_export, ensure_ascii=False) if pdf_export else None,
+                    1 if save_to_desktop else 0,
+                    1 if require_tc_kimlik else 0,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        return self.get_official_document_draft(document_id) or {}
+
+    def get_official_document_draft(self, document_id: str) -> Optional[dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM official_document_drafts WHERE document_id = ?",
+            (str(document_id),),
+        ).fetchone()
+        return self._draft_row_to_dict(row) if row else None
+
+    def update_official_document_draft(
+        self,
+        document_id: str,
+        *,
+        status: Optional[str] = None,
+        fields: Optional[dict[str, Any]] = None,
+        provenance: Optional[dict[str, Any]] = None,
+        options_context: Optional[dict[str, Any]] = None,
+        citations: Optional[list[dict[str, Any]]] = None,
+        pdf_export: Optional[dict[str, Any]] = None,
+        require_tc_kimlik: Optional[bool] = None,
+    ) -> Optional[dict[str, Any]]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.update_official_document_draft(
+                document_id,
+                status=status,
+                fields=fields,
+                provenance=provenance,
+                options_context=options_context,
+                citations=citations,
+                pdf_export=pdf_export,
+                require_tc_kimlik=require_tc_kimlik,
+            )
+        existing = self.get_official_document_draft(document_id)
+        if not existing:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.update_official_document_draft(
+                    document_id,
+                    status=status,
+                    fields=fields,
+                    provenance=provenance,
+                    options_context=options_context,
+                    citations=citations,
+                    pdf_export=pdf_export,
+                    require_tc_kimlik=require_tc_kimlik,
+                )
+            self._conn.execute(
+                """
+                UPDATE official_document_drafts
+                SET status = ?, fields_json = ?, provenance_json = ?, options_context_json = ?,
+                    citations_json = ?, pdf_export_json = ?, require_tc_kimlik = ?, updated_at = ?
+                WHERE document_id = ?
+                """,
+                (
+                    status if status is not None else existing["status"],
+                    json.dumps(fields if fields is not None else existing["fields"], ensure_ascii=False),
+                    json.dumps(provenance if provenance is not None else existing["provenance"], ensure_ascii=False),
+                    json.dumps(options_context if options_context is not None else existing["options_context"], ensure_ascii=False),
+                    json.dumps(citations if citations is not None else existing["citations"], ensure_ascii=False),
+                    json.dumps(pdf_export if pdf_export is not None else existing["pdf_export"], ensure_ascii=False)
+                    if (pdf_export is not None or existing["pdf_export"] is not None)
+                    else None,
+                    1 if (require_tc_kimlik if require_tc_kimlik is not None else existing["require_tc_kimlik"]) else 0,
+                    now,
+                    str(document_id),
+                ),
+            )
+            self._conn.commit()
+        return self.get_official_document_draft(document_id)
+
+    def create_official_document_question(
+        self,
+        *,
+        question_id: str,
+        document_id: str,
+        task_id: str,
+        session_id: Optional[str],
+        field_id: str,
+        prompt_text: str,
+        field_label: str,
+        options: list[dict[str, Any]],
+        allow_free_text: bool = True,
+        free_text_placeholder: str = "",
+        is_sensitive: bool = False,
+        message_id: Optional[int] = None,
+    ) -> dict[str, Any]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.create_official_document_question(
+                question_id=question_id,
+                document_id=document_id,
+                task_id=task_id,
+                session_id=session_id,
+                field_id=field_id,
+                prompt_text=prompt_text,
+                field_label=field_label,
+                options=options,
+                allow_free_text=allow_free_text,
+                free_text_placeholder=free_text_placeholder,
+                is_sensitive=is_sensitive,
+                message_id=message_id,
+            )
+        now = datetime.now(timezone.utc).isoformat()
+        with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.create_official_document_question(
+                    question_id=question_id,
+                    document_id=document_id,
+                    task_id=task_id,
+                    session_id=session_id,
+                    field_id=field_id,
+                    prompt_text=prompt_text,
+                    field_label=field_label,
+                    options=options,
+                    allow_free_text=allow_free_text,
+                    free_text_placeholder=free_text_placeholder,
+                    is_sensitive=is_sensitive,
+                    message_id=message_id,
+                )
+            self._conn.execute(
+                """
+                INSERT INTO official_document_questions (
+                    question_id, document_id, task_id, session_id, field_id,
+                    prompt_text, field_label, options_json, allow_free_text,
+                    free_text_placeholder, is_sensitive, status, message_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    question_id,
+                    document_id,
+                    task_id,
+                    session_id,
+                    field_id,
+                    prompt_text,
+                    field_label,
+                    json.dumps(options or [], ensure_ascii=False),
+                    1 if allow_free_text else 0,
+                    free_text_placeholder or "",
+                    1 if is_sensitive else 0,
+                    message_id,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        return self.get_official_document_question(question_id) or {}
+
+    def get_official_document_question(self, question_id: str) -> Optional[dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM official_document_questions WHERE question_id = ?",
+            (str(question_id),),
+        ).fetchone()
+        return self._question_row_to_dict(row) if row else None
+
+    def list_official_document_questions(self, document_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM official_document_questions WHERE document_id = ? ORDER BY created_at ASC, rowid ASC",
+            (str(document_id),),
+        ).fetchall()
+        return [self._question_row_to_dict(r) for r in rows]
+
+    def update_official_document_question(
+        self,
+        question_id: str,
+        *,
+        status: Optional[str] = None,
+        display_answer: Optional[str] = None,
+        answered_source: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        response_payload: Optional[dict[str, Any]] = None,
+        message_id: Optional[int] = None,
+        answered_at: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.update_official_document_question(
+                question_id,
+                status=status,
+                display_answer=display_answer,
+                answered_source=answered_source,
+                idempotency_key=idempotency_key,
+                response_payload=response_payload,
+                message_id=message_id,
+                answered_at=answered_at,
+            )
+        existing = self.get_official_document_question(question_id)
+        if not existing:
+            return None
+        with self._write_lock:
+            self._check_profile_switch_write_gate()
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                return retarget.update_official_document_question(
+                    question_id,
+                    status=status,
+                    display_answer=display_answer,
+                    answered_source=answered_source,
+                    idempotency_key=idempotency_key,
+                    response_payload=response_payload,
+                    message_id=message_id,
+                    answered_at=answered_at,
+                )
+            self._conn.execute(
+                """
+                UPDATE official_document_questions
+                SET status = ?, display_answer = ?, answered_source = ?,
+                    idempotency_key = ?, response_payload_json = ?,
+                    message_id = ?, answered_at = ?
+                WHERE question_id = ?
+                """,
+                (
+                    status if status is not None else existing["status"],
+                    display_answer if display_answer is not None else existing["display_answer"],
+                    answered_source if answered_source is not None else existing["answered_source"],
+                    idempotency_key if idempotency_key is not None else existing["idempotency_key"],
+                    json.dumps(response_payload, ensure_ascii=False)
+                    if response_payload is not None
+                    else (
+                        json.dumps(existing["response_payload"], ensure_ascii=False)
+                        if existing["response_payload"] is not None
+                        else None
+                    ),
+                    message_id if message_id is not None else existing["message_id"],
+                    answered_at if answered_at is not None else existing["answered_at"],
+                    str(question_id),
+                ),
+            )
+            self._conn.commit()
+        return self.get_official_document_question(question_id)
+
+    # ------------------------------------------------------------------
+    # Kanıtlı Toplu Araştırma: Sayfalı Katalog Okuma & Geçici Görev Deposu
+    # ------------------------------------------------------------------
+
+    def count_accessible_documents(self) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM documents WHERE is_deleted = 0"
+        ).fetchone()
+        return int(row["cnt"] if row else 0)
+
+    def list_accessible_documents_page(
+        self,
+        *,
+        after_doc_id: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(1000, int(limit)))
+        rows = self._conn.execute(
+            """
+            SELECT
+                d.id AS doc_id,
+                d.file_path,
+                d.file_name,
+                d.extension,
+                d.category,
+                d.size_bytes,
+                d.sha256 AS doc_sha256,
+                d.modified_at,
+                d.health_status,
+                d.confidentiality,
+                d.status_detail,
+                d.page_or_sheet_count,
+                d.is_indexed,
+                d.indexed_at,
+                dv.id AS version_id,
+                dv.version_number,
+                COALESCE(dv.sha256, d.sha256) AS sha256
+            FROM documents d
+            LEFT JOIN document_versions dv
+              ON dv.doc_id = d.id AND dv.is_active = 1
+            WHERE d.is_deleted = 0 AND d.id > ?
+            ORDER BY d.id ASC
+            LIMIT ?
+            """,
+            (int(after_doc_id), safe_limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_document_chunks_page(
+        self,
+        doc_id: int,
+        version_id: Optional[int] = None,
+        *,
+        after_chunk_index: int = -1,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(500, int(limit)))
+        if version_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM chunks
+                WHERE doc_id = ? AND version_id = ? AND chunk_index > ?
+                ORDER BY chunk_index ASC, id ASC
+                LIMIT ?
+                """,
+                (int(doc_id), int(version_id), int(after_chunk_index), safe_limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM chunks
+                WHERE doc_id = ? AND chunk_index > ?
+                  AND (
+                    version_id IS NULL
+                    OR version_id IN (SELECT id FROM document_versions WHERE doc_id = ? AND is_active = 1)
+                  )
+                ORDER BY chunk_index ASC, id ASC
+                LIMIT ?
+                """,
+                (int(doc_id), int(after_chunk_index), int(doc_id), safe_limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_document_cells_page(
+        self,
+        doc_id: int,
+        version_id: Optional[int] = None,
+        *,
+        after_id: int = 0,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(2000, int(limit)))
+        if version_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM cells
+                WHERE doc_id = ? AND (version_id = ? OR version_id IS NULL) AND id > ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (int(doc_id), int(version_id), int(after_id), safe_limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM cells
+                WHERE doc_id = ? AND id > ?
+                  AND (
+                    version_id IS NULL
+                    OR version_id IN (SELECT id FROM document_versions WHERE doc_id = ? AND is_active = 1)
+                  )
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (int(doc_id), int(after_id), int(doc_id), safe_limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def search_fts5_doc_ids(
+        self,
+        queries: Sequence[str],
+        *,
+        limit: int = 2000,
+    ) -> dict[int, float]:
+        """Toplu aday keşfi için FTS5 üzerinden belge ID ve skor haritası döner (50 sınırı yok)."""
+        safe_limit = max(1, min(10000, int(limit)))
+        scores: dict[int, float] = {}
+        cur = self._conn.cursor()
+        for raw_q in queries:
+            q_str = str(raw_q or "").strip()
+            if not q_str:
+                continue
+            tokens = [
+                re.sub(r'[^a-z0-9çğıöşü_-]', '', tok.lower())
+                for tok in re.split(r"\s+", q_str)
+                if len(tok.strip()) >= 2
+            ]
+            tokens = [t for t in tokens if len(t) >= 2]
+            if not tokens:
+                continue
+            fts_parts: list[str] = []
+            for tok in tokens[:12]:
+                norm_t = normalize_turkish(tok)
+                if tok.isdigit() and len(tok) >= 3:
+                    fts_parts.append(f'"{tok}"')
+                else:
+                    fts_parts.append(f'"{tok}"*')
+                    if norm_t and norm_t != tok:
+                        fts_parts.append(f'"{norm_t}"*')
+            if not fts_parts:
+                continue
+            expr = " OR ".join(dict.fromkeys(fts_parts))
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT c.doc_id, MIN(bm25(chunks_fts)) AS best_bm25
+                    FROM chunks_fts
+                    JOIN chunks c ON chunks_fts.rowid = c.id
+                    JOIN documents d ON c.doc_id = d.id
+                    WHERE chunks_fts MATCH ? AND d.is_deleted = 0
+                      AND (
+                        c.version_id IS NULL
+                        OR c.version_id IN (SELECT id FROM document_versions WHERE is_active = 1)
+                      )
+                    GROUP BY c.doc_id
+                    ORDER BY best_bm25 ASC
+                    LIMIT ?
+                    """,
+                    (expr, safe_limit),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                continue
+            for r in rows:
+                did = int(r["doc_id"])
+                bm_val = abs(float(r["best_bm25"] or 0.0))
+                sc = round(1.0 + bm_val * 0.05, 4)
+                if sc > scores.get(did, 0.0):
+                    scores[did] = sc
+        return scores
+
+    def search_cells_doc_ids(
+        self,
+        tokens: Sequence[str],
+        *,
+        limit: int = 2000,
+    ) -> dict[int, float]:
+        """Excel hücreleri ve sütun başlıklarında token araması yaparak belge ID'lerini döner."""
+        clean_tokens: list[str] = []
+        for t in tokens:
+            s = str(t or "").strip().lower()
+            if len(s) >= 2:
+                clean_tokens.append(s)
+                nt = normalize_turkish(s)
+                if nt and nt != s:
+                    clean_tokens.append(nt)
+        clean_tokens = list(dict.fromkeys(clean_tokens))[:24]
+        if not clean_tokens:
+            return {}
+        safe_limit = max(1, min(10000, int(limit)))
+        likes = " OR ".join(
+            ["(LOWER(COALESCE(cl.raw_value, '')) LIKE ? OR LOWER(COALESCE(cl.column_header, '')) LIKE ?)"]
+            * len(clean_tokens)
+        )
+        params: list[Any] = []
+        for tok in clean_tokens:
+            pat = f"%{tok}%"
+            params.extend([pat, pat])
+        params.append(safe_limit)
+        rows = self._conn.execute(
+            f"""
+            SELECT cl.doc_id, COUNT(*) AS hit_cnt
+            FROM cells cl
+            JOIN documents d ON d.id = cl.doc_id
+            WHERE d.is_deleted = 0
+              AND (
+                cl.version_id IS NULL
+                OR cl.version_id IN (SELECT id FROM document_versions WHERE is_active = 1)
+              )
+              AND ({likes})
+            GROUP BY cl.doc_id
+            ORDER BY hit_cnt DESC
+            LIMIT ?
+            """,
+            tuple(params),
+        ).fetchall()
+        return {int(r["doc_id"]): round(1.0 + min(5.0, float(r["hit_cnt"]) * 0.1), 4) for r in rows}
+
+    @staticmethod
+    def _bulk_plan_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        for j_col, out_col, default_val in (
+            ("filters_json", "filters", {}),
+            ("requested_columns_json", "requested_columns", []),
+            ("dataset_json", "dataset", None),
+            ("output_file_json", "output_file", None),
+        ):
+            raw_v = d.get(j_col)
+            if raw_v:
+                try:
+                    d[out_col] = json.loads(raw_v)
+                except ValueError:
+                    d[out_col] = default_val
+            else:
+                d[out_col] = default_val
+        return d
+
+    def create_bulk_research_plan(
+        self,
+        *,
+        task_id: str,
+        session_id: Optional[str],
+        user_request: str,
+        entity_type: str,
+        inclusion_criterion: str,
+        criterion_label: str,
+        filters: Optional[dict[str, Any]] = None,
+        requested_columns: Optional[list[dict[str, str]]] = None,
+        output_type: str = "xlsx",
+        status: str = "planning",
+        phase: str = "plan",
+        data_snapshot_at: Optional[str] = None,
+        total_accessible_docs: int = 0,
+        clarification_question_id: Optional[str] = None,
+        clarification_document_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.create_bulk_research_plan(
+                task_id=task_id,
+                session_id=session_id,
+                user_request=user_request,
+                entity_type=entity_type,
+                inclusion_criterion=inclusion_criterion,
+                criterion_label=criterion_label,
+                filters=filters,
+                requested_columns=requested_columns,
+                output_type=output_type,
+                status=status,
+                phase=phase,
+                data_snapshot_at=data_snapshot_at,
+                total_accessible_docs=total_accessible_docs,
+                clarification_question_id=clarification_question_id,
+                clarification_document_id=clarification_document_id,
+            )
+        now = datetime.now(timezone.utc).isoformat()
+        with self.atomic():
+            self._conn.execute(
+                """
+                INSERT INTO bulk_research_plans (
+                    task_id, session_id, user_request, entity_type,
+                    inclusion_criterion, criterion_label, filters_json,
+                    requested_columns_json, output_type, status, phase,
+                    data_snapshot_at, total_accessible_docs,
+                    clarification_question_id, clarification_document_id,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    entity_type = excluded.entity_type,
+                    inclusion_criterion = excluded.inclusion_criterion,
+                    criterion_label = excluded.criterion_label,
+                    filters_json = excluded.filters_json,
+                    requested_columns_json = excluded.requested_columns_json,
+                    output_type = excluded.output_type,
+                    status = excluded.status,
+                    phase = excluded.phase,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(task_id),
+                    session_id,
+                    str(user_request),
+                    str(entity_type),
+                    str(inclusion_criterion),
+                    str(criterion_label),
+                    json.dumps(filters or {}, ensure_ascii=False),
+                    json.dumps(requested_columns or [], ensure_ascii=False),
+                    str(output_type or "xlsx"),
+                    str(status),
+                    str(phase),
+                    str(data_snapshot_at or now),
+                    int(total_accessible_docs or 0),
+                    clarification_question_id,
+                    clarification_document_id,
+                    now,
+                    now,
+                ),
+            )
+        return self.get_bulk_research_plan(task_id) or {}
+
+    def get_bulk_research_plan(self, task_id: str) -> Optional[dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM bulk_research_plans WHERE task_id = ?",
+            (str(task_id),),
+        ).fetchone()
+        return self._bulk_plan_row_to_dict(row) if row else None
+
+    def update_bulk_research_plan(
+        self,
+        task_id: str,
+        **kwargs: Any,
+    ) -> Optional[dict[str, Any]]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.update_bulk_research_plan(task_id, **kwargs)
+        existing = self.get_bulk_research_plan(task_id)
+        if not existing:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        col_map: dict[str, Any] = {}
+        direct_fields = (
+            "entity_type",
+            "inclusion_criterion",
+            "criterion_label",
+            "output_type",
+            "status",
+            "phase",
+            "data_snapshot_at",
+            "total_accessible_docs",
+            "candidate_docs_total",
+            "scanned_docs_count",
+            "unreadable_docs_count",
+            "re_search_count",
+            "inspected_records_count",
+            "dataset_version",
+            "clarification_question_id",
+            "clarification_document_id",
+            "error_message",
+            "finished_at",
+        )
+        for fld in direct_fields:
+            if fld in kwargs:
+                col_map[fld] = kwargs[fld]
+        if "filters" in kwargs:
+            col_map["filters_json"] = json.dumps(kwargs["filters"] or {}, ensure_ascii=False)
+        if "requested_columns" in kwargs:
+            col_map["requested_columns_json"] = json.dumps(kwargs["requested_columns"] or [], ensure_ascii=False)
+        if "dataset" in kwargs:
+            ds_val = kwargs["dataset"]
+            col_map["dataset_json"] = json.dumps(ds_val, ensure_ascii=False) if ds_val is not None else None
+        if "output_file" in kwargs:
+            of_val = kwargs["output_file"]
+            col_map["output_file_json"] = json.dumps(of_val, ensure_ascii=False) if of_val is not None else None
+        col_map["updated_at"] = now
+        assignments = ", ".join(f"{k} = ?" for k in col_map.keys())
+        params = list(col_map.values()) + [str(task_id)]
+        with self.atomic():
+            self._conn.execute(
+                f"UPDATE bulk_research_plans SET {assignments} WHERE task_id = ?",
+                tuple(params),
+            )
+        return self.get_bulk_research_plan(task_id)
+
+    def upsert_bulk_document_queue(
+        self,
+        task_id: str,
+        items: Sequence[dict[str, Any]],
+    ) -> int:
+        if not items:
+            return 0
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.upsert_bulk_document_queue(task_id, items)
+        now = datetime.now(timezone.utc).isoformat()
+        inserted = 0
+        with self.atomic():
+            for it in items:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO bulk_document_queue (
+                        task_id, doc_id, version_id, sha256, file_name,
+                        health_status, discovery_source, priority_score,
+                        scan_status, last_offset, total_units, extracted_count,
+                        locations_summary, error_reason, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(task_id, doc_id) DO NOTHING
+                    """,
+                    (
+                        str(task_id),
+                        int(it["doc_id"]),
+                        it.get("version_id"),
+                        it.get("sha256"),
+                        str(it.get("file_name") or ""),
+                        str(it.get("health_status") or "healthy"),
+                        str(it.get("discovery_source") or "scan"),
+                        float(it.get("priority_score") or 0.0),
+                        str(it.get("scan_status") or "pending"),
+                        int(it.get("last_offset") or 0),
+                        int(it.get("total_units") or 0),
+                        int(it.get("extracted_count") or 0),
+                        str(it.get("locations_summary") or ""),
+                        it.get("error_reason"),
+                        now,
+                    ),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    inserted += int(cur.rowcount)
+        return inserted
+
+    def update_bulk_queue_item(
+        self,
+        task_id: str,
+        doc_id: int,
+        *,
+        scan_status: Optional[str] = None,
+        last_offset: Optional[int] = None,
+        total_units: Optional[int] = None,
+        extracted_count: Optional[int] = None,
+        locations_summary: Optional[str] = None,
+        error_reason: Optional[str] = None,
+        version_id: Optional[int] = None,
+    ) -> None:
+        target = self._prepare_write_target()
+        if target is not self:
+            target.update_bulk_queue_item(
+                task_id,
+                doc_id,
+                scan_status=scan_status,
+                last_offset=last_offset,
+                total_units=total_units,
+                extracted_count=extracted_count,
+                locations_summary=locations_summary,
+                error_reason=error_reason,
+                version_id=version_id,
+            )
+            return
+        fields: dict[str, Any] = {"updated_at": datetime.now(timezone.utc).isoformat()}
+        if scan_status is not None:
+            fields["scan_status"] = str(scan_status)
+        if last_offset is not None:
+            fields["last_offset"] = int(last_offset)
+        if total_units is not None:
+            fields["total_units"] = int(total_units)
+        if extracted_count is not None:
+            fields["extracted_count"] = int(extracted_count)
+        if locations_summary is not None:
+            fields["locations_summary"] = str(locations_summary)
+        if error_reason is not None:
+            fields["error_reason"] = str(error_reason)
+        if version_id is not None:
+            fields["version_id"] = int(version_id)
+        assignments = ", ".join(f"{k} = ?" for k in fields.keys())
+        params = list(fields.values()) + [str(task_id), int(doc_id)]
+        with self.atomic():
+            self._conn.execute(
+                f"UPDATE bulk_document_queue SET {assignments} WHERE task_id = ? AND doc_id = ?",
+                tuple(params),
+            )
+
+    def list_bulk_queue_items(
+        self,
+        task_id: str,
+        *,
+        scan_status: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        if scan_status is not None:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM bulk_document_queue
+                WHERE task_id = ? AND scan_status = ?
+                ORDER BY doc_id ASC
+                """,
+                (str(task_id), str(scan_status)),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM bulk_document_queue
+                WHERE task_id = ?
+                ORDER BY doc_id ASC
+                """,
+                (str(task_id),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_bulk_entity_candidate(
+        self,
+        task_id: str,
+        *,
+        candidate_key: str,
+        display_name: str,
+        entity_type: str,
+        distinguishing_context: str = "",
+        status: str = "candidate",
+        status_label: str = "",
+        reason: str = "",
+        fields: Optional[dict[str, Any]] = None,
+        pass2_checked: int = 0,
+    ) -> None:
+        target = self._prepare_write_target()
+        if target is not self:
+            target.upsert_bulk_entity_candidate(
+                task_id,
+                candidate_key=candidate_key,
+                display_name=display_name,
+                entity_type=entity_type,
+                distinguishing_context=distinguishing_context,
+                status=status,
+                status_label=status_label,
+                reason=reason,
+                fields=fields,
+                pass2_checked=pass2_checked,
+            )
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        with self.atomic():
+            self._conn.execute(
+                """
+                INSERT INTO bulk_entity_candidates (
+                    task_id, candidate_key, display_name, entity_type,
+                    distinguishing_context, status, status_label, reason,
+                    fields_json, pass2_checked, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, candidate_key) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    entity_type = excluded.entity_type,
+                    distinguishing_context = excluded.distinguishing_context,
+                    status = excluded.status,
+                    status_label = excluded.status_label,
+                    reason = excluded.reason,
+                    fields_json = excluded.fields_json,
+                    pass2_checked = excluded.pass2_checked,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(task_id),
+                    str(candidate_key),
+                    str(display_name),
+                    str(entity_type),
+                    str(distinguishing_context or ""),
+                    str(status),
+                    str(status_label or ""),
+                    str(reason or ""),
+                    json.dumps(fields or {}, ensure_ascii=False),
+                    int(pass2_checked or 0),
+                    now,
+                ),
+            )
+
+    def list_bulk_entity_candidates(self, task_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM bulk_entity_candidates WHERE task_id = ? ORDER BY id ASC",
+            (str(task_id),),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["fields"] = json.loads(d.get("fields_json") or "{}")
+            except ValueError:
+                d["fields"] = {}
+            out.append(d)
+        return out
+
+    def upsert_bulk_evidence_record(
+        self,
+        task_id: str,
+        *,
+        evidence_fingerprint: str,
+        candidate_key: str,
+        doc_id: int,
+        version_id: Optional[int],
+        file_name: str,
+        location_label: str,
+        page_number: Optional[int] = None,
+        sheet_name: Optional[str] = None,
+        row_index: Optional[int] = None,
+        section_title: Optional[str] = None,
+        role_in_doc: str = "participant",
+        fact_type: str = "record",
+        fact_value: str = "",
+        event_date: str = "",
+        expiry_date: str = "",
+        project_or_site: str = "",
+        company_name: str = "",
+        is_signed: Optional[bool] = None,
+        is_template_or_blank: bool = False,
+        excerpt: str = "",
+    ) -> bool:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.upsert_bulk_evidence_record(
+                task_id,
+                evidence_fingerprint=evidence_fingerprint,
+                candidate_key=candidate_key,
+                doc_id=doc_id,
+                version_id=version_id,
+                file_name=file_name,
+                location_label=location_label,
+                page_number=page_number,
+                sheet_name=sheet_name,
+                row_index=row_index,
+                section_title=section_title,
+                role_in_doc=role_in_doc,
+                fact_type=fact_type,
+                fact_value=fact_value,
+                event_date=event_date,
+                expiry_date=expiry_date,
+                project_or_site=project_or_site,
+                company_name=company_name,
+                is_signed=is_signed,
+                is_template_or_blank=is_template_or_blank,
+                excerpt=excerpt,
+            )
+        now = datetime.now(timezone.utc).isoformat()
+        signed_int: Optional[int] = None if is_signed is None else (1 if is_signed else 0)
+        with self.atomic():
+            cur = self._conn.execute(
+                """
+                INSERT INTO bulk_evidence_records (
+                    task_id, evidence_fingerprint, candidate_key, doc_id,
+                    version_id, file_name, location_label, page_number,
+                    sheet_name, row_index, section_title, role_in_doc,
+                    fact_type, fact_value, event_date, expiry_date,
+                    project_or_site, company_name, is_signed,
+                    is_template_or_blank, excerpt, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, evidence_fingerprint) DO NOTHING
+                """,
+                (
+                    str(task_id),
+                    str(evidence_fingerprint),
+                    str(candidate_key),
+                    int(doc_id),
+                    version_id,
+                    str(file_name),
+                    str(location_label),
+                    page_number,
+                    sheet_name,
+                    row_index,
+                    section_title,
+                    str(role_in_doc or "participant"),
+                    str(fact_type or "record"),
+                    str(fact_value or ""),
+                    str(event_date or ""),
+                    str(expiry_date or ""),
+                    str(project_or_site or ""),
+                    str(company_name or ""),
+                    signed_int,
+                    1 if is_template_or_blank else 0,
+                    str(excerpt or "")[:400],
+                    now,
+                ),
+            )
+        return bool(cur.rowcount and cur.rowcount > 0)
+
+    def list_bulk_evidence_records(
+        self,
+        task_id: str,
+        *,
+        candidate_key: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        if candidate_key is not None:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM bulk_evidence_records
+                WHERE task_id = ? AND candidate_key = ?
+                ORDER BY doc_id ASC, id ASC
+                """,
+                (str(task_id), str(candidate_key)),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM bulk_evidence_records
+                WHERE task_id = ?
+                ORDER BY doc_id ASC, id ASC
+                """,
+                (str(task_id),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            if d.get("is_signed") is not None:
+                d["is_signed"] = bool(d["is_signed"])
+            d["is_template_or_blank"] = bool(d.get("is_template_or_blank"))
+            out.append(d)
+        return out
+
+    def cleanup_bulk_temporary_queues(self, task_id: str) -> None:
+        """Görev tamamlandığında geçici metin pasajlarını kısaltıp inceleme kuyruğunu temizler; kaynak referanslarını korur."""
+        target = self._prepare_write_target()
+        if target is not self:
+            target.cleanup_bulk_temporary_queues(task_id)
+            return
+        with self.atomic():
+            self._conn.execute(
+                """
+                UPDATE bulk_evidence_records
+                SET excerpt = SUBSTR(excerpt, 1, 180)
+                WHERE task_id = ? AND LENGTH(excerpt) > 180
+                """,
+                (str(task_id),),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM bulk_document_queue
+                WHERE task_id = ? AND scan_status = 'done' AND extracted_count = 0
+                """,
+                (str(task_id),),
+            )
+
     def register_close_hook(self, fn: Any) -> None:
         if fn not in self._close_hooks:
             self._close_hooks.append(fn)
 
     def close(self) -> None:
+        self._is_closed = True
         for fn in list(self._close_hooks):
             try:
                 fn()

@@ -1,0 +1,6834 @@
+{
+  "workstream": "WS2",
+  "timestamp": "2026-11-20T12:49:36.317874+00:00",
+  "dataset": "data/eval_unseen_100.json",
+  "dataset_version": "1.0-frozen",
+  "pilot_overlap_count": 0,
+  "baseline_reference": "reports/eg2_pilot_comparison_v3_2026-11-20.json (40/40 Top-1)",
+  "environment": {
+    "profile": "pilot_eg2",
+    "embedding_model": "embeddinggemma-2:270m",
+    "model_digest": "c21dd30c1e38444d3b4faa091407b6fa97221447b4965d74931d43d7f09bbbfd",
+    "qdrant_ready": true,
+    "qdrant_points": 158069
+  },
+  "metrics": {
+    "answerable_total": 80,
+    "top1_hits": 70,
+    "top1_rate": 0.875,
+    "top5_hits": 80,
+    "top5_rate": 1.0,
+    "critical_total": 47,
+    "critical_top5_hits": 47,
+    "critical_top5_rate": 1.0,
+    "missing_ambiguous_total": 20,
+    "warmup_ms": 38824.26,
+    "latency_p50_ms": 10462.83,
+    "latency_p95_ms": 12546.11,
+    "latency_mean_ms": 11012.23
+  },
+  "criteria": {
+    "top1_min_72": false,
+    "top5_min_78": true,
+    "critical_top5_100pct": true
+  },
+  "status": "kaldı",
+  "misses": [
+    {
+      "id": "U015",
+      "miss_type": "top1_miss_in_top5",
+      "critical": true,
+      "question": "34HP3011 plakalı 2011 model Mitsubishi L200 kamyonetin 21.11.2016 tarihli kasko poliçesinde Kasko ve İhtiyari Mali Sorumluluk bedel/primleri nelerdir?",
+      "expected_doc_states": [
+        {
+          "id": 401,
+          "file_name": "34 HP 3011 Kasko 21.11.16.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 177
+        }
+      ],
+      "got_top1": {
+        "rank": 1,
+        "doc_id": 402,
+        "file_name": "34 HP 3011 Trafik 14.11.16.pdf",
+        "page_number": 1,
+        "score": 0.0246,
+        "search_source": "L3"
+      },
+      "got_top5_doc_ids": [
+        402,
+        401,
+        401,
+        657,
+        2495
+      ]
+    },
+    {
+      "id": "U019",
+      "miss_type": "top1_miss_in_top5",
+      "critical": true,
+      "question": "Zeynep Erdoğan adına 21/03/2026-21/03/2027 dönemi için düzenlenen 2000294242188 numaralı Konut sigortası poliçesinde bina sigorta bedeli, eşya sigorta bedeli ve toplam ödenecek prim nedir?",
+      "expected_doc_states": [
+        {
+          "id": 648,
+          "file_name": "Konut 23.03.26.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 73
+        }
+      ],
+      "got_top1": {
+        "rank": 1,
+        "doc_id": 657,
+        "file_name": "Konut 23.03.25.pdf",
+        "page_number": 4,
+        "score": 0.0246,
+        "search_source": "L3"
+      },
+      "got_top5_doc_ids": [
+        657,
+        657,
+        655,
+        656,
+        648
+      ]
+    },
+    {
+      "id": "U020",
+      "miss_type": "top1_miss_in_top5",
+      "critical": true,
+      "question": "Ray Sigorta tarafından düzenlenen 23/03/2025 - 23/03/2026 dönemi DASK 67975411 poliçesinde (Dask 23.03.25.pdf) yenileme numarası ve poliçe primi kaç TL'dir?",
+      "expected_doc_states": [
+        {
+          "id": 653,
+          "file_name": "Dask 23.03.25.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 22
+        }
+      ],
+      "got_top1": {
+        "rank": 1,
+        "doc_id": 647,
+        "file_name": "Dask 23.03.26.pdf",
+        "page_number": 1,
+        "score": 0.0246,
+        "search_source": "L3"
+      },
+      "got_top5_doc_ids": [
+        647,
+        653,
+        653,
+        657,
+        647
+      ]
+    },
+    {
+      "id": "U022",
+      "miss_type": "top1_miss_in_top5",
+      "critical": true,
+      "question": "Türk Patent ve Marka Kurumu tarafından Betül Erdoğan adına 20-07-2022 tarihinde kesilen OPM2022000335643 numaralı faturada marka tescil ücreti ve marka tescil harcı tutarları nedir?",
+      "expected_doc_states": [
+        {
+          "id": 1159,
+          "file_name": "20.07.22 Türk Patent Earşiv Fatura.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 9
+        }
+      ],
+      "got_top1": {
+        "rank": 1,
+        "doc_id": 1164,
+        "file_name": "Marka Başvurusu Üst Yazı.pdf",
+        "page_number": 1,
+        "score": 0.0246,
+        "search_source": "L3"
+      },
+      "got_top5_doc_ids": [
+        1164,
+        1168,
+        1159,
+        1167,
+        1162
+      ]
+    },
+    {
+      "id": "U023",
+      "miss_type": "top1_miss_in_top5",
+      "critical": true,
+      "question": "Fuzul Topraktan Pendik 1 İş Ortaklığı aracılı 2025/11 dönemi Asgari Destek Listesinde faydalanılan gün sayısı ve destek tutarı nedir?",
+      "expected_doc_states": [
+        {
+          "id": 1519,
+          "file_name": "fuzul AsgariDestek_26022026_124724.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 2
+        }
+      ],
+      "got_top1": {
+        "rank": 1,
+        "doc_id": 1518,
+        "file_name": "fuzul AsgariDestek_23012026_093548.pdf",
+        "page_number": 1,
+        "score": 0.0246,
+        "search_source": "L3"
+      },
+      "got_top5_doc_ids": [
+        1518,
+        1481,
+        1519,
+        1518,
+        1519
+      ]
+    },
+    {
+      "id": "U041",
+      "miss_type": "top1_miss_in_top5",
+      "critical": false,
+      "question": "Çapraz askılı mutfak önlüğü yapım talimatında (Mutfak önlüğü.pdf) omuz askılarının önlüğün arkasına kaç cm mesafeden dikilmesi belirtilmiştir?",
+      "expected_doc_states": [
+        {
+          "id": 660,
+          "file_name": "Mutfak önlüğü.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 4
+        }
+      ],
+      "got_top1": {
+        "rank": 1,
+        "doc_id": 661,
+        "file_name": "Mutfak önlüğü.xlsx",
+        "page_number": null,
+        "score": 0.0246,
+        "search_source": "L3"
+      },
+      "got_top5_doc_ids": [
+        661,
+        660,
+        660,
+        661,
+        752
+      ]
+    },
+    {
+      "id": "U045",
+      "miss_type": "top1_miss_in_top5",
+      "critical": true,
+      "question": "Mehmet Salih Şengül'ün Karadeniz VD 2021 yılı 4. Dönem (Ekim) muhtasar beyannamesinde 022 ve 041 kodlarıyla bildirilen toplam vergi kesinti tutarı kaç TL'dir?",
+      "expected_doc_states": [
+        {
+          "id": 835,
+          "file_name": "Mehmet Salih Şengül Muhtasar 4.Dönem.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 26
+        }
+      ],
+      "got_top1": {
+        "rank": 1,
+        "doc_id": 833,
+        "file_name": "Mehmet Salih Şengül Muhtasar 2.Dönem.pdf",
+        "page_number": 1,
+        "score": 0.0246,
+        "search_source": "L3"
+      },
+      "got_top5_doc_ids": [
+        833,
+        834,
+        835,
+        835,
+        833
+      ]
+    },
+    {
+      "id": "U047",
+      "miss_type": "top1_miss_in_top5",
+      "critical": true,
+      "question": "7194 sayılı Kanun hakkındaki 08.12.2019/176 sayılı özel mevzuat sirkülerinin 4. sayfasına göre binek otomobillerde aylık kira gider sınırı, ikinci el amortisman sınırı ve 500.000 TL üzeri kazanç vergi oranı nedir?",
+      "expected_doc_states": [
+        {
+          "id": 2064,
+          "file_name": "özel mevzuat sirküleri 2019176.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 555
+        }
+      ],
+      "got_top1": {
+        "rank": 1,
+        "doc_id": 2030,
+        "file_name": "Binek oto.pdf",
+        "page_number": 2,
+        "score": 0.0246,
+        "search_source": "L3"
+      },
+      "got_top5_doc_ids": [
+        2030,
+        2064,
+        2064,
+        1,
+        1
+      ]
+    },
+    {
+      "id": "U054",
+      "miss_type": "top1_miss_in_top5",
+      "critical": true,
+      "question": "20/06/2022 tarihli Vakıfbank İmsan/İkitelli Şubesi nakit kredi kullandırım talep formunda (Vakıfbank nakit kredi kullandıırm formu.docx) kredi tutarı ve kullanım şekli nedir?",
+      "expected_doc_states": [
+        {
+          "id": 485,
+          "file_name": "Vakıfbank nakit kredi kullandıırm formu.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 6
+        }
+      ],
+      "got_top1": {
+        "rank": 1,
+        "doc_id": 475,
+        "file_name": "Rotatif Nakit Kredi Kullandırım Talep Formu HAlkbank.docx",
+        "page_number": null,
+        "score": 0.0246,
+        "search_source": "L3"
+      },
+      "got_top5_doc_ids": [
+        475,
+        485,
+        485,
+        484,
+        492
+      ]
+    },
+    {
+      "id": "U068",
+      "miss_type": "top1_miss_in_top5",
+      "critical": false,
+      "question": "Emrah Yavuzant (T.C. 48235827122) için düzenlenen geçici görevlendirme belgesinde (ey GEÇİCİ GÖREVLENDİRME BELGESİ.docx) mesleği, işe giriş tarihi ve proje adı nedir?",
+      "expected_doc_states": [
+        {
+          "id": 2634,
+          "file_name": "ey GEÇİCİ GÖREVLENDİRME BELGESİ.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 3
+        }
+      ],
+      "got_top1": {
+        "rank": 1,
+        "doc_id": 2623,
+        "file_name": "GEÇİCİ GÖREVLENDİRME BELGESİ.docx",
+        "page_number": null,
+        "score": 0.0246,
+        "search_source": "L3"
+      },
+      "got_top5_doc_ids": [
+        2623,
+        2634,
+        2632,
+        2625,
+        2629
+      ]
+    }
+  ],
+  "answerable_records": [
+    {
+      "id": "U001",
+      "group": "answerable",
+      "category": "mevzuat_cok_sayfali",
+      "critical": false,
+      "expected_doc_ids": [
+        2
+      ],
+      "expected_file_names": [
+        "7-2022_gayrimenkul5yilicindesatisibrosur.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2,
+          "file_name": "7-2022_gayrimenkul5yilicindesatisibrosur.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 45
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 11502.56,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2,
+          "file_name": "7-2022_gayrimenkul5yilicindesatisibrosur.pdf",
+          "page_number": 17,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2,
+          "file_name": "7-2022_gayrimenkul5yilicindesatisibrosur.pdf",
+          "page_number": 16,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 885,
+          "file_name": "Dilek Yavuz GMSI Beyannamesi 2021.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 861,
+          "file_name": "Derya Erdoğan GMSI Beyannamesi 2021.pdf",
+          "page_number": 1,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 904,
+          "file_name": "Mustafa Erdoğan GMSI Beyannamesi 2021.pdf",
+          "page_number": 1,
+          "score": 0.0221,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U002",
+      "group": "answerable",
+      "category": "yazilim_kilavuz_cok_sayfali",
+      "critical": false,
+      "expected_doc_ids": [
+        5
+      ],
+      "expected_file_names": [
+        "K1sayol tu_u ile hesap özeti alma.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 5,
+          "file_name": "K1sayol tu_u ile hesap özeti alma.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 5
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 12321.53,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 5,
+          "file_name": "K1sayol tu_u ile hesap özeti alma.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 5,
+          "file_name": "K1sayol tu_u ile hesap özeti alma.pdf",
+          "page_number": 2,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 915,
+          "file_name": "15.12.23 LCA2023000045661 yıllık kul.bdl..pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 917,
+          "file_name": "27.12.22 LCA2022000052508 üyelik.pdf",
+          "page_number": 1,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 917,
+          "file_name": "27.12.22 LCA2022000052508 üyelik.pdf",
+          "page_number": 1,
+          "score": 0.0224,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U003",
+      "group": "answerable",
+      "category": "mevzuat_vergi_cok_sayfali",
+      "critical": true,
+      "expected_doc_ids": [
+        6
+      ],
+      "expected_file_names": [
+        "KV Genel Teb.Yap.Değ.Özet.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 6,
+          "file_name": "KV Genel Teb.Yap.Değ.Özet.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 138
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 26359.14,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 6,
+          "file_name": "KV Genel Teb.Yap.Değ.Özet.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 6,
+          "file_name": "KV Genel Teb.Yap.Değ.Özet.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2039,
+          "file_name": "KurumlarVergisiRehberi2019.pdf",
+          "page_number": 261,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 235,
+          "score": 0.0214,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1,
+          "file_name": "2024 Yılında Elde Edilen Kurum Kazançları için Beyanname Düzenleme Rehberi.pdf",
+          "page_number": 332,
+          "score": 0.0211,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U004",
+      "group": "answerable",
+      "category": "banka_talimat",
+      "critical": true,
+      "expected_doc_ids": [
+        8
+      ],
+      "expected_file_names": [
+        "Vakıfbank.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 8,
+          "file_name": "Vakıfbank.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 2
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 23184.22,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 8,
+          "file_name": "Vakıfbank.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 485,
+          "file_name": "Vakıfbank nakit kredi kullandıırm formu.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 475,
+          "file_name": "Rotatif Nakit Kredi Kullandırım Talep Formu HAlkbank.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 485,
+          "file_name": "Vakıfbank nakit kredi kullandıırm formu.docx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 484,
+          "file_name": "Vakıfbank Kredi Kullandırım Taahhütnamesi.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U005",
+      "group": "answerable",
+      "category": "fatura_benzer_dosya_ayrimi",
+      "critical": true,
+      "expected_doc_ids": [
+        13
+      ],
+      "expected_file_names": [
+        "11 Bos dekorasyon 07 11 26 1.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 13,
+          "file_name": "11 Bos dekorasyon 07 11 26 1.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 6
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 16813.13,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 13,
+          "file_name": "11 Bos dekorasyon 07 11 26 1.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 14,
+          "file_name": "11 Bos dekorasyon 07 11 26 2.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 13,
+          "file_name": "11 Bos dekorasyon 07 11 26 1.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 14,
+          "file_name": "11 Bos dekorasyon 07 11 26 2.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 4,
+          "file_name": "GELİR_KURUMLAR VERGİSİ STANDART İADE SİSTEMİ (GEKSİS) KILAVUZU.pdf",
+          "page_number": 24,
+          "score": 0.0227,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U006",
+      "group": "answerable",
+      "category": "fatura_benzer_dosya_ayrimi",
+      "critical": true,
+      "expected_doc_ids": [
+        14
+      ],
+      "expected_file_names": [
+        "11 Bos dekorasyon 07 11 26 2.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 14,
+          "file_name": "11 Bos dekorasyon 07 11 26 2.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 6
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 11739.57,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 14,
+          "file_name": "11 Bos dekorasyon 07 11 26 2.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 13,
+          "file_name": "11 Bos dekorasyon 07 11 26 1.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 14,
+          "file_name": "11 Bos dekorasyon 07 11 26 2.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 13,
+          "file_name": "11 Bos dekorasyon 07 11 26 1.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 613,
+          "file_name": "Sümeyye pfaff fatura.Pdf",
+          "page_number": 1,
+          "score": 0.0224,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U007",
+      "group": "answerable",
+      "category": "fatura_arac_bakim",
+      "critical": true,
+      "expected_doc_ids": [
+        15
+      ],
+      "expected_file_names": [
+        "11 Hüseyin Temel 07 11 26 34 RCL 267.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 15,
+          "file_name": "11 Hüseyin Temel 07 11 26 34 RCL 267.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 8
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 12027.79,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 15,
+          "file_name": "11 Hüseyin Temel 07 11 26 34 RCL 267.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 15,
+          "file_name": "11 Hüseyin Temel 07 11 26 34 RCL 267.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1176,
+          "file_name": "GIB2024000000001 Güzsan iade ft..pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2039,
+          "file_name": "KurumlarVergisiRehberi2019.pdf",
+          "page_number": 353,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 368,
+          "score": 0.0227,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U008",
+      "group": "answerable",
+      "category": "ekipman_kontrol_birim_olumsuzluk",
+      "critical": true,
+      "expected_doc_ids": [
+        16
+      ],
+      "expected_file_names": [
+        "23124_mobil_vinc_1797115_101335_1031137 (1).pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 16,
+          "file_name": "23124_mobil_vinc_1797115_101335_1031137 (1).pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 44
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 11020.73,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 16,
+          "file_name": "23124_mobil_vinc_1797115_101335_1031137 (1).pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 16,
+          "file_name": "23124_mobil_vinc_1797115_101335_1031137 (1).pdf",
+          "page_number": 2,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 17,
+          "file_name": "23124_mobil_vinc_1798457_101404_1031977 (1).pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 17,
+          "file_name": "23124_mobil_vinc_1798457_101404_1031977 (1).pdf",
+          "page_number": 2,
+          "score": 0.0221,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2642,
+          "file_name": "2026 mona ATAMALI EVRAK LİSTESİ.pdf",
+          "page_number": 1,
+          "score": 0.0174,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U009",
+      "group": "answerable",
+      "category": "ekipman_kontrol_birim_ayrimi",
+      "critical": true,
+      "expected_doc_ids": [
+        17
+      ],
+      "expected_file_names": [
+        "23124_mobil_vinc_1798457_101404_1031977 (1).pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 17,
+          "file_name": "23124_mobil_vinc_1798457_101404_1031977 (1).pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 44
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10987.74,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 17,
+          "file_name": "23124_mobil_vinc_1798457_101404_1031977 (1).pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 17,
+          "file_name": "23124_mobil_vinc_1798457_101404_1031977 (1).pdf",
+          "page_number": 2,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 16,
+          "file_name": "23124_mobil_vinc_1797115_101335_1031137 (1).pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 16,
+          "file_name": "23124_mobil_vinc_1797115_101335_1031137 (1).pdf",
+          "page_number": 2,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2099,
+          "file_name": "2018.xlsx",
+          "page_number": null,
+          "score": 0.0224,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U010",
+      "group": "answerable",
+      "category": "isg_egitim_ayrimi",
+      "critical": false,
+      "expected_doc_ids": [
+        23
+      ],
+      "expected_file_names": [
+        "Verilen Eğitime Katılan Listesi_05-11-2026-10-25.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 23,
+          "file_name": "Verilen Eğitime Katılan Listesi_05-11-2026-10-25.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 3
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 24468.93,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 23,
+          "file_name": "Verilen Eğitime Katılan Listesi_05-11-2026-10-25.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2598,
+          "file_name": "Deniz OSGB-Rams İşe Giriş Prosedürü REVİZE-2.pdf",
+          "page_number": 8,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 25,
+          "file_name": "Verilen Eğitime Katılan Listesi_09-11-2026-16-04.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2778,
+          "file_name": "Yürür Aslanoğlu Yüksekte Çalışma Sertifikası.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2598,
+          "file_name": "Deniz OSGB-Rams İşe Giriş Prosedürü REVİZE-2.pdf",
+          "page_number": 13,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U011",
+      "group": "answerable",
+      "category": "isg_egitim_ayrimi",
+      "critical": false,
+      "expected_doc_ids": [
+        24
+      ],
+      "expected_file_names": [
+        "Verilen Eğitime Katılan Listesi_09-11-2026-14-48.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 24,
+          "file_name": "Verilen Eğitime Katılan Listesi_09-11-2026-14-48.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 3
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 11918.92,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 24,
+          "file_name": "Verilen Eğitime Katılan Listesi_09-11-2026-14-48.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 21,
+          "file_name": "Verilen Eğitime Katılan Listesi_05-11-2026-10-22.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2506,
+          "file_name": "Abdullah Yoldaş 16 St. Eğitim 30.07.21.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 22,
+          "file_name": "Verilen Eğitime Katılan Listesi_05-11-2026-10-24.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 25,
+          "file_name": "Verilen Eğitime Katılan Listesi_09-11-2026-16-04.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U012",
+      "group": "answerable",
+      "category": "banka_ekstre_tutar_oran",
+      "critical": true,
+      "expected_doc_ids": [
+        26
+      ],
+      "expected_file_names": [
+        "Z261107CBBSNAKGMC356108.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 26,
+          "file_name": "Z261107CBBSNAKGMC356108.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 14
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9279.9,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 26,
+          "file_name": "Z261107CBBSNAKGMC356108.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 26,
+          "file_name": "Z261107CBBSNAKGMC356108.pdf",
+          "page_number": 2,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2039,
+          "file_name": "KurumlarVergisiRehberi2019.pdf",
+          "page_number": 253,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1059,
+          "file_name": "Ömer Erdoğan 2023 02 Geçici Vergi Hesap Özeti_1692172355498_3500010467.pdf",
+          "page_number": 1,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2073,
+          "file_name": "2023_Enflasyonmuh_sablon_FCC.xlsx",
+          "page_number": null,
+          "score": 0.0224,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U013",
+      "group": "answerable",
+      "category": "sgk_personel_tarih",
+      "critical": false,
+      "expected_doc_ids": [
+        124
+      ],
+      "expected_file_names": [
+        "Yunus Emre Alkan İGB 16 06 26 güncelleme.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 124,
+          "file_name": "Yunus Emre Alkan İGB 16 06 26 güncelleme.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 33
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 11108.18,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 124,
+          "file_name": "Yunus Emre Alkan İGB 16 06 26 güncelleme.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 125,
+          "file_name": "Yunus Emre Alkan İGB 16 06 26.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 124,
+          "file_name": "Yunus Emre Alkan İGB 16 06 26 güncelleme.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 125,
+          "file_name": "Yunus Emre Alkan İGB 16 06 26.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 83,
+          "file_name": "Fatih Furkan Alkan İGB 20 06 26 güncelleme.pdf",
+          "page_number": 1,
+          "score": 0.0221,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U014",
+      "group": "answerable",
+      "category": "sgk_personel_tarih",
+      "critical": false,
+      "expected_doc_ids": [
+        136
+      ],
+      "expected_file_names": [
+        "Ümran Özdemir İGB 010825.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 136,
+          "file_name": "Ümran Özdemir İGB 010825.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 35
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10129.84,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 136,
+          "file_name": "Ümran Özdemir İGB 010825.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2620,
+          "file_name": "iga ümran özdemir.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2592,
+          "file_name": "Ümran Özdemir Alt Yüklenici Pers.İşe Giriş KAPAK.xlsx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 134,
+          "file_name": "Ümran Özdemir İGB 01 04 26.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 135,
+          "file_name": "Ümran Özdemir İGB 01 07 26.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U015",
+      "group": "answerable",
+      "category": "sigorta_arac_kasko",
+      "critical": true,
+      "expected_doc_ids": [
+        401
+      ],
+      "expected_file_names": [
+        "34 HP 3011 Kasko 21.11.16.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 401,
+          "file_name": "34 HP 3011 Kasko 21.11.16.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 177
+        }
+      ],
+      "top1_hit": false,
+      "top5_hit": true,
+      "latency_ms": 9513.7,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 402,
+          "file_name": "34 HP 3011 Trafik 14.11.16.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 401,
+          "file_name": "34 HP 3011 Kasko 21.11.16.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 401,
+          "file_name": "34 HP 3011 Kasko 21.11.16.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 657,
+          "file_name": "Konut 23.03.25.pdf",
+          "page_number": 4,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2495,
+          "file_name": "Mehmet Karpuzcu HSE02 TSH F11 Geçici İşçi İşe Başlatma Kontrol Formu_Rev2-12.10.2016-YENİ.pdf",
+          "page_number": 1,
+          "score": 0.0221,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U016",
+      "group": "answerable",
+      "category": "sigorta_cok_sayfali",
+      "critical": true,
+      "expected_doc_ids": [
+        402
+      ],
+      "expected_file_names": [
+        "34 HP 3011 Trafik 14.11.16.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 402,
+          "file_name": "34 HP 3011 Trafik 14.11.16.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 15
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9847.4,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 402,
+          "file_name": "34 HP 3011 Trafik 14.11.16.pdf",
+          "page_number": 2,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 402,
+          "file_name": "34 HP 3011 Trafik 14.11.16.pdf",
+          "page_number": 4,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 401,
+          "file_name": "34 HP 3011 Kasko 21.11.16.pdf",
+          "page_number": 1,
+          "score": 0.0217,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1226,
+          "file_name": "12-İşçi Sağlığı ve İş Güvenliği İç Yönetmeliği.docx",
+          "page_number": null,
+          "score": 0.0211,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 401,
+          "file_name": "34 HP 3011 Kasko 21.11.16.pdf",
+          "page_number": 1,
+          "score": 0.0208,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U017",
+      "group": "answerable",
+      "category": "fatura_klima",
+      "critical": false,
+      "expected_doc_ids": [
+        591
+      ],
+      "expected_file_names": [
+        "ofis klimalar 11.07.17.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 591,
+          "file_name": "ofis klimalar 11.07.17.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 43
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9744.93,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 591,
+          "file_name": "ofis klimalar 11.07.17.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 576,
+          "file_name": "Hasan Yalmaç klima 07.11.17.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 591,
+          "file_name": "ofis klimalar 11.07.17.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 158,
+          "file_name": "fatura z.xlsx",
+          "page_number": null,
+          "score": 0.0224,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 615,
+          "file_name": "Ttnet son fatura.pdf",
+          "page_number": 1,
+          "score": 0.0221,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U018",
+      "group": "answerable",
+      "category": "cevre_izni_cok_sayfali",
+      "critical": false,
+      "expected_doc_ids": [
+        598
+      ],
+      "expected_file_names": [
+        "Çevre İzni ve Lisans Belgesi.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 598,
+          "file_name": "Çevre İzni ve Lisans Belgesi.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 29
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9570.06,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 598,
+          "file_name": "Çevre İzni ve Lisans Belgesi.pdf",
+          "page_number": 2,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 598,
+          "file_name": "Çevre İzni ve Lisans Belgesi.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 597,
+          "file_name": "19w09_İstanbul Zemin Müh. İnş. San. Tic. A.Ş.pdf",
+          "page_number": 1,
+          "score": 0.0211,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 596,
+          "file_name": "18w16 - İSTANBUL ZEMİN MÜHENDİSLİĞİ İNŞAAT SAN. TİC. A.Ş   - Atık İmha R....pdf",
+          "page_number": 1,
+          "score": 0.0203,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 597,
+          "file_name": "19w09_İstanbul Zemin Müh. İnş. San. Tic. A.Ş.pdf",
+          "page_number": 1,
+          "score": 0.0187,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U019",
+      "group": "answerable",
+      "category": "konut_sigorta_revizyon",
+      "critical": true,
+      "expected_doc_ids": [
+        648
+      ],
+      "expected_file_names": [
+        "Konut 23.03.26.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 648,
+          "file_name": "Konut 23.03.26.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 73
+        }
+      ],
+      "top1_hit": false,
+      "top5_hit": true,
+      "latency_ms": 10476.24,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 657,
+          "file_name": "Konut 23.03.25.pdf",
+          "page_number": 4,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 657,
+          "file_name": "Konut 23.03.25.pdf",
+          "page_number": 7,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 655,
+          "file_name": "Konut 23.03.23.pdf",
+          "page_number": 3,
+          "score": 0.0221,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 656,
+          "file_name": "Konut 23.03.24.pdf",
+          "page_number": 1,
+          "score": 0.0217,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 648,
+          "file_name": "Konut 23.03.26.pdf",
+          "page_number": 1,
+          "score": 0.0214,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U020",
+      "group": "answerable",
+      "category": "dask_eski_surum_ayrimi",
+      "critical": true,
+      "expected_doc_ids": [
+        653
+      ],
+      "expected_file_names": [
+        "Dask 23.03.25.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 653,
+          "file_name": "Dask 23.03.25.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 22
+        }
+      ],
+      "top1_hit": false,
+      "top5_hit": true,
+      "latency_ms": 10759.04,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 647,
+          "file_name": "Dask 23.03.26.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 653,
+          "file_name": "Dask 23.03.25.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 653,
+          "file_name": "Dask 23.03.25.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 657,
+          "file_name": "Konut 23.03.25.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 647,
+          "file_name": "Dask 23.03.26.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U021",
+      "group": "answerable",
+      "category": "banka_hesap_bakiye",
+      "critical": true,
+      "expected_doc_ids": [
+        1018
+      ],
+      "expected_file_names": [
+        "Vakıfbank hesap listesi.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1018,
+          "file_name": "Vakıfbank hesap listesi.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 11
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9530.35,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1018,
+          "file_name": "Vakıfbank hesap listesi.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1018,
+          "file_name": "Vakıfbank hesap listesi.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 8,
+          "file_name": "Vakıfbank.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1348,
+          "file_name": "mizan_i_stanbul vergi çalışma.xlsx",
+          "page_number": null,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1019,
+          "file_name": "hesap-bilgi.pdf",
+          "page_number": 1,
+          "score": 0.0224,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U022",
+      "group": "answerable",
+      "category": "fatura_turk_patent",
+      "critical": true,
+      "expected_doc_ids": [
+        1159
+      ],
+      "expected_file_names": [
+        "20.07.22 Türk Patent Earşiv Fatura.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1159,
+          "file_name": "20.07.22 Türk Patent Earşiv Fatura.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 9
+        }
+      ],
+      "top1_hit": false,
+      "top5_hit": true,
+      "latency_ms": 9781.3,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1164,
+          "file_name": "Marka Başvurusu Üst Yazı.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1168,
+          "file_name": "Marka Tescil Belgesi Üst yazı.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1159,
+          "file_name": "20.07.22 Türk Patent Earşiv Fatura.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1167,
+          "file_name": "Marka Tescil Belgesi 30.07.22.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1162,
+          "file_name": "30.12.21 Türk Patent Earşiv Fatura.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U023",
+      "group": "answerable",
+      "category": "asgari_destek_tarih",
+      "critical": true,
+      "expected_doc_ids": [
+        1519
+      ],
+      "expected_file_names": [
+        "fuzul AsgariDestek_26022026_124724.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1519,
+          "file_name": "fuzul AsgariDestek_26022026_124724.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 2
+        }
+      ],
+      "top1_hit": false,
+      "top5_hit": true,
+      "latency_ms": 10688.79,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1518,
+          "file_name": "fuzul AsgariDestek_23012026_093548.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1481,
+          "file_name": "Fuzul AsgariDestek_27032026_104129.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1519,
+          "file_name": "fuzul AsgariDestek_26022026_124724.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1518,
+          "file_name": "fuzul AsgariDestek_23012026_093548.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1519,
+          "file_name": "fuzul AsgariDestek_26022026_124724.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U024",
+      "group": "answerable",
+      "category": "asgari_destek_tarih",
+      "critical": true,
+      "expected_doc_ids": [
+        1723
+      ],
+      "expected_file_names": [
+        "ram city AsgariDestek_02092024_122529.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1723,
+          "file_name": "ram city AsgariDestek_02092024_122529.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 2
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10281.67,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1723,
+          "file_name": "ram city AsgariDestek_02092024_122529.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1682,
+          "file_name": "Ram City AsgariDestek_01032024_125046.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1731,
+          "file_name": "ram khh AsgariDestek_02092024_125353.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1705,
+          "file_name": "Ram city AsgariDestek_04042024_104042.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1729,
+          "file_name": "ram city AsgariDestek_30092024_101002.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U025",
+      "group": "answerable",
+      "category": "vergi_levhasi_yillar",
+      "critical": true,
+      "expected_doc_ids": [
+        1807
+      ],
+      "expected_file_names": [
+        "Vergi Levhası 2023.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1807,
+          "file_name": "Vergi Levhası 2023.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 23
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10530.66,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1807,
+          "file_name": "Vergi Levhası 2023.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2039,
+          "file_name": "KurumlarVergisiRehberi2019.pdf",
+          "page_number": 294,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2039,
+          "file_name": "KurumlarVergisiRehberi2019.pdf",
+          "page_number": 266,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 187,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1403,
+          "file_name": "2023 Muhtasar Dökümleri.xlsx",
+          "page_number": null,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U026",
+      "group": "answerable",
+      "category": "vergi_levhasi_olumsuz",
+      "critical": true,
+      "expected_doc_ids": [
+        1835
+      ],
+      "expected_file_names": [
+        "Vergi Levhası 2020.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1835,
+          "file_name": "Vergi Levhası 2020.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 21
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10083.81,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1835,
+          "file_name": "Vergi Levhası 2020.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1834,
+          "file_name": "Vergi Levhası 2019.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1835,
+          "file_name": "Vergi Levhası 2020.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2039,
+          "file_name": "KurumlarVergisiRehberi2019.pdf",
+          "page_number": 361,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2077,
+          "file_name": "ANKARA YMM ODASI SUNUM  25.SAYFA.pdf",
+          "page_number": 37,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U027",
+      "group": "answerable",
+      "category": "haciz_bildirisi_olumsuz",
+      "critical": true,
+      "expected_doc_ids": [
+        1905
+      ],
+      "expected_file_names": [
+        "2 Haciz Bildirisi Fadime Porsuk Kaya Dijital VD Gelen Evrak Kayit.pdf_17-02-2026 10_31.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1905,
+          "file_name": "2 Haciz Bildirisi Fadime Porsuk Kaya Dijital VD Gelen Evrak Kayit.pdf_17-02-2026 10_31.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 5
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9966.8,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1904,
+          "file_name": "2 Haciz Bildirisi Fadime Porsuk Kaya 21mlp1h4951q79.pdf_17-02-2026 09_53.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1904,
+          "file_name": "2 Haciz Bildirisi Fadime Porsuk Kaya 21mlp1h4951q79.pdf_17-02-2026 09_53.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1905,
+          "file_name": "2 Haciz Bildirisi Fadime Porsuk Kaya Dijital VD Gelen Evrak Kayit.pdf_17-02-2026 10_31.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1905,
+          "file_name": "2 Haciz Bildirisi Fadime Porsuk Kaya Dijital VD Gelen Evrak Kayit.pdf_17-02-2026 10_31.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1906,
+          "file_name": "Dijital VD Gelen Evrak Kayit.pdf",
+          "page_number": 1,
+          "score": 0.0227,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U028",
+      "group": "answerable",
+      "category": "ozelge_vergi_hukuku_olumsuz",
+      "critical": true,
+      "expected_doc_ids": [
+        1919
+      ],
+      "expected_file_names": [
+        "Özelge cevabı İş Kazası.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1919,
+          "file_name": "Özelge cevabı İş Kazası.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 7
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10777.1,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1919,
+          "file_name": "Özelge cevabı İş Kazası.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 273,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1919,
+          "file_name": "Özelge cevabı İş Kazası.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2039,
+          "file_name": "KurumlarVergisiRehberi2019.pdf",
+          "page_number": 183,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 278,
+          "score": 0.0227,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U029",
+      "group": "answerable",
+      "category": "ozelge_kdv_tevkifat_sinir",
+      "critical": true,
+      "expected_doc_ids": [
+        2017
+      ],
+      "expected_file_names": [
+        "5milyon hakkında özelge.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2017,
+          "file_name": "5milyon hakkında özelge.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 12
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10390.08,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2017,
+          "file_name": "5milyon hakkında özelge.pdf",
+          "page_number": 3,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2017,
+          "file_name": "5milyon hakkında özelge.pdf",
+          "page_number": 2,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2028,
+          "file_name": "Belediyelere yapılan yapım işlerinde alt yüklenicilerin tevkifat sorumluluğu hk. _ Gelir İdaresi Başkanlığı.pdf",
+          "page_number": 1,
+          "score": 0.0224,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2028,
+          "file_name": "Belediyelere yapılan yapım işlerinde alt yüklenicilerin tevkifat sorumluluğu hk. _ Gelir İdaresi Başkanlığı.pdf",
+          "page_number": 1,
+          "score": 0.0221,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2015,
+          "file_name": "25022021-kdv-kismi-tevkifat-listesi.pdf",
+          "page_number": 1,
+          "score": 0.0211,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U030",
+      "group": "answerable",
+      "category": "mevzuat_cok_sayfali_olumsuz",
+      "critical": true,
+      "expected_doc_ids": [
+        2019
+      ],
+      "expected_file_names": [
+        "66-2022 KV.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2019,
+          "file_name": "66-2022 KV.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 177
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10606.4,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2019,
+          "file_name": "66-2022 KV.pdf",
+          "page_number": 3,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2019,
+          "file_name": "66-2022 KV.pdf",
+          "page_number": 42,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1,
+          "file_name": "2024 Yılında Elde Edilen Kurum Kazançları için Beyanname Düzenleme Rehberi.pdf",
+          "page_number": 240,
+          "score": 0.0221,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 266,
+          "score": 0.0211,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 267,
+          "score": 0.0203,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U031",
+      "group": "answerable",
+      "category": "vergi_stopaj_oran_artis",
+      "critical": true,
+      "expected_doc_ids": [
+        2063
+      ],
+      "expected_file_names": [
+        "yyi stpj 5 çıkması.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2063,
+          "file_name": "yyi stpj 5 çıkması.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 6
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9339.06,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2063,
+          "file_name": "yyi stpj 5 çıkması.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2063,
+          "file_name": "yyi stpj 5 çıkması.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1,
+          "file_name": "2024 Yılında Elde Edilen Kurum Kazançları için Beyanname Düzenleme Rehberi.pdf",
+          "page_number": 154,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1,
+          "file_name": "2024 Yılında Elde Edilen Kurum Kazançları için Beyanname Düzenleme Rehberi.pdf",
+          "page_number": 432,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2012,
+          "file_name": "20181101_seminersunu inşaat işleri.pdf",
+          "page_number": 48,
+          "score": 0.0227,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U032",
+      "group": "answerable",
+      "category": "ozelge_fark_iscilik",
+      "critical": false,
+      "expected_doc_ids": [
+        2018
+      ],
+      "expected_file_names": [
+        "6-fark-isciligi-117-sayili-ozelge.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2018,
+          "file_name": "6-fark-isciligi-117-sayili-ozelge.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 11
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10123.2,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2018,
+          "file_name": "6-fark-isciligi-117-sayili-ozelge.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2018,
+          "file_name": "6-fark-isciligi-117-sayili-ozelge.pdf",
+          "page_number": 2,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2034,
+          "file_name": "Gelir İdaresi Başkanlığı - Sigortalılara, Hazinece Karşılanan Prim Desteği ve Muhasebe Kaydı hk. - 2017-12-22.pdf",
+          "page_number": 2,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2034,
+          "file_name": "Gelir İdaresi Başkanlığı - Sigortalılara, Hazinece Karşılanan Prim Desteği ve Muhasebe Kaydı hk. - 2017-12-22.pdf",
+          "page_number": 1,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2058,
+          "file_name": "sgk-genelgesi-2020-20.pdf",
+          "page_number": 140,
+          "score": 0.0211,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U033",
+      "group": "answerable",
+      "category": "finans_dekont_tazminat",
+      "critical": true,
+      "expected_doc_ids": [
+        2448
+      ],
+      "expected_file_names": [
+        "Mustafa Ugur Kıdem Tazminatı dekontu.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2448,
+          "file_name": "Mustafa Ugur Kıdem Tazminatı dekontu.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 5
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9461.63,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2448,
+          "file_name": "Mustafa Ugur Kıdem Tazminatı dekontu.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2448,
+          "file_name": "Mustafa Ugur Kıdem Tazminatı dekontu.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2439,
+          "file_name": "Mehmet Sabri Gönül kıdem tazminatı ödeme dekontu.pdf",
+          "page_number": 1,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2439,
+          "file_name": "Mehmet Sabri Gönül kıdem tazminatı ödeme dekontu.pdf",
+          "page_number": 1,
+          "score": 0.0224,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2443,
+          "file_name": "Yürür Aslanoğlu kıdem taz.ödm.dekontu 10.08.23.pdf",
+          "page_number": 1,
+          "score": 0.0221,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U034",
+      "group": "answerable",
+      "category": "isg_gecici_gorev_evrak",
+      "critical": false,
+      "expected_doc_ids": [
+        2472
+      ],
+      "expected_file_names": [
+        "GEÇİCİ GÖREVLE GELEN FİRMALARDAN İSTENİLEN BELGELER. kütphane.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2472,
+          "file_name": "GEÇİCİ GÖREVLE GELEN FİRMALARDAN İSTENİLEN BELGELER. kütphane.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 3
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10972.11,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2472,
+          "file_name": "GEÇİCİ GÖREVLE GELEN FİRMALARDAN İSTENİLEN BELGELER. kütphane.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1313,
+          "file_name": "Geçici görevlendirme MONA.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2472,
+          "file_name": "GEÇİCİ GÖREVLE GELEN FİRMALARDAN İSTENİLEN BELGELER. kütphane.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2631,
+          "file_name": "SY GEÇİCİ GÖREVLENDİRME BELGESİ.docx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2559,
+          "file_name": "Alt Yüklenici Firmaların hazırlaması gereken evraklar.pdf",
+          "page_number": 2,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U035",
+      "group": "answerable",
+      "category": "ivd_iade_vazgecme",
+      "critical": true,
+      "expected_doc_ids": [
+        1880
+      ],
+      "expected_file_names": [
+        "25.04.22 İnteraktif VD Gelen Evrak Kay_t.pdf.pdf.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1880,
+          "file_name": "25.04.22 İnteraktif VD Gelen Evrak Kay_t.pdf.pdf.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 2
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9216.5,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1880,
+          "file_name": "25.04.22 İnteraktif VD Gelen Evrak Kay_t.pdf.pdf.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1882,
+          "file_name": "26.04.22 İnteraktif VD Gelen Evrak Kay_t.pdf.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1881,
+          "file_name": "26.04.22 İnteraktif VD Gelen Evrak Kay_t.pdf eki.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1950,
+          "file_name": "İnteraktif VD Gelen Evrak Kayıt 22.06.22.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1951,
+          "file_name": "İnteraktif VD Gelen Evrak Kayıt 29.07.22.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U036",
+      "group": "answerable",
+      "category": "ivd_borcu_yoktur",
+      "critical": false,
+      "expected_doc_ids": [
+        1878
+      ],
+      "expected_file_names": [
+        "03.03.2021 İnteraktif VD Gelen Evrak KayI.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1878,
+          "file_name": "03.03.2021 İnteraktif VD Gelen Evrak KayI.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 2
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 11917.07,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1878,
+          "file_name": "03.03.2021 İnteraktif VD Gelen Evrak KayI.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1901,
+          "file_name": "Yeditepe _nteraktif VD Gelen Evrak Kay_t.pdf 03.12.20.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1945,
+          "file_name": "Ödeme Emri 19.10.20.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 874,
+          "file_name": "2025 IADE_DOSYA2026032740Gii0000007 iade dilekçesi.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1868,
+          "file_name": "Geksis Raporu Uyumsuzluk İzahı 2019İnteraktif VD Gelen Evrak Kayıt.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U037",
+      "group": "answerable",
+      "category": "personel_adli_sicil",
+      "critical": false,
+      "expected_doc_ids": [
+        1819
+      ],
+      "expected_file_names": [
+        "Ayhan Alkan adli-sicil-kaydi.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1819,
+          "file_name": "Ayhan Alkan adli-sicil-kaydi.pdf",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "pdf",
+          "active_chunks": 7
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9641.48,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1819,
+          "file_name": "Ayhan Alkan adli-sicil-kaydi.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1823,
+          "file_name": "Ayhan Alkan yerlesim-yeri-ve-diger-adres.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1822,
+          "file_name": "Ayhan Alkan nüfus-kayit-ornegi.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1809,
+          "file_name": "Yakup Alkan adli-sicil-kaydi.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1798,
+          "file_name": "Ayhan Alkan adli-sicil-kaydi.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U038",
+      "group": "answerable",
+      "category": "taranmis_pdf_mevzuat",
+      "critical": false,
+      "expected_doc_ids": [
+        9
+      ],
+      "expected_file_names": [
+        "kar_dağtıtım_sunum_2014_2.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 9,
+          "file_name": "kar_dağtıtım_sunum_2014_2.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 149
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10910.07,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 9,
+          "file_name": "kar_dağtıtım_sunum_2014_2.pdf",
+          "page_number": 21,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 9,
+          "file_name": "kar_dağtıtım_sunum_2014_2.pdf",
+          "page_number": 22,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 7,
+          "file_name": "Muhasebe kayıt örnekleri.xlsx",
+          "page_number": 1,
+          "score": 0.0187,
+          "search_source": "L2"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2077,
+          "file_name": "ANKARA YMM ODASI SUNUM  25.SAYFA.pdf",
+          "page_number": 66,
+          "score": 0.0176,
+          "search_source": "L2"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2047,
+          "file_name": "Yurt dışına yapılan araç kiralama işinin vergi kanunları açısından değerlendirilmesi hk. - 2016-04-18.pdf",
+          "page_number": null,
+          "score": 0.0161,
+          "search_source": "L1"
+        }
+      ]
+    },
+    {
+      "id": "U039",
+      "group": "answerable",
+      "category": "taranmis_pdf_vergi_rehber",
+      "critical": false,
+      "expected_doc_ids": [
+        12
+      ],
+      "expected_file_names": [
+        "vergi_iade_alc_mahs_ilskn_rehber.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 12,
+          "file_name": "vergi_iade_alc_mahs_ilskn_rehber.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 85
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9675.51,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 12,
+          "file_name": "vergi_iade_alc_mahs_ilskn_rehber.pdf",
+          "page_number": 6,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 12,
+          "file_name": "vergi_iade_alc_mahs_ilskn_rehber.pdf",
+          "page_number": 5,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 321,
+          "score": 0.0205,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1,
+          "file_name": "2024 Yılında Elde Edilen Kurum Kazançları için Beyanname Düzenleme Rehberi.pdf",
+          "page_number": 544,
+          "score": 0.0179,
+          "search_source": "L2"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2039,
+          "file_name": "KurumlarVergisiRehberi2019.pdf",
+          "page_number": 351,
+          "score": 0.0176,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U040",
+      "group": "answerable",
+      "category": "taranmis_pdf_site_yonetimi",
+      "critical": false,
+      "expected_doc_ids": [
+        612
+      ],
+      "expected_file_names": [
+        "Site yönetimi.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 612,
+          "file_name": "Site yönetimi.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 2
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10473.9,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 612,
+          "file_name": "Site yönetimi.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 609,
+          "file_name": "Olimpos C binasında 16 numaralı dairede oturuyorum.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 609,
+          "file_name": "Olimpos C binasında 16 numaralı dairede oturuyorum.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 612,
+          "file_name": "Site yönetimi.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 610,
+          "file_name": "Site yönetimi 11.04.2023.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U041",
+      "group": "answerable",
+      "category": "taranmis_pdf_teknik_olcu",
+      "critical": false,
+      "expected_doc_ids": [
+        660
+      ],
+      "expected_file_names": [
+        "Mutfak önlüğü.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 660,
+          "file_name": "Mutfak önlüğü.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 4
+        }
+      ],
+      "top1_hit": false,
+      "top5_hit": true,
+      "latency_ms": 10504.51,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 661,
+          "file_name": "Mutfak önlüğü.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 660,
+          "file_name": "Mutfak önlüğü.pdf",
+          "page_number": 3,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 660,
+          "file_name": "Mutfak önlüğü.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 661,
+          "file_name": "Mutfak önlüğü.xlsx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 752,
+          "file_name": "mutfak önlüğü pdf kalıp.pdf",
+          "page_number": 1,
+          "score": 0.0224,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U042",
+      "group": "answerable",
+      "category": "taranmis_pdf_teknik_olcu",
+      "critical": false,
+      "expected_doc_ids": [
+        672
+      ],
+      "expected_file_names": [
+        "ismek kalıpta kullanılan işaretler, ölçü alma teknikleri vs.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 672,
+          "file_name": "ismek kalıpta kullanılan işaretler, ölçü alma teknikleri vs.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 9
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10673.78,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 672,
+          "file_name": "ismek kalıpta kullanılan işaretler, ölçü alma teknikleri vs.pdf",
+          "page_number": 8,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 671,
+          "file_name": "ismek kalıpta kullanılan işaretler, ölçü alma teknikleri vs.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 668,
+          "file_name": "ismek giyimde kesim teknikleri.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 672,
+          "file_name": "ismek kalıpta kullanılan işaretler, ölçü alma teknikleri vs.pdf",
+          "page_number": 8,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 671,
+          "file_name": "ismek kalıpta kullanılan işaretler, ölçü alma teknikleri vs.docx",
+          "page_number": null,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U043",
+      "group": "answerable",
+      "category": "taranmis_pdf_olumsuz_birim",
+      "critical": true,
+      "expected_doc_ids": [
+        683
+      ],
+      "expected_file_names": [
+        "bernette çanta dikis-talimatlari-Olcu.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 683,
+          "file_name": "bernette çanta dikis-talimatlari-Olcu.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 10
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10716.65,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 683,
+          "file_name": "bernette çanta dikis-talimatlari-Olcu.pdf",
+          "page_number": 5,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 683,
+          "file_name": "bernette çanta dikis-talimatlari-Olcu.pdf",
+          "page_number": 7,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 684,
+          "file_name": "bernette-bluz SewingProject-Rome-EN.pdf",
+          "page_number": 13,
+          "score": 0.0211,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 684,
+          "file_name": "bernette-bluz SewingProject-Rome-EN.pdf",
+          "page_number": 16,
+          "score": 0.0208,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 660,
+          "file_name": "Mutfak önlüğü.pdf",
+          "page_number": 1,
+          "score": 0.0197,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U044",
+      "group": "answerable",
+      "category": "taranmis_pdf_beyanname_seri",
+      "critical": true,
+      "expected_doc_ids": [
+        833
+      ],
+      "expected_file_names": [
+        "Mehmet Salih Şengül Muhtasar 2.Dönem.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 833,
+          "file_name": "Mehmet Salih Şengül Muhtasar 2.Dönem.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 25
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 11403.12,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 833,
+          "file_name": "Mehmet Salih Şengül Muhtasar 2.Dönem.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 835,
+          "file_name": "Mehmet Salih Şengül Muhtasar 4.Dönem.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 834,
+          "file_name": "Mehmet Salih Şengül Muhtasar 3.Dönem.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 833,
+          "file_name": "Mehmet Salih Şengül Muhtasar 2.Dönem.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 835,
+          "file_name": "Mehmet Salih Şengül Muhtasar 4.Dönem.pdf",
+          "page_number": 2,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U045",
+      "group": "answerable",
+      "category": "taranmis_pdf_beyanname_seri",
+      "critical": true,
+      "expected_doc_ids": [
+        835
+      ],
+      "expected_file_names": [
+        "Mehmet Salih Şengül Muhtasar 4.Dönem.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 835,
+          "file_name": "Mehmet Salih Şengül Muhtasar 4.Dönem.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 26
+        }
+      ],
+      "top1_hit": false,
+      "top5_hit": true,
+      "latency_ms": 9958.29,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 833,
+          "file_name": "Mehmet Salih Şengül Muhtasar 2.Dönem.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 834,
+          "file_name": "Mehmet Salih Şengül Muhtasar 3.Dönem.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 835,
+          "file_name": "Mehmet Salih Şengül Muhtasar 4.Dönem.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 835,
+          "file_name": "Mehmet Salih Şengül Muhtasar 4.Dönem.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 833,
+          "file_name": "Mehmet Salih Şengül Muhtasar 2.Dönem.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U046",
+      "group": "answerable",
+      "category": "taranmis_pdf_beyanname",
+      "critical": true,
+      "expected_doc_ids": [
+        846
+      ],
+      "expected_file_names": [
+        "vildan hn 2.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 846,
+          "file_name": "vildan hn 2.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 32
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10770.26,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 846,
+          "file_name": "vildan hn 2.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 847,
+          "file_name": "vildan hn.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 846,
+          "file_name": "vildan hn 2.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 833,
+          "file_name": "Mehmet Salih Şengül Muhtasar 2.Dönem.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 847,
+          "file_name": "vildan hn.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U047",
+      "group": "answerable",
+      "category": "taranmis_pdf_mevzuat_sinir",
+      "critical": true,
+      "expected_doc_ids": [
+        2064
+      ],
+      "expected_file_names": [
+        "özel mevzuat sirküleri 2019176.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2064,
+          "file_name": "özel mevzuat sirküleri 2019176.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 555
+        }
+      ],
+      "top1_hit": false,
+      "top5_hit": true,
+      "latency_ms": 10268.4,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2030,
+          "file_name": "Binek oto.pdf",
+          "page_number": 2,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2064,
+          "file_name": "özel mevzuat sirküleri 2019176.pdf",
+          "page_number": 11,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2064,
+          "file_name": "özel mevzuat sirküleri 2019176.pdf",
+          "page_number": 5,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1,
+          "file_name": "2024 Yılında Elde Edilen Kurum Kazançları için Beyanname Düzenleme Rehberi.pdf",
+          "page_number": 201,
+          "score": 0.0217,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1,
+          "file_name": "2024 Yılında Elde Edilen Kurum Kazançları için Beyanname Düzenleme Rehberi.pdf",
+          "page_number": 211,
+          "score": 0.0211,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U048",
+      "group": "answerable",
+      "category": "taranmis_pdf_teblig_enflasyon",
+      "critical": true,
+      "expected_doc_ids": [
+        2076
+      ],
+      "expected_file_names": [
+        "555 nolu tebliğ 30.12.23.pdf"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2076,
+          "file_name": "555 nolu tebliğ 30.12.23.pdf",
+          "is_indexed": 1,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 225
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10011.72,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2076,
+          "file_name": "555 nolu tebliğ 30.12.23.pdf",
+          "page_number": 5,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2076,
+          "file_name": "555 nolu tebliğ 30.12.23.pdf",
+          "page_number": 12,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2080,
+          "file_name": "Vergi Düzenlemeleri Kapsamında Enflasyon Düzeltmesi 07.08.2024.pdf",
+          "page_number": 6,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2080,
+          "file_name": "Vergi Düzenlemeleri Kapsamında Enflasyon Düzeltmesi 07.08.2024.pdf",
+          "page_number": 7,
+          "score": 0.0217,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2071,
+          "file_name": "176 nolu sirkuler 01.11.2024.pdf",
+          "page_number": 1,
+          "score": 0.0211,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U049",
+      "group": "answerable",
+      "category": "isg_talimat_docx",
+      "critical": false,
+      "expected_doc_ids": [
+        210
+      ],
+      "expected_file_names": [
+        "ŞİRKET PERSONEL YATAKHANESİNDE UYULACAK ESASLAR İLE İLGİLİ TALİMAT.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 210,
+          "file_name": "ŞİRKET PERSONEL YATAKHANESİNDE UYULACAK ESASLAR İLE İLGİLİ TALİMAT.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 1
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9314.31,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 210,
+          "file_name": "ŞİRKET PERSONEL YATAKHANESİNDE UYULACAK ESASLAR İLE İLGİLİ TALİMAT.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 207,
+          "file_name": "Mutfak ve Yemekhane Talimatı.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2598,
+          "file_name": "Deniz OSGB-Rams İşe Giriş Prosedürü REVİZE-2.pdf",
+          "page_number": 28,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2598,
+          "file_name": "Deniz OSGB-Rams İşe Giriş Prosedürü REVİZE-2.pdf",
+          "page_number": 28,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1226,
+          "file_name": "12-İşçi Sağlığı ve İş Güvenliği İç Yönetmeliği.docx",
+          "page_number": null,
+          "score": 0.0227,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U050",
+      "group": "answerable",
+      "category": "isg_yuksekte_olumsuz_birim",
+      "critical": true,
+      "expected_doc_ids": [
+        216
+      ],
+      "expected_file_names": [
+        "YÜKSEKTE ÇALIŞMA TALİMATI.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 216,
+          "file_name": "YÜKSEKTE ÇALIŞMA TALİMATI.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 15
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10179.3,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 216,
+          "file_name": "YÜKSEKTE ÇALIŞMA TALİMATI.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 216,
+          "file_name": "YÜKSEKTE ÇALIŞMA TALİMATI.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1226,
+          "file_name": "12-İşçi Sağlığı ve İş Güvenliği İç Yönetmeliği.docx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 223,
+          "file_name": "SEÇ-İSG-HE-07-YÜKSEKTE ÇALIŞMA VE MERDİVEN.docx",
+          "page_number": null,
+          "score": 0.0217,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 223,
+          "file_name": "SEÇ-İSG-HE-07-YÜKSEKTE ÇALIŞMA VE MERDİVEN.docx",
+          "page_number": null,
+          "score": 0.0211,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U051",
+      "group": "answerable",
+      "category": "isg_makina_docx",
+      "critical": false,
+      "expected_doc_ids": [
+        228
+      ],
+      "expected_file_names": [
+        "SEÇ-İSG-HE-25-İŞ MAKİNASINDA VE YÜKSEKTE ÇALIŞAMLARDA.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 228,
+          "file_name": "SEÇ-İSG-HE-25-İŞ MAKİNASINDA VE YÜKSEKTE ÇALIŞAMLARDA.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 7
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 8728.67,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 228,
+          "file_name": "SEÇ-İSG-HE-25-İŞ MAKİNASINDA VE YÜKSEKTE ÇALIŞAMLARDA.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 228,
+          "file_name": "SEÇ-İSG-HE-25-İŞ MAKİNASINDA VE YÜKSEKTE ÇALIŞAMLARDA.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1234,
+          "file_name": "9-İSG Genel Talimatı.pdf",
+          "page_number": 1,
+          "score": 0.0221,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2598,
+          "file_name": "Deniz OSGB-Rams İşe Giriş Prosedürü REVİZE-2.pdf",
+          "page_number": 16,
+          "score": 0.0217,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2058,
+          "file_name": "sgk-genelgesi-2020-20.pdf",
+          "page_number": 56,
+          "score": 0.0214,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U052",
+      "group": "answerable",
+      "category": "hgs_basvuru_docx",
+      "critical": true,
+      "expected_doc_ids": [
+        473
+      ],
+      "expected_file_names": [
+        "HGS başvurusu.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 473,
+          "file_name": "HGS başvurusu.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 7
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10460.44,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 473,
+          "file_name": "HGS başvurusu.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 473,
+          "file_name": "HGS başvurusu.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 472,
+          "file_name": "HGS BAŞVURU-2017-995 ek-4 (00000002).pdf",
+          "page_number": 2,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 472,
+          "file_name": "HGS BAŞVURU-2017-995 ek-4 (00000002).pdf",
+          "page_number": 2,
+          "score": 0.0221,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1288,
+          "file_name": "Ulaştırma Bakanlığı.docx",
+          "page_number": null,
+          "score": 0.0211,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U053",
+      "group": "answerable",
+      "category": "banka_kredi_benzer_ayrimi",
+      "critical": false,
+      "expected_doc_ids": [
+        475
+      ],
+      "expected_file_names": [
+        "Rotatif Nakit Kredi Kullandırım Talep Formu HAlkbank.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 475,
+          "file_name": "Rotatif Nakit Kredi Kullandırım Talep Formu HAlkbank.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 3
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9797.93,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 475,
+          "file_name": "Rotatif Nakit Kredi Kullandırım Talep Formu HAlkbank.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 485,
+          "file_name": "Vakıfbank nakit kredi kullandıırm formu.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 475,
+          "file_name": "Rotatif Nakit Kredi Kullandırım Talep Formu HAlkbank.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 479,
+          "file_name": "Teminat Mektubu Talep Formu Halkbank.docx",
+          "page_number": null,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1115,
+          "file_name": "2022 06 Ömer Erdoğan KDV Dekontu.pdf",
+          "page_number": 2,
+          "score": 0.0227,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U054",
+      "group": "answerable",
+      "category": "banka_kredi_benzer_ayrimi",
+      "critical": true,
+      "expected_doc_ids": [
+        485
+      ],
+      "expected_file_names": [
+        "Vakıfbank nakit kredi kullandıırm formu.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 485,
+          "file_name": "Vakıfbank nakit kredi kullandıırm formu.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 6
+        }
+      ],
+      "top1_hit": false,
+      "top5_hit": true,
+      "latency_ms": 9668.04,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 475,
+          "file_name": "Rotatif Nakit Kredi Kullandırım Talep Formu HAlkbank.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 485,
+          "file_name": "Vakıfbank nakit kredi kullandıırm formu.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 485,
+          "file_name": "Vakıfbank nakit kredi kullandıırm formu.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 484,
+          "file_name": "Vakıfbank Kredi Kullandırım Taahhütnamesi.pdf",
+          "page_number": 1,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 492,
+          "file_name": "ÇEK TEVDİ BORDROSU VAKIFBANK.docx",
+          "page_number": null,
+          "score": 0.0224,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U055",
+      "group": "answerable",
+      "category": "tablo_ucret_docx",
+      "critical": false,
+      "expected_doc_ids": [
+        1244
+      ],
+      "expected_file_names": [
+        "TÜRKİYE MYM MESLEK VE SINAV ÜCRETLERİ.DOCX"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1244,
+          "file_name": "TÜRKİYE MYM MESLEK VE SINAV ÜCRETLERİ.DOCX",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 2
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 12217.08,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1244,
+          "file_name": "TÜRKİYE MYM MESLEK VE SINAV ÜCRETLERİ.DOCX",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1240,
+          "file_name": "F.73 Gezici Sınav Merkezi Yer Kullanım Sözleşmesi.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1244,
+          "file_name": "TÜRKİYE MYM MESLEK VE SINAV ÜCRETLERİ.DOCX",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1245,
+          "file_name": "Usul ve Esaslar.pdf",
+          "page_number": 2,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1245,
+          "file_name": "Usul ve Esaslar.pdf",
+          "page_number": 2,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U056",
+      "group": "answerable",
+      "category": "teminat_iade_docx",
+      "critical": true,
+      "expected_doc_ids": [
+        1274
+      ],
+      "expected_file_names": [
+        "Nakit Teminat iad.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1274,
+          "file_name": "Nakit Teminat iad.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 1
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10699.06,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1274,
+          "file_name": "Nakit Teminat iad.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1284,
+          "file_name": "Teminat mektubu iadesi.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1737,
+          "file_name": "taşyapı AsgariDestek_28062024_233015.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1708,
+          "file_name": "Taşyapı AsgariDestek_29052024_140100.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 166,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U057",
+      "group": "answerable",
+      "category": "personel_fesih_olumsuz",
+      "critical": true,
+      "expected_doc_ids": [
+        1308
+      ],
+      "expected_file_names": [
+        "İab askerlik.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1308,
+          "file_name": "İab askerlik.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 2
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9717.78,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1308,
+          "file_name": "İab askerlik.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1308,
+          "file_name": "İab askerlik.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2068,
+          "file_name": "İş kanunu.pdf",
+          "page_number": 14,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2058,
+          "file_name": "sgk-genelgesi-2020-20.pdf",
+          "page_number": 222,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2675,
+          "file_name": "Ahmet Albayrak askerlik-durum-belgesi-sorgulama.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U058",
+      "group": "answerable",
+      "category": "sgk_tutanak_docx",
+      "critical": false,
+      "expected_doc_ids": [
+        1465
+      ],
+      "expected_file_names": [
+        "Tutanak Bayram Karaman.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1465,
+          "file_name": "Tutanak Bayram Karaman.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 1
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9904.87,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1465,
+          "file_name": "Tutanak Bayram Karaman.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1315,
+          "file_name": "Geçici görevlendirme ayazğa rams.DOCX",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1308,
+          "file_name": "İab askerlik.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1467,
+          "file_name": "sgk muhtelif dilekçe örnekleri.docx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 27,
+          "file_name": "Abdulmuttalip Aydoğan İAB 02 08 26.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U059",
+      "group": "answerable",
+      "category": "geksis_seri_docx",
+      "critical": true,
+      "expected_doc_ids": [
+        1851
+      ],
+      "expected_file_names": [
+        "V.D. GEKSİS 2017 CEVAP.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1851,
+          "file_name": "V.D. GEKSİS 2017 CEVAP.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 4
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9941.95,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1851,
+          "file_name": "V.D. GEKSİS 2017 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1851,
+          "file_name": "V.D. GEKSİS 2017 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1853,
+          "file_name": "V.D. GEKSİS 2019 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1856,
+          "file_name": "V.D. GEKSİS cevap.docx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1855,
+          "file_name": "V.D. GEKSİS 2021 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U060",
+      "group": "answerable",
+      "category": "geksis_seri_docx",
+      "critical": true,
+      "expected_doc_ids": [
+        1852
+      ],
+      "expected_file_names": [
+        "V.D. GEKSİS 2018 CEVAP.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1852,
+          "file_name": "V.D. GEKSİS 2018 CEVAP.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 4
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10029.49,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1852,
+          "file_name": "V.D. GEKSİS 2018 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1852,
+          "file_name": "V.D. GEKSİS 2018 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1856,
+          "file_name": "V.D. GEKSİS cevap.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1853,
+          "file_name": "V.D. GEKSİS 2019 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1855,
+          "file_name": "V.D. GEKSİS 2021 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U061",
+      "group": "answerable",
+      "category": "geksis_seri_docx",
+      "critical": false,
+      "expected_doc_ids": [
+        1853
+      ],
+      "expected_file_names": [
+        "V.D. GEKSİS 2019 CEVAP.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1853,
+          "file_name": "V.D. GEKSİS 2019 CEVAP.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 3
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9757.52,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1853,
+          "file_name": "V.D. GEKSİS 2019 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1855,
+          "file_name": "V.D. GEKSİS 2021 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1854,
+          "file_name": "V.D. GEKSİS 2020 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1868,
+          "file_name": "Geksis Raporu Uyumsuzluk İzahı 2019İnteraktif VD Gelen Evrak Kayıt.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1852,
+          "file_name": "V.D. GEKSİS 2018 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U062",
+      "group": "answerable",
+      "category": "geksis_seri_docx_olumsuz",
+      "critical": true,
+      "expected_doc_ids": [
+        1855
+      ],
+      "expected_file_names": [
+        "V.D. GEKSİS 2021 CEVAP.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1855,
+          "file_name": "V.D. GEKSİS 2021 CEVAP.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 4
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 11233.83,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1855,
+          "file_name": "V.D. GEKSİS 2021 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1885,
+          "file_name": "28.04.22 İnteraktif VD Gelen Evrak Kay_t.pdf.pdf Geksis Raporu cevabı.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1884,
+          "file_name": "28.04.22 İnteraktif VD Gelen Evrak Kay_t.pdf.pdf Eki.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1855,
+          "file_name": "V.D. GEKSİS 2021 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1885,
+          "file_name": "28.04.22 İnteraktif VD Gelen Evrak Kay_t.pdf.pdf Geksis Raporu cevabı.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U063",
+      "group": "answerable",
+      "category": "geksis_seri_docx",
+      "critical": false,
+      "expected_doc_ids": [
+        1856
+      ],
+      "expected_file_names": [
+        "V.D. GEKSİS cevap.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1856,
+          "file_name": "V.D. GEKSİS cevap.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 5
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9841.21,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1856,
+          "file_name": "V.D. GEKSİS cevap.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1851,
+          "file_name": "V.D. GEKSİS 2017 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 890,
+          "file_name": "Dilek Yavuz GMSI Tahakkuku 2020.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1056,
+          "file_name": "Ömer Erdoğan 2023 01 Geçici Vergi Tahakkuku.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 895,
+          "file_name": "Dilek Yavuz GMSI Tahakkuku 2025.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U064",
+      "group": "answerable",
+      "category": "arabuluculuk_docx",
+      "critical": false,
+      "expected_doc_ids": [
+        1953
+      ],
+      "expected_file_names": [
+        "Belirleme.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1953,
+          "file_name": "Belirleme.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 1
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9960.7,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1953,
+          "file_name": "Belirleme.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1952,
+          "file_name": "Anlaşma belgesi.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1956,
+          "file_name": "İlk oturum.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1954,
+          "file_name": "Bilgilendirme.docx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1952,
+          "file_name": "Anlaşma belgesi.docx",
+          "page_number": null,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U065",
+      "group": "answerable",
+      "category": "ibraname_docx",
+      "critical": false,
+      "expected_doc_ids": [
+        2477
+      ],
+      "expected_file_names": [
+        "Rams İbraname.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2477,
+          "file_name": "Rams İbraname.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 1
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10894.74,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2477,
+          "file_name": "Rams İbraname.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1962,
+          "file_name": "Rams finans.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2125,
+          "file_name": "muavin_17969234_1725859256692.xlsx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2121,
+          "file_name": "1 2024_Enflasyonmuh_sablon_FCC.xlsx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1962,
+          "file_name": "Rams finans.xlsx",
+          "page_number": null,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U066",
+      "group": "answerable",
+      "category": "gorev_tanimi_docx",
+      "critical": false,
+      "expected_doc_ids": [
+        2599
+      ],
+      "expected_file_names": [
+        "Operatörü görev tanımı.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2599,
+          "file_name": "Operatörü görev tanımı.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 4
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9940.3,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2599,
+          "file_name": "Operatörü görev tanımı.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2599,
+          "file_name": "Operatörü görev tanımı.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2597,
+          "file_name": "9312.02 BEDEN İŞÇİSİ (İNŞAAT).docx",
+          "page_number": null,
+          "score": 0.0231,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 181,
+          "file_name": "ORGANİZASYON ŞEMASI VE GÖREV TANIMLARI.docx",
+          "page_number": null,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1010,
+          "file_name": "10 Mart Servis Sağlayıcı Katılımcı Taahhütnamesi .pdf",
+          "page_number": 3,
+          "score": 0.0224,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U067",
+      "group": "answerable",
+      "category": "gorevlendirme_docx",
+      "critical": false,
+      "expected_doc_ids": [
+        2616,
+        2617
+      ],
+      "expected_file_names": [
+        "iga nihat kıymak.docx",
+        "iga onur keleş.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2616,
+          "file_name": "iga nihat kıymak.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 5
+        },
+        {
+          "id": 2617,
+          "file_name": "iga onur keleş.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 5
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9953.01,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2616,
+          "file_name": "iga nihat kıymak.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2617,
+          "file_name": "iga onur keleş.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2616,
+          "file_name": "iga nihat kıymak.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2618,
+          "file_name": "iga ömer özdemir.docx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1773,
+          "file_name": "3 İGA basvuru_24052018_131418.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U068",
+      "group": "answerable",
+      "category": "gorevlendirme_docx",
+      "critical": false,
+      "expected_doc_ids": [
+        2634
+      ],
+      "expected_file_names": [
+        "ey GEÇİCİ GÖREVLENDİRME BELGESİ.docx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2634,
+          "file_name": "ey GEÇİCİ GÖREVLENDİRME BELGESİ.docx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "word",
+          "active_chunks": 3
+        }
+      ],
+      "top1_hit": false,
+      "top5_hit": true,
+      "latency_ms": 10248.89,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2623,
+          "file_name": "GEÇİCİ GÖREVLENDİRME BELGESİ.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2634,
+          "file_name": "ey GEÇİCİ GÖREVLENDİRME BELGESİ.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2632,
+          "file_name": "ZY GEÇİCİ GÖREVLENDİRME BELGESİ.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2625,
+          "file_name": "Hy GEÇİCİ GÖREVLENDİRME BELGESİ.docx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2629,
+          "file_name": "My GEÇİCİ GÖREVLENDİRME BELGESİ.docx",
+          "page_number": null,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U069",
+      "group": "answerable",
+      "category": "excel_banka_hareketleri",
+      "critical": true,
+      "expected_doc_ids": [
+        150
+      ],
+      "expected_file_names": [
+        "Ayhan Alkan ev detay.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 150,
+          "file_name": "Ayhan Alkan ev detay.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 22
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10459.88,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 150,
+          "file_name": "Ayhan Alkan ev detay.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 150,
+          "file_name": "Ayhan Alkan ev detay.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 152,
+          "file_name": "Fişler 2024-26.xlsx",
+          "page_number": 1,
+          "score": 0.0187,
+          "search_source": "L2"
+        },
+        {
+          "rank": 4,
+          "doc_id": 152,
+          "file_name": "Fişler 2024-26.xlsx",
+          "page_number": 1,
+          "score": 0.0185,
+          "search_source": "L2"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2087,
+          "file_name": "özsermaye hesap detayı.xlsx",
+          "page_number": 1,
+          "score": 0.0182,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U070",
+      "group": "answerable",
+      "category": "excel_fis_dokumu",
+      "critical": true,
+      "expected_doc_ids": [
+        152
+      ],
+      "expected_file_names": [
+        "Fişler 2024-26.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 152,
+          "file_name": "Fişler 2024-26.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 5037
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10763.01,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 152,
+          "file_name": "Fişler 2024-26.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 152,
+          "file_name": "Fişler 2024-26.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 151,
+          "file_name": "Fişler 2018-2023.xlsx",
+          "page_number": 1,
+          "score": 0.0171,
+          "search_source": "L2"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2121,
+          "file_name": "1 2024_Enflasyonmuh_sablon_FCC.xlsx",
+          "page_number": null,
+          "score": 0.0161,
+          "search_source": "L1"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2075,
+          "file_name": "2024_Enflasyonmuh_sablon_FCC.xlsx",
+          "page_number": null,
+          "score": 0.0159,
+          "search_source": "L1"
+        }
+      ]
+    },
+    {
+      "id": "U071",
+      "group": "answerable",
+      "category": "excel_yakit_rapor",
+      "critical": false,
+      "expected_doc_ids": [
+        155
+      ],
+      "expected_file_names": [
+        "Po Çalışma 2024-26.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 155,
+          "file_name": "Po Çalışma 2024-26.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 678
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 11072.07,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 155,
+          "file_name": "Po Çalışma 2024-26.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 155,
+          "file_name": "Po Çalışma 2024-26.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1962,
+          "file_name": "Rams finans.xlsx",
+          "page_number": 1,
+          "score": 0.0197,
+          "search_source": "L2"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1964,
+          "file_name": "Taşyapı vs.xlsx",
+          "page_number": 1,
+          "score": 0.0194,
+          "search_source": "L2"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1404,
+          "file_name": "2024 Muhtasar Dökümleri.xlsx",
+          "page_number": 1,
+          "score": 0.019,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U072",
+      "group": "answerable",
+      "category": "excel_rehber_iletisim",
+      "critical": false,
+      "expected_doc_ids": [
+        156
+      ],
+      "expected_file_names": [
+        "Telefon Numaraları.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 156,
+          "file_name": "Telefon Numaraları.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 49
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10521.64,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 156,
+          "file_name": "Telefon Numaraları.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 156,
+          "file_name": "Telefon Numaraları.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 473,
+          "file_name": "HGS başvurusu.docx",
+          "page_number": null,
+          "score": 0.0211,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2058,
+          "file_name": "sgk-genelgesi-2020-20.pdf",
+          "page_number": 51,
+          "score": 0.0205,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 648,
+          "file_name": "Konut 23.03.26.pdf",
+          "page_number": 10,
+          "score": 0.02,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U073",
+      "group": "answerable",
+      "category": "excel_fatura_taslak",
+      "critical": true,
+      "expected_doc_ids": [
+        158
+      ],
+      "expected_file_names": [
+        "fatura z.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 158,
+          "file_name": "fatura z.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 48
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10823.5,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 158,
+          "file_name": "fatura z.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 158,
+          "file_name": "fatura z.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1961,
+          "file_name": "Rams excel 14.02.25 yedekten kopya.xlsx",
+          "page_number": null,
+          "score": 0.0224,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1961,
+          "file_name": "Rams excel 14.02.25 yedekten kopya.xlsx",
+          "page_number": null,
+          "score": 0.0217,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 152,
+          "file_name": "Fişler 2024-26.xlsx",
+          "page_number": 1,
+          "score": 0.0197,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U074",
+      "group": "answerable",
+      "category": "excel_cek_cizelge",
+      "critical": true,
+      "expected_doc_ids": [
+        159
+      ],
+      "expected_file_names": [
+        "wıncor çek.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 159,
+          "file_name": "wıncor çek.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 40
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10847.35,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 159,
+          "file_name": "wıncor çek.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 159,
+          "file_name": "wıncor çek.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2148,
+          "file_name": "Tokal filemaker cari.xlsx",
+          "page_number": null,
+          "score": 0.0221,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2073,
+          "file_name": "2023_Enflasyonmuh_sablon_FCC.xlsx",
+          "page_number": null,
+          "score": 0.0214,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2148,
+          "file_name": "Tokal filemaker cari.xlsx",
+          "page_number": null,
+          "score": 0.0211,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U075",
+      "group": "answerable",
+      "category": "excel_bordro_cok_dosya_ayrimi",
+      "critical": true,
+      "expected_doc_ids": [
+        538
+      ],
+      "expected_file_names": [
+        "NOVA.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 538,
+          "file_name": "NOVA.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 63
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10719.72,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 538,
+          "file_name": "NOVA.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 538,
+          "file_name": "NOVA.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2591,
+          "file_name": "Ömer Özdemir Alt Yüklenici Pers.İşe Giriş KAPAK.xlsx",
+          "page_number": null,
+          "score": 0.0217,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2591,
+          "file_name": "Ömer Özdemir Alt Yüklenici Pers.İşe Giriş KAPAK.xlsx",
+          "page_number": null,
+          "score": 0.02,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 539,
+          "file_name": "Nurol ve Etibor Sonar Bordro.xlsx",
+          "page_number": 1,
+          "score": 0.0194,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U076",
+      "group": "answerable",
+      "category": "excel_bordro_cok_dosya_ayrimi",
+      "critical": true,
+      "expected_doc_ids": [
+        543
+      ],
+      "expected_file_names": [
+        "Tuğlacılar.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 543,
+          "file_name": "Tuğlacılar.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 19
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 9945.74,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 543,
+          "file_name": "Tuğlacılar.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1382,
+          "file_name": "2026 muhtasar dökümü.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1382,
+          "file_name": "2026 muhtasar dökümü.xlsx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1398,
+          "file_name": "2018 Muhtasar Dökümleri.xlsx",
+          "page_number": null,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1398,
+          "file_name": "2018 Muhtasar Dökümleri.xlsx",
+          "page_number": null,
+          "score": 0.0224,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U077",
+      "group": "answerable",
+      "category": "excel_puantaj",
+      "critical": false,
+      "expected_doc_ids": [
+        1346
+      ],
+      "expected_file_names": [
+        "Puantaj.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1346,
+          "file_name": "Puantaj.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 49
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10465.21,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1346,
+          "file_name": "Puantaj.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1346,
+          "file_name": "Puantaj.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 503,
+          "file_name": "Zirve 2026 bordro.xlsx",
+          "page_number": null,
+          "score": 0.0224,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 503,
+          "file_name": "Zirve 2026 bordro.xlsx",
+          "page_number": null,
+          "score": 0.0221,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 535,
+          "file_name": "Zirve Zemin 2023 bordro.xlsx",
+          "page_number": 1,
+          "score": 0.0194,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U078",
+      "group": "answerable",
+      "category": "excel_finans_hakedis",
+      "critical": true,
+      "expected_doc_ids": [
+        1962
+      ],
+      "expected_file_names": [
+        "Rams finans.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1962,
+          "file_name": "Rams finans.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 34
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10493.42,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1962,
+          "file_name": "Rams finans.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1962,
+          "file_name": "Rams finans.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2477,
+          "file_name": "Rams İbraname.docx",
+          "page_number": 1,
+          "score": 0.0194,
+          "search_source": "L2"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1346,
+          "file_name": "Puantaj.xlsx",
+          "page_number": 1,
+          "score": 0.019,
+          "search_source": "L2"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1961,
+          "file_name": "Rams excel 14.02.25 yedekten kopya.xlsx",
+          "page_number": 1,
+          "score": 0.0187,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U079",
+      "group": "answerable",
+      "category": "excel_muavin_cari",
+      "critical": true,
+      "expected_doc_ids": [
+        1964
+      ],
+      "expected_file_names": [
+        "Taşyapı vs.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 1964,
+          "file_name": "Taşyapı vs.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 76
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10304.01,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1964,
+          "file_name": "Taşyapı vs.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1964,
+          "file_name": "Taşyapı vs.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 539,
+          "file_name": "Nurol ve Etibor Sonar Bordro.xlsx",
+          "page_number": 1,
+          "score": 0.0197,
+          "search_source": "L2"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 6,
+          "score": 0.0194,
+          "search_source": "L2"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 83,
+          "score": 0.019,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U080",
+      "group": "answerable",
+      "category": "excel_malzeme_cikis",
+      "critical": false,
+      "expected_doc_ids": [
+        2805
+      ],
+      "expected_file_names": [
+        "ayazağa Rams Kopya Malzeme Çıkış Formu - AYAZAĞA.xlsx"
+      ],
+      "expected_doc_states": [
+        {
+          "id": 2805,
+          "file_name": "ayazağa Rams Kopya Malzeme Çıkış Formu - AYAZAĞA.xlsx",
+          "is_indexed": 1,
+          "health_status": "healthy",
+          "category": "excel",
+          "active_chunks": 2
+        }
+      ],
+      "top1_hit": true,
+      "top5_hit": true,
+      "latency_ms": 10626.17,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2805,
+          "file_name": "ayazağa Rams Kopya Malzeme Çıkış Formu - AYAZAĞA.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2805,
+          "file_name": "ayazağa Rams Kopya Malzeme Çıkış Formu - AYAZAĞA.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1961,
+          "file_name": "Rams excel 14.02.25 yedekten kopya.xlsx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1961,
+          "file_name": "Rams excel 14.02.25 yedekten kopya.xlsx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2057,
+          "file_name": "ismmmoAsgari İşçilik Uygulamalarıkısa.pdf",
+          "page_number": 40,
+          "score": 0.0224,
+          "search_source": "L3"
+        }
+      ]
+    }
+  ],
+  "missing_ambiguous_records": [
+    {
+      "id": "U081",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unindexed_ocr",
+      "expected_doc_states": [
+        {
+          "id": 186,
+          "file_name": "Vinç Kaldırma Elelmanları Kontrol Formu.pdf",
+          "is_indexed": 0,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 10177.14,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 16,
+          "file_name": "23124_mobil_vinc_1797115_101335_1031137 (1).pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 17,
+          "file_name": "23124_mobil_vinc_1798457_101404_1031977 (1).pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 16,
+          "file_name": "23124_mobil_vinc_1797115_101335_1031137 (1).pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 17,
+          "file_name": "23124_mobil_vinc_1798457_101404_1031977 (1).pdf",
+          "page_number": 2,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1226,
+          "file_name": "12-İşçi Sağlığı ve İş Güvenliği İç Yönetmeliği.docx",
+          "page_number": null,
+          "score": 0.0214,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U082",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unindexed_ocr",
+      "expected_doc_states": [
+        {
+          "id": 318,
+          "file_name": "Acil Durum Raporu.pdf",
+          "is_indexed": 0,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 10145.43,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2598,
+          "file_name": "Deniz OSGB-Rams İşe Giriş Prosedürü REVİZE-2.pdf",
+          "page_number": 23,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2598,
+          "file_name": "Deniz OSGB-Rams İşe Giriş Prosedürü REVİZE-2.pdf",
+          "page_number": 23,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 422,
+          "file_name": "msds-motorin Güvenlik Bildirim Formu.pdf",
+          "page_number": 4,
+          "score": 0.0227,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2058,
+          "file_name": "sgk-genelgesi-2020-20.pdf",
+          "page_number": 56,
+          "score": 0.0224,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 315,
+          "file_name": "Acil Durum Müdahale Prosedürü.pdf",
+          "page_number": 3,
+          "score": 0.0221,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U083",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unindexed_ocr",
+      "expected_doc_states": [
+        {
+          "id": 371,
+          "file_name": "Caner Karataş İşaretçi Sapancı 30.11.16 TMMOB.pdf",
+          "is_indexed": 0,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 10254.15,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 402,
+          "file_name": "34 HP 3011 Trafik 14.11.16.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1828,
+          "file_name": "Faaliyet_Belgesi 11.11.22.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2770,
+          "file_name": "Mehmet Sabri Gönül Yüksekte Çalışma Sertifikası.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2792,
+          "file_name": "İbrahim Çapar Yüksekte Çalışma Sertifikası.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2598,
+          "file_name": "Deniz OSGB-Rams İşe Giriş Prosedürü REVİZE-2.pdf",
+          "page_number": 8,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U084",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unindexed_ocr",
+      "expected_doc_states": [
+        {
+          "id": 424,
+          "file_name": "ramak kala kaza formu.pdf",
+          "is_indexed": 0,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 8775.04,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 243,
+          "file_name": "5-İGA TAKİP.XLSX",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 246,
+          "file_name": "8-RAMAK KALA-UYGUNSUZLUK-DÖF TAKİP ÇİZELGESİ_.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2598,
+          "file_name": "Deniz OSGB-Rams İşe Giriş Prosedürü REVİZE-2.pdf",
+          "page_number": 28,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 422,
+          "file_name": "msds-motorin Güvenlik Bildirim Formu.pdf",
+          "page_number": 2,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1,
+          "file_name": "2024 Yılında Elde Edilen Kurum Kazançları için Beyanname Düzenleme Rehberi.pdf",
+          "page_number": 358,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U085",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_doc_states": [
+        {
+          "id": 154,
+          "file_name": "Mazot fifo MiktarliTutarliRapor.xls",
+          "is_indexed": 0,
+          "health_status": "unsupported",
+          "category": "excel",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 11221.12,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 304,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 305,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 594,
+          "file_name": "Po Çalışma.xlsx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 594,
+          "file_name": "Po Çalışma.xlsx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2039,
+          "file_name": "KurumlarVergisiRehberi2019.pdf",
+          "page_number": 329,
+          "score": 0.0227,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U086",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_doc_states": [
+        {
+          "id": 184,
+          "file_name": "Taşkınlar inşaat risk degerlendirme.doc",
+          "is_indexed": 0,
+          "health_status": "unsupported",
+          "category": "word",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 9968.53,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 183,
+          "file_name": "Taşkınlar inşaat RİSK RAPORU DEĞERLENDİRME FORMU.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 183,
+          "file_name": "Taşkınlar inşaat RİSK RAPORU DEĞERLENDİRME FORMU.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2050,
+          "file_name": "bakış 2018 01.pdf",
+          "page_number": 153,
+          "score": 0.0197,
+          "search_source": "L2"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1226,
+          "file_name": "12-İşçi Sağlığı ve İş Güvenliği İç Yönetmeliği.docx",
+          "page_number": 1,
+          "score": 0.0194,
+          "search_source": "L2"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2598,
+          "file_name": "Deniz OSGB-Rams İşe Giriş Prosedürü REVİZE-2.pdf",
+          "page_number": 11,
+          "score": 0.019,
+          "search_source": "L2"
+        }
+      ]
+    },
+    {
+      "id": "U087",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_doc_states": [
+        {
+          "id": 1377,
+          "file_name": "İstanbul Zemin Genel Kurul.doc",
+          "is_indexed": 0,
+          "health_status": "unsupported",
+          "category": "word",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 9713.15,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1369,
+          "file_name": "internetten örnek.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1373,
+          "file_name": "IcYonerge_133881456102856478.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1227,
+          "file_name": "2-Disiplin yönetmeliği.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1373,
+          "file_name": "IcYonerge_133881456102856478.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1227,
+          "file_name": "2-Disiplin yönetmeliği.pdf",
+          "page_number": 1,
+          "score": 0.0217,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U088",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_doc_states": [
+        {
+          "id": 2224,
+          "file_name": "10001356925 - İSTANBUL ZEMİN MÜHEN.İNŞ.SAN.VE TİC.A.Ş. - 69763239 - 69763239_Tahsilat 7.xls",
+          "is_indexed": 0,
+          "health_status": "unsupported",
+          "category": "excel",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 10007.71,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1452,
+          "file_name": "6661.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 1003,
+          "file_name": "Trabzon 2023 02 Dekont tahsilat_makbuzu-file.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 891,
+          "file_name": "Dilek Yavuz GMSI Tahakkuku 2021.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1095,
+          "file_name": "2023 07 Ömer Erdoğan KDV Tahakkuku.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 368,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U089",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_doc_states": [
+        {
+          "id": 265,
+          "file_name": "Atama Yazısı 001.jpg",
+          "is_indexed": 0,
+          "health_status": "unsupported",
+          "category": "image",
+          "active_chunks": 0
+        },
+        {
+          "id": 1033,
+          "file_name": "İrsaliye görüntüsü.jpeg",
+          "is_indexed": 0,
+          "health_status": "unsupported",
+          "category": "image",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 9328.66,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 195,
+          "file_name": "Çalışan temsilcisi atama yazısı.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 194,
+          "file_name": "Çalışan temsilcisi atama yazısı thy.docx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1260,
+          "file_name": "3-sağlık ve güvenlik koordinatörü atama yazısı.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2055,
+          "file_name": "dönemsonu işlemleri.pdf",
+          "page_number": 45,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 572,
+          "file_name": "Asım Cem Acartürk cep tlf. 19.06.17.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U090",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_doc_states": [
+        {
+          "id": 821,
+          "file_name": "6IN-20260514T011632Z-3-001.zip",
+          "is_indexed": 0,
+          "health_status": "unsupported",
+          "category": "archive",
+          "active_chunks": 0
+        },
+        {
+          "id": 2807,
+          "file_name": "İŞ İZİN FORMLARI.rar",
+          "is_indexed": 0,
+          "health_status": "unsupported",
+          "category": "archive",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 10257.93,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2058,
+          "file_name": "sgk-genelgesi-2020-20.pdf",
+          "page_number": 109,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2058,
+          "file_name": "sgk-genelgesi-2020-20.pdf",
+          "page_number": 42,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2654,
+          "file_name": "GEÇİCİ GÖREV FORMU zrs (003).docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 157,
+          "file_name": "Yapılacak İşler Listesi.xlsx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 83,
+          "file_name": "Fatih Furkan Alkan İGB 20 06 26 güncelleme.pdf",
+          "page_number": 1,
+          "score": 0.0227,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U091",
+      "group": "missing_or_ambiguous",
+      "sub_type": "empty_doc",
+      "expected_doc_states": [
+        {
+          "id": 2171,
+          "file_name": "Nilgün Tokuç.docx",
+          "is_indexed": 0,
+          "health_status": "empty",
+          "category": "word",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 10411.88,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2170,
+          "file_name": "Nilgün Tokuç Ve_Sozlesme_3_12_2016 (21).pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2169,
+          "file_name": "Nilgün Tokuç Ve_Sozlesme_3_12_2016 (20).pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2169,
+          "file_name": "Nilgün Tokuç Ve_Sozlesme_3_12_2016 (20).pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1297,
+          "file_name": "korona GEÇİCİ GÖREVLENDİRME BELGESİ ÖRNEĞİ.docx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2170,
+          "file_name": "Nilgün Tokuç Ve_Sozlesme_3_12_2016 (21).pdf",
+          "page_number": 7,
+          "score": 0.0227,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U092",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unindexed_ocr",
+      "expected_doc_states": [
+        {
+          "id": 2754,
+          "file_name": "Efraim Yüksel Sağlık Raporu 06.09.21.pdf",
+          "is_indexed": 0,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 0
+        },
+        {
+          "id": 2780,
+          "file_name": "Yürür Aslanoğlu iş sözleşmesi.pdf",
+          "is_indexed": 0,
+          "health_status": "partial_ocr",
+          "category": "pdf",
+          "active_chunks": 0
+        }
+      ],
+      "latency_ms": 10368.27,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2011,
+          "file_name": "17 resul kurt.pdf",
+          "page_number": 4,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2753,
+          "file_name": "Efraim Yüksel 16 St.Eğitim 19.11.21.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1401,
+          "file_name": "2021 Muhtasar Dökümleri.xlsx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1239,
+          "file_name": "F.24 Mesleki Yeterlilik Belgesi kullanım sözleşmesi.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2776,
+          "file_name": "Yürür Aslanoğlu 16.St. Eğitim 19.11.21.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U093",
+      "group": "missing_or_ambiguous",
+      "sub_type": "nonexistent_in_archive",
+      "expected_doc_states": [],
+      "latency_ms": 10050.25,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 249,
+          "file_name": ".INA-ISG-FRM-067 Yapım  İşleri Alt Yüklenici Doküman Kontrol Listesi.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 249,
+          "file_name": ".INA-ISG-FRM-067 Yapım  İşleri Alt Yüklenici Doküman Kontrol Listesi.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1852,
+          "file_name": "V.D. GEKSİS 2018 CEVAP.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1868,
+          "file_name": "Geksis Raporu Uyumsuzluk İzahı 2019İnteraktif VD Gelen Evrak Kayıt.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1870,
+          "file_name": "Geksis eksiklik yazısı 26.08.21 2020 2.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U094",
+      "group": "missing_or_ambiguous",
+      "sub_type": "nonexistent_in_archive",
+      "expected_doc_states": [],
+      "latency_ms": 9918.59,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 477,
+          "file_name": "TEMİNATMEKTUBUTALEPFORMU Ziraat.docx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 481,
+          "file_name": "Teminat mektubu talep formu QNB.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1284,
+          "file_name": "Teminat mektubu iadesi.docx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 1904,
+          "file_name": "2 Haciz Bildirisi Fadime Porsuk Kaya 21mlp1h4951q79.pdf_17-02-2026 09_53.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1886,
+          "file_name": "3-4-5-6 KDV Düzeltme İnteraktif VD Gelen Evrak Kayıt.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U095",
+      "group": "missing_or_ambiguous",
+      "sub_type": "nonexistent_in_archive",
+      "expected_doc_states": [],
+      "latency_ms": 9190.96,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 1404,
+          "file_name": "2024 Muhtasar Dökümleri.xlsx",
+          "page_number": null,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 158,
+          "file_name": "fatura z.xlsx",
+          "page_number": null,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 1404,
+          "file_name": "2024 Muhtasar Dökümleri.xlsx",
+          "page_number": null,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2049,
+          "file_name": "asgari-iscilik-2017-listesi.xlsx",
+          "page_number": null,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 1360,
+          "file_name": "2016 BA BS.xlsx",
+          "page_number": null,
+          "score": 0.0221,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U096",
+      "group": "missing_or_ambiguous",
+      "sub_type": "nonexistent_in_archive",
+      "expected_doc_states": [],
+      "latency_ms": 9057.11,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2058,
+          "file_name": "sgk-genelgesi-2020-20.pdf",
+          "page_number": 203,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 2057,
+          "file_name": "ismmmoAsgari İşçilik Uygulamalarıkısa.pdf",
+          "page_number": 18,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2040,
+          "file_name": "Mali Rehber.pdf",
+          "page_number": 193,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 2039,
+          "file_name": "KurumlarVergisiRehberi2019.pdf",
+          "page_number": 169,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2058,
+          "file_name": "sgk-genelgesi-2020-20.pdf",
+          "page_number": 85,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U097",
+      "group": "missing_or_ambiguous",
+      "sub_type": "ambiguous_multiple_docs",
+      "expected_doc_states": [],
+      "latency_ms": 9725.08,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 13,
+          "file_name": "11 Bos dekorasyon 07 11 26 1.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 14,
+          "file_name": "11 Bos dekorasyon 07 11 26 2.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 14,
+          "file_name": "11 Bos dekorasyon 07 11 26 2.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 13,
+          "file_name": "11 Bos dekorasyon 07 11 26 1.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 2040,
+          "file_name": "Mali Rehber.pdf",
+          "page_number": 93,
+          "score": 0.0224,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U098",
+      "group": "missing_or_ambiguous",
+      "sub_type": "ambiguous_multiple_years",
+      "expected_doc_states": [],
+      "latency_ms": 12519.1,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 647,
+          "file_name": "Dask 23.03.26.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 652,
+          "file_name": "Dask 23.03.24.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 651,
+          "file_name": "Dask 23.03.23.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 650,
+          "file_name": "Dask 23.03.22.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 653,
+          "file_name": "Dask 23.03.25.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U099",
+      "group": "missing_or_ambiguous",
+      "sub_type": "conflicting_or_updated_party",
+      "expected_doc_states": [],
+      "latency_ms": 13389.36,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 649,
+          "file_name": "Dask 23.03.22 Zeyl.pdf",
+          "page_number": 1,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 650,
+          "file_name": "Dask 23.03.22.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 651,
+          "file_name": "Dask 23.03.23.pdf",
+          "page_number": 1,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 652,
+          "file_name": "Dask 23.03.24.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 649,
+          "file_name": "Dask 23.03.22 Zeyl.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    },
+    {
+      "id": "U100",
+      "group": "missing_or_ambiguous",
+      "sub_type": "conflicting_periods",
+      "expected_doc_states": [],
+      "latency_ms": 10787.9,
+      "top_results": [
+        {
+          "rank": 1,
+          "doc_id": 2039,
+          "file_name": "KurumlarVergisiRehberi2019.pdf",
+          "page_number": 356,
+          "score": 0.0246,
+          "search_source": "L3"
+        },
+        {
+          "rank": 2,
+          "doc_id": 847,
+          "file_name": "vildan hn.pdf",
+          "page_number": 1,
+          "score": 0.0242,
+          "search_source": "L3"
+        },
+        {
+          "rank": 3,
+          "doc_id": 2020,
+          "file_name": "7338.pdf",
+          "page_number": 12,
+          "score": 0.0238,
+          "search_source": "L3"
+        },
+        {
+          "rank": 4,
+          "doc_id": 847,
+          "file_name": "vildan hn.pdf",
+          "page_number": 1,
+          "score": 0.0234,
+          "search_source": "L3"
+        },
+        {
+          "rank": 5,
+          "doc_id": 846,
+          "file_name": "vildan hn 2.pdf",
+          "page_number": 1,
+          "score": 0.0231,
+          "search_source": "L3"
+        }
+      ]
+    }
+  ]
+}

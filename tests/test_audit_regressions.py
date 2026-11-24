@@ -39,6 +39,13 @@ def test_query_planner_avoids_false_yiufe_code_and_maliyet_analytics(tmp_path: P
     plan_exact = planner.plan_query("Vakıfbank belgesini getir, tarih ve kredi tutarı nedir?")
     assert plan_exact.strategy == ResearchStrategy.EXACT_DOCUMENT
 
+    # Tekil fatura / PDF alanı okuma sorguları STRUCTURED_ANALYTICS'e düşmemeli
+    plan_inv = planner.plan_query(
+        "Boş Dekorasyon tarafından kesilen ikinci faturada (26-2.pdf) KDV dahil ödenecek toplam tutar nedir?"
+    )
+    assert plan_inv.strategy != ResearchStrategy.STRUCTURED_ANALYTICS
+    assert plan_inv.requires_math is False
+
     # Gerçek analitik sorgusu hâlâ STRUCTURED_ANALYTICS kalmalı
     plan_calc = planner.plan_query("Toplam personel maaş maliyeti ve ortalama hakediş hesapla")
     assert plan_calc.strategy == ResearchStrategy.STRUCTURED_ANALYTICS
@@ -423,7 +430,7 @@ def test_provider_analyze_query_for_search_extracts_json_and_matches_ctx(monkeyp
             json={"done": True, "done_reason": "stop", "response": "Sentez yanıtı."},
         )
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr("httpx.post", fake_post)
     analysis = provider.analyze_query_for_search("şu bizim arkadaş ali yoldaş hakkında bilgi ver")
     assert analysis is not None
     assert analysis["entities"] == ["Ali Yoldaş"]
@@ -442,7 +449,7 @@ def test_provider_analyze_query_for_search_extracts_json_and_matches_ctx(monkeyp
     def fake_bad(url, json=None, timeout=None, trust_env=None):
         return httpx.Response(200, request=httpx.Request("POST", url), json={"done": True, "response": "bozuk cikti"})
 
-    monkeypatch.setattr(httpx, "post", fake_bad)
+    monkeypatch.setattr("httpx.post", fake_bad)
     assert provider.analyze_query_for_search("test") is None
 
 

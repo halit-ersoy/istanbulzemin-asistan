@@ -10,6 +10,7 @@ Faz 0 hedefleri:
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -69,19 +70,80 @@ class EngineModel:
         chunk_overlap: int = 200,
         use_structural_chunking: bool = True,
         build_hierarchical_profiles: bool = True,
+        qdrant_path: Optional[Path | str] = None,
+        collection_name: Optional[str] = None,
+        embedding_model: Optional[str] = None,
+        profile_name: Optional[str] = None,
     ) -> None:
+        from models.settings_model import resolve_runtime_profile
+
         self.security_policy = security_policy
         self.use_structural_chunking = use_structural_chunking
         self.build_hierarchical_profiles = build_hierarchical_profiles
+        clean_profile_name = (
+            profile_name
+            if profile_name and str(profile_name).strip() not in {"custom", "default", "memory"}
+            else None
+        )
+        if str(db_path) != ":memory:" or clean_profile_name or qdrant_path or collection_name or embedding_model:
+            resolved_profile = resolve_runtime_profile(
+                profile_name=clean_profile_name,
+                db_path=db_path if str(db_path) != ":memory:" else None,
+                qdrant_path=qdrant_path,
+                collection_name=collection_name,
+                embedding_model=embedding_model,
+            )
+            effective_db = (
+                resolved_profile["db_path"]
+                if str(db_path) != ":memory:" or clean_profile_name
+                else ":memory:"
+            )
+            effective_qdrant = resolved_profile["qdrant_path"] if str(effective_db) != ":memory:" or qdrant_path else None
+            effective_collection = resolved_profile["collection_name"]
+            effective_model = resolved_profile["embedding_model"]
+        else:
+            effective_db = ":memory:"
+            effective_qdrant = None
+            effective_collection = (
+                (collection_name or "").strip()
+                or os.getenv("ISTANBULZEMIN_QDRANT_COLLECTION", "").strip()
+                or "istanbulzemin_archive"
+            )
+            effective_model = (
+                (embedding_model or "").strip()
+                or os.getenv("ISTANBULZEMIN_EMBEDDING_MODEL", "").strip()
+                or "embeddinggemma"
+            )
+            resolved_profile = {
+                "profile_name": "memory",
+                "profile_file": None,
+                "db_path": ":memory:",
+                "qdrant_path": None,
+                "collection_name": effective_collection,
+                "embedding_model": effective_model,
+            }
+        self.runtime_profile = resolved_profile
         self.extractor = ExtractorModel(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
         self.structure_service = DocumentStructureService(
             max_chunk_chars=min(chunk_size, 1000),
             chunk_overlap_chars=min(chunk_overlap, 120),
         )
         self.filesystem = FilesystemModel(security_policy=security_policy, extractor=self.extractor)
-        self.catalog = CatalogModel(db_path=db_path)
-        self.ollama = OllamaModel()
-        self.vector_store = VectorStoreService(db_path=db_path)
+        expected_digest = resolved_profile.get("model_digest") if isinstance(resolved_profile, dict) else None
+        self.catalog = CatalogModel(db_path=effective_db)
+        if resolved_profile.get("followed_active_profile"):
+            self.catalog.bind_active_profile(resolved_profile.get("profile_file"), resolved_profile.get("profile_name"))
+        self.ollama = OllamaModel(
+            embedding_model=effective_model,
+            expected_model_digest=expected_digest,
+        )
+        self.vector_store = VectorStoreService(
+            db_path=effective_db,
+            collection_name=effective_collection,
+            qdrant_path=effective_qdrant,
+            embedding_model=effective_model,
+            expected_model_digest=expected_digest,
+        )
         self.catalog.register_close_hook(self.vector_store.close)
         if self.vector_store.enabled and not self.vector_store.collection_exists():
             if self.catalog._conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone():
@@ -121,6 +183,112 @@ class EngineModel:
             self.use_structural_chunking,
             vector_store=self.vector_store,
         )
+        if str(effective_db) != ":memory:":
+            try:
+                from services.profile_switch_service import register_profile_switch_listener
+                register_profile_switch_listener(self)
+            except Exception:
+                pass
+
+    def reload_runtime_profile(
+        self,
+        profile_path: Optional[Path | str] = None,
+        profile_name: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Profil geçişi sonrasında katalog, vektör mağazası, Ollama ve alt servis referanslarını yeniden bağlar."""
+        from models.settings_model import resolve_runtime_profile
+
+        resolved_profile = resolve_runtime_profile(
+            profile_name=profile_name,
+            profile_path=profile_path,
+        )
+        effective_db = resolved_profile["db_path"]
+        effective_qdrant = resolved_profile["qdrant_path"]
+        effective_collection = resolved_profile["collection_name"]
+        effective_model = resolved_profile["embedding_model"]
+        expected_digest = resolved_profile.get("model_digest")
+
+        old_catalog = getattr(self, "catalog", None)
+        old_vs = getattr(self, "vector_store", None)
+
+        new_catalog = CatalogModel(db_path=effective_db)
+        if resolved_profile.get("followed_active_profile"):
+            new_catalog.bind_active_profile(resolved_profile.get("profile_file"), resolved_profile.get("profile_name"))
+        new_ollama = OllamaModel(
+            embedding_model=effective_model,
+            expected_model_digest=expected_digest,
+        )
+        if old_catalog is not None and hasattr(self, "ollama") and self.ollama is not None:
+            llm_name = getattr(self.ollama, "llm_model", None)
+            if isinstance(llm_name, str) and llm_name.strip():
+                new_ollama.llm_model = llm_name
+            if hasattr(self.ollama, "deep_think_enabled"):
+                new_ollama.deep_think_enabled = getattr(self.ollama, "deep_think_enabled", False)
+
+        # Önce aynı Qdrant dizinini tutabilecek eski mağazayı kapat
+        if old_vs is not None:
+            try:
+                old_vs.close()
+            except Exception:
+                pass
+        if old_catalog is not None:
+            try:
+                old_catalog._reloaded_catalog = new_catalog
+            except Exception:
+                pass
+            try:
+                old_catalog.close()
+            except Exception:
+                pass
+
+        new_vs = VectorStoreService(
+            db_path=effective_db,
+            collection_name=effective_collection,
+            qdrant_path=effective_qdrant,
+            embedding_model=effective_model,
+            expected_model_digest=expected_digest,
+        )
+        new_catalog.register_close_hook(new_vs.close)
+
+        self.runtime_profile = resolved_profile
+        self.catalog = new_catalog
+        self.ollama = new_ollama
+        self.vector_store = new_vs
+
+        self.profile_service = DocumentProfileService(catalog=self.catalog, ollama=self.ollama)
+        self.deep_index_service = DeepIndexService(
+            catalog=self.catalog,
+            ollama=self.ollama,
+            profile_service=self.profile_service,
+        )
+        self.worker = IndexingWorker(deep_index_service=self.deep_index_service, vector_store=self.vector_store)
+        self.retrieval_service = RetrievalService(
+            catalog=self.catalog,
+            ollama=self.ollama,
+            vector_store=self.vector_store,
+        )
+        self.analytics_service = AnalyticsService(catalog=self.catalog)
+        self.relation_service = RelationService(catalog=self.catalog)
+        self.research_service = ResearchService(
+            catalog=self.catalog,
+            retrieval_service=self.retrieval_service,
+            ollama=self.ollama,
+            provider=self.provider,
+            analytics_service=self.analytics_service,
+            relation_service=self.relation_service,
+        )
+        from services.ingestion_service import IngestionService
+        self.ingestion_service = IngestionService(
+            self.catalog,
+            self.security_policy,
+            self.filesystem,
+            self.structure_service,
+            self.ollama,
+            self.build_hierarchical_profiles,
+            self.use_structural_chunking,
+            vector_store=self.vector_store,
+        )
+        return dict(self.runtime_profile)
 
     def reindex_vectors(
         self,
@@ -347,15 +515,39 @@ class EngineModel:
 
     def search_vector(self, query: str, top_k: int = 10) -> list[SearchHit]:
         """Yoğun vektör (embedding) benzerliği ile Qdrant veya SQLite üzerinden anlamsal arama yapar."""
-        q_vec = self.ollama.embed_text(query)
-        use_qdrant = (
+        if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
+            q_vec = self.ollama.embed_text(query, input_role="query")
+        else:
+            q_vec = self.ollama.embed_text(query)
+        q_model = self.retrieval_service._infer_query_model(q_vec)
+
+        has_qdrant = (
             self.vector_store.enabled
             and self.vector_store.count_level_points(3) > 0
         )
-        if use_qdrant:
-            aligned_q = self.retrieval_service._align_query_vector(
-                query, q_vec, self.vector_store.collection_dim()
+        if has_qdrant:
+            q_ok, aligned_q, q_stat = self.retrieval_service._check_qdrant_compatibility(
+                query, q_vec, query_model=q_model
             )
+            self.retrieval_service.last_retrieval_status = {
+                "mode": (
+                    "dense_qdrant" if q_stat.get("dense_used")
+                    else ("hash_qdrant" if q_ok else (
+                        "fts_offline_fallback"
+                        if q_stat.get("fallback_reason") == "embedding_model_offline_fts_fallback"
+                        else "fts_model_mismatch_fallback"
+                    ))
+                ),
+                "dense_used": bool(q_stat.get("dense_used")) if q_ok else False,
+                "fts_used": False,
+                "fallback_reason": q_stat.get("fallback_reason"),
+                "warning_message": q_stat.get("warning_message"),
+                "query_model": q_model,
+                "index_model": q_stat.get("index_model"),
+                "index_dim": q_stat.get("index_dim"),
+            }
+            if not q_ok:
+                return []
             q_hits = self.vector_store.search(aligned_q, level=3, limit=top_k, min_score=0.16)
             if not q_hits:
                 return []
@@ -402,10 +594,39 @@ class EngineModel:
             WHERE d.is_deleted=0 AND v.is_active=1 LIMIT 513
         """).fetchall()]
         if len(rows) > 512:
+            self.retrieval_service.last_retrieval_status = {
+                "mode": "fts_lexical_only",
+                "dense_used": False,
+                "fts_used": False,
+                "fallback_reason": "qdrant_unavailable_large_catalog",
+                "warning_message": "Büyük katalogda Qdrant çevrimdışı; vektör taraması yerine FTS5 kullanılmalıdır.",
+                "query_model": q_model,
+                "index_model": None,
+                "index_dim": None,
+            }
             return []  # Large catalogs use FTS until Qdrant is restored.
-        aligned_q = self.retrieval_service._align_query_vector(
-            query, q_vec, self.retrieval_service._detect_stored_dim(rows)
+        s_ok, aligned_q, s_stat = self.retrieval_service._check_sqlite_compatibility(
+            query, q_vec, rows, query_model=q_model
         )
+        self.retrieval_service.last_retrieval_status = {
+            "mode": (
+                "dense_sqlite" if (s_ok and s_stat.get("dense_used"))
+                else ("hash_sqlite" if s_ok else (
+                    "fts_offline_fallback"
+                    if s_stat.get("fallback_reason") == "embedding_model_offline_fts_fallback"
+                    else ("fts_model_mismatch_fallback" if s_stat.get("fallback_reason") else "fts_lexical_only")
+                ))
+            ),
+            "dense_used": bool(s_stat.get("dense_used")) if s_ok else False,
+            "fts_used": False,
+            "fallback_reason": s_stat.get("fallback_reason"),
+            "warning_message": s_stat.get("warning_message"),
+            "query_model": q_model,
+            "index_model": s_stat.get("index_model"),
+            "index_dim": s_stat.get("index_dim"),
+        }
+        if not s_ok:
+            return []
         scored = []
         for r in rows:
             emb_raw = r.get("embedding_json")
@@ -1155,6 +1376,37 @@ class EngineModel:
             getattr(prepared_context, "resolved_query", None) if prepared_context is not None else None
         ) or question
 
+        from services.official_document_service import (
+            ASSISTANT_IDENTITY_ANSWER,
+            is_assistant_identity_question,
+        )
+
+        if is_assistant_identity_question(effective_question):
+            prov_label = "cloud_gemini" if prefer_cloud else "local_qwen3"
+            contract = finalize_contract_fields(
+                mode="general_identity",
+                knowledge_type="general",
+                answer_text=ASSISTANT_IDENTITY_ANSWER,
+                citations=[],
+                catalog=self.catalog,
+                abstained=False,
+                verified=True,
+                extra_coverage={"provider_used": prov_label},
+            )
+            return AnswerPayload(
+                question=question,
+                answer_text=ASSISTANT_IDENTITY_ANSWER,
+                provider_used=prov_label,
+                abstained=False,
+                citations=[],
+                security_notes=[],
+                status=contract["status"],
+                coverage=contract["coverage"],
+                calculations=[],
+                warnings=[],
+                file_exports=[],
+            )
+
         plan = self.query_planner.plan_query(effective_question)
         if prepared_context is not None:
             plan.target_doc_ids = list(getattr(prepared_context, "target_doc_ids", []) or [])
@@ -1185,6 +1437,10 @@ class EngineModel:
             target_doc_ids=getattr(prepared_context, "target_doc_ids", None) if prepared_context is not None else None,
             excluded_doc_ids=getattr(prepared_context, "excluded_doc_ids", None) if prepared_context is not None else None,
         )
+        r_status = dict(getattr(self.retrieval_service, "last_retrieval_status", {}) or {})
+        r_warn = r_status.get("warning_message")
+        if r_warn and r_warn not in extra_notes:
+            extra_notes.append(r_warn)
         synth_kw: dict[str, Any] = {
             "question": effective_question,
             "hits": hits,
@@ -1199,13 +1455,18 @@ class EngineModel:
         payload = self.provider.synthesize_answer(**synth_kw)
         payload.question = question
         payload.citations = enrich_citations(payload.citations, catalog=self.catalog)
-        if prepared_context is not None and isinstance(payload.coverage, dict):
-            payload.coverage = {
-                **payload.coverage,
-                "context_used": dict(getattr(prepared_context, "context_used", {}) or {}),
-            }
+        if isinstance(payload.coverage, dict):
+            cov_upd = dict(payload.coverage)
+            if r_status and r_status.get("mode") != "uninitialized":
+                cov_upd["retrieval_status"] = r_status
+            if prepared_context is not None:
+                cov_upd["context_used"] = dict(getattr(prepared_context, "context_used", {}) or {})
+            payload.coverage = cov_upd
+        if r_warn and isinstance(payload.warnings, list) and r_warn not in payload.warnings:
+            payload.warnings.append(r_warn)
         for note in reversed(extra_notes):
-            payload.security_notes.insert(0, note)
+            if note not in payload.security_notes:
+                payload.security_notes.insert(0, note)
         return payload
 
     def stream_answer_question(
@@ -1216,9 +1477,14 @@ class EngineModel:
         local_model: Optional[str] = None,
         think_mode: Optional[bool] = None,
         prepared_context: Optional[Any] = None,
+        cancel_event: Optional[Any] = None,
     ) -> Iterator[dict[str, Any]]:
         """3 Aşamalı AI Hattını canlı adım ve token akışıyla çalıştırır."""
         from dataclasses import asdict
+
+        if cancel_event is not None and cancel_event.is_set():
+            yield {"type": "cancelled", "message": "İstek kullanıcı tarafından iptal edildi."}
+            return
 
         if prepared_context is not None and getattr(prepared_context, "needs_clarification", False):
             clar_msg = getattr(prepared_context, "clarification_question", None) or "Lütfen isteğinizi netleştirin."
@@ -1257,12 +1523,51 @@ class EngineModel:
             getattr(prepared_context, "resolved_query", None) if prepared_context is not None else None
         ) or question
 
+        from services.official_document_service import (
+            ASSISTANT_IDENTITY_ANSWER,
+            is_assistant_identity_question,
+        )
+
+        if is_assistant_identity_question(effective_question):
+            prov_label = "cloud_gemini" if prefer_cloud else "local_qwen3"
+            contract = finalize_contract_fields(
+                mode="general_identity",
+                knowledge_type="general",
+                answer_text=ASSISTANT_IDENTITY_ANSWER,
+                citations=[],
+                catalog=self.catalog,
+                abstained=False,
+                verified=True,
+                extra_coverage={"provider_used": prov_label},
+            )
+            payload = AnswerPayload(
+                question=question,
+                answer_text=ASSISTANT_IDENTITY_ANSWER,
+                provider_used=prov_label,
+                abstained=False,
+                citations=[],
+                security_notes=[],
+                status=contract["status"],
+                coverage=contract["coverage"],
+                calculations=[],
+                warnings=[],
+                file_exports=[],
+            )
+            yield {"type": "token", "delta": ASSISTANT_IDENTITY_ANSWER}
+            yield {"type": "sources", "sources": []}
+            yield {"type": "done", "payload": asdict(payload)}
+            return
+
         yield {"type": "status", "stage": "plan", "message": "1. Aşama: Sorgu analiz ediliyor…"}
         plan = self.query_planner.plan_query(effective_question)
         if prepared_context is not None:
             plan.target_doc_ids = list(getattr(prepared_context, "target_doc_ids", []) or [])
             plan.active_filters = dict(getattr(prepared_context, "active_filters", {}) or {})
             plan.context_used = dict(getattr(prepared_context, "context_used", {}) or {})
+
+        if cancel_event is not None and cancel_event.is_set():
+            yield {"type": "cancelled", "message": "İstek kullanıcı tarafından iptal edildi."}
+            return
 
         if plan.strategy in {ResearchStrategy.STRUCTURED_ANALYTICS, ResearchStrategy.DOCUMENT_SUMMARY}:
             yield {"type": "status", "stage": "research", "message": f"Strateji yürütülüyor ({plan.strategy.value})…"}
@@ -1293,6 +1598,13 @@ class EngineModel:
             target_doc_ids=getattr(prepared_context, "target_doc_ids", None) if prepared_context is not None else None,
             excluded_doc_ids=getattr(prepared_context, "excluded_doc_ids", None) if prepared_context is not None else None,
         )
+        if cancel_event is not None and cancel_event.is_set():
+            yield {"type": "cancelled", "message": "İstek kullanıcı tarafından iptal edildi."}
+            return
+        r_status = dict(getattr(self.retrieval_service, "last_retrieval_status", {}) or {})
+        r_warn = r_status.get("warning_message")
+        if r_warn and r_warn not in extra_notes:
+            extra_notes.append(r_warn)
         stream_kw: dict[str, Any] = {
             "question": effective_question,
             "hits": hits,
@@ -1305,17 +1617,29 @@ class EngineModel:
             stream_kw["local_model"] = local_model
         if think_mode is not None:
             stream_kw["think_mode"] = think_mode
+        if cancel_event is not None and "cancel_event" in inspect.signature(self.provider.stream_answer).parameters:
+            stream_kw["cancel_event"] = cancel_event
         for ev in self.provider.stream_answer(**stream_kw):
+            if cancel_event is not None and cancel_event.is_set() and ev.get("type") != "cancelled":
+                yield {"type": "cancelled", "message": "İstek kullanıcı tarafından iptal edildi."}
+                break
             if ev.get("type") == "sources":
                 ev = {**ev, "sources": enrich_citations(ev.get("sources") or [], catalog=self.catalog)}
             elif ev.get("type") == "done" and isinstance(ev.get("payload"), dict):
                 p = dict(ev["payload"])
                 p["question"] = question
                 p["citations"] = enrich_citations(p.get("citations") or [], catalog=self.catalog)
+                cov = dict(p.get("coverage") or {})
+                if r_status and r_status.get("mode") != "uninitialized":
+                    cov["retrieval_status"] = r_status
                 if prepared_context is not None:
-                    cov = dict(p.get("coverage") or {})
                     cov["context_used"] = dict(getattr(prepared_context, "context_used", {}) or {})
-                    p["coverage"] = cov
+                p["coverage"] = cov
+                if r_warn:
+                    w_list = list(p.get("warnings") or [])
+                    if r_warn not in w_list:
+                        w_list.append(r_warn)
+                    p["warnings"] = w_list
                 ev = {"type": "done", "payload": p}
             yield ev
 

@@ -1,0 +1,72 @@
+{
+  "workstream": "WS4",
+  "timestamp": "2026-11-20T12:27:08.434870+00:00",
+  "environment": "isolated_temp_catalogs + separate OS subprocesses (uvicorn, worker, writer, switch CLI, real Ollama)",
+  "live_multiprocess_switch": {
+    "passed": true,
+    "a_to_b_verified": true,
+    "b_to_a_verified": true,
+    "concurrent_accepted_count": 18,
+    "concurrent_rejected_503_count": 71,
+    "all_accepted_in_target_zero_loss_zero_dup": true,
+    "old_cli_process_blocked_without_rebind": true,
+    "stale_web_a_blocked_503": true,
+    "stale_web_b_blocked_503": true,
+    "post_ab_write_only_in_b": true,
+    "post_ba_write_only_in_a": true,
+    "v1_v2_v3_and_v2_citation_preserved": true,
+    "post_ab_session_carried_to_a_on_rollback": true
+  },
+  "crash_tests_proc_kill": [
+    {
+      "stage": "during_target_write",
+      "killed": true,
+      "boot_active_profile": "prof_a",
+      "expected_active_profile": "prof_a",
+      "post_crash_write_status": 200,
+      "seed_chat_preserved": true,
+      "passed": true
+    },
+    {
+      "stage": "before_profile_swap",
+      "killed": true,
+      "boot_active_profile": "prof_a",
+      "expected_active_profile": "prof_a",
+      "post_crash_write_status": 200,
+      "seed_chat_preserved": true,
+      "passed": true
+    },
+    {
+      "stage": "after_profile_swap",
+      "killed": true,
+      "boot_active_profile": "prof_b",
+      "expected_active_profile": "prof_b",
+      "post_crash_write_status": 200,
+      "seed_chat_preserved": true,
+      "passed": true
+    }
+  ],
+  "negative_aborts_and_restore": {
+    "wrong_digest_aborted": true,
+    "unreachable_qdrant_aborted": true,
+    "backup_and_empty_dir_restore": {
+      "backup_verified": true,
+      "verify_message": "Yedek bütünlüğü başarıyla doğrulandı (SHA-256 ve SQLite OK).",
+      "restore_success": true,
+      "recovery_duration_sec": 0.1,
+      "doc_and_version_ids_exact_match": true,
+      "historical_v2_citation_opens": true,
+      "chat_preserved": true,
+      "jobs_preserved": true,
+      "hybrid_search_works": true,
+      "original_file_download_sha_match": true,
+      "active_profile_restored": true,
+      "zero_data_loss": true
+    }
+  },
+  "subscores_status": {
+    "live_process_switch_plus2": "geçti",
+    "crash_recovery_and_restore_plus2": "geçti"
+  },
+  "status": "geçti"
+}

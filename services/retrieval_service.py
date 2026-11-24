@@ -113,6 +113,16 @@ class RetrievalService:
         self.ollama = ollama
         self.rrf_k = rrf_k
         self.vector_store = vector_store
+        self.last_retrieval_status: dict[str, Any] = {
+            "mode": "uninitialized",
+            "dense_used": False,
+            "fts_used": False,
+            "fallback_reason": None,
+            "warning_message": None,
+            "query_model": None,
+            "index_model": None,
+            "index_dim": None,
+        }
 
     def _align_query_vector(
         self,
@@ -120,10 +130,12 @@ class RetrievalService:
         query_vector: list[float],
         expected_dim: Optional[int],
     ) -> list[float]:
-        """Sorgu vektörünü hedefteki kayıtlı vektör boyutuyla (ör. eski 512d hash vs 768d embeddinggemma) uyumlu tutar."""
+        """Sorgu vektörünü hedefteki kayıtlı 512d hash boyutuyla uyumlu tutar (karma dense modeller hariç)."""
         if not expected_dim or len(query_vector) == expected_dim:
             return query_vector
-        if expected_dim == self.ollama.vector_dim:
+        if expected_dim == self.ollama.vector_dim and not self.ollama.is_embeddinggemma2_model(
+            getattr(self.ollama, "embedding_model", "")
+        ):
             return self.ollama.embed_text(query, use_remote_if_available=False)
         return query_vector
 
@@ -138,6 +150,290 @@ class RetrievalService:
                 except Exception:
                     continue
         return None
+
+    def _detect_stored_models(self, rows: list[dict[str, Any]]) -> set[str]:
+        found: set[str] = set()
+        for r in rows:
+            mdl = r.get("embedding_model")
+            if mdl and str(mdl).strip() and str(mdl).strip() != "stored":
+                found.add(str(mdl).strip())
+        return found
+
+    def _infer_query_model(self, query_vector: list[float], query_model: Optional[str] = None) -> str:
+        if query_model and str(query_model).strip():
+            return str(query_model).strip()
+        last_used = getattr(self.ollama, "last_embed_model_used", None)
+        if last_used and str(last_used).strip():
+            return str(last_used).strip()
+        if len(query_vector) == getattr(self.ollama, "vector_dim", 512):
+            return f"deterministic-hash-{len(query_vector)}"
+        return str(getattr(self.ollama, "embedding_model", "embeddinggemma"))
+
+    def _resolve_live_query_digest(self, q_mdl: str) -> Optional[str]:
+        if str(q_mdl or "").startswith("deterministic-hash-"):
+            return None
+        digest = getattr(self.ollama, "last_embed_model_digest", None)
+        if not digest and hasattr(self.ollama, "get_live_embedding_digest"):
+            digest = self.ollama.get_live_embedding_digest()
+        return str(digest).strip() if digest and str(digest).strip() else None
+
+    def _check_qdrant_compatibility(
+        self,
+        query: str,
+        query_vector: list[float],
+        query_model: Optional[str] = None,
+    ) -> tuple[bool, list[float], dict[str, Any]]:
+        q_mdl = self._infer_query_model(query_vector, query_model)
+        q_is_hash = q_mdl.startswith("deterministic-hash-")
+        q_digest = self._resolve_live_query_digest(q_mdl)
+        cat_digest = (
+            self.catalog.get_recorded_embedding_digest()
+            if hasattr(self.catalog, "get_recorded_embedding_digest")
+            else None
+        )
+        status: dict[str, Any] = {
+            "backend": "qdrant",
+            "compatible": False,
+            "dense_used": False,
+            "fallback_reason": None,
+            "warning_message": None,
+            "query_model": q_mdl,
+            "query_digest": q_digest,
+            "index_model": None,
+            "index_digest": None,
+            "catalog_digest": cat_digest,
+            "expected_digest": None,
+            "index_dim": None,
+        }
+        if self.vector_store is None or not self.vector_store.enabled or not self.vector_store.collection_exists():
+            return False, query_vector, status
+        if self.vector_store.total_points() <= 0:
+            return False, query_vector, status
+
+        col_dim = self.vector_store.collection_dim()
+        col_model = self.vector_store.collection_embedding_model()
+        col_digest = (
+            self.vector_store.collection_model_digest()
+            if hasattr(self.vector_store, "collection_model_digest")
+            else None
+        )
+        expected_model = getattr(self.vector_store, "expected_embedding_model", None)
+        expected_digest = (
+            getattr(self.vector_store, "expected_model_digest", None)
+            or getattr(self.ollama, "expected_model_digest", None)
+        )
+        status["index_dim"] = col_dim
+        status["index_model"] = col_model
+        status["index_digest"] = col_digest
+        status["expected_digest"] = expected_digest
+
+        if not col_dim:
+            return False, query_vector, status
+
+        hash_dim = getattr(self.ollama, "vector_dim", 512)
+        col_is_hash = (col_dim == hash_dim) and (
+            col_model is None or col_model.startswith("deterministic-hash-")
+        )
+        if col_is_hash:
+            if OllamaModel.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")) or (
+                expected_model and OllamaModel.is_embeddinggemma2_model(str(expected_model))
+            ):
+                status["fallback_reason"] = "embedding_model_mismatch"
+                status["warning_message"] = (
+                    f"Aktif profil '{self.ollama.embedding_model}' için Qdrant indeksi eski 512d hash formatında; "
+                    "yoğun vektör araması devre dışı bırakıldı, FTS5/sözcük araması kullanıldı."
+                )
+                return False, query_vector, status
+            aligned_q = self._align_query_vector(query, query_vector, col_dim)
+            status["compatible"] = True
+            status["dense_used"] = False
+            return True, aligned_q, status
+
+        # Hedef koleksiyon yoğun (dense) vektör koleksiyonudur.
+        if q_is_hash:
+            status["fallback_reason"] = "embedding_model_offline_fts_fallback"
+            status["warning_message"] = (
+                f"Yerel embedding modeli ({self.ollama.embedding_model}) çevrimdışı; "
+                "yoğun vektör araması yerine FTS5/sözcük araması kullanıldı."
+            )
+            return False, query_vector, status
+
+        if col_model:
+            if not OllamaModel.embedding_models_match(col_model, q_mdl):
+                status["fallback_reason"] = "embedding_model_mismatch"
+                status["warning_message"] = (
+                    f"Embedding modeli Qdrant indeksiyle uyuşmuyor (sorgu='{q_mdl}', indeks='{col_model}'); "
+                    "yoğun vektör araması devre dışı bırakıldı, FTS5/sözcük araması kullanıldı."
+                )
+                return False, query_vector, status
+            if expected_model and not OllamaModel.embedding_models_match(col_model, expected_model):
+                status["fallback_reason"] = "embedding_model_mismatch"
+                status["warning_message"] = (
+                    f"Beklenen profil modeli '{expected_model}', Qdrant koleksiyonu '{col_model}' ile uyuşmuyor; "
+                    "yoğun vektör araması devre dışı bırakıldı, FTS5/sözcük araması kullanıldı."
+                )
+                return False, query_vector, status
+        elif OllamaModel.is_embeddinggemma2_model(q_mdl) or OllamaModel.is_embeddinggemma2_model(
+            getattr(self.ollama, "embedding_model", "")
+        ):
+            status["fallback_reason"] = "embedding_model_mismatch"
+            status["warning_message"] = (
+                "Etiketsiz Qdrant koleksiyonu EmbeddingGemma 2 ile doğrulanamadı; "
+                "yoğun vektör araması devre dışı bırakıldı, FTS5/sözcük araması kullanıldı."
+            )
+            return False, query_vector, status
+
+        if len(query_vector) != col_dim:
+            status["fallback_reason"] = "embedding_model_mismatch"
+            status["warning_message"] = (
+                f"Sorgu vektör boyutu ({len(query_vector)}) indeks boyutu ({col_dim}) ile uyuşmuyor; "
+                "FTS5/sözcük araması kullanıldı."
+            )
+            return False, query_vector, status
+
+        # Aynı model etiketi altında ağırlık (digest) değişimi kontrolü
+        digest_sources: list[tuple[str, str]] = []
+        if expected_digest:
+            digest_sources.append(("profil", str(expected_digest).strip()))
+        if col_digest:
+            digest_sources.append(("qdrant", str(col_digest).strip()))
+        if cat_digest:
+            digest_sources.append(("sqlite", str(cat_digest).strip()))
+        if q_digest:
+            digest_sources.append(("canlı_model", str(q_digest).strip()))
+        unique_digests = {val for _, val in digest_sources if val}
+        if len(unique_digests) > 1:
+            detail = ", ".join(f"{src}={val[:16]}..." for src, val in digest_sources)
+            status["fallback_reason"] = "embedding_model_digest_mismatch"
+            status["warning_message"] = (
+                f"Embedding modeli ({q_mdl}) aynı etikette olsa da model ağırlık özeti (digest) uyuşmuyor "
+                f"({detail}); yoğun vektör araması devre dışı bırakıldı, FTS5/sözcük araması kullanıldı."
+            )
+            return False, query_vector, status
+
+        status["compatible"] = True
+        status["dense_used"] = True
+        return True, query_vector, status
+
+    def _check_sqlite_compatibility(
+        self,
+        query: str,
+        query_vector: list[float],
+        rows: list[dict[str, Any]],
+        query_model: Optional[str] = None,
+    ) -> tuple[bool, list[float], dict[str, Any]]:
+        q_mdl = self._infer_query_model(query_vector, query_model)
+        q_is_hash = q_mdl.startswith("deterministic-hash-")
+        q_digest = self._resolve_live_query_digest(q_mdl)
+        cat_digest = (
+            self.catalog.get_recorded_embedding_digest()
+            if hasattr(self.catalog, "get_recorded_embedding_digest")
+            else None
+        )
+        expected_digest = (
+            getattr(self.vector_store, "expected_model_digest", None)
+            or getattr(self.ollama, "expected_model_digest", None)
+        )
+        stored_dim = self._detect_stored_dim(rows)
+        stored_models = self._detect_stored_models(rows)
+        status: dict[str, Any] = {
+            "backend": "sqlite",
+            "compatible": False,
+            "dense_used": False,
+            "fallback_reason": None,
+            "warning_message": None,
+            "query_model": q_mdl,
+            "query_digest": q_digest,
+            "index_model": sorted(stored_models)[0] if len(stored_models) == 1 else (
+                f"mixed:{','.join(sorted(stored_models))}" if stored_models else None
+            ),
+            "catalog_digest": cat_digest,
+            "expected_digest": expected_digest,
+            "index_dim": stored_dim,
+        }
+        if not rows or not stored_dim:
+            return False, query_vector, status
+
+        if len(stored_models) > 1:
+            normalized_set = {OllamaModel.normalize_embedding_model_name(m) for m in stored_models}
+            if len(normalized_set) > 1:
+                status["fallback_reason"] = "embedding_model_mismatch"
+                status["warning_message"] = (
+                    f"Katalog vektörlerinde birden fazla model tespit edildi ({sorted(stored_models)}); "
+                    "yalnızca FTS5/sözcük araması kullanıldı."
+                )
+                return False, query_vector, status
+
+        stored_mdl = next(iter(stored_models), None)
+        hash_dim = getattr(self.ollama, "vector_dim", 512)
+        stored_is_hash = (stored_dim == hash_dim) and (
+            stored_mdl is None or stored_mdl.startswith("deterministic-hash-")
+        )
+        if stored_is_hash:
+            if OllamaModel.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
+                status["fallback_reason"] = "embedding_model_mismatch"
+                status["warning_message"] = (
+                    f"Aktif profil '{self.ollama.embedding_model}' için SQLite vektörleri eski 512d hash formatında; "
+                    "FTS5/sözcük araması kullanıldı."
+                )
+                return False, query_vector, status
+            aligned_q = self._align_query_vector(query, query_vector, stored_dim)
+            status["compatible"] = True
+            status["dense_used"] = False
+            return True, aligned_q, status
+
+        if q_is_hash:
+            status["fallback_reason"] = "embedding_model_offline_fts_fallback"
+            status["warning_message"] = (
+                f"Yerel embedding modeli ({self.ollama.embedding_model}) çevrimdışı; "
+                "yoğun vektör araması yerine FTS5/sözcük araması kullanıldı."
+            )
+            return False, query_vector, status
+
+        if stored_mdl and not OllamaModel.embedding_models_match(stored_mdl, q_mdl):
+            status["fallback_reason"] = "embedding_model_mismatch"
+            status["warning_message"] = (
+                f"Embedding modeli SQLite indeksiyle uyuşmuyor (sorgu='{q_mdl}', indeks='{stored_mdl}'); "
+                "FTS5/sözcük araması kullanıldı."
+            )
+            return False, query_vector, status
+
+        if stored_mdl is None and OllamaModel.is_embeddinggemma2_model(q_mdl):
+            status["fallback_reason"] = "embedding_model_mismatch"
+            status["warning_message"] = (
+                "Etiketsiz SQLite vektörleri EmbeddingGemma 2 ile doğrulanamadı; "
+                "FTS5/sözcük araması kullanıldı."
+            )
+            return False, query_vector, status
+
+        if len(query_vector) != stored_dim:
+            status["fallback_reason"] = "embedding_model_mismatch"
+            status["warning_message"] = (
+                f"Sorgu vektör boyutu ({len(query_vector)}) SQLite vektör boyutu ({stored_dim}) ile uyuşmuyor; "
+                "FTS5/sözcük araması kullanıldı."
+            )
+            return False, query_vector, status
+
+        digest_sources_sql: list[tuple[str, str]] = []
+        if expected_digest:
+            digest_sources_sql.append(("profil", str(expected_digest).strip()))
+        if cat_digest:
+            digest_sources_sql.append(("sqlite", str(cat_digest).strip()))
+        if q_digest:
+            digest_sources_sql.append(("canlı_model", str(q_digest).strip()))
+        unique_sql_digests = {val for _, val in digest_sources_sql if val}
+        if len(unique_sql_digests) > 1:
+            detail = ", ".join(f"{src}={val[:16]}..." for src, val in digest_sources_sql)
+            status["fallback_reason"] = "embedding_model_digest_mismatch"
+            status["warning_message"] = (
+                f"Embedding modeli ({q_mdl}) aynı etikette olsa da model ağırlık özeti (digest) SQLite indeksiyle uyuşmuyor "
+                f"({detail}); yoğun vektör araması devre dışı bırakıldı, FTS5/sözcük araması kullanıldı."
+            )
+            return False, query_vector, status
+
+        status["compatible"] = True
+        status["dense_used"] = True
+        return True, query_vector, status
 
     def search_multi_level(
         self,
@@ -154,14 +450,44 @@ class RetrievalService:
             return []
 
         weights = level_weights or {1: 1.0, 2: 1.2, 3: 1.5}
-        query_vector = self.ollama.embed_text(query)
+        if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
+            query_vector = self.ollama.embed_text(query, input_role="query")
+        else:
+            query_vector = self.ollama.embed_text(query)
+        query_model = self._infer_query_model(query_vector)
+
+        status_snapshot: dict[str, Any] = {
+            "mode": "fts_lexical_only",
+            "dense_used": False,
+            "fts_used": bool(include_level3),
+            "fallback_reason": None,
+            "warning_message": None,
+            "query_model": query_model,
+            "index_model": None,
+            "index_dim": None,
+        }
+        q_ok, _, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
+        if q_stat.get("index_dim") is not None or q_stat.get("fallback_reason"):
+            status_snapshot["index_model"] = q_stat.get("index_model")
+            status_snapshot["index_dim"] = q_stat.get("index_dim")
+            status_snapshot["fallback_reason"] = q_stat.get("fallback_reason")
+            status_snapshot["warning_message"] = q_stat.get("warning_message")
+            if q_ok:
+                status_snapshot["dense_used"] = bool(q_stat.get("dense_used"))
+                status_snapshot["mode"] = "dense_qdrant_hybrid" if q_stat.get("dense_used") else "hash_qdrant_hybrid"
+            elif q_stat.get("fallback_reason") == "embedding_model_offline_fts_fallback":
+                status_snapshot["mode"] = "fts_offline_fallback"
+            elif q_stat.get("fallback_reason"):
+                status_snapshot["mode"] = "fts_model_mismatch_fallback"
 
         candidate_scores: dict[str, float] = {}
         candidate_items: dict[str, MultiLevelSearchResult] = {}
 
         # 1. Seviye: Belge Anlam Kartları (document_profiles)
         if include_level1:
-            l1_results = self._search_level1_document_profiles(query, query_vector, limit=top_k * 2)
+            l1_results = self._search_level1_document_profiles(
+                query, query_vector, limit=top_k * 2, query_model=query_model
+            )
             self._fuse_level_results(
                 results=l1_results,
                 level=1,
@@ -172,7 +498,9 @@ class RetrievalService:
 
         # 2. Seviye: Bölüm Anlam Kartları (section_profiles)
         if include_level2:
-            l2_results = self._search_level2_section_profiles(query, query_vector, limit=top_k * 2)
+            l2_results = self._search_level2_section_profiles(
+                query, query_vector, limit=top_k * 2, query_model=query_model
+            )
             self._fuse_level_results(
                 results=l2_results,
                 level=2,
@@ -183,7 +511,13 @@ class RetrievalService:
 
         # 3. Seviye: Orijinal Parçalar (chunks) FTS5 + Vektör Hibrit
         if include_level3:
-            l3_results = self._search_level3_chunks(query, query_vector, limit=top_k * 3)
+            l3_results = self._search_level3_chunks(
+                query,
+                query_vector,
+                limit=top_k * 3,
+                query_model=query_model,
+                status_out=status_snapshot,
+            )
             self._fuse_level_results(
                 results=l3_results,
                 level=3,
@@ -191,6 +525,8 @@ class RetrievalService:
                 candidate_scores=candidate_scores,
                 candidate_items=candidate_items,
             )
+
+        self.last_retrieval_status = status_snapshot
 
         ranked_candidates = sorted(
             candidate_scores.items(),
@@ -237,24 +573,33 @@ class RetrievalService:
         query: str,
         query_vector: list[float],
         limit: int = 10,
+        query_model: Optional[str] = None,
     ) -> list[MultiLevelSearchResult]:
         """Seviye 1: Belge Anlam Kartlarında Lexical + Qdrant/Kayıtlı Vektör araması."""
         qdrant_scores: dict[int, float] = {}
-        use_qdrant = (
+        has_qdrant = (
             self.vector_store is not None
             and self.vector_store.enabled
             and self.vector_store.count_level_points(1) > 0
         )
-        if use_qdrant:
-            col_dim = self.vector_store.collection_dim()
-            aligned_q = self._align_query_vector(query, query_vector, col_dim)
-            for qh in self.vector_store.search(aligned_q, level=1, limit=min(400, limit * 4)):
-                qdrant_scores[int(qh["record_id"])] = max(0.0, float(qh["score"]))
+        use_qdrant = False
+        q_blocked_reason: Optional[str] = None
+        if has_qdrant:
+            q_ok, aligned_q, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
+            q_blocked_reason = q_stat.get("fallback_reason")
+            if q_ok:
+                use_qdrant = True
+                for qh in self.vector_store.search(aligned_q, level=1, limit=min(400, limit * 4)):
+                    qdrant_scores[int(qh["record_id"])] = max(0.0, float(qh["score"]))
         rows = self.catalog.get_profile_candidates(1, query, qdrant_scores, limit=limit * 4, small_fallback=not use_qdrant)
         if not rows:
             return []
-        if not use_qdrant:
-            aligned_q = self._align_query_vector(query, query_vector, self._detect_stored_dim(rows))
+        use_sqlite_vec = False
+        if not use_qdrant and not q_blocked_reason:
+            s_ok, aligned_q, _ = self._check_sqlite_compatibility(
+                query, query_vector, rows, query_model=query_model
+            )
+            use_sqlite_vec = s_ok
 
         scored: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
 
@@ -279,7 +624,8 @@ class RetrievalService:
 
             if use_qdrant:
                 vec_score = qdrant_scores.get(pid, 0.0)
-            else:
+                vec_source = "qdrant"
+            elif use_sqlite_vec:
                 vec_score = 0.0
                 emb_raw = row.get("embedding_json")
                 if emb_raw:
@@ -288,6 +634,10 @@ class RetrievalService:
                         vec_score = max(0.0, self.ollama.cosine_similarity(aligned_q, card_vec))
                     except Exception:
                         vec_score = 0.0
+                vec_source = "sqlite"
+            else:
+                vec_score = 0.0
+                vec_source = "lexical"
 
             combined = (0.5 * lexical_score) + (1.5 * vec_score)
             scored.append((
@@ -303,7 +653,7 @@ class RetrievalService:
                     "related_project_codes": related_codes,
                     "vec_score": round(vec_score, 4),
                     "lexical_score": round(lexical_score, 2),
-                    "vector_source": "qdrant" if use_qdrant else "sqlite",
+                    "vector_source": vec_source,
                 },
             ))
 
@@ -341,24 +691,33 @@ class RetrievalService:
         query: str,
         query_vector: list[float],
         limit: int = 15,
+        query_model: Optional[str] = None,
     ) -> list[MultiLevelSearchResult]:
         """Seviye 2: Bölüm Anlam Kartlarında Lexical + Qdrant/Kayıtlı Vektör araması."""
         qdrant_scores: dict[int, float] = {}
-        use_qdrant = (
+        has_qdrant = (
             self.vector_store is not None
             and self.vector_store.enabled
             and self.vector_store.count_level_points(2) > 0
         )
-        if use_qdrant:
-            col_dim = self.vector_store.collection_dim()
-            aligned_q = self._align_query_vector(query, query_vector, col_dim)
-            for qh in self.vector_store.search(aligned_q, level=2, limit=min(400, limit * 4)):
-                qdrant_scores[int(qh["record_id"])] = max(0.0, float(qh["score"]))
+        use_qdrant = False
+        q_blocked_reason: Optional[str] = None
+        if has_qdrant:
+            q_ok, aligned_q, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
+            q_blocked_reason = q_stat.get("fallback_reason")
+            if q_ok:
+                use_qdrant = True
+                for qh in self.vector_store.search(aligned_q, level=2, limit=min(400, limit * 4)):
+                    qdrant_scores[int(qh["record_id"])] = max(0.0, float(qh["score"]))
         rows = self.catalog.get_profile_candidates(2, query, qdrant_scores, limit=limit * 4, small_fallback=not use_qdrant)
         if not rows:
             return []
-        if not use_qdrant:
-            aligned_q = self._align_query_vector(query, query_vector, self._detect_stored_dim(rows))
+        use_sqlite_vec = False
+        if not use_qdrant and not q_blocked_reason:
+            s_ok, aligned_q, _ = self._check_sqlite_compatibility(
+                query, query_vector, rows, query_model=query_model
+            )
+            use_sqlite_vec = s_ok
 
         scored: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
 
@@ -385,7 +744,8 @@ class RetrievalService:
 
             if use_qdrant:
                 vec_score = qdrant_scores.get(pid, 0.0)
-            else:
+                vec_source = "qdrant"
+            elif use_sqlite_vec:
                 vec_score = 0.0
                 emb_raw = row.get("embedding_json")
                 if emb_raw:
@@ -394,6 +754,10 @@ class RetrievalService:
                         vec_score = max(0.0, self.ollama.cosine_similarity(aligned_q, card_vec))
                     except Exception:
                         vec_score = 0.0
+                vec_source = "sqlite"
+            else:
+                vec_score = 0.0
+                vec_source = "lexical"
 
             combined = (0.6 * lexical_score) + (1.4 * vec_score)
             scored.append((
@@ -410,7 +774,7 @@ class RetrievalService:
                     "key_dates": key_dates,
                     "vec_score": round(vec_score, 4),
                     "lexical_score": round(lexical_score, 2),
-                    "vector_source": "qdrant" if use_qdrant else "sqlite",
+                    "vector_source": vec_source,
                 },
             ))
 
@@ -455,42 +819,58 @@ class RetrievalService:
         query: str,
         query_vector: list[float],
         limit: int = 20,
+        query_model: Optional[str] = None,
+        status_out: Optional[dict[str, Any]] = None,
     ) -> list[MultiLevelSearchResult]:
         """Seviye 3: Ham Metin Parçaları (FTS5 + Qdrant/SQLite Vektör Hibrit RRF)."""
         fts_hits = self.catalog.search_fts5(query, top_k=limit)
 
         vector_candidates: list[tuple[float, dict[str, Any]]] = []
-        use_qdrant = (
+        has_qdrant = (
             self.vector_store is not None
             and self.vector_store.enabled
             and self.vector_store.count_level_points(3) > 0
         )
+        use_qdrant = False
+        q_blocked_reason: Optional[str] = None
 
-        if use_qdrant:
-            col_dim = self.vector_store.collection_dim()
-            aligned_q = self._align_query_vector(query, query_vector, col_dim)
-            q_hits = self.vector_store.search(aligned_q, level=3, limit=limit, min_score=0.16)
-            if q_hits:
-                chunk_ids = [int(h["record_id"]) for h in q_hits]
-                placeholders = ",".join("?" for _ in chunk_ids)
-                c_rows = self.catalog._conn.execute(
-                    f"""
-                    SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.text,
-                           c.page_number, c.section_title, c.section_id,
-                           d.file_path, d.file_name
-                    FROM chunks c
-                    JOIN documents d ON c.doc_id = d.id
-                    WHERE c.id IN ({placeholders}) AND d.is_deleted = 0
-                      AND c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)
-                    """,
-                    tuple(chunk_ids),
-                ).fetchall()
-                by_id = {int(r["chunk_id"]): dict(r) for r in c_rows}
-                for qh in q_hits:
-                    cid = int(qh["record_id"])
-                    if cid in by_id:
-                        vector_candidates.append((float(qh["score"]), by_id[cid]))
-        else:
+        if has_qdrant:
+            q_ok, aligned_q, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
+            q_blocked_reason = q_stat.get("fallback_reason")
+            if status_out is not None and not status_out.get("fallback_reason") and q_stat.get("fallback_reason"):
+                status_out["fallback_reason"] = q_stat.get("fallback_reason")
+                status_out["warning_message"] = q_stat.get("warning_message")
+                status_out["index_model"] = status_out.get("index_model") or q_stat.get("index_model")
+                status_out["index_dim"] = status_out.get("index_dim") or q_stat.get("index_dim")
+                status_out["mode"] = (
+                    "fts_offline_fallback"
+                    if q_stat.get("fallback_reason") == "embedding_model_offline_fts_fallback"
+                    else "fts_model_mismatch_fallback"
+                )
+            if q_ok:
+                use_qdrant = True
+                q_hits = self.vector_store.search(aligned_q, level=3, limit=limit, min_score=0.16)
+                if q_hits:
+                    chunk_ids = [int(h["record_id"]) for h in q_hits]
+                    placeholders = ",".join("?" for _ in chunk_ids)
+                    c_rows = self.catalog._conn.execute(
+                        f"""
+                        SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.text,
+                               c.page_number, c.section_title, c.section_id,
+                               d.file_path, d.file_name
+                        FROM chunks c
+                        JOIN documents d ON c.doc_id = d.id
+                        WHERE c.id IN ({placeholders}) AND d.is_deleted = 0
+                          AND c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)
+                        """,
+                        tuple(chunk_ids),
+                    ).fetchall()
+                    by_id = {int(r["chunk_id"]): dict(r) for r in c_rows}
+                    for qh in q_hits:
+                        cid = int(qh["record_id"])
+                        if cid in by_id:
+                            vector_candidates.append((float(qh["score"]), by_id[cid]))
+        elif not has_qdrant and not q_blocked_reason:
             # Offline fallback is bounded. For large catalogs FTS remains available;
             # Qdrant is required for archive-wide semantic retrieval.
             all_chunks = [dict(r) for r in self.catalog._conn.execute("""
@@ -500,16 +880,34 @@ class RetrievalService:
             """).fetchall()]
             if len(all_chunks) > 512:
                 all_chunks = []
-            aligned_q = self._align_query_vector(query, query_vector, self._detect_stored_dim(all_chunks))
-            for r in all_chunks:
-                emb_raw = r.get("embedding_json")
-                if not emb_raw:
-                    continue
-                vec = json.loads(emb_raw)
-                sim = self.ollama.cosine_similarity(aligned_q, vec)
-                if sim >= 0.16:
-                    vector_candidates.append((sim, r))
-            vector_candidates.sort(key=lambda x: x[0], reverse=True)
+            s_ok, aligned_q, s_stat = self._check_sqlite_compatibility(
+                query, query_vector, all_chunks, query_model=query_model
+            )
+            if status_out is not None:
+                if s_stat.get("index_dim") is not None:
+                    status_out["index_model"] = status_out.get("index_model") or s_stat.get("index_model")
+                    status_out["index_dim"] = status_out.get("index_dim") or s_stat.get("index_dim")
+                if s_ok:
+                    status_out["dense_used"] = bool(s_stat.get("dense_used"))
+                    status_out["mode"] = "dense_sqlite_hybrid" if s_stat.get("dense_used") else "hash_sqlite_hybrid"
+                elif s_stat.get("fallback_reason"):
+                    status_out["fallback_reason"] = s_stat.get("fallback_reason")
+                    status_out["warning_message"] = s_stat.get("warning_message")
+                    status_out["mode"] = (
+                        "fts_offline_fallback"
+                        if s_stat.get("fallback_reason") == "embedding_model_offline_fts_fallback"
+                        else "fts_model_mismatch_fallback"
+                    )
+            if s_ok:
+                for r in all_chunks:
+                    emb_raw = r.get("embedding_json")
+                    if not emb_raw:
+                        continue
+                    vec = json.loads(emb_raw)
+                    sim = self.ollama.cosine_similarity(aligned_q, vec)
+                    if sim >= 0.16:
+                        vector_candidates.append((sim, r))
+                vector_candidates.sort(key=lambda x: x[0], reverse=True)
 
         combined_scores: dict[int, float] = {}
         chunk_info_map: dict[int, dict[str, Any]] = {}

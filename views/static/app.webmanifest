@@ -1,0 +1,25 @@
+{
+  "id": "/",
+  "name": "İstanbulzemin Asistan",
+  "short_name": "İstanbulzemin",
+  "lang": "tr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#152e3a",
+  "background_color": "#f5f4ef",
+  "icons": [
+    {
+      "src": "/static/app-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/static/app-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

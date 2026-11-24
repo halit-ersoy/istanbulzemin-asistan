@@ -1,0 +1,169 @@
+{
+  "workstream": "WS1 — Eşzamanlı Excel teslimi",
+  "run_at": "2026-11-20T11:17:51Z",
+  "environment": "isolated_temp_multiprocess + Windows OS atomic O_CREAT|O_EXCL",
+  "pytest_gate": {
+    "returncode": 0,
+    "elapsed_sec": 21.08,
+    "stdout_tail": [
+      "plugins: anyio-4.16.0",
+      "collecting ... collected 3 items",
+      "",
+      "tests/test_stage2b_isolated_outputs.py::test_stage2b_concurrent_tasks_never_cross_contaminate_outputs PASSED [ 33%]",
+      "tests/test_stage2b_isolated_outputs.py::test_stage2b_multiprocess_concurrent_20_iterations_same_filename_zero_collisions PASSED [ 66%]",
+      "tests/test_stage2b_isolated_outputs.py::test_stage2b_interrupted_copy_cleans_up_and_publishes_no_download_url PASSED [100%]",
+      "",
+      "============================= 3 passed in 20.25s =============================="
+    ]
+  },
+  "concurrent_20_iterations": {
+    "iterations_run": 20,
+    "total_concurrent_tasks": 40,
+    "unique_desktop_paths": 40,
+    "collisions": 0,
+    "sha_mismatches": 0,
+    "cell_mismatches": 0,
+    "preexisting_violations": 0,
+    "samples_first_3": [
+      {
+        "iteration": 1,
+        "preexisting_file_preserved": true,
+        "preexisting_sha256": "62d7ae7df1f04019b84c1b3aae01a38f459caff0a0e10a50f07cbf83b8f9268e",
+        "task_a": {
+          "task_id": "run_20261120_141729_0c2e63",
+          "desktop_name": "Ortak_Rapor_2.xlsx",
+          "sha256": "87e7e9ea0c3ea49c3a3236d282df2289bd64659e17b49412acc9e6a3cc0e2c95",
+          "download_url": "/api/export/file/Ortak_Rapor_20261120_141729_edb03e.xlsx",
+          "cells_a2_b2": [
+            "Kabul_Proje_A_01",
+            101000
+          ]
+        },
+        "task_b": {
+          "task_id": "run_20261120_141729_54ec70",
+          "desktop_name": "Ortak_Rapor_3.xlsx",
+          "sha256": "e36f8e46f3121896ee0bc406e73a82d3d93420a83da1fa765a368a9fba12063d",
+          "download_url": "/api/export/file/Ortak_Rapor_20261120_141729_a92536.xlsx",
+          "cells_a2_b2": [
+            "Kabul_Proje_B_01",
+            251500
+          ]
+        }
+      },
+      {
+        "iteration": 2,
+        "preexisting_file_preserved": true,
+        "preexisting_sha256": "72079744801c0d19a2d5627b124db8205993cc9232d44b0c7ac47ee1ad515240",
+        "task_a": {
+          "task_id": "run_20261120_141730_adb52a",
+          "desktop_name": "Ortak_Rapor_2.xlsx",
+          "sha256": "2e3b65d58e175091acce38f4f8461a0f18abe47d492a2ea464cf340b7cb77ec0",
+          "download_url": "/api/export/file/Ortak_Rapor_20261120_141730_b9834f.xlsx",
+          "cells_a2_b2": [
+            "Kabul_Proje_A_02",
+            102000
+          ]
+        },
+        "task_b": {
+          "task_id": "run_20261120_141730_0f3f9a",
+          "desktop_name": "Ortak_Rapor_3.xlsx",
+          "sha256": "be535336f7df0e5d35f3322269eea9248dd74148608d4d3c2e628c3a0f6cb608",
+          "download_url": "/api/export/file/Ortak_Rapor_20261120_141730_c06067.xlsx",
+          "cells_a2_b2": [
+            "Kabul_Proje_B_02",
+            253000
+          ]
+        }
+      },
+      {
+        "iteration": 3,
+        "preexisting_file_preserved": true,
+        "preexisting_sha256": "08849c157b2a3ec9f76027eff93372ba7114b7a9fcfd77936944fb13ac75bd1d",
+        "task_a": {
+          "task_id": "run_20261120_141732_d5aad6",
+          "desktop_name": "Ortak_Rapor_2.xlsx",
+          "sha256": "87c1a9d4456672e2078a4219ed1b0fea332eea3e099e4948b72ef0ff8682796a",
+          "download_url": "/api/export/file/Ortak_Rapor_20261120_141732_c91721.xlsx",
+          "cells_a2_b2": [
+            "Kabul_Proje_A_03",
+            103000
+          ]
+        },
+        "task_b": {
+          "task_id": "run_20261120_141732_d34ad8",
+          "desktop_name": "Ortak_Rapor_3.xlsx",
+          "sha256": "a75592d0e4771867fb4b27cc1b02cf808c376ff3ae20171e0a464718a2c50fe1",
+          "download_url": "/api/export/file/Ortak_Rapor_20261120_141732_ef9628.xlsx",
+          "cells_a2_b2": [
+            "Kabul_Proje_B_03",
+            254500
+          ]
+        }
+      }
+    ],
+    "samples_last_2": [
+      {
+        "iteration": 19,
+        "preexisting_file_preserved": true,
+        "preexisting_sha256": "a4bbcc91ca4bc379fa46f17047eea6d530ad810e9d46a47cab1ba405d382f1ed",
+        "task_a": {
+          "task_id": "run_20261120_141749_a0000f",
+          "desktop_name": "Ortak_Rapor_3.xlsx",
+          "sha256": "b7800bf7879d4fdc1d869ecfafd0f95e9b35d635903b942f0d9ddea94eed74cf",
+          "download_url": "/api/export/file/Ortak_Rapor_20261120_141749_f154a0.xlsx",
+          "cells_a2_b2": [
+            "Kabul_Proje_A_19",
+            119000
+          ]
+        },
+        "task_b": {
+          "task_id": "run_20261120_141749_26e674",
+          "desktop_name": "Ortak_Rapor_2.xlsx",
+          "sha256": "068ca44475e7fed3c9a32d7b5db51ca418224ef1d2d73a3dd0210eab850bf472",
+          "download_url": "/api/export/file/Ortak_Rapor_20261120_141749_cebff3.xlsx",
+          "cells_a2_b2": [
+            "Kabul_Proje_B_19",
+            278500
+          ]
+        }
+      },
+      {
+        "iteration": 20,
+        "preexisting_file_preserved": true,
+        "preexisting_sha256": "ef3ae15ea182f3c6b564f04041ed6118084e89e22e1f46d21e73509f5fde65b8",
+        "task_a": {
+          "task_id": "run_20261120_141750_3b9d39",
+          "desktop_name": "Ortak_Rapor_3.xlsx",
+          "sha256": "c404f1b34388f9798f077fbf3134b360baa6ad519e8367d4644e41e73869deaa",
+          "download_url": "/api/export/file/Ortak_Rapor_20261120_141750_2bcd0b.xlsx",
+          "cells_a2_b2": [
+            "Kabul_Proje_A_20",
+            120000
+          ]
+        },
+        "task_b": {
+          "task_id": "run_20261120_141750_33ca56",
+          "desktop_name": "Ortak_Rapor_2.xlsx",
+          "sha256": "a7cb56d59f09d1c246737af99c46e77670e737f19c960e764f455bb10b1af6a4",
+          "download_url": "/api/export/file/Ortak_Rapor_20261120_141750_3b93d3.xlsx",
+          "cells_a2_b2": [
+            "Kabul_Proje_B_20",
+            280000
+          ]
+        }
+      }
+    ]
+  },
+  "interrupted_copy_check": {
+    "ok": false,
+    "status": "delivery_failed",
+    "created_outputs_count": 0,
+    "created_files_count": 0,
+    "export_dir_files": [],
+    "desktop_dir_files": [
+      "Ortak_Rapor.xlsx"
+    ],
+    "preexisting_preserved": true
+  },
+  "verdict": "geçti"
+}

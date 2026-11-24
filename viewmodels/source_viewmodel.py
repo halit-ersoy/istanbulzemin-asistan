@@ -58,8 +58,8 @@ class SourceViewModel:
                 'extraction': None,
                 'notice': 'Eski kayıt: tam çıkarım anlık görüntüsü yok; yeniden tarama gerekiyor.'}
 
-    def trace(self, level, item_id):
-        trace = self.engine.profile_service.trace(level, item_id)
+    def trace(self, level, item_id, source_kind=None):
+        trace = self.engine.profile_service.trace(level, item_id, source_kind=source_kind)
         if trace is None:
             raise LookupError('Kaynak izi bulunamadı')
         self._document(trace.doc_id)

@@ -1,0 +1,37 @@
+{
+  "active_profile": "pilot_eg2",
+  "profiles": {
+    "pilot_legacy": {
+      "description": "3 GB pilot katalog (Mevcut sistem - EmbeddingGemma v1)",
+      "db_path": "work/iz-test.db",
+      "qdrant_path": "work/iz-test.qdrant",
+      "collection_name": "istanbulzemin_archive",
+      "embedding_model": "embeddinggemma:latest",
+      "expected_dim": 768,
+      "model_digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1",
+      "query_format": "{query}",
+      "document_format": "{content}"
+    },
+    "pilot_eg2": {
+      "description": "3 GB pilot katalog (Aday / Doğrulanan - EmbeddingGemma 2 270m)",
+      "db_path": "work/iz-test-eg2.db",
+      "qdrant_path": "work/iz-test-eg2.qdrant",
+      "collection_name": "istanbulzemin_archive_eg2",
+      "embedding_model": "embeddinggemma-2:270m",
+      "expected_dim": 768,
+      "model_digest": "c21dd30c1e38444d3b4faa091407b6fa97221447b4965d74931d43d7f09bbbfd",
+      "query_format": "task: search result | query: {query}",
+      "document_format": "title: {title} | text: {content}"
+    },
+    "archive_root": {
+      "description": "Kök dizindeki küçük arşiv kataloğu",
+      "db_path": "istanbulzemin_archive.db",
+      "qdrant_path": "istanbulzemin_archive.qdrant",
+      "collection_name": "istanbulzemin_archive",
+      "embedding_model": "embeddinggemma:latest",
+      "expected_dim": 512,
+      "query_format": "{query}",
+      "document_format": "{content}"
+    }
+  }
+}

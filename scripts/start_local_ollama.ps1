@@ -4,7 +4,7 @@ $runtime = Join-Path $projectRoot 'work\phase3\ollama\ollama.exe'
 if (-not (Test-Path -LiteralPath $runtime)) { throw 'Project-local Ollama runtime is not installed.' }
 $env:OLLAMA_HOST = '127.0.0.1:11434'
 $env:OLLAMA_NO_CLOUD = '1'
-$env:OLLAMA_MODELS = Join-Path $projectRoot 'work\phase3\ollama-models'
+if (-not $env:OLLAMA_MODELS) { $env:OLLAMA_MODELS = 'D:\SourceFiles\models' }
 $env:OLLAMA_NUM_PARALLEL = '1'
 $env:OLLAMA_MAX_LOADED_MODELS = '1'
 $env:OLLAMA_FLASH_ATTENTION = '1'

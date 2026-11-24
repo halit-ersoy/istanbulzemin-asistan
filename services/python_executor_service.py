@@ -13,18 +13,25 @@
 
 from __future__ import annotations
 
+import ast
+import difflib
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Sequence
 
+from services.atomic_file_delivery import atomic_deliver_file, atomic_reserve_destination
 from services.output_validator import compute_file_sha256, validate_output_file
 from services.pdf_export_service import resolve_user_desktop_dir, sanitize_pdf_filename
 
@@ -35,9 +42,94 @@ _IGNORED_INTERNAL_NAMES = {
     "_stderr.log",
 }
 
+_LOCAL_PROJECT_PREFIXES: tuple[str, ...] = (
+    "services",
+    "models",
+    "viewmodels",
+    "views",
+    "utils",
+    "app",
+)
+
+# Sık karşılaşılan yanlış yerel modül adlarının gerçek proje modüllerine eşlemesi (İnternet KULLANILMAZ)
+_LOCAL_MODULE_ALIAS_MAP: dict[str, str] = {
+    "services.pdf_exporter": "services.pdf_export_service",
+    "services.pdf_export": "services.pdf_export_service",
+    "services.pdf_service": "services.pdf_export_service",
+    "services.pdf_generator": "services.pdf_export_service",
+    "services.pdf_writer": "services.pdf_export_service",
+    "services.pdf_builder": "services.pdf_export_service",
+    "services.pdf": "services.pdf_export_service",
+    "services.excel_exporter": "services.excel_formatter",
+    "services.excel_export": "services.excel_formatter",
+    "services.excel_service": "services.excel_formatter",
+    "services.excel_export_service": "services.excel_formatter",
+    "services.excel_writer": "services.excel_formatter",
+    "services.document_service": "services.official_document_service",
+    "services.official_document": "services.official_document_service",
+    "services.official_doc_service": "services.official_document_service",
+    "services.official_letter_service": "services.official_document_service",
+    "services.validator": "services.output_validator",
+    "services.output_validation": "services.output_validator",
+    "services.file_validator": "services.output_validator",
+    "models.catalog": "models.catalog_model",
+    "models.database": "models.catalog_model",
+    "models.engine": "models.engine_model",
+}
+
+# Yerel modüller içinde modelin yanlış tahmin edebileceği sınıf/fonksiyon adlarının gerçek sembollere eşlemesi
+_LOCAL_SYMBOL_ALIAS_MAP: dict[str, dict[str, str]] = {
+    "services.pdf_export_service": {
+        "PdfExporter": "PdfExportService",
+        "PDFExporter": "PdfExportService",
+        "PDFExportService": "PdfExportService",
+        "PdfGenerator": "PdfExportService",
+        "PDFGenerator": "PdfExportService",
+        "PdfService": "PdfExportService",
+    },
+    "services.official_document_service": {
+        "OfficialDocService": "OfficialDocumentService",
+        "DocumentService": "OfficialDocumentService",
+    },
+    "models.catalog_model": {
+        "Catalog": "CatalogModel",
+    },
+}
+
+# Import adıyla PyPI kurulum paketinin adı farklı olan yaygın dış bağımlılıkların doğrulanmış eşlemesi
+IMPORT_TO_PYPI_MAP: dict[str, str] = {
+    "fitz": "PyMuPDF",
+    "docx": "python-docx",
+    "pptx": "python-pptx",
+    "PIL": "Pillow",
+    "pil": "Pillow",
+    "cv2": "opencv-python-headless",
+    "sklearn": "scikit-learn",
+    "yaml": "PyYAML",
+    "bs4": "beautifulsoup4",
+    "dateutil": "python-dateutil",
+    "dotenv": "python-dotenv",
+    "xlsxwriter": "XlsxWriter",
+    "reportlab": "reportlab",
+    "tabulate": "tabulate",
+    "markdown": "Markdown",
+    "pypdf": "pypdf",
+    "fpdf": "fpdf2",
+    "weasyprint": "weasyprint",
+    "jinja2": "Jinja2",
+    "lxml": "lxml",
+    "openpyxl": "openpyxl",
+}
+
+_MODULE_NOT_FOUND_RE = re.compile(r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]")
+_IMPORT_SYMBOL_ERR_RE = re.compile(
+    r"ImportError:\s*cannot import name ['\"]([^'\"]+)['\"] from ['\"]([^'\"]+)['\"]"
+)
+_SAFE_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
+
 
 class PythonExecutorService:
-    """YZ'nin ürettiği Python kodunu izole görev klasöründe çalıştırır ve doğrulanan çıktıları yayımlar."""
+    """YZ'nin ürettiği Python kodunu izole görev klasöründe çalıştırır, hata türüne göre kurtarır ve doğrulanan çıktıları yayımlar."""
 
     def __init__(
         self,
@@ -45,6 +137,13 @@ class PythonExecutorService:
         desktop_dir: Optional[Path] = None,
         work_root: Optional[Path] = None,
         timeout_sec: float = 60.0,
+        *,
+        install_timeout_sec: float = 90.0,
+        venv_root: Optional[Path] = None,
+        pip_find_links: Optional[Path | str] = None,
+        pip_no_index: bool = False,
+        allow_pypi_lookup: bool = True,
+        custom_import_map: Optional[dict[str, str]] = None,
     ) -> None:
         self.export_dir = Path(export_dir)
         self.export_dir.mkdir(parents=True, exist_ok=True)
@@ -52,6 +151,589 @@ class PythonExecutorService:
         self.work_root = Path(work_root) if work_root is not None else (self.export_dir.parent / "py_runs")
         self.work_root.mkdir(parents=True, exist_ok=True)
         self.timeout_sec = float(timeout_sec)
+        self.install_timeout_sec = float(install_timeout_sec)
+        self.venv_root = Path(venv_root) if venv_root is not None else (self.work_root / "_venvs")
+        self.venv_root.mkdir(parents=True, exist_ok=True)
+        self.pip_find_links = Path(pip_find_links).resolve() if pip_find_links is not None else None
+        self.pip_no_index = bool(pip_no_index)
+        self.allow_pypi_lookup = bool(allow_pypi_lookup)
+        self.import_to_package_map: dict[str, str] = dict(IMPORT_TO_PYPI_MAP)
+        if custom_import_map:
+            self.import_to_package_map.update(custom_import_map)
+        self._project_root = Path(__file__).resolve().parents[1]
+
+    @staticmethod
+    def is_local_project_module(module_name: str) -> bool:
+        """Verilen modül adının uygulamaya ait yerel bir proje modülü olup olmadığını belirler."""
+        clean = (module_name or "").strip().lstrip(".")
+        if not clean:
+            return False
+        root_pkg = clean.split(".")[0]
+        return root_pkg in _LOCAL_PROJECT_PREFIXES or root_pkg.lower().startswith("istanbulzemin")
+
+    def _discover_local_package_modules(self, pkg_root: str) -> list[str]:
+        pkg_dir = self._project_root / pkg_root
+        if not pkg_dir.exists() or not pkg_dir.is_dir():
+            return []
+        found: list[str] = []
+        for py_file in sorted(pkg_dir.glob("*.py")):
+            if py_file.stem == "__init__":
+                continue
+            found.append(f"{pkg_root}.{py_file.stem}")
+        return found
+
+    def _inspect_local_module_exports(self, module_name: str) -> list[str]:
+        parts = (module_name or "").strip().split(".")
+        if len(parts) < 2:
+            return []
+        mod_path = self._project_root.joinpath(*parts).with_suffix(".py")
+        if not mod_path.exists():
+            return []
+        try:
+            tree = ast.parse(mod_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return []
+        exports: list[str] = []
+        for node in tree.body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                exports.append(node.name)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        exports.append(target.id)
+        return exports
+
+    def _resolve_local_module_name(self, missing_module: str) -> Optional[str]:
+        clean = (missing_module or "").strip()
+        if not clean:
+            return None
+        if clean in _LOCAL_MODULE_ALIAS_MAP:
+            cand = _LOCAL_MODULE_ALIAS_MAP[clean]
+            cand_path = self._project_root.joinpath(*cand.split(".")).with_suffix(".py")
+            if cand_path.exists():
+                return cand
+        parts = clean.split(".")
+        pkg_root = parts[0]
+        available = self._discover_local_package_modules(pkg_root)
+        if not available:
+            return None
+        if clean in available:
+            return clean
+
+        # Kelime kökü ve difflib benzerliği ile en yakın yerel modülü bul (internete ÇIKMADAN)
+        target_leaf = parts[-1].lower()
+        target_Norm = target_leaf.replace("exporter", "export").replace("generator", "export").replace("_service", "")
+        best_mod: Optional[str] = None
+        best_score = 0.0
+        for mod in available:
+            leaf = mod.split(".")[-1].lower()
+            leaf_norm = leaf.replace("_service", "").replace("_model", "")
+            ratio = difflib.SequenceMatcher(None, target_Norm, leaf_norm).ratio()
+            if target_Norm in leaf_norm or leaf_norm in target_Norm:
+                ratio += 0.25
+            if ratio > best_score:
+                best_score = ratio
+                best_mod = mod
+        if best_mod and best_score >= 0.62:
+            return best_mod
+        return None
+
+    def _attempt_local_import_recovery(
+        self,
+        code: str,
+        *,
+        missing_module: Optional[str],
+        missing_symbol: Optional[str] = None,
+        symbol_from_module: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Uygulamaya ait yanlış import veya sembol adını internet kullanmadan yerel proje ağacından düzeltir."""
+        target_mod = (missing_module or symbol_from_module or "").strip()
+        resolved_mod = self._resolve_local_module_name(target_mod)
+        if not resolved_mod:
+            pkg_root = target_mod.split(".")[0] if target_mod else "services"
+            avail = self._discover_local_package_modules(pkg_root)
+            return {
+                "ok": False,
+                "is_local_module": True,
+                "network_used": False,
+                "missing_module": target_mod,
+                "resolved_module": None,
+                "available_modules": avail,
+                "reason": (
+                    f"'{target_mod}' yerel proje modülü bulunamadı ve eşleşen bir uygulama servisi saptanamadı "
+                    f"(mevcut '{pkg_root}' modülleri: {', '.join(avail) or 'yok'})."
+                ),
+            }
+
+        patched_code = code
+        rewritten_symbols: dict[str, str] = {}
+        if missing_module and resolved_mod != missing_module:
+            patched_code = re.sub(
+                rf"\b{re.escape(missing_module)}\b",
+                resolved_mod,
+                patched_code,
+            )
+
+        # Modül içindeki sembol adlarını kontrol et (örn. PdfExporter -> PdfExportService)
+        exported_symbols = self._inspect_local_module_exports(resolved_mod)
+        alias_map = dict(_LOCAL_SYMBOL_ALIAS_MAP.get(resolved_mod) or {})
+
+        # Kod içinde `from <resolved_mod> import X, Y` varsa ve X modülde yoksa yakın sembolle eşleştir
+        from_rx = re.compile(rf"from\s+{re.escape(resolved_mod)}\s+import\s+([^\n#]+)")
+        for m in from_rx.finditer(patched_code):
+            raw_imports = m.group(1)
+            for item in raw_imports.split(","):
+                item_clean = item.strip()
+                if not item_clean or item_clean == "*":
+                    continue
+                sym_name = item_clean.split(" as ")[0].strip()
+                if sym_name and exported_symbols and sym_name not in exported_symbols:
+                    mapped_sym = alias_map.get(sym_name)
+                    if not mapped_sym:
+                        close = difflib.get_close_matches(sym_name, exported_symbols, n=1, cutoff=0.6)
+                        if close:
+                            mapped_sym = close[0]
+                    if mapped_sym and mapped_sym in exported_symbols:
+                        rewritten_symbols[sym_name] = mapped_sym
+
+        if missing_symbol and exported_symbols and missing_symbol not in exported_symbols:
+            mapped_sym = alias_map.get(missing_symbol)
+            if not mapped_sym:
+                close = difflib.get_close_matches(missing_symbol, exported_symbols, n=1, cutoff=0.6)
+                if close:
+                    mapped_sym = close[0]
+            if mapped_sym and mapped_sym in exported_symbols:
+                rewritten_symbols[missing_symbol] = mapped_sym
+
+        for bad_sym, good_sym in rewritten_symbols.items():
+            patched_code = re.sub(rf"\b{re.escape(bad_sym)}\b", good_sym, patched_code)
+
+        if patched_code == code:
+            return {
+                "ok": False,
+                "is_local_module": True,
+                "network_used": False,
+                "missing_module": target_mod,
+                "resolved_module": resolved_mod,
+                "reason": (
+                    f"Yerel modül '{resolved_mod}' bulundu ancak kod içinde otomatik düzeltilecek "
+                    f"import/sembol farkı saptanamadı (eksik sembol: {missing_symbol or '-'})."
+                ),
+            }
+
+        return {
+            "ok": True,
+            "is_local_module": True,
+            "network_used": False,
+            "missing_module": target_mod,
+            "resolved_module": resolved_mod,
+            "rewritten_symbols": rewritten_symbols,
+            "patched_code": patched_code,
+            "action": (
+                f"Yerel proje importu '{target_mod}' -> '{resolved_mod}' olarak internet kullanılmadan düzeltildi"
+                + (
+                    f" (sembol eşlemesi: {', '.join(f'{k}->{v}' for k, v in rewritten_symbols.items())})."
+                    if rewritten_symbols
+                    else "."
+                )
+            ),
+        }
+
+    @staticmethod
+    def _is_python_version_compatible(requires_python: Optional[str]) -> bool:
+        """PyPI `requires_python` ifadesinin mevcut Python sürümüyle temel uyumluluğunu kontrol eder."""
+        spec = (requires_python or "").strip()
+        if not spec:
+            return True
+        cur = (sys.version_info.major, sys.version_info.minor, sys.version_info.micro)
+        for part in spec.split(","):
+            part = part.strip()
+            m = re.match(r"^(>=|<=|>|<|==|!=)\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?", part)
+            if not m:
+                continue
+            op = m.group(1)
+            ver = (int(m.group(2)), int(m.group(3) or 0), int(m.group(4) or 0))
+            if op == ">=" and not (cur >= ver):
+                return False
+            if op == ">" and not (cur > ver):
+                return False
+            if op == "<=" and not (cur <= ver):
+                return False
+            if op == "<" and not (cur < ver):
+                return False
+            if op == "==" and not (cur[:2] == ver[:2]):
+                return False
+        return True
+
+    def _resolve_external_package_spec(self, import_name: str) -> dict[str, Any]:
+        """Import adını kurulum paket adına eşler ve gerekirse PyPI kaydından uyumlu sürümü doğrular."""
+        root_import = (import_name or "").strip().split(".")[0]
+        mapped_pkg = (
+            self.import_to_package_map.get(root_import)
+            or self.import_to_package_map.get(root_import.lower())
+            or root_import
+        )
+        if not _SAFE_PKG_NAME_RE.match(mapped_pkg):
+            return {
+                "ok": False,
+                "import_name": root_import,
+                "package_name": mapped_pkg,
+                "install_spec": mapped_pkg,
+                "reason": f"Geçersiz paket adı biçimi: '{mapped_pkg}'",
+            }
+
+        # Yerel wheelhouse (pip_find_links) tanımlıysa ve çevrimdışı kurulum yapılacaksa doğrudan eşlemeyi kullan
+        if self.pip_find_links is not None and self.pip_no_index:
+            return {
+                "ok": True,
+                "import_name": root_import,
+                "package_name": mapped_pkg,
+                "install_spec": mapped_pkg,
+                "version": None,
+                "pypi_checked": False,
+                "mapping_used": mapped_pkg != root_import,
+            }
+
+        pypi_checked = False
+        compatible_version: Optional[str] = None
+        pypi_summary: Optional[str] = None
+        if self.allow_pypi_lookup:
+            url = f"https://pypi.org/pypi/{mapped_pkg}/json"
+            req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "IstanbulzeminAsistan/1.0"})
+            try:
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    if resp.status == 200:
+                        pypi_checked = True
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        info = data.get("info") or {}
+                        pypi_summary = str(info.get("summary") or "")[:160]
+                        latest_ver = str(info.get("version") or "").strip()
+                        req_py = info.get("requires_python")
+                        if latest_ver and self._is_python_version_compatible(req_py):
+                            compatible_version = latest_ver
+                        else:
+                            releases = data.get("releases") or {}
+                            for r_ver in reversed(list(releases.keys())):
+                                files = releases.get(r_ver) or []
+                                if files and all(self._is_python_version_compatible(f.get("requires_python")) for f in files):
+                                    compatible_version = str(r_ver)
+                                    break
+            except urllib.error.HTTPError as http_err:
+                if http_err.code == 404 and self.pip_find_links is None:
+                    return {
+                        "ok": False,
+                        "import_name": root_import,
+                        "package_name": mapped_pkg,
+                        "install_spec": mapped_pkg,
+                        "pypi_checked": True,
+                        "reason": f"PyPI üzerinde '{mapped_pkg}' (import: '{root_import}') adlı bir paket kaydı bulunamadı (HTTP 404).",
+                    }
+            except Exception:
+                # Ağ erişimi kısıtlıysa pip'in kendi çözümleyicisine veya yerel önbelleğe bırak
+                pass
+
+        install_spec = f"{mapped_pkg}=={compatible_version}" if compatible_version else mapped_pkg
+        return {
+            "ok": True,
+            "import_name": root_import,
+            "package_name": mapped_pkg,
+            "install_spec": install_spec,
+            "version": compatible_version,
+            "pypi_checked": pypi_checked,
+            "pypi_summary": pypi_summary,
+            "mapping_used": mapped_pkg != root_import,
+        }
+
+    @staticmethod
+    def _venv_python_path(venv_dir: Path) -> Path:
+        if os.name == "nt":
+            cand = venv_dir / "Scripts" / "python.exe"
+            if cand.exists():
+                return cand
+        cand_posix = venv_dir / "bin" / "python"
+        if cand_posix.exists():
+            return cand_posix
+        return venv_dir / "Scripts" / "python.exe"
+
+    def _ensure_isolated_venv_with_package(
+        self,
+        *,
+        import_name: str,
+        package_spec_info: dict[str, Any],
+        required_packages: list[str],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> dict[str, Any]:
+        """Ana `.venv` ortamına ASLA dokunmadan görev/bağımlılık bazlı izole sanal ortam kurar ve doğrulama testi yapar."""
+        install_started = time.monotonic()
+        norm_deps = sorted({p.strip().lower() for p in required_packages if p.strip()})
+        dep_hash = hashlib.sha256("|".join(norm_deps).encode("utf-8")).hexdigest()[:12]
+        venv_dir = (self.venv_root / f"dep_{dep_hash}").resolve()
+        venv_python = self._venv_python_path(venv_dir)
+        main_python = Path(sys.executable).resolve()
+
+        pkg_name = str(package_spec_info.get("package_name") or import_name)
+        install_spec = str(package_spec_info.get("install_spec") or pkg_name)
+        root_import = str(package_spec_info.get("import_name") or import_name).split(".")[0]
+
+        # 1. İzole sanal ortam henüz yoksa oluştur (--system-site-packages ile mevcut uygulama kütüphanelerini korur)
+        if not venv_python.exists():
+            try:
+                venv_dir.parent.mkdir(parents=True, exist_ok=True)
+                create_proc = subprocess.run(
+                    [str(main_python), "-m", "venv", "--system-site-packages", str(venv_dir)],
+                    capture_output=True,
+                    text=True,
+                    timeout=min(45.0, max(15.0, self.install_timeout_sec)),
+                    check=False,
+                )
+                venv_python = self._venv_python_path(venv_dir)
+                if create_proc.returncode != 0 or not venv_python.exists():
+                    return {
+                        "ok": False,
+                        "step": "venv_creation",
+                        "import_name": root_import,
+                        "package_name": pkg_name,
+                        "venv_dir": str(venv_dir),
+                        "reason": (
+                            f"İzole Python sanal ortamı oluşturulamadı (returncode={create_proc.returncode}): "
+                            f"{(create_proc.stderr or create_proc.stdout or '').strip()[:600]}"
+                        ),
+                    }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "step": "venv_creation",
+                    "import_name": root_import,
+                    "package_name": pkg_name,
+                    "venv_dir": str(venv_dir),
+                    "reason": f"İzole sanal ortam oluşturma hatası ({type(exc).__name__}): {exc}",
+                }
+
+        # Güvenlik kontrolü: İzole ortamın Python'u ana .venv Python'u ile aynı olamaz!
+        if venv_python.resolve() == main_python:
+            return {
+                "ok": False,
+                "step": "venv_isolation_check",
+                "import_name": root_import,
+                "package_name": pkg_name,
+                "venv_dir": str(venv_dir),
+                "reason": "Güvenlik engeli: İzole sanal ortam yürütücüsü ana uygulama ortamıyla aynı olamaz.",
+            }
+
+        if os.name == "nt":
+            venv_site_packages = venv_dir / "Lib" / "site-packages"
+            main_site_packages = main_python.parent.parent / "Lib" / "site-packages"
+        else:
+            py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+            venv_site_packages = venv_dir / "lib" / py_ver / "site-packages"
+            main_site_packages = main_python.parent.parent / "lib" / py_ver / "site-packages"
+        venv_site_packages.mkdir(parents=True, exist_ok=True)
+
+        # Ana .venv içindeki mevcut kütüphanelere (pymupdf, openpyxl vb.) salt-okunur erişim için
+        # izole sanal ortamın kendi site-packages klasörüne .pth bağlantısı yaz (ana .venv'e asla dokunulmaz!)
+        if main_site_packages.exists() and main_site_packages.resolve() != venv_site_packages.resolve():
+            pth_file = venv_site_packages / "iz_app_base_site_packages.pth"
+            try:
+                pth_file.write_text(str(main_site_packages.resolve()) + "\n", encoding="utf-8")
+            except Exception:
+                pass
+
+        smoke_base_env = os.environ.copy()
+        smoke_base_env["VIRTUAL_ENV"] = str(venv_dir)
+        smoke_base_env["PYTHONUTF8"] = "1"
+        existing_base_pp = smoke_base_env.get("PYTHONPATH", "").strip()
+        base_pp_parts = [str(venv_site_packages)]
+        if main_site_packages.exists():
+            base_pp_parts.append(str(main_site_packages.resolve()))
+        if existing_base_pp:
+            base_pp_parts.append(existing_base_pp)
+        smoke_base_env["PYTHONPATH"] = os.pathsep.join(base_pp_parts)
+
+        # Eğer bu yeniden kullanılabilir sanal ortamda modül zaten kuruluysa doğrudan küçük import denemesi yap
+        pre_smoke = subprocess.run(
+            [str(venv_python), "-c", f"import {root_import}"],
+            capture_output=True,
+            text=True,
+            env=smoke_base_env,
+            timeout=10.0,
+            check=False,
+        )
+        if pre_smoke.returncode == 0:
+            return {
+                "ok": True,
+                "reused_venv": True,
+                "import_name": root_import,
+                "package_name": pkg_name,
+                "install_spec": install_spec,
+                "venv_dir": str(venv_dir),
+                "venv_python": str(venv_python),
+                "venv_site_packages": str(venv_site_packages),
+                "smoke_test_ok": True,
+                "install_elapsed_sec": round(time.monotonic() - install_started, 3),
+            }
+
+        # 2. Ayrı kurulum zaman bütçesiyle (`self.install_timeout_sec`) izole ortamın kendi Python'u üzerinden kur
+        remaining_budget = max(5.0, self.install_timeout_sec - (time.monotonic() - install_started))
+
+        pip_cmd: list[str] = [
+            str(venv_python),
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-input",
+            "--target",
+            str(venv_site_packages),
+        ]
+        if self.pip_find_links is not None:
+            pip_cmd.extend(["--find-links", str(self.pip_find_links)])
+        if self.pip_no_index:
+            pip_cmd.append("--no-index")
+        pip_cmd.append(install_spec)
+
+        pip_env = os.environ.copy()
+        pip_env["VIRTUAL_ENV"] = str(venv_dir)
+        pip_env["PYTHONUTF8"] = "1"
+
+        try:
+            pip_proc = subprocess.run(
+                pip_cmd,
+                capture_output=True,
+                text=True,
+                env=pip_env,
+                timeout=remaining_budget,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "step": "dependency_install",
+                "import_name": root_import,
+                "package_name": pkg_name,
+                "install_spec": install_spec,
+                "venv_dir": str(venv_dir),
+                "install_elapsed_sec": round(time.monotonic() - install_started, 3),
+                "reason": (
+                    f"'{install_spec}' dış bağımlılık kurulumu ayrı kurulum zaman bütçesi "
+                    f"({self.install_timeout_sec:.0f} sn) içinde tamamlanamadı."
+                ),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "step": "dependency_install",
+                "import_name": root_import,
+                "package_name": pkg_name,
+                "install_spec": install_spec,
+                "venv_dir": str(venv_dir),
+                "install_elapsed_sec": round(time.monotonic() - install_started, 3),
+                "reason": f"'{install_spec}' kurulumu sırasında beklenmeyen hata ({type(exc).__name__}): {exc}",
+            }
+
+        if pip_proc.returncode != 0:
+            err_tail = (pip_proc.stderr or pip_proc.stdout or "").strip()[-800:]
+            return {
+                "ok": False,
+                "step": "dependency_install",
+                "import_name": root_import,
+                "package_name": pkg_name,
+                "install_spec": install_spec,
+                "venv_dir": str(venv_dir),
+                "install_elapsed_sec": round(time.monotonic() - install_started, 3),
+                "pip_stderr": err_tail,
+                "reason": (
+                    f"'{install_spec}' (import: '{root_import}') paketi izole sanal ortama kurulamadı "
+                    f"(pip returncode={pip_proc.returncode}): {err_tail}"
+                ),
+            }
+
+        # 3. Küçük import doğrulama denemesi (smoke test)
+        smoke_env = pip_env.copy()
+        existing_pp = smoke_env.get("PYTHONPATH", "").strip()
+        smoke_env["PYTHONPATH"] = (
+            f"{venv_site_packages}{os.pathsep}{existing_pp}" if existing_pp else str(venv_site_packages)
+        )
+        try:
+            smoke_proc = subprocess.run(
+                [str(venv_python), "-c", f"import {root_import}"],
+                capture_output=True,
+                text=True,
+                env=smoke_env,
+                timeout=15.0,
+                check=False,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "step": "dependency_smoke_test",
+                "import_name": root_import,
+                "package_name": pkg_name,
+                "install_spec": install_spec,
+                "venv_dir": str(venv_dir),
+                "install_elapsed_sec": round(time.monotonic() - install_started, 3),
+                "reason": f"Kurulum sonrası '{root_import}' import denemesi başarısız oldu: {exc}",
+            }
+
+        if smoke_proc.returncode != 0:
+            smoke_err = (smoke_proc.stderr or smoke_proc.stdout or "").strip()[-600:]
+            return {
+                "ok": False,
+                "step": "dependency_smoke_test",
+                "import_name": root_import,
+                "package_name": pkg_name,
+                "install_spec": install_spec,
+                "venv_dir": str(venv_dir),
+                "install_elapsed_sec": round(time.monotonic() - install_started, 3),
+                "reason": (
+                    f"'{install_spec}' paketi kuruldu ancak `import {root_import}` doğrulama denemesi başarısız oldu: {smoke_err}"
+                ),
+            }
+
+        return {
+            "ok": True,
+            "reused_venv": False,
+            "import_name": root_import,
+            "package_name": pkg_name,
+            "install_spec": install_spec,
+            "venv_dir": str(venv_dir),
+            "venv_python": str(venv_python),
+            "venv_site_packages": str(venv_site_packages),
+            "smoke_test_ok": True,
+            "install_elapsed_sec": round(time.monotonic() - install_started, 3),
+        }
+
+    @classmethod
+    def _clean_staging_dirs(cls, run_dir: Path) -> None:
+        """Yeniden deneme (retry) öncesinde önceki yarım/kısmi aday dosyaları temizler ki çift çıktı yayımlanmasın."""
+        for cand in cls._collect_staged_candidates(run_dir):
+            p: Path = cand["path"]
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _parse_missing_import_error(stderr_txt: str) -> Optional[dict[str, Optional[str]]]:
+        """Stderr çıktısından `ModuleNotFoundError` veya `ImportError` bilgisini ayrıştırır."""
+        if not stderr_txt:
+            return None
+        m_mod = _MODULE_NOT_FOUND_RE.search(stderr_txt)
+        if m_mod:
+            return {
+                "error_type": "ModuleNotFoundError",
+                "missing_module": m_mod.group(1).strip(),
+                "missing_symbol": None,
+                "symbol_from_module": None,
+            }
+        m_sym = _IMPORT_SYMBOL_ERR_RE.search(stderr_txt)
+        if m_sym:
+            return {
+                "error_type": "ImportError",
+                "missing_module": None,
+                "missing_symbol": m_sym.group(1).strip(),
+                "symbol_from_module": m_sym.group(2).strip(),
+            }
+        return None
 
     @staticmethod
     def _is_ignored_path(path: Path, run_dir: Path) -> bool:
@@ -121,16 +803,7 @@ class PythonExecutorService:
 
     @staticmethod
     def _unique_desktop_destination(desktop_dir: Path, desired_name: str) -> Path:
-        desktop_dir.mkdir(parents=True, exist_ok=True)
-        raw_name = Path(desired_name).name or "cikti.bin"
-        stem = Path(raw_name).stem or "cikti"
-        suffix = Path(raw_name).suffix
-        candidate = desktop_dir / f"{stem}{suffix}"
-        counter = 2
-        while candidate.exists():
-            candidate = desktop_dir / f"{stem}_{counter}{suffix}"
-            counter += 1
-        return candidate
+        return atomic_reserve_destination(desktop_dir, desired_name)
 
     def _publish_validated_output(
         self,
@@ -150,16 +823,34 @@ class PythonExecutorService:
         slug = sanitize_pdf_filename(Path(desired_name).stem or resolved.stem, default="ai_cikti")
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         export_id = f"{slug}_{stamp}_{uuid.uuid4().hex[:6]}{ext}"
-        stored_path = (self.export_dir / export_id).resolve()
-        shutil.copy2(resolved, stored_path)
+        expected_sha = str(validation.get("sha256") or compute_file_sha256(resolved))
+
+        stored_path, stored_meta = atomic_deliver_file(
+            resolved,
+            self.export_dir,
+            export_id,
+            expected_sha256=expected_sha,
+        )
+        export_id = stored_path.name
 
         desktop_dest: Optional[Path] = None
         if wants_desktop:
-            desktop_dest = self._unique_desktop_destination(self.desktop_dir, desired_name).resolve()
-            shutil.copy2(resolved, desktop_dest)
+            try:
+                desktop_dest, _ = atomic_deliver_file(
+                    stored_path,
+                    self.desktop_dir,
+                    desired_name,
+                    expected_sha256=stored_meta["sha256"],
+                )
+            except Exception:
+                try:
+                    stored_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
 
-        sha256 = str(validation.get("sha256") or compute_file_sha256(stored_path))
-        size_bytes = stored_path.stat().st_size if stored_path.exists() else 0
+        sha256 = str(stored_meta["sha256"])
+        size_bytes = int(stored_meta["size_bytes"])
         download_url = f"/api/export/pdf/{export_id}" if ext == ".pdf" else f"/api/export/file/{export_id}"
 
         info: dict[str, Any] = {
@@ -241,6 +932,65 @@ class PythonExecutorService:
                 return False
         return True
 
+    def _run_script_attempt(
+        self,
+        *,
+        python_exe: str,
+        script_path: Path,
+        run_dir: Path,
+        env: dict[str, str],
+        stdout_log: Path,
+        stderr_log: Path,
+        cancel_event: Optional[threading.Event],
+    ) -> dict[str, Any]:
+        timed_out = False
+        cancelled = False
+        returncode = -1
+        with open(stdout_log, "wb") as out_f, open(stderr_log, "wb") as err_f:
+            proc = subprocess.Popen(
+                [python_exe, str(script_path)],
+                cwd=str(run_dir),
+                env=env,
+                stdout=out_f,
+                stderr=err_f,
+            )
+            started = time.monotonic()
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    returncode = rc
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    returncode = -1
+                    break
+                if (time.monotonic() - started) >= self.timeout_sec:
+                    timed_out = True
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    returncode = -1
+                    break
+                time.sleep(0.03)
+        stdout_txt = stdout_log.read_text(encoding="utf-8", errors="replace").strip() if stdout_log.exists() else ""
+        stderr_txt = stderr_log.read_text(encoding="utf-8", errors="replace").strip() if stderr_log.exists() else ""
+        return {
+            "returncode": returncode,
+            "timed_out": timed_out,
+            "cancelled": cancelled,
+            "stdout": stdout_txt,
+            "stderr": stderr_txt,
+        }
+
     def execute(
         self,
         code: str,
@@ -253,7 +1003,7 @@ class PythonExecutorService:
         source_manifest: Optional[list[dict[str, Any]]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> dict[str, Any]:
-        """Verilen Python kodunu izole görev klasöründe çalıştırır, çıktıları doğrular ve yayımlar."""
+        """Verilen Python kodunu izole görev klasöründe çalıştırır, hata türüne göre kurtarır, çıktıları doğrular ve yayımlar."""
         clean_code = (code or "").strip()
         resolved_task_id = task_id or f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         run_dir = (self.work_root / resolved_task_id).resolve()
@@ -277,6 +1027,12 @@ class PythonExecutorService:
                 "warnings": ["Çalıştırılacak Python kodu boş."],
                 "excel_reports": [],
                 "retry_blocked_on_partial": False,
+                "recovery_log": [],
+                "failure_diagnosis": {
+                    "failed_step": "script_validation",
+                    "error_type": "EmptyScriptError",
+                    "reason": "Çalıştırılacak Python kodu boş.",
+                },
             }
 
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -285,13 +1041,14 @@ class PythonExecutorService:
         export_staging.mkdir(parents=True, exist_ok=True)
         self.export_dir.mkdir(parents=True, exist_ok=True)
 
+        active_code = clean_code
         script_path = run_dir / "agent_script.py"
-        script_path.write_text(clean_code, encoding="utf-8")
+        script_path.write_text(active_code, encoding="utf-8")
 
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
-        project_root = str(Path(__file__).resolve().parents[1])
+        project_root = str(self._project_root)
         existing_pp = env.get("PYTHONPATH", "").strip()
         env["PYTHONPATH"] = f"{project_root}{os.pathsep}{existing_pp}" if existing_pp else project_root
         env["IZ_TASK_ID"] = resolved_task_id
@@ -305,46 +1062,220 @@ class PythonExecutorService:
 
         stdout_log = run_dir / "_stdout.log"
         stderr_log = run_dir / "_stderr.log"
+
+        active_python_exe = sys.executable
+        active_venv_dir: Optional[str] = None
+        required_external_packages: list[str] = []
+        recovery_log: list[dict[str, Any]] = []
+        failure_diagnosis: Optional[dict[str, Any]] = None
+        tried_local_fixes: set[str] = set()
+        tried_ext_imports: set[str] = set()
+        max_recovery_attempts = 3
+
         timed_out = False
         cancelled = False
         returncode = -1
+        stdout_txt = ""
+        stderr_txt = ""
 
         try:
-            with open(stdout_log, "wb") as out_f, open(stderr_log, "wb") as err_f:
-                proc = subprocess.Popen(
-                    [sys.executable, str(script_path)],
-                    cwd=str(run_dir),
+            for attempt_idx in range(max_recovery_attempts + 1):
+                attempt_res = self._run_script_attempt(
+                    python_exe=active_python_exe,
+                    script_path=script_path,
+                    run_dir=run_dir,
                     env=env,
-                    stdout=out_f,
-                    stderr=err_f,
+                    stdout_log=stdout_log,
+                    stderr_log=stderr_log,
+                    cancel_event=cancel_event,
                 )
-                started = time.monotonic()
-                while True:
-                    rc = proc.poll()
-                    if rc is not None:
-                        returncode = rc
+                returncode = attempt_res["returncode"]
+                timed_out = attempt_res["timed_out"]
+                cancelled = attempt_res["cancelled"]
+                stdout_txt = attempt_res["stdout"]
+                stderr_txt = attempt_res["stderr"]
+
+                if cancelled or timed_out or returncode == 0:
+                    break
+
+                # Hata türüne göre kurtarma analizi
+                parsed_err = self._parse_missing_import_error(stderr_txt)
+                if parsed_err is None or attempt_idx >= max_recovery_attempts:
+                    failure_diagnosis = {
+                        "failed_step": "script_execution",
+                        "error_type": (parsed_err or {}).get("error_type") or "RuntimeError",
+                        "missing_module": (parsed_err or {}).get("missing_module"),
+                        "reason": (stderr_txt.splitlines()[-1] if stderr_txt else f"Python işlemi hata koduyla sonlandı (returncode={returncode})."),
+                        "recovery_attempts": list(recovery_log),
+                    }
+                    break
+
+                err_type = str(parsed_err.get("error_type") or "ModuleNotFoundError")
+                missing_mod = parsed_err.get("missing_module")
+                missing_sym = parsed_err.get("missing_symbol")
+                sym_from_mod = parsed_err.get("symbol_from_module")
+                target_mod = (missing_mod or sym_from_mod or "").strip()
+
+                # A) Uygulamaya ait yerel proje modülü hatası (`services.*`, `models.*`, vb.) -> İNTERNETE ÇIKMA!
+                if self.is_local_project_module(target_mod):
+                    fix_key = f"{target_mod}:{missing_sym or ''}"
+                    if fix_key in tried_local_fixes:
+                        failure_diagnosis = {
+                            "failed_step": "local_import_resolution",
+                            "error_type": err_type,
+                            "missing_module": target_mod,
+                            "is_local_module": True,
+                            "network_used": False,
+                            "reason": f"Yerel proje modülü '{target_mod}' düzeltme denemesine rağmen çözülemedi.",
+                            "recovery_attempts": list(recovery_log),
+                        }
                         break
-                    if cancel_event is not None and cancel_event.is_set():
-                        cancelled = True
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=1.5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=2.0)
-                        returncode = -1
+                    tried_local_fixes.add(fix_key)
+                    local_fix = self._attempt_local_import_recovery(
+                        active_code,
+                        missing_module=missing_mod,
+                        missing_symbol=missing_sym,
+                        symbol_from_module=sym_from_mod,
+                    )
+                    if not local_fix.get("ok"):
+                        recovery_log.append({
+                            "step": "local_import_resolution",
+                            "status": "failed",
+                            "ok": False,
+                            "error_type": err_type,
+                            "missing_module": target_mod,
+                            "is_local_module": True,
+                            "network_used": False,
+                            "reason": local_fix.get("reason"),
+                        })
+                        failure_diagnosis = {
+                            "failed_step": "local_import_resolution",
+                            "error_type": err_type,
+                            "missing_module": target_mod,
+                            "is_local_module": True,
+                            "network_used": False,
+                            "reason": str(local_fix.get("reason") or f"Yerel proje modülü '{target_mod}' bulunamadı."),
+                            "recovery_attempts": list(recovery_log),
+                        }
                         break
-                    if (time.monotonic() - started) >= self.timeout_sec:
-                        timed_out = True
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=1.5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=2.0)
-                        returncode = -1
-                        break
-                    time.sleep(0.03)
+
+                    # Başarılı yerel import düzeltmesi -> önceki kısmi dosyaları temizle ve aynı görevi yeniden dene
+                    self._clean_staging_dirs(run_dir)
+                    active_code = str(local_fix["patched_code"])
+                    script_path.write_text(active_code, encoding="utf-8")
+                    recovery_log.append({
+                        "step": "local_import_fix",
+                        "status": "recovered",
+                        "ok": True,
+                        "error_type": err_type,
+                        "missing_module": target_mod,
+                        "resolved_module": local_fix.get("resolved_module"),
+                        "rewritten_symbols": local_fix.get("rewritten_symbols") or {},
+                        "is_local_module": True,
+                        "network_used": False,
+                        "action": local_fix.get("action"),
+                    })
+                    continue
+
+                # B) Gerçekten eksik üçüncü taraf (dış) paket -> Ana .venv'e dokunmadan izole sanal ortamda kur
+                root_import = target_mod.split(".")[0]
+                if not root_import or root_import in tried_ext_imports:
+                    failure_diagnosis = {
+                        "failed_step": "dependency_install",
+                        "error_type": err_type,
+                        "missing_module": target_mod,
+                        "is_local_module": False,
+                        "reason": f"Dış bağımlılık '{target_mod}' kurulduğu halde modül yüklenemedi.",
+                        "recovery_attempts": list(recovery_log),
+                    }
+                    break
+                tried_ext_imports.add(root_import)
+
+                pkg_spec = self._resolve_external_package_spec(root_import)
+                if not pkg_spec.get("ok"):
+                    recovery_log.append({
+                        "step": "dependency_resolution",
+                        "status": "failed",
+                        "ok": False,
+                        "error_type": err_type,
+                        "missing_module": root_import,
+                        "package_name": pkg_spec.get("package_name"),
+                        "is_local_module": False,
+                        "reason": pkg_spec.get("reason"),
+                    })
+                    failure_diagnosis = {
+                        "failed_step": "dependency_install",
+                        "error_type": err_type,
+                        "missing_module": root_import,
+                        "package_name": pkg_spec.get("package_name"),
+                        "is_local_module": False,
+                        "reason": str(pkg_spec.get("reason") or f"'{root_import}' paketi doğrulanamadı."),
+                        "recovery_attempts": list(recovery_log),
+                    }
+                    break
+
+                required_external_packages.append(str(pkg_spec["install_spec"]))
+                venv_res = self._ensure_isolated_venv_with_package(
+                    import_name=root_import,
+                    package_spec_info=pkg_spec,
+                    required_packages=required_external_packages,
+                    cancel_event=cancel_event,
+                )
+                if not venv_res.get("ok"):
+                    failed_step_name = str(venv_res.get("step") or "dependency_install")
+                    recovery_log.append({
+                        "step": failed_step_name,
+                        "status": "failed",
+                        "ok": False,
+                        "error_type": err_type,
+                        "missing_module": root_import,
+                        "package_name": pkg_spec.get("package_name"),
+                        "install_spec": pkg_spec.get("install_spec"),
+                        "venv_dir": venv_res.get("venv_dir"),
+                        "is_local_module": False,
+                        "reason": venv_res.get("reason"),
+                    })
+                    failure_diagnosis = {
+                        "failed_step": failed_step_name,
+                        "error_type": "PackageInstallError",
+                        "missing_module": root_import,
+                        "package_name": pkg_spec.get("package_name"),
+                        "install_spec": pkg_spec.get("install_spec"),
+                        "is_local_module": False,
+                        "reason": str(venv_res.get("reason") or f"'{pkg_spec.get('package_name')}' paketi kurulamadı."),
+                        "recovery_attempts": list(recovery_log),
+                    }
+                    break
+
+                # Kurulum ve küçük import denemesi başarılı -> kısmi dosyaları temizle, izole ortamın Python'u ile yeniden dene
+                self._clean_staging_dirs(run_dir)
+                active_python_exe = str(venv_res["venv_python"])
+                active_venv_dir = str(venv_res["venv_dir"])
+                if venv_res.get("venv_site_packages"):
+                    cur_pp = env.get("PYTHONPATH", "").strip()
+                    v_sp = str(venv_res["venv_site_packages"])
+                    if v_sp not in cur_pp.split(os.pathsep):
+                        env["PYTHONPATH"] = f"{v_sp}{os.pathsep}{cur_pp}" if cur_pp else v_sp
+                recovery_log.append({
+                    "step": "external_dependency_install",
+                    "status": "recovered",
+                    "ok": True,
+                    "error_type": err_type,
+                    "missing_module": root_import,
+                    "package_name": pkg_spec.get("package_name"),
+                    "install_spec": pkg_spec.get("install_spec"),
+                    "venv_dir": active_venv_dir,
+                    "venv_python": active_python_exe,
+                    "reused_venv": bool(venv_res.get("reused_venv")),
+                    "reused_existing_venv": bool(venv_res.get("reused_venv")),
+                    "smoke_test_ok": bool(venv_res.get("smoke_test_ok")),
+                    "install_elapsed_sec": venv_res.get("install_elapsed_sec"),
+                    "is_local_module": False,
+                    "action": (
+                        f"Dış bağımlılık '{pkg_spec.get('install_spec')}' (import: '{root_import}') "
+                        f"izole sanal ortama kuruldu ve doğrulandı."
+                    ),
+                })
         except Exception as exc:
             manifest_path = self._write_manifest(run_dir, {
                 "task_id": resolved_task_id,
@@ -354,6 +1285,7 @@ class PythonExecutorService:
                 "source_manifest": list(source_manifest or []),
                 "outputs": [],
                 "rejected_outputs": [],
+                "recovery_log": recovery_log,
             })
             return {
                 "ok": False,
@@ -372,20 +1304,48 @@ class PythonExecutorService:
                 "excel_reports": [],
                 "retry_blocked_on_partial": False,
                 "script_path": str(script_path),
+                "recovery_log": recovery_log,
+                "failure_diagnosis": {
+                    "failed_step": "executor_exception",
+                    "error_type": type(exc).__name__,
+                    "reason": f"Python çalıştırma hatası: {type(exc).__name__}: {exc}",
+                    "recovery_attempts": recovery_log,
+                },
             }
 
-        stdout_txt = stdout_log.read_text(encoding="utf-8", errors="replace").strip() if stdout_log.exists() else ""
-        stderr_txt = stderr_log.read_text(encoding="utf-8", errors="replace").strip() if stderr_log.exists() else ""
         staged_candidates = self._collect_staged_candidates(run_dir)
 
         if cancelled or timed_out or returncode != 0:
             fail_status = "cancelled" if cancelled else ("timed_out" if timed_out else "failed")
             if cancelled:
                 fail_msg = "Python görevi kullanıcı isteğiyle iptal edildi; kısmi dosyalar yayımlanmadı."
+                failure_diagnosis = {
+                    "failed_step": "script_execution",
+                    "error_type": "CancelledError",
+                    "reason": fail_msg,
+                    "recovery_attempts": recovery_log,
+                }
             elif timed_out:
                 fail_msg = f"Python kodu zaman aşımına uğradı ({self.timeout_sec:.0f} sn); kısmi dosyalar yayımlanmadı."
+                failure_diagnosis = {
+                    "failed_step": "script_execution",
+                    "error_type": "TimeoutError",
+                    "reason": fail_msg,
+                    "recovery_attempts": recovery_log,
+                }
+            elif failure_diagnosis is not None:
+                fail_msg = (
+                    f"Python görevi '{failure_diagnosis.get('failed_step')}' adımında başarısız oldu "
+                    f"({failure_diagnosis.get('error_type')}): {failure_diagnosis.get('reason')}"
+                )
             else:
                 fail_msg = f"Python işlemi hata koduyla sonlandı (returncode={returncode}); kısmi dosyalar yayımlanmadı."
+                failure_diagnosis = {
+                    "failed_step": "script_execution",
+                    "error_type": "RuntimeError",
+                    "reason": (stderr_txt.splitlines()[-1] if stderr_txt else fail_msg),
+                    "recovery_attempts": recovery_log,
+                }
 
             diag_records = self._move_to_diagnostics(run_dir, staged_candidates)
             for rec in diag_records:
@@ -401,6 +1361,9 @@ class PythonExecutorService:
                 "outputs": [],
                 "rejected_outputs": diag_records,
                 "retry_blocked_on_partial": bool(diag_records),
+                "recovery_log": recovery_log,
+                "failure_diagnosis": failure_diagnosis,
+                "isolated_venv": active_venv_dir,
             })
             return {
                 "ok": False,
@@ -419,6 +1382,9 @@ class PythonExecutorService:
                 "excel_reports": [],
                 "retry_blocked_on_partial": bool(diag_records),
                 "script_path": str(script_path),
+                "recovery_log": recovery_log,
+                "failure_diagnosis": failure_diagnosis,
+                "isolated_venv": active_venv_dir,
             }
 
         # returncode == 0 -> Önce staging içinde içerik/SHA-256 bazlı tekilleştirme ve niyet tespiti
@@ -541,6 +1507,12 @@ class PythonExecutorService:
                 for err in rej.get("errors") or []:
                     if err not in exec_warnings:
                         exec_warnings.append(err)
+            fail_diag = {
+                "failed_step": "output_validation",
+                "error_type": "OutputValidationError",
+                "reason": "; ".join(exec_warnings),
+                "recovery_attempts": recovery_log,
+            }
             manifest_path = self._write_manifest(run_dir, {
                 "task_id": resolved_task_id,
                 "status": "validation_failed",
@@ -551,6 +1523,9 @@ class PythonExecutorService:
                 "outputs": [],
                 "rejected_outputs": rejected_outputs,
                 "warnings": exec_warnings,
+                "recovery_log": recovery_log,
+                "failure_diagnosis": fail_diag,
+                "isolated_venv": active_venv_dir,
             })
             return {
                 "ok": False,
@@ -569,22 +1544,88 @@ class PythonExecutorService:
                 "excel_reports": excel_reports,
                 "retry_blocked_on_partial": False,
                 "script_path": str(script_path),
+                "recovery_log": recovery_log,
+                "failure_diagnosis": fail_diag,
+                "isolated_venv": active_venv_dir,
             }
 
-        # Doğrulama geçti: kontrollü export ve (istenmişse) çakışma güvenli masaüstü yayımı
+        # Doğrulama geçti: kontrollü export ve (istenmişse) atomik çakışma-güvenli masaüstü yayımı
         created_outputs: list[dict[str, Any]] = []
-        for grp in validated_groups:
-            info = self._publish_validated_output(
-                grp["primary"]["path"],
-                task_id=resolved_task_id,
-                relative_path=grp["primary"]["relative_path"],
-                desired_name=grp["desired_name"],
-                wants_desktop=grp["wants_desktop"],
-                validation=grp["validation"],
-                excel_report=grp["excel_report"],
-                source_manifest=source_manifest,
-            )
-            created_outputs.append(info)
+        try:
+            for grp in validated_groups:
+                info = self._publish_validated_output(
+                    grp["primary"]["path"],
+                    task_id=resolved_task_id,
+                    relative_path=grp["primary"]["relative_path"],
+                    desired_name=grp["desired_name"],
+                    wants_desktop=grp["wants_desktop"],
+                    validation=grp["validation"],
+                    excel_report=grp["excel_report"],
+                    source_manifest=source_manifest,
+                )
+                created_outputs.append(info)
+        except Exception as exc:
+            # Yalnızca bu görevin oluşturduğu export/masaüstü dosyalarını temizle; kullanıcı dosyalarına dokunma
+            for item in created_outputs:
+                for path_key in ("desktop_path", "file_path"):
+                    p_str = item.get(path_key)
+                    if p_str:
+                        try:
+                            Path(p_str).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            err_msg = f"Dosya teslimatı tamamlanamadı ({type(exc).__name__}: {exc}); indirme bağlantısı yayımlanmadı."
+            exec_warnings.append(err_msg)
+            self._move_to_diagnostics(run_dir, staged_candidates)
+            rejected_outputs.append({
+                "file_name": validated_groups[min(len(created_outputs), len(validated_groups) - 1)]["desired_name"]
+                if validated_groups
+                else "cikti",
+                "reason": err_msg,
+                "errors": [err_msg],
+            })
+            fail_diag = {
+                "failed_step": "output_delivery",
+                "error_type": type(exc).__name__,
+                "reason": err_msg,
+                "recovery_attempts": recovery_log,
+            }
+            manifest_path = self._write_manifest(run_dir, {
+                "task_id": resolved_task_id,
+                "status": "delivery_failed",
+                "returncode": returncode,
+                "error": err_msg,
+                "expected_outputs": declared_specs,
+                "expected_type": expected_type,
+                "source_manifest": list(source_manifest or []),
+                "outputs": [],
+                "rejected_outputs": rejected_outputs,
+                "warnings": exec_warnings,
+                "recovery_log": recovery_log,
+                "failure_diagnosis": fail_diag,
+                "isolated_venv": active_venv_dir,
+            })
+            return {
+                "ok": False,
+                "status": "delivery_failed",
+                "task_id": resolved_task_id,
+                "task_dir": str(run_dir),
+                "manifest_path": str(manifest_path),
+                "returncode": returncode,
+                "stdout": stdout_txt[:6000],
+                "stderr": (stderr_txt or err_msg)[:4000],
+                "created_pdfs": [],
+                "created_outputs": [],
+                "created_files": [],
+                "rejected_outputs": rejected_outputs,
+                "warnings": exec_warnings,
+                "excel_reports": excel_reports,
+                "retry_blocked_on_partial": False,
+                "script_path": str(script_path),
+                "recovery_log": recovery_log,
+                "failure_diagnosis": fail_diag,
+                "isolated_venv": active_venv_dir,
+            }
 
         created_pdfs = [o for o in created_outputs if o.get("extension") == ".pdf"]
         created_files = [o.get("desktop_path") or o["file_path"] for o in created_outputs]
@@ -600,6 +1641,8 @@ class PythonExecutorService:
             "outputs": created_outputs,
             "rejected_outputs": rejected_outputs,
             "warnings": exec_warnings,
+            "recovery_log": recovery_log,
+            "isolated_venv": active_venv_dir,
         })
 
         return {
@@ -619,4 +1662,8 @@ class PythonExecutorService:
             "excel_reports": excel_reports,
             "retry_blocked_on_partial": False,
             "script_path": str(script_path),
+            "effective_code": active_code,
+            "recovery_log": recovery_log,
+            "failure_diagnosis": None,
+            "isolated_venv": active_venv_dir,
         }

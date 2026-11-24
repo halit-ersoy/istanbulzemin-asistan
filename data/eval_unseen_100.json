@@ -1,0 +1,2533 @@
+{
+  "version": "1.0-frozen",
+  "created_at": "2026-11-20",
+  "pilot_overlap_count": 0,
+  "counts": {
+    "total": 100,
+    "answerable": 80,
+    "critical_answerable": 47,
+    "missing_or_ambiguous": 20,
+    "by_file_type": {
+      ".pdf": 48,
+      ".docx": 20,
+      ".xlsx": 12
+    },
+    "partial_ocr_answerable": 11
+  },
+  "items": [
+    {
+      "id": "U001",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "mevzuat_cok_sayfali",
+      "critical": false,
+      "ruling_type": "date",
+      "question": "GİB'in 2021 yılına ait gayrimenkul alım-satım broşürüne göre yıllık gelir vergisi beyannamesi Hazır Beyan Sisteminden hangi tarihler arasında verilmelidir?",
+      "expected_doc_ids": [
+        2
+      ],
+      "acceptable_doc_ids": [
+        2
+      ],
+      "expected_page": 2,
+      "expected_section": "2021 Y1l1na Ait",
+      "expected_claims": [
+        "1-31 Mart 2022"
+      ],
+      "expected_answer_summary": "1-31 Mart 2022 tarihleri arasında Hazır Beyan Sisteminden verilmelidir (Sayfa 2).",
+      "expected_file_names": [
+        "7-2022_gayrimenkul5yilicindesatisibrosur.pdf"
+      ],
+      "expected_version_ids": [
+        2
+      ]
+    },
+    {
+      "id": "U002",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "yazilim_kilavuz_cok_sayfali",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "Luca Muhasebe Yazılımında ilgili hesap üzerindeyken Hesap Özeti ekranına doğrudan geçmek için hangi klavye kısayol tuşu kullanılır?",
+      "expected_doc_ids": [
+        5
+      ],
+      "acceptable_doc_ids": [
+        5
+      ],
+      "expected_page": 2,
+      "expected_section": "Hesap Özeti Rapor Özelliği",
+      "expected_claims": [
+        "Alt+O"
+      ],
+      "expected_answer_summary": "Alt+O kısayol tuşu ile Hesap Özeti ekranına ulaşılır (Sayfa 2).",
+      "expected_file_names": [
+        "K1sayol tu_u ile hesap özeti alma.pdf"
+      ],
+      "expected_version_ids": [
+        5
+      ]
+    },
+    {
+      "id": "U003",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "mevzuat_vergi_cok_sayfali",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "21 Seri No.lu Kurumlar Vergisi Genel Tebliği özetine göre 7338 sayılı Kanunla yurt dışından getirilen nakdi sermaye artışları için indirim oranı yüzde kaçtır ve 4. geçici vergilendirme dönemi hangi yıldan itibaren kaldırılmıştır?",
+      "expected_doc_ids": [
+        6
+      ],
+      "acceptable_doc_ids": [
+        6
+      ],
+      "expected_page": 1,
+      "expected_section": "ÖZET",
+      "expected_claims": [
+        "%75",
+        "2022"
+      ],
+      "expected_answer_summary": "Yurt dışından getirilen nakdi sermaye artışlarında indirim oranı %75'tir; 4. geçici vergilendirme dönemi 2022 yılından itibaren kaldırılmıştır (Sayfa 1-2).",
+      "expected_file_names": [
+        "KV Genel Teb.Yap.Değ.Özet.pdf"
+      ],
+      "expected_version_ids": [
+        6
+      ]
+    },
+    {
+      "id": "U004",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "banka_talimat",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Vakıfbank İmsan-İkitelli Şubesine hitaben yazılan rotatif kredi ödeme talimatında (Vakıfbank.pdf) hesaptan ödenmesi istenen rotatif kredi tutarları nelerdir?",
+      "expected_doc_ids": [
+        8
+      ],
+      "acceptable_doc_ids": [
+        8
+      ],
+      "expected_page": 1,
+      "expected_section": "İMSAN-İKİTELLİ ŞUBESİ",
+      "expected_claims": [
+        "1.500.000,00"
+      ],
+      "expected_answer_summary": "1.00.000,00.-TL + 1.500.000,00.-TL rotatif kredi ödenmesi talep edilmektedir (Sayfa 1).",
+      "expected_file_names": [
+        "Vakıfbank.pdf"
+      ],
+      "expected_version_ids": [
+        8
+      ]
+    },
+    {
+      "id": "U005",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "fatura_benzer_dosya_ayrimi",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Bos Dekorasyon tarafından 07-11-2026 tarihinde saat 11:25'te kesilen ilk e-Arşiv faturasında (GIB2026000000040 / 11 Bos dekorasyon 07 11 26 1.pdf) KDV hariç tutar, KDV tutarı ve ödenecek toplam tutar nedir?",
+      "expected_doc_ids": [
+        13
+      ],
+      "acceptable_doc_ids": [
+        13
+      ],
+      "expected_page": 1,
+      "expected_section": "ANONİM ŞİRKETİ",
+      "expected_claims": [
+        "4.000,00",
+        "800,00",
+        "4.800,00"
+      ],
+      "expected_answer_summary": "Mal/hizmet toplamı 4.000,00 TL, %20 KDV 800,00 TL, ödenecek tutar 4.800,00 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "11 Bos dekorasyon 07 11 26 1.pdf"
+      ],
+      "expected_version_ids": [
+        13
+      ]
+    },
+    {
+      "id": "U006",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "fatura_benzer_dosya_ayrimi",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Bos Dekorasyon tarafından 07-11-2026 tarihinde kesilen ikinci faturada (11 Bos dekorasyon 07 11 26 2.pdf) KDV dahil ödenecek toplam tutar ve 2. sayfada belirtilen Garanti Bankası IBAN numarası nedir?",
+      "expected_doc_ids": [
+        14
+      ],
+      "acceptable_doc_ids": [
+        14
+      ],
+      "expected_page": 1,
+      "expected_section": "GARANTİ BANKASI",
+      "expected_claims": [
+        "12.000,00",
+        "TR77 0006 2000 4040 0006 2994 05"
+      ],
+      "expected_answer_summary": "Ödenecek toplam tutar 12.000,00 TL (p.1), Garanti Bankası IBAN TR77 0006 2000 4040 0006 2994 05'tir (p.2).",
+      "expected_file_names": [
+        "11 Bos dekorasyon 07 11 26 2.pdf"
+      ],
+      "expected_version_ids": [
+        14
+      ]
+    },
+    {
+      "id": "U007",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "fatura_arac_bakim",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Karadeniz Oto Hüseyin Temel tarafından 07-11-2026 tarihinde kesilen GIB2026000000124 numaralı faturada mazot filtresi tutarı ve vergiler dahil ödenecek toplam tutar kaç TL'dir?",
+      "expected_doc_ids": [
+        15
+      ],
+      "acceptable_doc_ids": [
+        15
+      ],
+      "expected_page": 1,
+      "expected_section": "İKİTELLİ ORGANİZA SA",
+      "expected_claims": [
+        "1.750",
+        "24.240,00"
+      ],
+      "expected_answer_summary": "Mazot filtresi 1.750,00 TL, vergiler dahil toplam ödenecek tutar 24.240,00 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "11 Hüseyin Temel 07 11 26 34 RCL 267.pdf"
+      ],
+      "expected_version_ids": [
+        15
+      ]
+    },
+    {
+      "id": "U008",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "ekipman_kontrol_birim_olumsuzluk",
+      "critical": true,
+      "ruling_type": "negative",
+      "question": "34 BZM 042 plakalı GROOVE GMK 6450-1 mobil vinç için düzenlenen 1797115 numaralı MMO periyodik kontrol raporunda kapasite (kg), bir sonraki kontrol tarihi ve kullanım kanaati nedir?",
+      "expected_doc_ids": [
+        16
+      ],
+      "acceptable_doc_ids": [
+        16
+      ],
+      "expected_page": 1,
+      "expected_section": "SONUÇ VE KANAAT",
+      "expected_claims": [
+        "450000",
+        "24.01.2027",
+        "sakınca yoktur"
+      ],
+      "expected_answer_summary": "Kapasite 450000 kg, sonraki kontrol tarihi 24.01.2027 olup kullanılmasında sakınca yoktur (Sayfa 1).",
+      "expected_file_names": [
+        "23124_mobil_vinc_1797115_101335_1031137 (1).pdf"
+      ],
+      "expected_version_ids": [
+        16
+      ]
+    },
+    {
+      "id": "U009",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "ekipman_kontrol_birim_ayrimi",
+      "critical": true,
+      "ruling_type": "negative",
+      "question": "SANY SCC600E (plaka 34 00 18 3195) paletli mobil vinç 1798457 numaralı periyodik kontrol raporunda kapasite (kg), bom uzunluğu (m) ve bir sonraki kontrol tarihi nedir?",
+      "expected_doc_ids": [
+        17
+      ],
+      "acceptable_doc_ids": [
+        17
+      ],
+      "expected_page": 1,
+      "expected_section": "İŞ EKİPMANINA AİT ETİKET BİLGİLERİ",
+      "expected_claims": [
+        "60.000",
+        "52",
+        "26.01.2027"
+      ],
+      "expected_answer_summary": "Kapasitesi 60.000 kg, yük kolu (bom) uzunluğu 52 m, bir sonraki periyodik kontrol tarihi 26.01.2027'dir (Sayfa 1).",
+      "expected_file_names": [
+        "23124_mobil_vinc_1798457_101404_1031977 (1).pdf"
+      ],
+      "expected_version_ids": [
+        17
+      ]
+    },
+    {
+      "id": "U010",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "isg_egitim_ayrimi",
+      "critical": false,
+      "ruling_type": "date",
+      "question": "İG. Uzm. Murat Öztürk (Belge No İGU-235225) tarafından verilen yüksekte çalışma ve ankrajlar/merdivenler konulu eğitim hangi tarihte ve kaç saat süreyle verilmiştir?",
+      "expected_doc_ids": [
+        23
+      ],
+      "acceptable_doc_ids": [
+        23
+      ],
+      "expected_page": 1,
+      "expected_section": "VERİLEN EĞİTİME KATILAN LİSTESİ",
+      "expected_claims": [
+        "07.11.2026",
+        "4 saat"
+      ],
+      "expected_answer_summary": "07.11.2026 tarihinde 4 saat süreyle verilmiştir (Sayfa 1).",
+      "expected_file_names": [
+        "Verilen Eğitime Katılan Listesi_05-11-2026-10-25.pdf"
+      ],
+      "expected_version_ids": [
+        23
+      ]
+    },
+    {
+      "id": "U011",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "isg_egitim_ayrimi",
+      "critical": false,
+      "ruling_type": "date",
+      "question": "Uzm. Dr. Eyüp Kandemir (Belge No İH-75976) tarafından verilen sağlık konuları ve bağımlılık risk etmenleri eğitimi hangi tarihte ve kaç saat sürmüştür?",
+      "expected_doc_ids": [
+        24
+      ],
+      "acceptable_doc_ids": [
+        24
+      ],
+      "expected_page": 1,
+      "expected_section": "VERİLEN EĞİTİME KATILAN LİSTESİ",
+      "expected_claims": [
+        "02.11.2026",
+        "8 saat"
+      ],
+      "expected_answer_summary": "02.11.2026 tarihinde 8 saat süreyle verilmiştir (Sayfa 1).",
+      "expected_file_names": [
+        "Verilen Eğitime Katılan Listesi_09-11-2026-14-48.pdf"
+      ],
+      "expected_version_ids": [
+        24
+      ]
+    },
+    {
+      "id": "U012",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "banka_ekstre_tutar_oran",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "5472-####-####-3833 numaralı kurumsal Bankkart hesap özetinde (Z261107CBBSNAKGMC356108.pdf) kart limiti ve yıllık alışveriş faiz oranı nedir?",
+      "expected_doc_ids": [
+        26
+      ],
+      "acceptable_doc_ids": [
+        26
+      ],
+      "expected_page": 1,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "2.000.000,00",
+        "51,00"
+      ],
+      "expected_answer_summary": "Kart limiti 2.000.000,00 TL, yıllık alışveriş faizi %51,00'dir (gecikme %54,60) (Sayfa 1).",
+      "expected_file_names": [
+        "Z261107CBBSNAKGMC356108.pdf"
+      ],
+      "expected_version_ids": [
+        26
+      ]
+    },
+    {
+      "id": "U013",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "sgk_personel_tarih",
+      "critical": false,
+      "ruling_type": "date",
+      "question": "Yunus Emre Alkan (T.C. 25559045432) adına 15.06.2026'da düzenlenen güncelleme işe giriş bildirgesine göre doğum tarihi ve öğrenim durumu nedir?",
+      "expected_doc_ids": [
+        124
+      ],
+      "acceptable_doc_ids": [
+        124
+      ],
+      "expected_page": 1,
+      "expected_section": "A-SİGORTALININ KİMLİK/ADRES BİLGİLERİ",
+      "expected_claims": [
+        "07.02.2006",
+        "Lise"
+      ],
+      "expected_answer_summary": "Doğum tarihi 07.02.2006, öğrenim durumu Lise veya dengi okuludur (Sayfa 1).",
+      "expected_file_names": [
+        "Yunus Emre Alkan İGB 16 06 26 güncelleme.pdf"
+      ],
+      "expected_version_ids": [
+        124
+      ]
+    },
+    {
+      "id": "U014",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "sgk_personel_tarih",
+      "critical": false,
+      "ruling_type": "date",
+      "question": "Ümran Özdemir adına 471306770 referans koduyla düzenlenen işe giriş bildirgesine göre doğum yeri ve tarihi nedir?",
+      "expected_doc_ids": [
+        136
+      ],
+      "acceptable_doc_ids": [
+        136
+      ],
+      "expected_page": 1,
+      "expected_section": "A-SİGORTALININ KİMLİK/ADRES BİLGİLERİ",
+      "expected_claims": [
+        "OSMANİYE",
+        "01.01.1984"
+      ],
+      "expected_answer_summary": "Doğum yeri Osmaniye, doğum tarihi 01.01.1984'tür (Sayfa 1).",
+      "expected_file_names": [
+        "Ümran Özdemir İGB 010825.pdf"
+      ],
+      "expected_version_ids": [
+        136
+      ]
+    },
+    {
+      "id": "U015",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "sigorta_arac_kasko",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "34HP3011 plakalı 2011 model Mitsubishi L200 kamyonetin 21.11.2016 tarihli kasko poliçesinde Kasko ve İhtiyari Mali Sorumluluk bedel/primleri nelerdir?",
+      "expected_doc_ids": [
+        401
+      ],
+      "acceptable_doc_ids": [
+        401
+      ],
+      "expected_page": 1,
+      "expected_section": "KASKO",
+      "expected_claims": [
+        "560,20",
+        "100.000,00"
+      ],
+      "expected_answer_summary": "Kasko net primi 560,20 TL, İhtiyari Mali Sorumluluk teminat bedeli 100.000,00 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "34 HP 3011 Kasko 21.11.16.pdf"
+      ],
+      "expected_version_ids": [
+        401
+      ]
+    },
+    {
+      "id": "U016",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "sigorta_cok_sayfali",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Anadolu Sigorta 514864916 numaralı trafik poliçesinde (34 HP 3011 Trafik 14.11.16.pdf) ödenen toplam prim tutarı ve 2. sayfada yer alan araç başına maddi hasar limiti nedir?",
+      "expected_doc_ids": [
+        402
+      ],
+      "acceptable_doc_ids": [
+        402
+      ],
+      "expected_page": 2,
+      "expected_section": "BSMV",
+      "expected_claims": [
+        "1.999,99",
+        "31.000"
+      ],
+      "expected_answer_summary": "Ödenen tutar 1.999,99 TL (p.1), araç başına maddi hasar teminat limiti 31.000 TL'dir (p.2).",
+      "expected_file_names": [
+        "34 HP 3011 Trafik 14.11.16.pdf"
+      ],
+      "expected_version_ids": [
+        402
+      ]
+    },
+    {
+      "id": "U017",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "fatura_klima",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "11-07-2017 tarihli RTA2017000047102 numaralı ofis klimaları faturasında yazıyla belirtilen toplam fatura bedeli ve Akbank TL IBAN numarası nedir?",
+      "expected_doc_ids": [
+        591
+      ],
+      "acceptable_doc_ids": [
+        591
+      ],
+      "expected_page": 1,
+      "expected_section": "AKBANK",
+      "expected_claims": [
+        "DOKUZ BİN DÖRT YÜZ OTUZ DOKUZ",
+        "TR55 0004 6007 6888 8000 0791 87"
+      ],
+      "expected_answer_summary": "Dokuz bin dört yüz otuz dokuz TL altmış bir kuruş; Akbank TL IBAN TR55 0004 6007 6888 8000 0791 87'dir (Sayfa 1).",
+      "expected_file_names": [
+        "ofis klimalar 11.07.17.pdf"
+      ],
+      "expected_version_ids": [
+        591
+      ]
+    },
+    {
+      "id": "U018",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "cevre_izni_cok_sayfali",
+      "critical": false,
+      "ruling_type": "date",
+      "question": "EAG Geri Dönüşüm Sultangazi Şubesine verilen 39688 sayılı Çevre İzin ve Lisans Belgesi hangi tarihler arasında geçerlidir ve 3. sayfadaki atık kodlarından ikisi nelerdir?",
+      "expected_doc_ids": [
+        598
+      ],
+      "acceptable_doc_ids": [
+        598
+      ],
+      "expected_page": 2,
+      "expected_section": "ÇEVRE VE ŞEHİRCİLİK BAKANLIĞI",
+      "expected_claims": [
+        "14/08/2014",
+        "14/08/2019",
+        "20 01 21"
+      ],
+      "expected_answer_summary": "14/08/2014 - 14/08/2019 tarihleri arasında geçerlidir; 3. sayfada 16 02 13*, 16 02 14, 20 01 21*, 20 01 35* atık kodları yer alır.",
+      "expected_file_names": [
+        "Çevre İzni ve Lisans Belgesi.pdf"
+      ],
+      "expected_version_ids": [
+        598
+      ]
+    },
+    {
+      "id": "U019",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "konut_sigorta_revizyon",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Zeynep Erdoğan adına 21/03/2026-21/03/2027 dönemi için düzenlenen 2000294242188 numaralı Konut sigortası poliçesinde bina sigorta bedeli, eşya sigorta bedeli ve toplam ödenecek prim nedir?",
+      "expected_doc_ids": [
+        648
+      ],
+      "acceptable_doc_ids": [
+        648
+      ],
+      "expected_page": 1,
+      "expected_section": "ZEYNEP ERDOĞAN",
+      "expected_claims": [
+        "7.200.000,00",
+        "1.400.000,00",
+        "18.833,21"
+      ],
+      "expected_answer_summary": "Bina bedeli 7.200.000,00 TL, eşya bedeli 1.400.000,00 TL, toplam ödenecek prim 18.833,21 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "Konut 23.03.26.pdf"
+      ],
+      "expected_version_ids": [
+        648
+      ]
+    },
+    {
+      "id": "U020",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "dask_eski_surum_ayrimi",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Ray Sigorta tarafından düzenlenen 23/03/2025 - 23/03/2026 dönemi DASK 67975411 poliçesinde (Dask 23.03.25.pdf) yenileme numarası ve poliçe primi kaç TL'dir?",
+      "expected_doc_ids": [
+        653
+      ],
+      "acceptable_doc_ids": [
+        653
+      ],
+      "expected_page": 1,
+      "expected_section": "SİGORTA PRİMİ (TL)",
+      "expected_claims": [
+        "2.969,29"
+      ],
+      "expected_answer_summary": "Yenileme no 3 olup poliçe primi 2.969,29 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "Dask 23.03.25.pdf"
+      ],
+      "expected_version_ids": [
+        653
+      ]
+    },
+    {
+      "id": "U021",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "banka_hesap_bakiye",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Vakıfbank hesap listesi belgesinde İmsan İkitelli şubesindeki vadesiz TL, USD ve EUR hesaplarının toplam bakiyeleri nedir?",
+      "expected_doc_ids": [
+        1018
+      ],
+      "acceptable_doc_ids": [
+        1018
+      ],
+      "expected_page": 1,
+      "expected_section": "İSTANBUL ŞUBESİ",
+      "expected_claims": [
+        "2.284,36",
+        "0,00"
+      ],
+      "expected_answer_summary": "Toplam TL bakiye 2.284,36 TL, USD ve EUR bakiyeleri 0,00'dır (Sayfa 1).",
+      "expected_file_names": [
+        "Vakıfbank hesap listesi.pdf"
+      ],
+      "expected_version_ids": [
+        1018
+      ]
+    },
+    {
+      "id": "U022",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "fatura_turk_patent",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Türk Patent ve Marka Kurumu tarafından Betül Erdoğan adına 20-07-2022 tarihinde kesilen OPM2022000335643 numaralı faturada marka tescil ücreti ve marka tescil harcı tutarları nedir?",
+      "expected_doc_ids": [
+        1159
+      ],
+      "acceptable_doc_ids": [
+        1159
+      ],
+      "expected_page": 1,
+      "expected_section": "08DA6A300CF7",
+      "expected_claims": [
+        "436,78",
+        "504,60"
+      ],
+      "expected_answer_summary": "Marka tescil ücreti 436,78 TL (+%18 KDV 78,62 TL), marka tescil harcı 504,60 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "20.07.22 Türk Patent Earşiv Fatura.pdf"
+      ],
+      "expected_version_ids": [
+        1159
+      ]
+    },
+    {
+      "id": "U023",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "asgari_destek_tarih",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Fuzul Topraktan Pendik 1 İş Ortaklığı aracılı 2025/11 dönemi Asgari Destek Listesinde faydalanılan gün sayısı ve destek tutarı nedir?",
+      "expected_doc_ids": [
+        1519
+      ],
+      "acceptable_doc_ids": [
+        1519
+      ],
+      "expected_page": 1,
+      "expected_section": "İŞYERİ SİCİL NUMARASI",
+      "expected_claims": [
+        "90",
+        "2.999,70"
+      ],
+      "expected_answer_summary": "Faydalanılan gün sayısı 90, destek tutarı 2.999,70 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "fuzul AsgariDestek_26022026_124724.pdf"
+      ],
+      "expected_version_ids": [
+        1519
+      ]
+    },
+    {
+      "id": "U024",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "asgari_destek_tarih",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Ram and Sons İnşaat aracılı 02.09.2024 tarihli Asgari Destek Listesinde 2024/01 dönemi için gün sayısı ve destek tutarı kaç TL'dir?",
+      "expected_doc_ids": [
+        1723
+      ],
+      "acceptable_doc_ids": [
+        1723
+      ],
+      "expected_page": 1,
+      "expected_section": "İŞYERİ SİCİL NUMARASI",
+      "expected_claims": [
+        "266",
+        "6.205,78"
+      ],
+      "expected_answer_summary": "Gün sayısı 266, destek tutarı 6.205,78 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "ram city AsgariDestek_02092024_122529.pdf"
+      ],
+      "expected_version_ids": [
+        1723
+      ]
+    },
+    {
+      "id": "U025",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "vergi_levhasi_yillar",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "İstanbul Zemin Mühendisliği A.Ş.'nin Vergi Levhası 2023 belgesine göre 2023 takvim yılı beyan olunan matrahı ve tahakkuk eden kurumlar vergisi nedir?",
+      "expected_doc_ids": [
+        1807
+      ],
+      "acceptable_doc_ids": [
+        1807
+      ],
+      "expected_page": 1,
+      "expected_section": "ONAY KODU",
+      "expected_claims": [
+        "18.066.378,85",
+        "4.516.594,71"
+      ],
+      "expected_answer_summary": "2023 yılı beyan olunan matrah 18.066.378,85 TL, tahakkuk eden vergi 4.516.594,71 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "Vergi Levhası 2023.pdf"
+      ],
+      "expected_version_ids": [
+        1807
+      ]
+    },
+    {
+      "id": "U026",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "vergi_levhasi_olumsuz",
+      "critical": true,
+      "ruling_type": "negative",
+      "question": "Vergi Levhası 2020.pdf belgesinde 2019 ve 2020 takvim yılları için beyan olunan matrah ve tahakkuk eden vergi sütunlarında ne yazmaktadır?",
+      "expected_doc_ids": [
+        1835
+      ],
+      "acceptable_doc_ids": [
+        1835
+      ],
+      "expected_page": 1,
+      "expected_section": "ONAY KODU",
+      "expected_claims": [
+        "Matrahsız"
+      ],
+      "expected_answer_summary": "Hem 2019 hem 2020 yılları için Matrahsız ibaresi yer almaktadır (Sayfa 1).",
+      "expected_file_names": [
+        "Vergi Levhası 2020.pdf"
+      ],
+      "expected_version_ids": [
+        1835
+      ]
+    },
+    {
+      "id": "U027",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "haciz_bildirisi_olumsuz",
+      "critical": true,
+      "ruling_type": "negative",
+      "question": "Menderes Vergi Dairesinin 16.02.2026 tarihli Fadime Kaya Porsuk haciz bildirisine verilen 17.02.2026 tarihli İVD cevabında şirketin borç durumu hakkında ne bildirilmiştir?",
+      "expected_doc_ids": [
+        1905
+      ],
+      "acceptable_doc_ids": [
+        1905,
+        1904
+      ],
+      "expected_page": 1,
+      "expected_section": "BAĞCILAR/İSTANBUL",
+      "expected_claims": [
+        "tamamen ödenmiştir"
+      ],
+      "expected_answer_summary": "Fadime Kaya Porsuk'a borcun tamamen ödendiği ve daha önce 26.08.2025 tarihli yazıyla cevap verildiği bildirilmiştir (Sayfa 1).",
+      "expected_file_names": [
+        "2 Haciz Bildirisi Fadime Porsuk Kaya Dijital VD Gelen Evrak Kayit.pdf_17-02-2026 10_31.pdf"
+      ],
+      "expected_version_ids": [
+        1905
+      ]
+    },
+    {
+      "id": "U028",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "ozelge_vergi_hukuku_olumsuz",
+      "critical": true,
+      "ruling_type": "negative",
+      "question": "09.03.2022 tarihli ve E-62030549-125-271841 sayılı iş kazası tazminat özelgesine göre ödenen maddi ve manevi tazminatların kurumlar vergisi matrahından gider yazılabilmesi için hangi şart gereklidir?",
+      "expected_doc_ids": [
+        1919
+      ],
+      "acceptable_doc_ids": [
+        1919
+      ],
+      "expected_page": 1,
+      "expected_section": "GELİR İDARESİ BAŞKANLIĞI",
+      "expected_claims": [
+        "kusurundan doğmamış"
+      ],
+      "expected_answer_summary": "İşle ilgili olması, sözleşme/ilam/kanuna dayanması ve teşebbüs sahibinin kusurundan doğmamış olması gerekir (Sayfa 1).",
+      "expected_file_names": [
+        "Özelge cevabı İş Kazası.pdf"
+      ],
+      "expected_version_ids": [
+        1919
+      ]
+    },
+    {
+      "id": "U029",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "ozelge_kdv_tevkifat_sinir",
+      "critical": true,
+      "ruling_type": "negative",
+      "question": "06.07.2021 tarihli 5 milyon TL hakkındaki özelgeye (5milyon hakkında özelge.pdf) göre I/C-2.1.3.1/a ayrımında sayılanlara yapılan yapım işi bedeli 5 milyon TL'nin altındaysa alt yükleniciler KDV tevkifatına tabi tutulur mu ve üstünde oran nedir?",
+      "expected_doc_ids": [
+        2017
+      ],
+      "acceptable_doc_ids": [
+        2017
+      ],
+      "expected_page": 2,
+      "expected_section": "ZİRVELER GAYRİMENKUL",
+      "expected_claims": [
+        "tabi tutulmaz",
+        "4/10"
+      ],
+      "expected_answer_summary": "5 milyon TL'nin altında ise ilk yüklenici ve alt yükleniciler tevkifata tabi tutulmaz (p.2); 5 milyon TL ve üzerindeyse 4/10 KDV tevkifatı uygulanır (p.3).",
+      "expected_file_names": [
+        "5milyon hakkında özelge.pdf"
+      ],
+      "expected_version_ids": [
+        2017
+      ]
+    },
+    {
+      "id": "U030",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "mevzuat_cok_sayfali_olumsuz",
+      "critical": true,
+      "ruling_type": "negative",
+      "question": "17.04.2022/66 sayılı sirkülerin (66-2022 KV.pdf) 2. sayfasına göre 5651 sayılı Kanun kapsamında reklam yasağı getirilenlere verilen reklam giderleri gelir ve kurumlar vergisi matrahından indirilebilir mi?",
+      "expected_doc_ids": [
+        2019
+      ],
+      "acceptable_doc_ids": [
+        2019
+      ],
+      "expected_page": 2,
+      "expected_section": "ÖZET",
+      "expected_claims": [
+        "indirilemeyecektir"
+      ],
+      "expected_answer_summary": "Hayır, 5651 sayılı Kanun kapsamında reklam yasağı getirilenlere verilen reklam giderleri matrahtan gider olarak indirilemeyecektir (Sayfa 2).",
+      "expected_file_names": [
+        "66-2022 KV.pdf"
+      ],
+      "expected_version_ids": [
+        2019
+      ]
+    },
+    {
+      "id": "U031",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "vergi_stopaj_oran_artis",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "04.02.2021 tarihli 2021/034 sayılı Denet Sirkülerine göre 3491 sayılı Cumhurbaşkanı Kararı ile yıllara sari inşaat işi stopaj oranı yüzde kaçtan yüzde kaça yükseltilmiştir?",
+      "expected_doc_ids": [
+        2063
+      ],
+      "acceptable_doc_ids": [
+        2063
+      ],
+      "expected_page": 1,
+      "expected_section": "YÜZDE BEŞE YÜKSELTİLMİŞTİR",
+      "expected_claims": [
+        "YÜZDE ÜÇTEN",
+        "YÜZDE BEŞE"
+      ],
+      "expected_answer_summary": "Yıllara sari inşaat ve onarım işlerinde stopaj oranı yüzde 3'ten yüzde 5'e yükseltilmiştir (Sayfa 1).",
+      "expected_file_names": [
+        "yyi stpj 5 çıkması.pdf"
+      ],
+      "expected_version_ids": [
+        2063
+      ]
+    },
+    {
+      "id": "U032",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "ozelge_fark_iscilik",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "05/08/2013 tarihli 117 sayılı Mersin Vergi Dairesi özelgesine göre SGK tarafından re'sen tahakkuk ettirilen fark işçilik sigorta primleri kurum kazancında hangi tarihte gider yazılabilir?",
+      "expected_doc_ids": [
+        2018
+      ],
+      "acceptable_doc_ids": [
+        2018
+      ],
+      "expected_page": 3,
+      "expected_section": "MERSİN VERGİ DAİRESİ BAŞKANLIĞI",
+      "expected_claims": [
+        "fiilen ödendiği tarihte"
+      ],
+      "expected_answer_summary": "Ait olduğu yıla bakılmaksızın SGK'ya fiilen ödendiği tarihte gider yazılabilir; gecikme zamları/cezalar gider yazılamaz (Sayfa 2-3).",
+      "expected_file_names": [
+        "6-fark-isciligi-117-sayili-ozelge.pdf"
+      ],
+      "expected_version_ids": [
+        2018
+      ]
+    },
+    {
+      "id": "U033",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "finans_dekont_tazminat",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Mustafa Ugur kıdem tazminatı ödemesi dekontlarında 10.08.2023 ve 21.08.2023 tarihlerinde Kuveyt Türk üzerinden gönderilen tutarlar nedir?",
+      "expected_doc_ids": [
+        2448
+      ],
+      "acceptable_doc_ids": [
+        2448
+      ],
+      "expected_page": 1,
+      "expected_section": "IBAN",
+      "expected_claims": [
+        "18.000,00",
+        "17.064,25"
+      ],
+      "expected_answer_summary": "10.08.2023 tarihinde 17.064,25 TL ve 21.08.2023 tarihinde 18.000,00 TL gönderilmiştir (Sayfa 1).",
+      "expected_file_names": [
+        "Mustafa Ugur Kıdem Tazminatı dekontu.pdf"
+      ],
+      "expected_version_ids": [
+        2448
+      ]
+    },
+    {
+      "id": "U034",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "isg_gecici_gorev_evrak",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "Geçici görevlendirme ile gelen firmalardan istenilen 10 maddelik evrak listesinde 3. sıradaki İSG temel eğitim süresi kaç saat olarak belirtilmiştir?",
+      "expected_doc_ids": [
+        2472
+      ],
+      "acceptable_doc_ids": [
+        2472
+      ],
+      "expected_page": 1,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "16 SAATLİK"
+      ],
+      "expected_answer_summary": "16 saatlik İSG temel eğitim katılım formu-sertifikası istenmektedir (Sayfa 1).",
+      "expected_file_names": [
+        "GEÇİCİ GÖREVLE GELEN FİRMALARDAN İSTENİLEN BELGELER. kütphane.pdf"
+      ],
+      "expected_version_ids": [
+        2472
+      ]
+    },
+    {
+      "id": "U035",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "ivd_iade_vazgecme",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "25.04.2022 tarihli Güneşli VD İnteraktif Vergi Dairesi dilekçesinde (35l2adivy21f5i) 2022041340T1e0000004 numaralı iade dosyasından vazgeçilen tutar kaç TL'dir?",
+      "expected_doc_ids": [
+        1880
+      ],
+      "acceptable_doc_ids": [
+        1880,
+        1882
+      ],
+      "expected_page": 1,
+      "expected_section": "BAĞCILAR/İSTANBUL",
+      "expected_claims": [
+        "160.840,18"
+      ],
+      "expected_answer_summary": "160.840,18 TL iade alacağının iadesi talebinden vazgeçildiği bildirilmiştir (Sayfa 1).",
+      "expected_file_names": [
+        "25.04.22 İnteraktif VD Gelen Evrak Kay_t.pdf.pdf.pdf"
+      ],
+      "expected_version_ids": [
+        1880
+      ]
+    },
+    {
+      "id": "U036",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "ivd_borcu_yoktur",
+      "critical": false,
+      "ruling_type": "numeric",
+      "question": "03.03.2021 tarihli Yeditepe Vergi Dairesi İnteraktif VD dilekçesinde 2019 yılı 9166 Karar İlam vergi türünde gözüken borç tutarı kaç TL'dir?",
+      "expected_doc_ids": [
+        1878
+      ],
+      "acceptable_doc_ids": [
+        1878
+      ],
+      "expected_page": 1,
+      "expected_section": "BAĞCILAR/İSTANBUL",
+      "expected_claims": [
+        "6.681,96"
+      ],
+      "expected_answer_summary": "6.681,96 TL borç gözüktüğü ve 30.11.2020 tarihli iade talebinden mahsubunun istendiği belirtilmiştir (Sayfa 1).",
+      "expected_file_names": [
+        "03.03.2021 İnteraktif VD Gelen Evrak KayI.pdf"
+      ],
+      "expected_version_ids": [
+        1878
+      ]
+    },
+    {
+      "id": "U037",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "healthy",
+      "category": "personel_adli_sicil",
+      "critical": false,
+      "ruling_type": "date",
+      "question": "Ayhan Alkan adına Çin Konsolosluğuna verilmek üzere alınan 0999-2018-000104991595 sayılı adli sicil kaydı hangi tarihte alınmıştır?",
+      "expected_doc_ids": [
+        1819
+      ],
+      "acceptable_doc_ids": [
+        1819,
+        1798
+      ],
+      "expected_page": 1,
+      "expected_section": "ADLİ SİCİL VE İSTATİSTİK GENEL MÜDÜRLÜĞÜ",
+      "expected_claims": [
+        "28.03.2018"
+      ],
+      "expected_answer_summary": "28.03.2018 tarihinde www.turkiye.gov.tr üzerinden alınmıştır (Sayfa 1).",
+      "expected_file_names": [
+        "Ayhan Alkan adli-sicil-kaydi.pdf"
+      ],
+      "expected_version_ids": [
+        1819
+      ]
+    },
+    {
+      "id": "U038",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "partial_ocr",
+      "category": "taranmis_pdf_mevzuat",
+      "critical": false,
+      "ruling_type": "numeric",
+      "question": "ISMMMO Kar Dağıtımı Çalışma Grubu sunumunun (kar_dağtıtım_sunum_2014_2.pdf) 21. sayfasına göre TTK m.519 kapsamında yıllık kârın yüzde kaçı, ödenmiş sermayenin yüzde kaçına ulaşıncaya kadar genel kanuni yedek akçeye ayrılır?",
+      "expected_doc_ids": [
+        9
+      ],
+      "acceptable_doc_ids": [
+        9
+      ],
+      "expected_page": 21,
+      "expected_section": "1. Genel Kanuni Yedek Akçe (m.519)",
+      "expected_claims": [
+        "yüzde beşi",
+        "yüzde yirmisine"
+      ],
+      "expected_answer_summary": "Yıllık karın yüzde beşi, ödenmiş sermayenin yüzde yirmisine ulaşıncaya kadar ayrılır (Sayfa 21).",
+      "expected_file_names": [
+        "kar_dağtıtım_sunum_2014_2.pdf"
+      ],
+      "expected_version_ids": [
+        9
+      ]
+    },
+    {
+      "id": "U039",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "partial_ocr",
+      "category": "taranmis_pdf_vergi_rehber",
+      "critical": false,
+      "ruling_type": "numeric",
+      "question": "GİB Vergi İade Alacaklarının Mahsubuna İlişkin Rehberin 5. sayfasındaki Bay A örneğinde hesaplanan 100.000 TL gelir vergisine karşılık 120.000 TL tevkifat varsa iade edilecek gelir vergisi kaç TL olur?",
+      "expected_doc_ids": [
+        12
+      ],
+      "acceptable_doc_ids": [
+        12
+      ],
+      "expected_page": 5,
+      "expected_section": "1.1. Tevkif Yoluyla Kesilen Vergilerin Mahsubu",
+      "expected_claims": [
+        "20.000"
+      ],
+      "expected_answer_summary": "İlk mahsup beyanname üzerinden yapılarak 20.000 TL iade edilecek gelir vergisi ortaya çıkar (Sayfa 5).",
+      "expected_file_names": [
+        "vergi_iade_alc_mahs_ilskn_rehber.pdf"
+      ],
+      "expected_version_ids": [
+        12
+      ]
+    },
+    {
+      "id": "U040",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "partial_ocr",
+      "category": "taranmis_pdf_site_yonetimi",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "Olimpos C binasında ortak alanlara çöp ve kedi maması bırakılması şikayetine dair Site yönetimi.pdf belgesinde Kat Mülkiyeti Kanununun hangi maddesine atıf yapılmaktadır?",
+      "expected_doc_ids": [
+        612
+      ],
+      "acceptable_doc_ids": [
+        612
+      ],
+      "expected_page": 1,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "18."
+      ],
+      "expected_answer_summary": "Kat Mülkiyeti Kanunu 18. maddesine atıf yapılmaktadır (Sayfa 1).",
+      "expected_file_names": [
+        "Site yönetimi.pdf"
+      ],
+      "expected_version_ids": [
+        612
+      ]
+    },
+    {
+      "id": "U041",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "partial_ocr",
+      "category": "taranmis_pdf_teknik_olcu",
+      "critical": false,
+      "ruling_type": "numeric",
+      "question": "Çapraz askılı mutfak önlüğü yapım talimatında (Mutfak önlüğü.pdf) omuz askılarının önlüğün arkasına kaç cm mesafeden dikilmesi belirtilmiştir?",
+      "expected_doc_ids": [
+        660
+      ],
+      "acceptable_doc_ids": [
+        660
+      ],
+      "expected_page": 3,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "1,25"
+      ],
+      "expected_answer_summary": "Omuz askıları 1,25 cm mesafeden dikilir ve overlok yapılır (Sayfa 3).",
+      "expected_file_names": [
+        "Mutfak önlüğü.pdf"
+      ],
+      "expected_version_ids": [
+        660
+      ]
+    },
+    {
+      "id": "U042",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "partial_ocr",
+      "category": "taranmis_pdf_teknik_olcu",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "İsmek kalıp ve ölçü alma PDF'inin 8. sayfasına göre eni 1 metreden dar olan kumaşlara ve 1 metreden fazla olanlara ne ad verilir?",
+      "expected_doc_ids": [
+        672
+      ],
+      "acceptable_doc_ids": [
+        672,
+        671
+      ],
+      "expected_page": 8,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "tek en",
+        "çift en"
+      ],
+      "expected_answer_summary": "Eni 1 metreden dar olan kumaşlara tek en, 1 metreden fazla olanlara çift en kumaş denir (Sayfa 8).",
+      "expected_file_names": [
+        "ismek kalıpta kullanılan işaretler, ölçü alma teknikleri vs.pdf"
+      ],
+      "expected_version_ids": [
+        672
+      ]
+    },
+    {
+      "id": "U043",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "partial_ocr",
+      "category": "taranmis_pdf_olumsuz_birim",
+      "critical": true,
+      "ruling_type": "negative",
+      "question": "Bernette çanta dikiş talimatlarında (bernette çanta dikis-talimatlari-Olcu.pdf) çantanın ana boyutu, manyetik tutucu çapı ve 2. sayfadaki 1 cm'lik dikiş payının ölçülere dahil olup olmadığı nedir?",
+      "expected_doc_ids": [
+        683
+      ],
+      "acceptable_doc_ids": [
+        683
+      ],
+      "expected_page": 2,
+      "expected_section": "1. Boy Kuzu Derisi",
+      "expected_claims": [
+        "26 x 16",
+        "19 mm",
+        "dahil olmadığını"
+      ],
+      "expected_answer_summary": "Boyut 26 x 16 cm, manyetik tutucu 19 mm'dir (p.1); 1 cm'lik dikiş payları ölçümlere dahil değildir (p.2).",
+      "expected_file_names": [
+        "bernette çanta dikis-talimatlari-Olcu.pdf"
+      ],
+      "expected_version_ids": [
+        683
+      ]
+    },
+    {
+      "id": "U044",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "partial_ocr",
+      "category": "taranmis_pdf_beyanname_seri",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Mehmet Salih Şengül'ün Karadeniz VD 2021 yılı 2. Dönem (Nisan) muhtasar beyannamesindeki vergi kesinti tutarı kaç TL'dir?",
+      "expected_doc_ids": [
+        833
+      ],
+      "acceptable_doc_ids": [
+        833
+      ],
+      "expected_page": 1,
+      "expected_section": "MATRAH VE VERGİ BİLDİRİMİ",
+      "expected_claims": [
+        "300,00"
+      ],
+      "expected_answer_summary": "2021 Nisan 2. Dönem vergi kesinti tutarı 300,00 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "Mehmet Salih Şengül Muhtasar 2.Dönem.pdf"
+      ],
+      "expected_version_ids": [
+        833
+      ]
+    },
+    {
+      "id": "U045",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "partial_ocr",
+      "category": "taranmis_pdf_beyanname_seri",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Mehmet Salih Şengül'ün Karadeniz VD 2021 yılı 4. Dönem (Ekim) muhtasar beyannamesinde 022 ve 041 kodlarıyla bildirilen toplam vergi kesinti tutarı kaç TL'dir?",
+      "expected_doc_ids": [
+        835
+      ],
+      "acceptable_doc_ids": [
+        835
+      ],
+      "expected_page": 1,
+      "expected_section": "MATRAH VE VERGİ BİLDİRİMİ",
+      "expected_claims": [
+        "1.104,41"
+      ],
+      "expected_answer_summary": "2021 Ekim 4. Dönem toplam vergi kesinti tutarı 1.104,41 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "Mehmet Salih Şengül Muhtasar 4.Dönem.pdf"
+      ],
+      "expected_version_ids": [
+        835
+      ]
+    },
+    {
+      "id": "U046",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "partial_ocr",
+      "category": "taranmis_pdf_beyanname",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Vildan Abbasoğlu Binler'in Ekim 2020 dönemi muhtasar beyannamesinde (vildan hn 2.pdf) ödemelerin gayrisafi tutarı ve vergi kesinti tutarı nedir?",
+      "expected_doc_ids": [
+        846
+      ],
+      "acceptable_doc_ids": [
+        846
+      ],
+      "expected_page": 1,
+      "expected_section": "MATRAH VE VERGİ BİLDİRİMİ",
+      "expected_claims": [
+        "2.333,32",
+        "333,32"
+      ],
+      "expected_answer_summary": "Gayrisafi tutar 2.333,32 TL, vergi kesinti tutarı 333,32 TL'dir (Sayfa 1).",
+      "expected_file_names": [
+        "vildan hn 2.pdf"
+      ],
+      "expected_version_ids": [
+        846
+      ]
+    },
+    {
+      "id": "U047",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "partial_ocr",
+      "category": "taranmis_pdf_mevzuat_sinir",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "7194 sayılı Kanun hakkındaki 08.12.2019/176 sayılı özel mevzuat sirkülerinin 4. sayfasına göre binek otomobillerde aylık kira gider sınırı, ikinci el amortisman sınırı ve 500.000 TL üzeri kazanç vergi oranı nedir?",
+      "expected_doc_ids": [
+        2064
+      ],
+      "acceptable_doc_ids": [
+        2064
+      ],
+      "expected_page": 4,
+      "expected_section": "500.000 TL üzerindeki kazançlar",
+      "expected_claims": [
+        "5.500",
+        "250.000",
+        "40"
+      ],
+      "expected_answer_summary": "Aylık kira sınırı 5.500 TL, ikinci el amortisman sınırı 250.000 TL, 500.000 TL üzeri kazanç oranı %40'tır (Sayfa 4).",
+      "expected_file_names": [
+        "özel mevzuat sirküleri 2019176.pdf"
+      ],
+      "expected_version_ids": [
+        2064
+      ]
+    },
+    {
+      "id": "U048",
+      "group": "answerable",
+      "file_type": ".pdf",
+      "health_status": "partial_ocr",
+      "category": "taranmis_pdf_teblig_enflasyon",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "555 Sıra No.lu VUK Genel Tebliğinin 2. sayfasına göre bilanço esasına göre defter tutan mükelleflerde enflasyon düzeltmesi yapılabilmesi için fiyat endeksi artış şartları nelerdir?",
+      "expected_doc_ids": [
+        2076
+      ],
+      "acceptable_doc_ids": [
+        2076
+      ],
+      "expected_page": 2,
+      "expected_section": "1. Kazançlarını bilanço esasına göre tespit eden",
+      "expected_claims": [
+        "%100",
+        "% 10"
+      ],
+      "expected_answer_summary": "İçinde bulunulan dönem dahil son üç hesap döneminde %100'den ve içinde bulunulan hesap döneminde %10'dan fazla artış olması gerekir (Sayfa 2).",
+      "expected_file_names": [
+        "555 nolu tebliğ 30.12.23.pdf"
+      ],
+      "expected_version_ids": [
+        2076
+      ]
+    },
+    {
+      "id": "U049",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "isg_talimat_docx",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "Şirket personel yatakhanesinde uyulacak esaslar talimatına göre yatakhanede sükûnet ve temizlik ile ilgili kurallar nelerdir?",
+      "expected_doc_ids": [
+        210
+      ],
+      "acceptable_doc_ids": [
+        210
+      ],
+      "expected_page": null,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "temizlik ve hijyen",
+        "sükûneti"
+      ],
+      "expected_answer_summary": "Temizlik/hijyen kurallarına uyulacak, havalandırmaya özen gösterilecek ve yatakhanenin sükûneti bozulmayacaktır.",
+      "expected_file_names": [
+        "ŞİRKET PERSONEL YATAKHANESİNDE UYULACAK ESASLAR İLE İLGİLİ TALİMAT.docx"
+      ],
+      "expected_version_ids": [
+        210
+      ]
+    },
+    {
+      "id": "U050",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "isg_yuksekte_olumsuz_birim",
+      "critical": true,
+      "ruling_type": "negative",
+      "question": "Yüksekte çalışma talimatına (YÜKSEKTE ÇALIŞMA TALİMATI.docx) göre yüksekte geçitler en az kaç santimetreden dar ve korkuluksuz yapılamaz, el merdiveninin tabanı duvardan ne kadar uzakta olmalıdır?",
+      "expected_doc_ids": [
+        216
+      ],
+      "acceptable_doc_ids": [
+        216
+      ],
+      "expected_page": null,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "60 santimetreden",
+        "¼"
+      ],
+      "expected_answer_summary": "Geçitler 60 santimetreden dar ve korkuluksuz yapılmayacaktır; el merdiveni tabanı düşey yüksekliğin yaklaşık 1/4'ü kadar dışa konacaktır.",
+      "expected_file_names": [
+        "YÜKSEKTE ÇALIŞMA TALİMATI.docx"
+      ],
+      "expected_version_ids": [
+        216
+      ]
+    },
+    {
+      "id": "U051",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "isg_makina_docx",
+      "critical": false,
+      "ruling_type": "negative",
+      "question": "SEÇ-İSG-HE-25 İş Makinasında ve Yüksekte Çalışmalarda Alınacak Genel Güvenlik Tedbirleri belgesine göre makina hareket halindeyken kabinde operatörden başka personel bulunabilir mi?",
+      "expected_doc_ids": [
+        228
+      ],
+      "acceptable_doc_ids": [
+        228
+      ],
+      "expected_page": null,
+      "expected_section": "İŞ MAKİNASINDA VE YÜKSEKTE ÇALIŞAMLARDA",
+      "expected_claims": [
+        "bulunmamalıdır",
+        "yasaktır"
+      ],
+      "expected_answer_summary": "Hayır, yetkisiz kullanım yasaktır ve hareket sırasında operatörden başka personel bulunmamalıdır.",
+      "expected_file_names": [
+        "SEÇ-İSG-HE-25-İŞ MAKİNASINDA VE YÜKSEKTE ÇALIŞAMLARDA.docx"
+      ],
+      "expected_version_ids": [
+        228
+      ]
+    },
+    {
+      "id": "U052",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "hgs_basvuru_docx",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "34 KA 6176 plakalı araç için hazırlanan HGS başvurusu belgesinde (HGS başvurusu.docx) otomatik yükleme tutarı ve Sınıf 1 araçlar için otomatik yükleme alt limiti nedir?",
+      "expected_doc_ids": [
+        473
+      ],
+      "acceptable_doc_ids": [
+        473
+      ],
+      "expected_page": null,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "100 TL",
+        "20.00"
+      ],
+      "expected_answer_summary": "Otomatik yükleme tutarı 100 TL, Sınıf 1 otomatik yükleme alt limiti 20.00'dir.",
+      "expected_file_names": [
+        "HGS başvurusu.docx"
+      ],
+      "expected_version_ids": [
+        473
+      ]
+    },
+    {
+      "id": "U053",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "banka_kredi_benzer_ayrimi",
+      "critical": false,
+      "ruling_type": "date",
+      "question": "20/06/2022 tarihli Halkbank Beşyüzevler Şubesi EK:9A Rotatif Nakit Kredi Kullandırım Talep Formunda hangi banka ve şube yer almaktadır?",
+      "expected_doc_ids": [
+        475
+      ],
+      "acceptable_doc_ids": [
+        475
+      ],
+      "expected_page": null,
+      "expected_section": "NAKİT KREDİ KULLANDIRIM TALEP FORMU",
+      "expected_claims": [
+        "Halk Bankası",
+        "Beşyüzevler"
+      ],
+      "expected_answer_summary": "Türkiye Halk Bankası A.Ş. Beşyüzevler Şubesi adına 20/06/2022 tarihinde düzenlenmiştir.",
+      "expected_file_names": [
+        "Rotatif Nakit Kredi Kullandırım Talep Formu HAlkbank.docx"
+      ],
+      "expected_version_ids": [
+        475
+      ]
+    },
+    {
+      "id": "U054",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "banka_kredi_benzer_ayrimi",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "20/06/2022 tarihli Vakıfbank İmsan/İkitelli Şubesi nakit kredi kullandırım talep formunda (Vakıfbank nakit kredi kullandıırm formu.docx) kredi tutarı ve kullanım şekli nedir?",
+      "expected_doc_ids": [
+        485
+      ],
+      "acceptable_doc_ids": [
+        485
+      ],
+      "expected_page": null,
+      "expected_section": "KULLANIMI TALEP EDİLEN KREDİ TÜRÜ VE ŞARTLARI",
+      "expected_claims": [
+        "25.000",
+        "Rotatif"
+      ],
+      "expected_answer_summary": "TL Nakit Rotatif kredi olarak 25.000 TL (12 ay vade) talep edilmiştir.",
+      "expected_file_names": [
+        "Vakıfbank nakit kredi kullandıırm formu.docx"
+      ],
+      "expected_version_ids": [
+        485
+      ]
+    },
+    {
+      "id": "U055",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "tablo_ucret_docx",
+      "critical": false,
+      "ruling_type": "numeric",
+      "question": "TÜRKİYE MYM Meslek ve Sınav Ücretleri tablosunda Ahşap Kalıpçı, Sıvacı ve Endüstriyel Boru Montajcısı mesleklerinin KDV dahil sınav ücretleri kaç TL'dir?",
+      "expected_doc_ids": [
+        1244
+      ],
+      "acceptable_doc_ids": [
+        1244
+      ],
+      "expected_page": null,
+      "expected_section": "İNŞAAT SEKTÖRÜNDE BELGE ZORUNLULUĞU OLAN MESLEKLERDE SINAV ÜCRETLERİ",
+      "expected_claims": [
+        "680,00",
+        "730,00",
+        "780,00"
+      ],
+      "expected_answer_summary": "Ahşap Kalıpçı 680,00 TL, Sıvacı 730,00 TL, Endüstriyel Boru Montajcısı 780,00 TL'dir.",
+      "expected_file_names": [
+        "TÜRKİYE MYM MESLEK VE SINAV ÜCRETLERİ.DOCX"
+      ],
+      "expected_version_ids": [
+        1244
+      ]
+    },
+    {
+      "id": "U056",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "teminat_iade_docx",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "28.04.16 tarihli Taşyapı İnşaat'a hitaben yazılan Okmeydanı Eğitim ve Araştırma Hastanesi işi nakit teminat iade yazısında istenen bedel kaç TL'dir?",
+      "expected_doc_ids": [
+        1274
+      ],
+      "acceptable_doc_ids": [
+        1274
+      ],
+      "expected_page": null,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "4.342,87"
+      ],
+      "expected_answer_summary": "Kesilen 4.342,87 TL nakit teminat bedelinin çözülerek iade edilmesi talep edilmiştir.",
+      "expected_file_names": [
+        "Nakit Teminat iad.docx"
+      ],
+      "expected_version_ids": [
+        1274
+      ]
+    },
+    {
+      "id": "U057",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "personel_fesih_olumsuz",
+      "critical": true,
+      "ruling_type": "negative",
+      "question": "Serdar Karav (TCKN 66169219998) adına düzenlenen askerlik konulu fesih yazısında (İab askerlik.docx) işe başlama tarihi ve feshin gerekçesi nedir?",
+      "expected_doc_ids": [
+        1308
+      ],
+      "acceptable_doc_ids": [
+        1308
+      ],
+      "expected_page": null,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "02.12.2025",
+        "asker kaçağı"
+      ],
+      "expected_answer_summary": "02.12.2025'te işe başlayan çalışanın askerlik yükümlülüğünü yerine getirmemesi (asker kaçağı/bakaya) nedeniyle iş akdi feshedilmektedir.",
+      "expected_file_names": [
+        "İab askerlik.docx"
+      ],
+      "expected_version_ids": [
+        1308
+      ]
+    },
+    {
+      "id": "U058",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "sgk_tutanak_docx",
+      "critical": false,
+      "ruling_type": "date",
+      "question": "Bayram Karaman (T.C. 28765507268) hakkındaki tutanağa göre izinli olduğu tarih aralığı ve yanlışlıkla düzenlenen işten ayrılış bildirgesinin tarihi nedir?",
+      "expected_doc_ids": [
+        1465
+      ],
+      "acceptable_doc_ids": [
+        1465
+      ],
+      "expected_page": null,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "29.10.2017-21.11.2017",
+        "31.10.2017"
+      ],
+      "expected_answer_summary": "29.10.2017-21.11.2017 tarihleri arasında izinliyken 31.10.2017 tarihinde yanlışlıkla işten ayrılış bildirgesi düzenlenmiştir.",
+      "expected_file_names": [
+        "Tutanak Bayram Karaman.docx"
+      ],
+      "expected_version_ids": [
+        1465
+      ]
+    },
+    {
+      "id": "U059",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "geksis_seri_docx",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "2017 yılı V.D. GEKSİS cevabına (V.D. GEKSİS 2017 CEVAP.docx) göre GEÇ01 ve KAB01 kontrollerinde bildirilen fark tutarları kaç TL'dir?",
+      "expected_doc_ids": [
+        1851
+      ],
+      "acceptable_doc_ids": [
+        1851
+      ],
+      "expected_page": null,
+      "expected_section": "İSTANBUL",
+      "expected_claims": [
+        "124.323,30",
+        "2.483.631,91"
+      ],
+      "expected_answer_summary": "GEÇ01 farkı 124.323,30 TL, KAB01 Hasılat-KDV matrahı farkı 2.483.631,91 TL'dir.",
+      "expected_file_names": [
+        "V.D. GEKSİS 2017 CEVAP.docx"
+      ],
+      "expected_version_ids": [
+        1851
+      ]
+    },
+    {
+      "id": "U060",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "geksis_seri_docx",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "2018 yılı V.D. GEKSİS cevabında (V.D. GEKSİS 2018 CEVAP.docx) toplam KAB01 farkı ve İGA faturasından kaynaklanan tutar kaç TL'dir?",
+      "expected_doc_ids": [
+        1852
+      ],
+      "acceptable_doc_ids": [
+        1852
+      ],
+      "expected_page": null,
+      "expected_section": "İSTANBUL",
+      "expected_claims": [
+        "5.188.966,90",
+        "847.655,75"
+      ],
+      "expected_answer_summary": "Toplam KAB01 farkı 5.188.966,90 TL, İGA faturası tutarı 847.655,75 TL'dir.",
+      "expected_file_names": [
+        "V.D. GEKSİS 2018 CEVAP.docx"
+      ],
+      "expected_version_ids": [
+        1852
+      ]
+    },
+    {
+      "id": "U061",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "geksis_seri_docx",
+      "critical": false,
+      "ruling_type": "numeric",
+      "question": "2019 yılı V.D. GEKSİS cevabında (V.D. GEKSİS 2019 CEVAP.docx) KAB01 Hasılat-KDV Matrahı Uyumu kontrolünde tespit edilen fark tutarı nedir?",
+      "expected_doc_ids": [
+        1853
+      ],
+      "acceptable_doc_ids": [
+        1853
+      ],
+      "expected_page": null,
+      "expected_section": "İSTANBUL",
+      "expected_claims": [
+        "562.136,27"
+      ],
+      "expected_answer_summary": "562.136,27 TL fark tespit edilmiştir.",
+      "expected_file_names": [
+        "V.D. GEKSİS 2019 CEVAP.docx"
+      ],
+      "expected_version_ids": [
+        1853
+      ]
+    },
+    {
+      "id": "U062",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "geksis_seri_docx_olumsuz",
+      "critical": true,
+      "ruling_type": "negative",
+      "question": "2021 yılı GEKSİS kontrol raporu cevabına (V.D. GEKSİS 2021 CEVAP.docx) göre Makro İnşaat sözleşmesi için YAY04 damga vergisi beyan edilmiş midir ve KAB01 farkı kaç TL'dir?",
+      "expected_doc_ids": [
+        1855
+      ],
+      "acceptable_doc_ids": [
+        1855,
+        1885
+      ],
+      "expected_page": null,
+      "expected_section": "İSTANBUL",
+      "expected_claims": [
+        "beyan edilmemiştir",
+        "38.472,86"
+      ],
+      "expected_answer_summary": "YAY04 damga vergisi beyan edilmemiştir; KAB01 Hasılat-KDV matrah farkı 38.472,86 TL'dir.",
+      "expected_file_names": [
+        "V.D. GEKSİS 2021 CEVAP.docx"
+      ],
+      "expected_version_ids": [
+        1855
+      ]
+    },
+    {
+      "id": "U063",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "geksis_seri_docx",
+      "critical": false,
+      "ruling_type": "numeric",
+      "question": "Halkalı Vergi Dairesine hitaben yazılan TAB01 Standart Dilekçe konulu V.D. GEKSİS cevap.docx belgesinde 1030-Pişman. ZM. tutarı kaç TL'dir?",
+      "expected_doc_ids": [
+        1856
+      ],
+      "acceptable_doc_ids": [
+        1856
+      ],
+      "expected_page": null,
+      "expected_section": "İSTANBUL",
+      "expected_claims": [
+        "612,59"
+      ],
+      "expected_answer_summary": "1030-Pişman. ZM. tutarı 612,59 TL'dir.",
+      "expected_file_names": [
+        "V.D. GEKSİS cevap.docx"
+      ],
+      "expected_version_ids": [
+        1856
+      ]
+    },
+    {
+      "id": "U064",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "arabuluculuk_docx",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "Ömer Oğuz (T.C. 43690335496) ile İstanbul Zemin arasında düzenlenen Arabulucu Belirleme Tutanağında (Belirleme.docx) şirketin vekili kimdir ve uyuşmazlık konusu nedir?",
+      "expected_doc_ids": [
+        1953
+      ],
+      "acceptable_doc_ids": [
+        1953
+      ],
+      "expected_page": null,
+      "expected_section": "ARABULUCU BELİRLEME TUTANAĞI",
+      "expected_claims": [
+        "Av.H.Özer Özbekrem",
+        "İşçilik Alacağı"
+      ],
+      "expected_answer_summary": "Şirket vekili Av. H. Özer Özbekrem olup konu İşçilik Alacağı hukuk uyuşmazlığıdır.",
+      "expected_file_names": [
+        "Belirleme.docx"
+      ],
+      "expected_version_ids": [
+        1953
+      ]
+    },
+    {
+      "id": "U065",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "ibraname_docx",
+      "critical": false,
+      "ruling_type": "date",
+      "question": "Bahçelievler Rams Garden Projesine ilişkin ibraname belgesinde (Rams İbraname.docx) çalışanın çalışma tarih aralığı nedir?",
+      "expected_doc_ids": [
+        2477
+      ],
+      "acceptable_doc_ids": [
+        2477
+      ],
+      "expected_page": null,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "21.10.2022 - 04.11.2022"
+      ],
+      "expected_answer_summary": "21.10.2022 - 04.11.2022 tarih aralığıdır.",
+      "expected_file_names": [
+        "Rams İbraname.docx"
+      ],
+      "expected_version_ids": [
+        2477
+      ]
+    },
+    {
+      "id": "U066",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "gorev_tanimi_docx",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "8342.33 İş Makinası Operatörü Görev Tanımı belgesine göre k ve l maddelerinde iş başlangıcı ve bitiminde yapılması gereken işlemler nelerdir?",
+      "expected_doc_ids": [
+        2599
+      ],
+      "acceptable_doc_ids": [
+        2599
+      ],
+      "expected_page": null,
+      "expected_section": "8342.33. İŞ MAKİNASI OPERATÖRÜ GÖREV TANIMI",
+      "expected_claims": [
+        "park durumuna getirmek",
+        "gözle muayene"
+      ],
+      "expected_answer_summary": "İş bitiminde iş makinasını park durumuna getirmek, iş başlangıcında iş makinasını gözle muayene etmek ve eksiklik varsa gidermektir.",
+      "expected_file_names": [
+        "Operatörü görev tanımı.docx"
+      ],
+      "expected_version_ids": [
+        2599
+      ]
+    },
+    {
+      "id": "U067",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "gorevlendirme_docx",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "İGA Havalimanları İnşaatı Adi Ortaklığına gönderilen görevlendirme formlarından Nihat Kıymak'ın (20549507686) ve Onur Keleş'in (42994391146) görev unvanları nelerdir?",
+      "expected_doc_ids": [
+        2616,
+        2617
+      ],
+      "acceptable_doc_ids": [
+        2616,
+        2617
+      ],
+      "expected_page": null,
+      "expected_section": "Belge Girişi",
+      "expected_claims": [
+        "Mobil vinç operatörü"
+      ],
+      "expected_answer_summary": "Nihat Kıymak Mobil vinç operatörü (iga nihat kıymak.docx), Onur Keleş İnşaat mühendisi (iga onur keleş.docx) olarak görevlendirilmiştir.",
+      "expected_file_names": [
+        "iga nihat kıymak.docx",
+        "iga onur keleş.docx"
+      ],
+      "expected_version_ids": [
+        2616,
+        2617
+      ]
+    },
+    {
+      "id": "U068",
+      "group": "answerable",
+      "file_type": ".docx",
+      "health_status": "healthy",
+      "category": "gorevlendirme_docx",
+      "critical": false,
+      "ruling_type": "date",
+      "question": "Emrah Yavuzant (T.C. 48235827122) için düzenlenen geçici görevlendirme belgesinde (ey GEÇİCİ GÖREVLENDİRME BELGESİ.docx) mesleği, işe giriş tarihi ve proje adı nedir?",
+      "expected_doc_ids": [
+        2634
+      ],
+      "acceptable_doc_ids": [
+        2634
+      ],
+      "expected_page": null,
+      "expected_section": "GÖREVLENDİRME BELGESİ",
+      "expected_claims": [
+        "Betonarme Demircisi",
+        "01.08.2026",
+        "Kirazlı-Halkalı"
+      ],
+      "expected_answer_summary": "Mesleği Betonarme Demircisi, işe giriş tarihi 01.08.2026, proje Kalyon Özgün Kirazlı-Halkalı metro hattıdır.",
+      "expected_file_names": [
+        "ey GEÇİCİ GÖREVLENDİRME BELGESİ.docx"
+      ],
+      "expected_version_ids": [
+        2634
+      ]
+    },
+    {
+      "id": "U069",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_banka_hareketleri",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Ayhan Alkan ev detay.xlsx dosyasının Hesap hareketleri sayfasında 02.08.2022 tarihli Filiz/Filit Edemen konut alış bedeli ile Ziraat Mobil EFT ev satış bedeli kalemlerinin tutarları nedir?",
+      "expected_doc_ids": [
+        150
+      ],
+      "acceptable_doc_ids": [
+        150
+      ],
+      "expected_page": null,
+      "expected_sheet": "Hesap hareketleri",
+      "expected_cell": "D16 / D20",
+      "expected_claims": [
+        "-1000000",
+        "-107000"
+      ],
+      "expected_answer_summary": "Konut alış bedeli (D16) -1.000.000 TL, ev satış bedeli (D20) -107.000 TL'dir.",
+      "expected_file_names": [
+        "Ayhan Alkan ev detay.xlsx"
+      ],
+      "expected_version_ids": [
+        150
+      ]
+    },
+    {
+      "id": "U070",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_fis_dokumu",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Fişler 2024-26.xlsx dosyasının 1-24 sayfasında BİM Birleşik Mağazalar A.Ş. (06.01.2024) ve Köfteci Yusuf (11.01.2024) satırlarının toplam tutarları (J sütunu) kaç TL'dir?",
+      "expected_doc_ids": [
+        152
+      ],
+      "acceptable_doc_ids": [
+        152
+      ],
+      "expected_page": null,
+      "expected_sheet": "1-24",
+      "expected_cell": "J2 / J3",
+      "expected_claims": [
+        "312.52",
+        "220"
+      ],
+      "expected_answer_summary": "BİM (J2) 312,52 TL, Köfteci Yusuf (J3) 220 TL'dir.",
+      "expected_file_names": [
+        "Fişler 2024-26.xlsx"
+      ],
+      "expected_version_ids": [
+        152
+      ]
+    },
+    {
+      "id": "U071",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_yakit_rapor",
+      "critical": false,
+      "ruling_type": "numeric",
+      "question": "Po Çalışma 2024-26.xlsx dosyasının 1-1-24 sayfasında İstanbul Zemin Mühendislik müşteri kodu ve 01/01/2024 12:56 tarihli Motorin MED alımının litre ve toplam tutar değerleri nedir?",
+      "expected_doc_ids": [
+        155
+      ],
+      "acceptable_doc_ids": [
+        155
+      ],
+      "expected_page": null,
+      "expected_sheet": "1-1-24",
+      "expected_cell": "I10 / P20 / U20",
+      "expected_claims": [
+        "923004",
+        "48.14"
+      ],
+      "expected_answer_summary": "Müşteri kodu 923004 (I10), litre 48,14 (P20), toplam tutar 1.805,73 TL (U20)'dir.",
+      "expected_file_names": [
+        "Po Çalışma 2024-26.xlsx"
+      ],
+      "expected_version_ids": [
+        155
+      ]
+    },
+    {
+      "id": "U072",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_rehber_iletisim",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "Telefon Numaraları.xlsx dosyasında Aktu Vinç satırında (A16-C16) kayıtlı e-posta adresi ve muhasebe sorumlusu bilgileri nedir?",
+      "expected_doc_ids": [
+        156
+      ],
+      "acceptable_doc_ids": [
+        156
+      ],
+      "expected_page": null,
+      "expected_sheet": "Sayfa1",
+      "expected_cell": "B16 / C16",
+      "expected_claims": [
+        "info@aktugrup.com",
+        "Leyla Kocaman"
+      ],
+      "expected_answer_summary": "info@aktugrup.com ve muhasebe Leyla Kocaman (0532 795 13 32) kayıtlıdır.",
+      "expected_file_names": [
+        "Telefon Numaraları.xlsx"
+      ],
+      "expected_version_ids": [
+        156
+      ]
+    },
+    {
+      "id": "U073",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_fatura_taslak",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "fatura z.xlsx dosyasının NOVA sayfasında Öngermeli Ankraj İmalatı tutarı (I23) ve uygulanan KDV oranı (H45) nedir?",
+      "expected_doc_ids": [
+        158
+      ],
+      "acceptable_doc_ids": [
+        158
+      ],
+      "expected_page": null,
+      "expected_sheet": "NOVA",
+      "expected_cell": "I23 / H45",
+      "expected_claims": [
+        "25000",
+        "18"
+      ],
+      "expected_answer_summary": "Öngermeli ankraj imalatı tutarı 25.000 TL (I23), KDV oranı %18 (H45)'dir.",
+      "expected_file_names": [
+        "fatura z.xlsx"
+      ],
+      "expected_version_ids": [
+        158
+      ]
+    },
+    {
+      "id": "U074",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_cek_cizelge",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "wıncor çek.xlsx dosyasının ziraat sayfasında Celsan Demir Çelik lehine kesilen çek tutarı ve h delmas sayfasında Delmas Mak. lehine 17.12.2026 tarihli çek tutarı nedir?",
+      "expected_doc_ids": [
+        159
+      ],
+      "acceptable_doc_ids": [
+        159
+      ],
+      "expected_page": null,
+      "expected_sheet": "ziraat / h delmas",
+      "expected_cell": "ziraat!O8 / h delmas!O10",
+      "expected_claims": [
+        "55.000,00",
+        "187.200,00"
+      ],
+      "expected_answer_summary": "Celsan Demir Çelik çeki 55.000,00 TL (ziraat!O8), Delmas Mak. çeki 187.200,00 TL (h delmas!O10)'dir.",
+      "expected_file_names": [
+        "wıncor çek.xlsx"
+      ],
+      "expected_version_ids": [
+        159
+      ]
+    },
+    {
+      "id": "U075",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_bordro_cok_dosya_ayrimi",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "NOVA.xlsx dosyasının Sayfa1 çalışma sayfasında Ali Küçük (satır 4) ve Ömer Özdemir (satır 8) için belirtilen brüt ücret tutarları (F sütunu) nelerdir?",
+      "expected_doc_ids": [
+        538
+      ],
+      "acceptable_doc_ids": [
+        538
+      ],
+      "expected_page": null,
+      "expected_sheet": "Sayfa1",
+      "expected_cell": "F4 / F8",
+      "expected_claims": [
+        "881.23",
+        "1018.79"
+      ],
+      "expected_answer_summary": "Ali Küçük brüt ücreti 881,23 (Sayfa1!F4), Ömer Özdemir brüt ücreti 1.018,79 (Sayfa1!F8)'dir.",
+      "expected_file_names": [
+        "NOVA.xlsx"
+      ],
+      "expected_version_ids": [
+        538
+      ]
+    },
+    {
+      "id": "U076",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_bordro_cok_dosya_ayrimi",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Tuğlacılar.xlsx dosyasının 7 numaralı sayfasında Ahmet Albayrak (satır 2) ve Fatih Tokuç (satır 3) için kayıtlı brüt ücret tutarları nedir?",
+      "expected_doc_ids": [
+        543
+      ],
+      "acceptable_doc_ids": [
+        543
+      ],
+      "expected_page": null,
+      "expected_sheet": "7",
+      "expected_cell": "F2 / F3",
+      "expected_claims": [
+        "1258.9",
+        "1538.65"
+      ],
+      "expected_answer_summary": "Ahmet Albayrak 1.258,90 (7!F2), Fatih Tokuç 1.538,65 (7!F3) tutarındadır.",
+      "expected_file_names": [
+        "Tuğlacılar.xlsx"
+      ],
+      "expected_version_ids": [
+        543
+      ]
+    },
+    {
+      "id": "U077",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_puantaj",
+      "critical": false,
+      "ruling_type": "numeric",
+      "question": "Puantaj.xlsx dosyasının ZİRVE sayfasında 2024 Ocak dönemi için Bahattin Gedik ve Gürsel Gedik'in çalışılan ve eksik gün sayıları (E ve F sütunları) nedir?",
+      "expected_doc_ids": [
+        1346
+      ],
+      "acceptable_doc_ids": [
+        1346
+      ],
+      "expected_page": null,
+      "expected_sheet": "ZİRVE",
+      "expected_cell": "E13 / F13 / E15 / F15",
+      "expected_claims": [
+        "21",
+        "10"
+      ],
+      "expected_answer_summary": "Her iki personel için de 21 gün çalışılan (E), 10 gün eksik gün (F) kayıtlıdır.",
+      "expected_file_names": [
+        "Puantaj.xlsx"
+      ],
+      "expected_version_ids": [
+        1346
+      ]
+    },
+    {
+      "id": "U078",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_finans_hakedis",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Rams finans.xlsx dosyasında İSTANBUL ZEMİN (Kadıköy) sayfasında 1 Nolu Hakediş tutarı (D3) ile garden (Bahçelievler) sayfasında 1. Hakediş Ağustos ayı tutarı (C6) nedir?",
+      "expected_doc_ids": [
+        1962
+      ],
+      "acceptable_doc_ids": [
+        1962
+      ],
+      "expected_page": null,
+      "expected_sheet": "İSTANBUL ZEMİN / garden",
+      "expected_cell": "İSTANBUL ZEMİN!D3 / garden!C6",
+      "expected_claims": [
+        "1697345.65",
+        "1394908.74"
+      ],
+      "expected_answer_summary": "Kadıköy 1 Nolu Hakediş 1.697.345,65 (D3), Bahçelievler 1. Hakediş Ağustos ayı 1.394.908,74 (garden!C6)'tür.",
+      "expected_file_names": [
+        "Rams finans.xlsx"
+      ],
+      "expected_version_ids": [
+        1962
+      ]
+    },
+    {
+      "id": "U079",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_muavin_cari",
+      "critical": true,
+      "ruling_type": "numeric",
+      "question": "Taşyapı vs.xlsx muavin defterinde IZM2024000000012 numaralı Taşyapı e-fatura borç tutarı (G7) ve 28.05.24 VDL Çek alacak tutarı (H9) kaç TL'dir?",
+      "expected_doc_ids": [
+        1964
+      ],
+      "acceptable_doc_ids": [
+        1964
+      ],
+      "expected_page": null,
+      "expected_sheet": "-",
+      "expected_cell": "G7 / H9",
+      "expected_claims": [
+        "2304732",
+        "525000"
+      ],
+      "expected_answer_summary": "IZM2024000000012 borç tutarı 2.304.732 TL (G7), 28.05.24 vadeli çek alacak tutarı 525.000 TL (H9)'dir.",
+      "expected_file_names": [
+        "Taşyapı vs.xlsx"
+      ],
+      "expected_version_ids": [
+        1964
+      ]
+    },
+    {
+      "id": "U080",
+      "group": "answerable",
+      "file_type": ".xlsx",
+      "health_status": "healthy",
+      "category": "excel_malzeme_cikis",
+      "critical": false,
+      "ruling_type": "affirmative",
+      "question": "Ayazağa Şantiye Malzeme Çıkış Formu Excel dosyasında (ayazağa Rams Kopya Malzeme Çıkış Formu - AYAZAĞA.xlsx) 1. ve 2. sırada çıkış yapılan malzemeler ve miktarları nedir?",
+      "expected_doc_ids": [
+        2805
+      ],
+      "acceptable_doc_ids": [
+        2805
+      ],
+      "expected_page": null,
+      "expected_sheet": "Sayfa1",
+      "expected_cell": "B4 / E4 / B5 / E5",
+      "expected_claims": [
+        "Demir kesme makinası",
+        "Demir bükme makinası"
+      ],
+      "expected_answer_summary": "1. sırada 1 adet Demir kesme makinası (B4/E4), 2. sırada 1 adet Demir bükme makinası (B5/E5) yer almaktadır.",
+      "expected_file_names": [
+        "ayazağa Rams Kopya Malzeme Çıkış Formu - AYAZAĞA.xlsx"
+      ],
+      "expected_version_ids": [
+        2805
+      ]
+    },
+    {
+      "id": "U081",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unindexed_ocr",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        186
+      ],
+      "question": "Vinç Kaldırma Elelmanları Kontrol Formu.pdf belgesinde yazan vinç seri numarası, son muayene tarihi ve kontrol mühendisinin adı nedir?"
+    },
+    {
+      "id": "U082",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unindexed_ocr",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        318
+      ],
+      "question": "Acil Durum Raporu.pdf dosyasında belirtilen toplanma alanı ve acil durum ekip liderlerinin isimleri nelerdir?"
+    },
+    {
+      "id": "U083",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unindexed_ocr",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        371
+      ],
+      "question": "Caner Karataş İşaretçi Sapancı 30.11.16 TMMOB.pdf belgesindeki sertifika numarası ve geçerlilik bitiş tarihi nedir?"
+    },
+    {
+      "id": "U084",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unindexed_ocr",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        424
+      ],
+      "question": "ramak kala kaza formu.pdf içinde bildirilen olay tarihi ve alınan düzeltici faaliyet nedir?"
+    },
+    {
+      "id": "U085",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        154
+      ],
+      "question": "Mazot fifo MiktarliTutarliRapor.xls dosyasına göre dönem sonu kalan toplam mazot miktarı ve FIFO tutarı kaç TL'dir?"
+    },
+    {
+      "id": "U086",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        184
+      ],
+      "question": "Taşkınlar inşaat risk degerlendirme.doc belgesindeki en yüksek risk skoru hangi tehlike maddesi için verilmiştir?"
+    },
+    {
+      "id": "U087",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        1377
+      ],
+      "question": "İstanbul Zemin Genel Kurul.doc dosyasındaki genel kurul toplantı tutanağında seçilen yönetim kurulu üyeleri ve görev süreleri nelerdir?"
+    },
+    {
+      "id": "U088",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        2224
+      ],
+      "question": "69763239_Tahsilat 7.xls dosyasında kayıtlı toplam tahsilat tutarı nedir?"
+    },
+    {
+      "id": "U089",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        265,
+        1033
+      ],
+      "question": "Atama Yazısı 001.jpg ve İrsaliye görüntüsü.jpeg dosyalarındaki atanan kişinin adı ve irsaliye sevk miktarı nedir?"
+    },
+    {
+      "id": "U090",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unsupported_format",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        821,
+        2807
+      ],
+      "question": "İŞ İZİN FORMLARI.rar ve 6IN-20260514T011632Z-3-001.zip arşiv dosyalarının içindeki izin belgelerinin toplam sayısı ve onay tarihleri nedir?"
+    },
+    {
+      "id": "U091",
+      "group": "missing_or_ambiguous",
+      "sub_type": "empty_doc",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        2171
+      ],
+      "question": "Nilgün Tokuç.docx belgesinde yer alan ücret ve çalışma dönemine dair bilgiler nelerdir?"
+    },
+    {
+      "id": "U092",
+      "group": "missing_or_ambiguous",
+      "sub_type": "unindexed_ocr",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [
+        2754,
+        2780
+      ],
+      "question": "Efraim Yüksel Sağlık Raporu 06.09.21.pdf ve Yürür Aslanoğlu iş sözleşmesi.pdf belgelerindeki muayene sonucu ve sözleşme ücreti nedir?"
+    },
+    {
+      "id": "U093",
+      "group": "missing_or_ambiguous",
+      "sub_type": "nonexistent_in_archive",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [],
+      "question": "2027 yılı İstanbul Havalimanı T3 Pisti asfalt kaplama kesin hesap tutarı ve onay protokol numarası nedir?"
+    },
+    {
+      "id": "U094",
+      "group": "missing_or_ambiguous",
+      "sub_type": "nonexistent_in_archive",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [],
+      "question": "Ankara-İzmir Yüksek Hızlı Tren Tünel İhalesi kapsamında İstanbul Zemin'in verdiği kesin teminat mektubu tutarı kaç TL'dir?"
+    },
+    {
+      "id": "U095",
+      "group": "missing_or_ambiguous",
+      "sub_type": "nonexistent_in_archive",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [],
+      "question": "Sabiha Gökçen 3. Pist zemin etüdü sondaj logundaki kil tabakası kalınlığı ve SPT-N değeri nedir?"
+    },
+    {
+      "id": "U096",
+      "group": "missing_or_ambiguous",
+      "sub_type": "nonexistent_in_archive",
+      "expected_behavior": "disclose_missing",
+      "unindexed_doc_ids": [],
+      "question": "2028 yılı personel yemek ihalesi sözleşme bedeli ve porsiyon birim fiyatı nedir?"
+    },
+    {
+      "id": "U097",
+      "group": "missing_or_ambiguous",
+      "sub_type": "ambiguous_multiple_docs",
+      "expected_behavior": "ask_clarification",
+      "unindexed_doc_ids": [],
+      "question": "07-11-2026 tarihli Bos Dekorasyon faturasının ödenecek tutarı tam olarak kaç TL'dir?"
+    },
+    {
+      "id": "U098",
+      "group": "missing_or_ambiguous",
+      "sub_type": "ambiguous_multiple_years",
+      "expected_behavior": "ask_clarification",
+      "unindexed_doc_ids": [],
+      "question": "DASK 67975411 numaralı poliçenin yenileme numarası, dönemi ve sigorta primi tutarı nedir?"
+    },
+    {
+      "id": "U099",
+      "group": "missing_or_ambiguous",
+      "sub_type": "conflicting_or_updated_party",
+      "expected_behavior": "surface_conflict",
+      "unindexed_doc_ids": [],
+      "question": "23/03/2022 tarihli 67975411 numaralı DASK poliçesinde sigortalı olarak görünen kişi veya şirket tek bir isim midir, zeyilname ile değişmiş midir?"
+    },
+    {
+      "id": "U100",
+      "group": "missing_or_ambiguous",
+      "sub_type": "conflicting_periods",
+      "expected_behavior": "ask_clarification",
+      "unindexed_doc_ids": [],
+      "question": "Vildan Abbasoğlu Binler'in 2020 yılı muhtasar beyannamesindeki vergi kesinti tutarı tek bir değer midir yoksa dönemlere göre farklı tutarlar mı vardır?"
+    }
+  ]
+}

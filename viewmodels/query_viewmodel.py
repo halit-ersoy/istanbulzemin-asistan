@@ -6,7 +6,9 @@ from contextlib import nullcontext
 from dataclasses import asdict
 import inspect
 from pathlib import Path
+import os
 import threading
+import time
 from typing import Any, Iterator, Optional
 
 from models.engine_model import EngineModel
@@ -15,6 +17,8 @@ from services.conversation_context_service import (
     PreparedConversationContext,
 )
 from services.general_assistant_service import GeneralAssistantService
+
+SESSION_LOCK_WAIT_TIMEOUT_SEC = 20.0
 
 
 class QueryViewModel:
@@ -37,6 +41,68 @@ class QueryViewModel:
                 lock = threading.RLock()
                 self._session_locks[sid] = lock
             return lock
+
+    @staticmethod
+    def _resolve_lock_wait_timeout() -> float:
+        raw = os.getenv("ISTANBULZEMIN_SESSION_LOCK_TIMEOUT_SEC", "").strip()
+        if raw:
+            try:
+                return max(0.1, float(raw))
+            except ValueError:
+                pass
+        return max(0.1, float(SESSION_LOCK_WAIT_TIMEOUT_SEC))
+
+    def _acquire_session_lock_streaming(
+        self,
+        lock: Optional[threading.RLock],
+        cancel_event: Optional[threading.Event],
+    ) -> Iterator[tuple[bool, Optional[dict[str, Any]]]]:
+        """Oturum kilidini canlı akışı kilitlemeden bekler; iptal/zaman aşımında açık olay üretir."""
+        if lock is None:
+            yield True, None
+            return
+        if lock.acquire(blocking=False):
+            yield True, None
+            return
+
+        yield False, {
+            "type": "status",
+            "stage": "queue",
+            "message": "Aynı sohbette önceki işlemin tamamlanması bekleniyor…",
+        }
+        timeout_sec = self._resolve_lock_wait_timeout()
+        deadline = time.monotonic() + timeout_sec
+        last_heartbeat = time.monotonic()
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                yield False, {
+                    "type": "cancelled",
+                    "message": "İşlem oturum sırası beklenirken iptal edildi.",
+                }
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                yield False, {
+                    "type": "error",
+                    "error_code": "session_busy",
+                    "message": (
+                        "Bu sohbette önceki bir işlem uzun süredir devam ettiği için yeni istek zaman aşımına uğradı. "
+                        "Lütfen önceki görevi durdurun veya yeni sohbet açın."
+                    ),
+                }
+                return
+            if lock.acquire(blocking=True, timeout=min(0.25, remaining)):
+                yield True, None
+                return
+            now = time.monotonic()
+            if now - last_heartbeat >= 4.0:
+                last_heartbeat = now
+                yield False, {
+                    "type": "status",
+                    "stage": "queue",
+                    "message": "Önceki işlem hâlâ sürüyor, oturum sırası bekleniyor…",
+                }
 
     @staticmethod
     def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
@@ -70,7 +136,14 @@ class QueryViewModel:
         )
 
     def get_chat_session(self, session_id: str) -> Optional[dict[str, Any]]:
-        return self.engine.catalog.get_chat_session(session_id)
+        session = self.engine.catalog.get_chat_session(session_id)
+        if not session:
+            return None
+        for msg in session.get("messages") or []:
+            cards = msg.get("interactive_cards")
+            if isinstance(cards, list) and cards:
+                msg["interactive_cards"] = self.assistant_service.official_doc_service.hydrate_interactive_cards(cards)
+        return session
 
     def rename_chat_session(self, session_id: str, title: str) -> Optional[dict[str, Any]]:
         return self.engine.catalog.rename_chat_session(session_id, title)
@@ -89,7 +162,7 @@ class QueryViewModel:
         if not sid:
             return None, [], None
         self.engine.catalog.create_chat_session(session_id=sid, mode=mode, model_name=model_name)
-        prior_context_msgs = self.engine.catalog.get_session_context_messages(sid, limit_messages=12)
+        prior_context_msgs = self.engine.catalog.get_session_context_messages(sid, limit_messages=None)
         prior_history = self.engine.catalog.get_recent_chat_history(sid, limit_messages=8)
         prepared_ctx = self.context_service.prepare(
             session_id=sid,
@@ -128,7 +201,12 @@ class QueryViewModel:
         coverage = payload.get("coverage") if isinstance(payload.get("coverage"), dict) else {}
         calculations = payload.get("calculations") if isinstance(payload.get("calculations"), list) else []
         warnings = payload.get("warnings") if isinstance(payload.get("warnings"), list) else []
-        self.engine.catalog.append_chat_message(
+        interactive_cards = (
+            payload.get("interactive_cards")
+            if isinstance(payload.get("interactive_cards"), list)
+            else []
+        )
+        saved_msg = self.engine.catalog.append_chat_message(
             session_id=session_id,
             role="assistant",
             content=content,
@@ -145,8 +223,51 @@ class QueryViewModel:
             coverage=coverage,
             calculations=calculations,
             warnings=warnings,
+            interactive_cards=interactive_cards,
         )
         payload["session_id"] = session_id
+        if isinstance(saved_msg, dict) and saved_msg.get("id") is not None:
+            payload["message_id"] = int(saved_msg["id"])
+            for card in interactive_cards:
+                if isinstance(card, dict) and card.get("question_id"):
+                    try:
+                        self.assistant_service.official_doc_service.attach_question_message_id(
+                            str(card["question_id"]),
+                            int(saved_msg["id"]),
+                        )
+                    except Exception:
+                        pass
+        # Görev tamamlandığında ve bekleyen soru kartı yoksa oturum başlığını engellemeden (asenkron yerel YZ + okunabilir yedek) yenile
+        if status == "completed" and not interactive_cards:
+            if not payload.get("session_title"):
+                try:
+                    sess_msgs = self.engine.catalog.get_session_context_messages(session_id, limit_messages=None)
+                    user_msgs = [str(m.get("content") or "") for m in sess_msgs if str(m.get("role") or "").lower() == "user"]
+                    init_req = user_msgs[0] if user_msgs else str(payload.get("question") or "")
+                    latest_edits = user_msgs[1:][-3:] if len(user_msgs) >= 2 else []
+                    doc_title_hint = ""
+                    if file_exports and isinstance(file_exports[0], dict):
+                        doc_title_hint = str(file_exports[0].get("title") or file_exports[0].get("file_name") or "")
+                    out_type = str(payload.get("document_type") or ("pdf" if file_exports else ""))
+                    new_title = self.assistant_service.chat_title_service.schedule_session_title_refresh(
+                        session_id,
+                        initial_request=init_req,
+                        latest_edits=latest_edits,
+                        output_title=doc_title_hint,
+                        output_summary=content[:500],
+                        document_type=out_type,
+                    )
+                    if new_title:
+                        payload["session_title"] = new_title
+                except Exception:
+                    pass
+        if not payload.get("session_title"):
+            try:
+                sess_meta = self.engine.catalog.get_chat_session(session_id, include_messages=False)
+                if sess_meta and sess_meta.get("title"):
+                    payload["session_title"] = str(sess_meta["title"])
+            except Exception:
+                pass
 
     @staticmethod
     def _format_stream_meta(mode: str, payload: dict[str, Any], meta_model: Optional[str], meta_think: Optional[bool], meta_ctx: Optional[int]) -> str:
@@ -158,6 +279,9 @@ class QueryViewModel:
             "research_agent": "Kaynak araştırması",
             "deterministic_analytics": "Kesin tablo analizi",
             "knowledge_graph": "Bilgi grafı",
+            "official_document_workflow": "Resmî Belge Asistanı",
+            "general_pdf_workflow": "Belge Hazırlama Asistanı",
+            "bulk_research_pipeline": "Kanıtlı Toplu Araştırma",
             "extractive_fallback": "Model yanıtı alınamadı · Kaynak alıntıları",
             "none": "Yeterli kanıt bulunamadı",
         }
@@ -178,6 +302,89 @@ class QueryViewModel:
             parts.append(f"context: {meta_ctx:,}".replace(",", "."))
         return " · ".join(parts)
 
+    def _resolve_continuity_payload_if_applicable(
+        self,
+        question: str,
+        prepared_ctx: Optional[PreparedConversationContext],
+        prefer_cloud: bool,
+    ) -> Optional[dict[str, Any]]:
+        if prepared_ctx is None or getattr(prepared_ctx, "needs_clarification", False):
+            return None
+        from services.response_contract import finalize_contract_fields
+
+        prov_label = "cloud_gemini" if prefer_cloud else "local_qwen3"
+        ctx_used = dict(getattr(prepared_ctx, "context_used", None) or {})
+
+        rev_res = self.assistant_service._try_verify_prior_assistant_claim(question, prepared_ctx)
+        if rev_res is not None:
+            rev_cits = list(rev_res.get("citations") or [])
+            rev_text = str(rev_res.get("answer_text") or "")
+            contract = finalize_contract_fields(
+                mode="archive_qa",
+                knowledge_type="archive",
+                answer_text=rev_text,
+                citations=rev_cits,
+                catalog=self.engine.catalog,
+                abstained=False,
+                verified=True,
+                extra_coverage={"provider_used": prov_label, "context_used": ctx_used},
+            )
+            return {
+                "question": question,
+                "answer_text": rev_text,
+                "provider_used": prov_label,
+                "abstained": False,
+                "citations": rev_cits,
+                "security_notes": ["Önceki asistan yanıtındaki tutar iddiası arşiv belgesinden yeniden doğrulandı."],
+                "status": contract["status"],
+                "coverage": contract["coverage"],
+                "calculations": [],
+                "warnings": [],
+                "file_exports": [],
+            }
+
+        cont_res = self.assistant_service._try_resolve_session_continuity_turn(
+            question,
+            prepared_ctx,
+            export_pdf=False,
+            save_to_desktop=False,
+        )
+        if cont_res is not None:
+            cont_text = str(cont_res.get("answer_text") or "")
+            cont_pdf = cont_res.get("pdf_export")
+            cont_cits = list(cont_res.get("citations") or [])
+            linked_doc_id = cont_res.get("linked_document_id")
+            cont_exports = [cont_pdf] if isinstance(cont_pdf, dict) and cont_pdf.get("file_path") else []
+            extra_cov = {"provider_used": prov_label, "context_used": ctx_used}
+            if linked_doc_id:
+                extra_cov["document_id"] = linked_doc_id
+            contract = finalize_contract_fields(
+                mode="session_continuity",
+                knowledge_type="archive" if cont_cits else "general",
+                answer_text=cont_text,
+                citations=cont_cits,
+                catalog=self.engine.catalog,
+                file_exports=cont_exports,
+                abstained=False,
+                verified=True,
+                extra_coverage=extra_cov,
+            )
+            return {
+                "question": question,
+                "answer_text": cont_text,
+                "provider_used": prov_label,
+                "abstained": False,
+                "citations": contract["citations"],
+                "security_notes": ["Oturum geçmişindeki özgün mesaj ve taslak sürümüne dayanarak işlem yapıldı."],
+                "status": contract["status"],
+                "coverage": contract["coverage"],
+                "calculations": [],
+                "warnings": [],
+                "pdf_export": cont_pdf,
+                "file_exports": cont_exports,
+            }
+        return None
+
     def ask(
         self,
         question: str,
@@ -192,6 +399,11 @@ class QueryViewModel:
         lock = self._get_session_lock(session_id)
         with (lock if lock is not None else nullcontext()):
             sid, _, prepared_ctx = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
+            cont_payload = self._resolve_continuity_payload_if_applicable(question, prepared_ctx, prefer_cloud)
+            if cont_payload is not None:
+                meta_str = self._format_stream_meta(mode, cont_payload, None if prefer_cloud else used_model, think_mode, None)
+                self._finalize_chat_turn(sid, cont_payload, mode=mode, model_name=used_model, meta_label=meta_str)
+                return cont_payload
             kw: dict[str, Any] = {"question": question, "top_k": top_k, "prefer_cloud": prefer_cloud}
             if local_model:
                 kw["local_model"] = local_model
@@ -212,6 +424,7 @@ class QueryViewModel:
         local_model: Optional[str] = None,
         think_mode: Optional[bool] = None,
         session_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Iterator[dict[str, Any]]:
         mode = "cloud" if prefer_cloud else "local"
         used_model = local_model or self.engine.provider.ollama_model
@@ -222,13 +435,41 @@ class QueryViewModel:
                 kw["local_model"] = local_model
             if think_mode is not None:
                 kw["think_mode"] = think_mode
+            if cancel_event is not None and self._accepts_kwarg(self.engine.stream_answer_question, "cancel_event"):
+                kw["cancel_event"] = cancel_event
             return self.engine.stream_answer_question(**kw)
 
         lock = self._get_session_lock(clean_sid)
+        eff_cancel = cancel_event or threading.Event()
 
         def _tracked_iter() -> Iterator[dict[str, Any]]:
-            with (lock if lock is not None else nullcontext()):
+            acquired = False
+            raw_iter: Any = None
+            try:
+                for ok, status_ev in self._acquire_session_lock_streaming(lock, eff_cancel):
+                    if status_ev is not None:
+                        yield status_ev
+                    if ok:
+                        acquired = lock is not None
+                        break
+                else:
+                    return
+
+                yield {"type": "status", "stage": "context", "message": "Sohbet bağlamı hazırlanıyor…"}
                 sid, _, prepared_ctx = self._prepare_chat_turn(clean_sid, question, mode=mode, model_name=used_model)
+                sess = self.engine.catalog.get_chat_session(sid) if sid else None
+                if sess:
+                    yield {"type": "session", "session_id": sid, "title": sess["title"]}
+                cont_payload = self._resolve_continuity_payload_if_applicable(question, prepared_ctx, prefer_cloud)
+                if cont_payload is not None:
+                    yield {"type": "sources", "sources": cont_payload.get("citations") or []}
+                    yield {"type": "token", "delta": cont_payload.get("answer_text") or ""}
+                    if cont_payload.get("pdf_export"):
+                        yield {"type": "pdf_ready", "pdf_export": cont_payload["pdf_export"]}
+                    meta_str = self._format_stream_meta(mode, cont_payload, None if prefer_cloud else used_model, think_mode, None)
+                    self._finalize_chat_turn(sid, cont_payload, mode=mode, model_name=used_model, meta_label=meta_str)
+                    yield {"type": "done", "payload": cont_payload}
+                    return
                 kw: dict[str, Any] = {"question": question, "top_k": top_k, "prefer_cloud": prefer_cloud}
                 if local_model:
                     kw["local_model"] = local_model
@@ -236,14 +477,16 @@ class QueryViewModel:
                     kw["think_mode"] = think_mode
                 if prepared_ctx is not None and self._accepts_kwarg(self.engine.stream_answer_question, "prepared_context"):
                     kw["prepared_context"] = prepared_ctx
+                if self._accepts_kwarg(self.engine.stream_answer_question, "cancel_event"):
+                    kw["cancel_event"] = eff_cancel
                 raw_iter = self.engine.stream_answer_question(**kw)
-                sess = self.engine.catalog.get_chat_session(sid) if sid else None
-                if sess:
-                    yield {"type": "session", "session_id": sid, "title": sess["title"]}
                 meta_model: Optional[str] = None
                 meta_think: Optional[bool] = None
                 meta_ctx: Optional[int] = None
                 for ev in raw_iter:
+                    if eff_cancel.is_set() and ev.get("type") not in {"cancelled", "done", "status", "sources"}:
+                        yield {"type": "cancelled", "message": "İstek kullanıcı tarafından iptal edildi."}
+                        break
                     if ev.get("type") == "meta":
                         meta_model = ev.get("model") or meta_model
                         if isinstance(ev.get("think"), bool):
@@ -256,6 +499,14 @@ class QueryViewModel:
                         self._finalize_chat_turn(sid, payload, mode=mode, model_name=meta_model or used_model, meta_label=meta_str)
                         ev = {"type": "done", "payload": payload}
                     yield ev
+            finally:
+                if raw_iter is not None and hasattr(raw_iter, "close"):
+                    try:
+                        raw_iter.close()
+                    except Exception:
+                        pass
+                if acquired and lock is not None:
+                    lock.release()
 
         return _tracked_iter()
 
@@ -270,7 +521,7 @@ class QueryViewModel:
         local_model: Optional[str] = None,
         think_mode: Optional[bool] = None,
         session_id: Optional[str] = None,
-        archive_top_k: int = 8,
+        archive_top_k: Optional[int] = None,
     ) -> dict[str, Any]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
         used_model = local_model or self.engine.provider.ollama_model
@@ -291,6 +542,8 @@ class QueryViewModel:
             }
             if prepared_ctx is not None and self._accepts_kwarg(self.assistant_service.run, "prepared_context"):
                 run_kw["prepared_context"] = prepared_ctx
+            if sid is not None and self._accepts_kwarg(self.assistant_service.run, "session_id"):
+                run_kw["session_id"] = sid
             payload = self.assistant_service.run(**run_kw)
             meta_str = self._format_stream_meta(mode, payload, None if prefer_cloud else used_model, think_mode, None)
             self._finalize_chat_turn(sid, payload, mode=mode, model_name=used_model, meta_label=meta_str)
@@ -307,29 +560,46 @@ class QueryViewModel:
         local_model: Optional[str] = None,
         think_mode: Optional[bool] = None,
         session_id: Optional[str] = None,
-        archive_top_k: int = 8,
+        archive_top_k: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Iterator[dict[str, Any]]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
         used_model = local_model or self.engine.provider.ollama_model
         clean_sid = (session_id or "").strip() or None
         if not clean_sid:
-            return self.assistant_service.stream_run(
-                question=question,
-                prefer_cloud=prefer_cloud,
-                allow_web_search=allow_web_search,
-                allow_archive_search=allow_archive_search,
-                export_pdf=export_pdf,
-                save_to_desktop=save_to_desktop,
-                local_model=local_model,
-                think_mode=think_mode,
-                conversation_history=[],
-                archive_top_k=archive_top_k,
-            )
+            stream_kw: dict[str, Any] = {
+                "question": question,
+                "prefer_cloud": prefer_cloud,
+                "allow_web_search": allow_web_search,
+                "allow_archive_search": allow_archive_search,
+                "export_pdf": export_pdf,
+                "save_to_desktop": save_to_desktop,
+                "local_model": local_model,
+                "think_mode": think_mode,
+                "conversation_history": [],
+                "archive_top_k": archive_top_k,
+            }
+            if cancel_event is not None and self._accepts_kwarg(self.assistant_service.stream_run, "cancel_event"):
+                stream_kw["cancel_event"] = cancel_event
+            return self.assistant_service.stream_run(**stream_kw)
 
         lock = self._get_session_lock(clean_sid)
+        eff_cancel = cancel_event or threading.Event()
 
         def _tracked_iter() -> Iterator[dict[str, Any]]:
-            with (lock if lock is not None else nullcontext()):
+            acquired = False
+            raw_iter: Any = None
+            try:
+                for ok, status_ev in self._acquire_session_lock_streaming(lock, eff_cancel):
+                    if status_ev is not None:
+                        yield status_ev
+                    if ok:
+                        acquired = lock is not None
+                        break
+                else:
+                    return
+
+                yield {"type": "status", "stage": "context", "message": "Sohbet bağlamı hazırlanıyor…"}
                 sid, prior, prepared_ctx = self._prepare_chat_turn(clean_sid, question, mode=mode, model_name=used_model)
                 stream_kw: dict[str, Any] = {
                     "question": question,
@@ -345,6 +615,10 @@ class QueryViewModel:
                 }
                 if prepared_ctx is not None and self._accepts_kwarg(self.assistant_service.stream_run, "prepared_context"):
                     stream_kw["prepared_context"] = prepared_ctx
+                if self._accepts_kwarg(self.assistant_service.stream_run, "cancel_event"):
+                    stream_kw["cancel_event"] = eff_cancel
+                if sid is not None and self._accepts_kwarg(self.assistant_service.stream_run, "session_id"):
+                    stream_kw["session_id"] = sid
                 raw_iter = self.assistant_service.stream_run(**stream_kw)
                 sess = self.engine.catalog.get_chat_session(sid) if sid else None
                 if sess:
@@ -353,6 +627,9 @@ class QueryViewModel:
                 meta_think: Optional[bool] = None
                 meta_ctx: Optional[int] = None
                 for ev in raw_iter:
+                    if eff_cancel.is_set() and ev.get("type") not in {"cancelled", "done", "status", "sources"}:
+                        yield {"type": "cancelled", "message": "İstek kullanıcı tarafından iptal edildi."}
+                        break
                     if ev.get("type") == "meta":
                         meta_model = ev.get("model") or meta_model
                         if isinstance(ev.get("think"), bool):
@@ -365,6 +642,14 @@ class QueryViewModel:
                         self._finalize_chat_turn(sid, payload, mode=mode, model_name=meta_model or used_model, meta_label=meta_str)
                         ev = {"type": "done", "payload": payload}
                     yield ev
+            finally:
+                if raw_iter is not None and hasattr(raw_iter, "close"):
+                    try:
+                        raw_iter.close()
+                    except Exception:
+                        pass
+                if acquired and lock is not None:
+                    lock.release()
 
         return _tracked_iter()
 
@@ -388,18 +673,67 @@ class QueryViewModel:
         units: Optional[list[str]] = None,
         appendices: Optional[list[dict[str, Any]]] = None,
         enforce_verified: bool = False,
+        layout_mode: Optional[str] = None,
+        document_type: Optional[str] = None,
+        file_name: Optional[str] = None,
+        corporate_template: Optional[bool] = None,
+        user_request: Optional[str] = None,
+        headerless: Optional[bool] = None,
+        table_only: Optional[bool] = None,
+        compact_single_page: Optional[bool] = None,
+        include_sources: Optional[bool] = None,
+        official_letter_date: Optional[str] = None,
+        form_template_requires_date: Optional[bool] = None,
+        document_id: Optional[str] = None,
     ) -> dict[str, Any]:
         norm_st = str(status or "completed").strip().lower()
         if enforce_verified and norm_st != "completed":
             raise ValueError("Doğrulanmamış veya kısmi sonuç nihai kurumsal rapor olarak yayımlanamaz.")
-        return self.assistant_service.pdf_export.export_markdown_to_pdf(
+
+        # Doğrudan üretilen PDF ile sohbetten indirilen PDF aynı onaylı sürümü kullansın
+        eff_doc_id = (document_id or "").strip() or (
+            str(coverage.get("document_id") or "").strip() if isinstance(coverage, dict) else ""
+        )
+        req_layout_norm = str(document_type or layout_mode or "").strip().lower()
+        if eff_doc_id and req_layout_norm not in {"corporate", "table_only"} and not corporate_template and not table_only:
+            try:
+                approved_draft = self.engine.catalog.get_official_document_draft(eff_doc_id)
+                approved_pdf = (
+                    dict(approved_draft.get("pdf_export") or {})
+                    if isinstance(approved_draft, dict)
+                    else {}
+                )
+                approved_fp = Path(str(approved_pdf.get("file_path") or "")) if approved_pdf.get("file_path") else None
+                if approved_fp is not None and approved_fp.exists() and approved_pdf.get("download_url"):
+                    if save_to_desktop and not approved_pdf.get("desktop_path"):
+                        from services.atomic_file_delivery import atomic_deliver_file
+
+                        target, _ = atomic_deliver_file(
+                            approved_fp,
+                            self.assistant_service.pdf_export.desktop_dir,
+                            str(approved_pdf.get("file_name") or approved_fp.name),
+                            expected_sha256=approved_pdf.get("sha256"),
+                        )
+                        approved_pdf["desktop_path"] = str(target)
+                    approved_pdf["document_id"] = eff_doc_id
+                    approved_pdf["reused_approved_version"] = True
+                    return approved_pdf
+            except Exception:
+                pass
+
+        clean_calcs = [
+            dict(c)
+            for c in (calculations or [])
+            if isinstance(c, dict) and str(c.get("operation") or "").upper() != "PYTHON_EXEC"
+        ]
+        res = self.assistant_service.pdf_export.export_markdown_to_pdf(
             title=title,
             markdown_text=markdown_text,
-            save_to_desktop=save_to_desktop,
+            save_to_desktop=False if enforce_verified else save_to_desktop,
             status=status,
             warnings=warnings,
             coverage=coverage,
-            calculations=calculations,
+            calculations=clean_calcs,
             project_name=project_name,
             version_label=version_label,
             task_id=task_id,
@@ -409,7 +743,38 @@ class QueryViewModel:
             filters=filters,
             units=units,
             appendices=appendices,
+            corporate_template=corporate_template,
+            layout_mode=layout_mode,
+            document_type=document_type,
+            file_name=file_name,
+            user_request=user_request,
+            headerless=headerless,
+            table_only=table_only,
+            compact_single_page=compact_single_page,
+            include_sources=include_sources,
+            enforce_verified=enforce_verified,
+            official_letter_date=official_letter_date,
+            form_template_requires_date=form_template_requires_date,
         )
+        if enforce_verified and not res.get("verified_badge"):
+            Path(res["file_path"]).unlink(missing_ok=True)
+            raise ValueError("Oluşturulan PDF raporu doğrulama rozeti alamadığı için yayımlanamaz.")
+        if enforce_verified and save_to_desktop:
+            from services.atomic_file_delivery import atomic_deliver_file
+
+            pdf_fp = Path(res["file_path"])
+            try:
+                target, _ = atomic_deliver_file(
+                    pdf_fp,
+                    self.assistant_service.pdf_export.desktop_dir,
+                    res["file_name"],
+                    expected_sha256=res.get("sha256"),
+                )
+                res["desktop_path"] = str(target)
+            except Exception:
+                pdf_fp.unlink(missing_ok=True)
+                raise
+        return res
 
     def export_excel(
         self,
@@ -442,6 +807,17 @@ class QueryViewModel:
         norm_st = str(status or "completed").strip().lower()
         if enforce_verified and norm_st != "completed":
             raise ValueError("Doğrulanmamış veya kısmi sonuç nihai kurumsal Excel raporu olarak yayımlanamaz.")
+
+        bulk_tid = (
+            (task_id or "").strip()
+            or (str(coverage.get("bulk_task_id") or "").strip() if isinstance(coverage, dict) else "")
+            or (str(coverage.get("task_id") or "").strip() if isinstance(coverage, dict) else "")
+        )
+        if bulk_tid and self.engine.catalog.get_bulk_research_plan(bulk_tid):
+            return self.assistant_service.bulk_research_service.export_from_persisted_task(
+                bulk_tid,
+                save_to_desktop=save_to_desktop,
+            )
 
         # calculations verildiyse ve data_rows verilmediyse otomatik satırlar üret
         eff_rows = list(data_rows or [])
@@ -499,14 +875,27 @@ class QueryViewModel:
             coverage=coverage,
         )
 
+        if not res.get("validation", {}).get("valid"):
+            out_path.unlink(missing_ok=True)
+            raise ValueError("Oluşturulan Excel raporu yapısal doğrulamadan geçemediği için yayımlanmadı.")
+        if enforce_verified and not res.get("verified_badge"):
+            out_path.unlink(missing_ok=True)
+            raise ValueError("Oluşturulan Excel raporu doğrulama rozeti alamadığı için yayımlanmadı.")
+
         desktop_path_str: Optional[str] = None
-        if save_to_desktop and res.get("validation", {}).get("valid"):
-            dest = self.assistant_service.python_executor._unique_desktop_destination(
-                self.assistant_service.python_executor.desktop_dir,
-                f"{slug}.xlsx",
-            )
-            shutil.copy2(out_path, dest)
-            desktop_path_str = str(dest)
+        if save_to_desktop:
+            from services.atomic_file_delivery import atomic_deliver_file
+
+            try:
+                dest, _ = atomic_deliver_file(
+                    out_path,
+                    self.assistant_service.python_executor.desktop_dir,
+                    f"{slug}.xlsx",
+                )
+                desktop_path_str = str(dest)
+            except Exception:
+                out_path.unlink(missing_ok=True)
+                raise
 
         res["export_id"] = export_id
         res["download_url"] = f"/api/export/file/{export_id}"
@@ -674,5 +1063,160 @@ class QueryViewModel:
         """Faz 7 — Bir projeye ait belgeler arasındaki tutarsızlıkları döner."""
         discrepancies = self.engine.detect_cross_document_discrepancies(project_code=project_code)
         return [asdict(d) for d in discrepancies]
+
+    # ------------------------------------------------------------------
+    # Kurum Profilleri ve Resmî Belge Etkileşimli İş Akışı
+    # ------------------------------------------------------------------
+
+    def list_org_profiles(self) -> list[dict[str, Any]]:
+        return self.engine.catalog.list_organization_profiles()
+
+    def create_org_profile(
+        self,
+        *,
+        legal_name: str,
+        address: str = "",
+        signatory_name: str = "",
+        signatory_title: str = "",
+        require_tc_kimlik: bool = False,
+        is_default: bool = False,
+    ) -> dict[str, Any]:
+        return self.engine.catalog.create_organization_profile(
+            legal_name=legal_name,
+            address=address,
+            signatory_name=signatory_name,
+            signatory_title=signatory_title,
+            require_tc_kimlik=require_tc_kimlik,
+            is_default=is_default,
+        )
+
+    def update_org_profile(
+        self,
+        profile_id: int,
+        *,
+        legal_name: Optional[str] = None,
+        address: Optional[str] = None,
+        signatory_name: Optional[str] = None,
+        signatory_title: Optional[str] = None,
+        require_tc_kimlik: Optional[bool] = None,
+        is_default: Optional[bool] = None,
+    ) -> Optional[dict[str, Any]]:
+        return self.engine.catalog.update_organization_profile(
+            profile_id,
+            legal_name=legal_name,
+            address=address,
+            signatory_name=signatory_name,
+            signatory_title=signatory_title,
+            require_tc_kimlik=require_tc_kimlik,
+            is_default=is_default,
+        )
+
+    def delete_org_profile(self, profile_id: int) -> bool:
+        return self.engine.catalog.delete_organization_profile(profile_id)
+
+    def get_official_document(self, document_id: str) -> Optional[dict[str, Any]]:
+        return self.assistant_service.official_doc_service.get_document_state(document_id)
+
+    def answer_official_document_question(
+        self,
+        *,
+        document_id: str,
+        question_id: str,
+        selected_option_id: Optional[str] = None,
+        free_text: Optional[str] = None,
+        action: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> dict[str, Any]:
+        return self.assistant_service.official_doc_service.answer_question(
+            document_id=document_id,
+            question_id=question_id,
+            selected_option_id=selected_option_id,
+            free_text=free_text,
+            action=action,
+            idempotency_key=idempotency_key,
+        )
+
+    def get_bulk_research_state(self, task_id: str) -> Optional[dict[str, Any]]:
+        plan = self.engine.catalog.get_bulk_research_plan(task_id)
+        if plan is None:
+            return None
+        ds = plan.get("dataset") if isinstance(plan.get("dataset"), dict) else {}
+        return {
+            "task_id": plan["task_id"],
+            "session_id": plan.get("session_id"),
+            "user_request": plan.get("user_request"),
+            "entity_type": plan.get("entity_type"),
+            "inclusion_criterion": plan.get("inclusion_criterion"),
+            "criterion_label": plan.get("criterion_label"),
+            "status": plan.get("status"),
+            "phase": plan.get("phase"),
+            "total_accessible_docs": int(plan.get("total_accessible_docs") or 0),
+            "candidate_docs_total": int(plan.get("candidate_docs_total") or 0),
+            "scanned_docs_count": int(plan.get("scanned_docs_count") or 0),
+            "unreadable_docs_count": int(plan.get("unreadable_docs_count") or 0),
+            "inspected_records_count": int(plan.get("inspected_records_count") or 0),
+            "re_search_count": int(plan.get("re_search_count") or 0),
+            "dataset_version": int(plan.get("dataset_version") or 0),
+            "dataset_summary": ds.get("summary") if isinstance(ds, dict) else None,
+            "output_file": plan.get("output_file"),
+            "error_message": plan.get("error_message"),
+        }
+
+    def stream_resume_bulk_research(
+        self,
+        task_id: str,
+        *,
+        save_to_desktop: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Iterator[dict[str, Any]]:
+        plan = self.engine.catalog.get_bulk_research_plan(task_id)
+        if plan is None:
+            raise LookupError(f"Toplu araştırma görevi bulunamadı: {task_id}")
+        sid = (plan.get("session_id") or "").strip() or None
+        lock = self._get_session_lock(sid)
+        eff_cancel = cancel_event or threading.Event()
+
+        def _tracked() -> Iterator[dict[str, Any]]:
+            acquired = False
+            raw_iter: Any = None
+            try:
+                for ok, status_ev in self._acquire_session_lock_streaming(lock, eff_cancel):
+                    if status_ev is not None:
+                        yield status_ev
+                    if ok:
+                        acquired = lock is not None
+                        break
+                else:
+                    return
+
+                raw_iter = self.assistant_service.bulk_research_service.stream_resume(
+                    task_id,
+                    save_to_desktop=save_to_desktop,
+                    cancel_event=eff_cancel,
+                )
+                for ev in raw_iter:
+                    if ev.get("type") == "done":
+                        payload = dict(ev.get("payload") or {})
+                        if sid and not payload.get("idempotent_replay"):
+                            meta_str = self._format_stream_meta("assistant", payload, None, None, None)
+                            self._finalize_chat_turn(
+                                sid,
+                                payload,
+                                mode="assistant",
+                                model_name="bulk_research_pipeline",
+                                meta_label=meta_str,
+                            )
+                        ev = {"type": "done", "payload": payload}
+                    yield ev
+            finally:
+                if raw_iter is not None and hasattr(raw_iter, "close"):
+                    try:
+                        raw_iter.close()
+                    except Exception:
+                        pass
+                if acquired and lock is not None:
+                    lock.release()
+
+        return _tracked()
 
 

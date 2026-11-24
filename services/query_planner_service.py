@@ -69,7 +69,7 @@ class QueryPlannerService:
 
     def _extract_project_codes(self, text: str) -> list[str]:
         """Tireli ve rakam içeren proje/sözleşme kodlarını yakalar (örn. IZM-2024-101, ABC-204, SPT-N30).
-        Yİ-ÜFE, E-DEVLET gibi salt harf kısaltmalarını proje kodu saymaz.
+        Yİ-ÜFE, E-DEVLET gibi salt harf kısaltmalarını ve 2015-08-04 / 2024-03 gibi ISO tarihleri proje kodu saymaz.
         """
         pattern = (
             r"(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])"
@@ -77,7 +77,12 @@ class QueryPlannerService:
             r"(?![A-Za-zÇĞİÖŞÜçğıöşü0-9])"
         )
         matches = re.findall(pattern, text, re.IGNORECASE)
-        codes = [m.upper() for m in matches if any(ch.isdigit() for ch in m)]
+        codes = [
+            m.upper()
+            for m in matches
+            if any(ch.isdigit() for ch in m)
+            and not re.fullmatch(r"(?:19|20)\d{2}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?", m)
+        ]
         return list(dict.fromkeys(codes))
 
     def _extract_entities(self, text: str) -> list[str]:
@@ -116,16 +121,31 @@ class QueryPlannerService:
     ) -> tuple[ResearchStrategy, bool]:
         """Sorunun dilsel kalıplarına göre yönlendirme stratejisini seçer."""
         # 1. Sayısal & Analitik (STRUCTURED_ANALYTICS) — yalnızca toplama/ortalama/simülasyon taleplerinde
-        math_ops = [
-            "toplam", "hesapla", "ortalama", "simule", "simulasyon",
+        strict_math_ops = [
+            "hesapla", "ortalama", "simule", "simulasyon",
             "en yuksek", "en dusuk", "zam projeksiyon", "zam orani", "kac adet",
         ]
+        math_ops = strict_math_ops + ["toplam"]
         math_domains = [
             "maas", "maliyet", "zam", "tl", "fatura", "hakedis", "butce", "bordro",
             "anapara", "faiz", "kira", "leasing", "taksit", "vergi", "gider", "tutar", "bedel",
         ]
+        has_strict_math = any(kw in norm_q for kw in strict_math_ops)
         has_math = any(kw in norm_q for kw in math_ops)
-        if has_math and any(w in norm_q for w in math_domains):
+        is_spreadsheet_targeted = any(
+            m in norm_q for m in (".xlsx", ".xls", ".csv", "sayfasinda", "sayfasindaki", "tablosunda", "tablosundaki", "satir", "sutun")
+        )
+        is_single_doc_field_lookup = (not has_strict_math) and (not is_spreadsheet_targeted) and (
+            any(ext in norm_q for ext in (".pdf", ".docx", ".doc"))
+            or any(
+                p in norm_q
+                for p in (
+                    "odenecek toplam", "genel toplam", "kdv dahil toplam", "vergi dahil toplam",
+                    "faturada ", "faturasinda ", "sozlesmede ", "tebligde ", "raporda ", "dilekcede ",
+                )
+            )
+        )
+        if has_math and not is_single_doc_field_lookup and any(w in norm_q for w in math_domains):
             return ResearchStrategy.STRUCTURED_ANALYTICS, True
 
         # 2. Çoklu Belge Karşılaştırması (MULTI_DOCUMENT_COMPARE)

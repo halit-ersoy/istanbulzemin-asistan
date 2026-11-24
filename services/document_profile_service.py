@@ -127,17 +127,41 @@ class DocumentProfileService:
             )
             section_cards_data.append((sec, db_sec_id, c_ids, sec_card))
 
+        is_eg2 = bool(
+            self.ollama is not None
+            and hasattr(self.ollama, "is_embeddinggemma2_model")
+            and self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", ""))
+        )
         sec_embeddings: list[Optional[list[float]]] = [None] * len(section_cards_data)
+        sec_emb_model: Optional[str] = None
         if self.ollama is not None and section_cards_data:
             sec_texts = [self.format_section_card_text(item[3])[:1500] for item in section_cards_data]
-            vecs, _ = self.ollama.embed_texts(sec_texts, use_remote_if_available=use_remote_embeddings)
+            if is_eg2:
+                sec_titles = [
+                    f"{doc['file_name']} - {item[3].section_title or item[3].section_path}".strip(" -")
+                    for item in section_cards_data
+                ]
+                vecs, sec_emb_model = self.ollama.embed_texts(
+                    sec_texts,
+                    use_remote_if_available=use_remote_embeddings,
+                    input_role="document",
+                    titles=sec_titles,
+                )
+            else:
+                vecs, sec_emb_model = self.ollama.embed_texts(
+                    sec_texts, use_remote_if_available=use_remote_embeddings
+                )
             sec_embeddings = list(vecs)
 
         section_profile_ids: list[int] = []
         section_map: list[dict[str, Any]] = []
 
         for idx, (sec, db_sec_id, c_ids, sec_card) in enumerate(section_cards_data):
-            sp_id = self.catalog.save_section_profile(sec_card, embedding=sec_embeddings[idx])
+            sp_id = self.catalog.save_section_profile(
+                sec_card,
+                embedding=sec_embeddings[idx],
+                embedding_model=sec_emb_model,
+            )
             section_profile_ids.append(sp_id)
 
             section_map.append({
@@ -176,12 +200,27 @@ class DocumentProfileService:
             section_map=section_map,
         )
         doc_emb: Optional[list[float]] = None
+        doc_emb_model: Optional[str] = None
         if self.ollama is not None:
-            doc_emb = self.ollama.embed_text(
-                self.format_document_card_text(doc_card)[:2000],
-                use_remote_if_available=use_remote_embeddings,
-            )
-        doc_profile_id = self.catalog.save_document_profile(doc_card, embedding=doc_emb)
+            doc_card_text = self.format_document_card_text(doc_card)[:2000]
+            if is_eg2:
+                doc_emb = self.ollama.embed_text(
+                    doc_card_text,
+                    use_remote_if_available=use_remote_embeddings,
+                    input_role="document",
+                    title=str(doc["file_name"]),
+                )
+            else:
+                doc_emb = self.ollama.embed_text(
+                    doc_card_text,
+                    use_remote_if_available=use_remote_embeddings,
+                )
+            doc_emb_model = getattr(self.ollama, "last_embed_model_used", None) or sec_emb_model
+        doc_profile_id = self.catalog.save_document_profile(
+            doc_card,
+            embedding=doc_emb,
+            embedding_model=doc_emb_model,
+        )
 
         doc_job = ProcessingJobRecord(
             doc_id=doc_id,
@@ -287,12 +326,14 @@ class DocumentProfileService:
             section_profile_ids=section_profile_ids,
         )
 
-    def trace(self, level: int, item_id: int) -> Optional[SourceTraceabilityChain]:
+    def trace(self, level: int, item_id: int, source_kind: Optional[str] = None) -> Optional[SourceTraceabilityChain]:
         """Tam kaynak izlenebilirlik zinciri: Karttan ham veriye geri dönüş."""
         if level == 1:
             return self.catalog.trace_from_document_profile(item_id)
         if level == 2:
             return self.catalog.trace_from_section_profile(item_id)
         if level == 3:
+            if source_kind == "chunk":
+                return self.catalog.trace_from_chunk(item_id)
             return self.catalog.trace_from_extracted_fact(item_id)
         return None

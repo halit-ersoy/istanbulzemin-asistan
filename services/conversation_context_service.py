@@ -1,15 +1,23 @@
-"""İstanbulzemin AI — Ortak Sohbet Bağlamı Hazırlayıcı Servisi (B07).
+"""İstanbulzemin AI — Ortak Sohbet Bağlamı ve Devamlılık Hazırlayıcı Servisi (B07 + Oturum Devamlılığı).
 
 Genel asistan, normal arşiv sorgusu ve planlı araştırma modlarının tamamında
 tek bir oturuma (`session_id`) ait konuşma bağlamını tutarlı şekilde çözümler:
-- Yalnızca ilgili oturumdaki önceki kullanıcı mesajları ve doğrulanmış kaynak
-  atıfları (`citations`) / yapısal filtreler kullanılır; önceki model yanıt
-  metni özgün arşiv kanıtı sayılmaz.
-- "Diğer belge", "aynı yıl", "bu belge", "sadece mühendisler" gibi devam
-  sorularını açık bir araştırma sorusuna ve filtre setine dönüştürür.
-- Kullanıcının yeni turda açıkça değiştirdiği yıl/filtre/belge seçimleri eski
-  bağlam tarafından asla ezilmez.
-- Belirsiz referanslarda tahmin yürütmek yerine kısa netleştirme ister.
+- Önceki asistan yanıtlarını düzenleme ve konuşma kaydı (transcript) amacıyla
+  erişilebilir tutar; ancak arşiv/sayısal doğrulama sorularında önceki asistan
+  metnini doğrulanmış arşiv kanıtı saymaz ve arşiv kaynağından yeniden doğrulanmasını zorlar.
+- Yakın mesajları modelin bağlam bütçesine göre aktarır; daha eski kısım için
+  ilk amaç, kullanıcı tercihleri, sonradan yapılan düzeltmeler, seçilen kaynaklar,
+  üzerinde çalışılan belge/taslak sürümleri ve açık soruları özgün mesaj
+  kimliklerine (`message_id`) ve taslak kimliklerine (`document_id`) bağlı kısa
+  bir oturum özetinde (`session_summary`) tutar.
+- Kullanıcı "ilk mesajım", "ilk taslak", "ilk yazdığın yazı", "önce ne cevap vermiştin"
+  veya "aynen ne yazmıştın?" dediğinde özetten tahmin yürütmeden ilgili özgün
+  mesajı (`referenced_messages`) SQLite kayıtlarından doğrudan getirir.
+- "Bunu PDF yap", "sadece tarihi kaldır", "ikinci paragrafı kısalt" gibi kısa takip
+  komutlarını doğru hedef mesaja ve doğru taslak sürümüne (`target_draft`) bağlar;
+  konuşmada iki makul aday varsa adlarını gösterip kısa netleştirme sorusu açar.
+- T.C. kimlik numarası gibi hassas alanları sohbet özetine veya geçmişe açık
+  kopyalamaz; maskeler ve yetkili taslak kaydına (`document_id`) başvurur.
 """
 
 from __future__ import annotations
@@ -19,6 +27,16 @@ from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
 from models.catalog_model import CatalogModel, normalize_turkish
+from services.official_document_service import (
+    _extract_company_from_text,
+    _extract_explicit_company,
+    _extract_person_name,
+    _extract_project_from_text,
+    _extract_project_or_site,
+    detect_tc_preference,
+    is_forbidden_issuing_company,
+    redact_tc_numbers_in_text,
+)
 
 
 _YEAR_RE = re.compile(r"(?<![\w-])((?:19|20)\d{2})(?![\w-])")
@@ -86,6 +104,313 @@ _STOP_ONLY = {
     "nedir", "nelerdir", "nasil", "kac", "kactir", "ne", "kadar", "olur",
 }
 
+_ARCHIVE_REVERIFY_MARKERS = (
+    "dogrula",
+    "teyit",
+    "kontrol et",
+    "dogru mu",
+    "emin misin",
+    "gercekten",
+    "soyledigin tutar",
+    "yazdigin tutar",
+    "dedigin tutar",
+    "verdigin tutar",
+    "soyledigin rakam",
+    "yazdigin rakam",
+    "soyledigin bedel",
+    "soyledigin sayi",
+    "bu tutar dogru",
+    "tutar dogru mu",
+    "rakam dogru mu",
+)
+
+_FIRST_USER_MSG_MARKERS = (
+    "ilk mesajim",
+    "ilk mesajimda",
+    "1. mesajim",
+    "birinci mesajim",
+    "ilk sorum",
+    "ilk sorumda",
+    "ilk istegim",
+    "ilk istegimde",
+    "basta ne istemistim",
+    "en basta ne istemistim",
+    "sohbetin basinda ne istemistim",
+    "ilk basta hangi",
+)
+
+_FIRST_DRAFT_MARKERS = (
+    "ilk taslak",
+    "ilk taslag",
+    "ilk yazdigin",
+    "ilk hazirladigin",
+    "ilk urettigin",
+    "ilk cevabin",
+    "ilk yanitin",
+    "ilk metin",
+    "ilk metnin",
+    "ilk yazi",
+    "ilk yazin",
+    "birinci taslak",
+    "1. taslak",
+)
+
+_PRIOR_ASSISTANT_RECALL_MARKERS = (
+    "ne demistin",
+    "bana ne demistin",
+    "once ne cevap vermistin",
+    "bana once ne cevap vermistin",
+    "sen bana once ne cevap vermistin",
+    "ne cevap vermistin",
+    "aynen ne yazmistin",
+    "bana ne yazmistin",
+    "onceki yanitinda ne",
+    "onceki cevabinda ne",
+    "az once ne dedin",
+    "az once ne yazdin",
+)
+
+_CURRENT_COMPANY_QUESTION_MARKERS = (
+    "simdi hangi firmayi",
+    "su an hangi firmayi",
+    "guncel firma",
+    "hangi firmayi kullanacagiz",
+    "hangi firma adini kullanacagiz",
+    "hangi sirketi kullanacagiz",
+    "son firma adi ne",
+    "guncel sirket",
+)
+
+_PRIOR_REPLY_PDF_MARKERS = (
+    "verdigin yanit",
+    "verdigin cevab",
+    "verdigin cevap",
+    "yazdigin yanit",
+    "yazdigin cevab",
+    "yazdigin cevap",
+    "yazdigin metin",
+    "yazdigin metni",
+    "son yanit",
+    "son cevab",
+    "son cevap",
+    "yukaridaki yanit",
+    "yukaridaki cevab",
+    "bunu pdf",
+    "pdf yap iste",
+    "pdf'e cevir",
+    "pdfe cevir",
+    "pdf'ye cevir",
+    "pdfye cevir",
+    "pdf cevir",
+    "pdf olarak cevir",
+    "yanita gore pdf",
+    "cevaba gore pdf",
+)
+
+_DRAFT_EDIT_OR_EXPORT_MARKERS = (
+    "bunu pdf yap",
+    "bunu pdf olarak",
+    "bu yaziyi pdf",
+    "bu metni pdf",
+    "yukaridaki yaziyi pdf",
+    "yukaridaki metni pdf",
+    "onceki yaziyi genislet",
+    "yaziyi genislet",
+    "metni genislet",
+    "taslagi genislet",
+    "bu yaziyi genislet",
+    "bu metni genislet",
+    "ilk yaziyi genislet",
+    "ilk taslagi genislet",
+    "son yaziyi genislet",
+    "son taslagi genislet",
+    "paragrafi genislet",
+    "daha detayli yaz",
+    "daha ayrintili yaz",
+    "daha ayrintili",
+    "ayrintilandir",
+    "yaziyi detaylandir",
+    "metni detaylandir",
+    "paragrafi kisalt",
+    "paragrafini kisalt",
+    "paragrafi degistir",
+    "paragrafini degistir",
+    "paragrafi guncelle",
+    "paragrafini guncelle",
+    "paragrafi yeniden yaz",
+    "paragrafini yeniden yaz",
+    "aciklama paragrafini",
+    "aciklama paragrafi",
+    "etki paragrafini",
+    "etki paragrafi",
+    "degerlendirme paragrafini",
+    "yorum paragrafini",
+    "birinci paragraf",
+    "ikinci paragraf",
+    "ucuncu paragraf",
+    "1. paragraf",
+    "2. paragraf",
+    "3. paragraf",
+    "ilk paragraf",
+    "son paragraf",
+    "sadece tarihi kaldir",
+    "yalnizca tarihi kaldir",
+    "tarihi kaldir",
+    "tarih satirini kaldir",
+    "guncel firma adiyla",
+    "yeni firma adiyla",
+    "duzelttigim firma adiyla",
+    "ve tc ekle",
+    "ve t.c. ekle",
+    "tc ekle",
+    "t.c. ekle",
+    "tc numarasini ekle",
+    "kimlik numarasini ekle",
+)
+
+_NUMERIC_CLAIM_RE = re.compile(
+    r"(?<!\w)\d{1,3}(?:\.\d{3})+(?:,\d+)?\s*(?:TL|TRY|USD|EUR|₺|\$|€)?|\b\d+(?:[.,]\d+)?\s*(?:TL|TRY|USD|EUR|₺|\$|€)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _redact_numeric_claims_for_verification(text: str) -> str:
+    """Doğrulama sorgularında önceki asistan yanıtındaki sayısal/tutar iddialarını gizler ki kanıt sanılmasın."""
+    if not text:
+        return ""
+    return _NUMERIC_CLAIM_RE.sub("[ÖNCEKİ_TUTAR_İDDİASI_ARŞİVDEN_DOĞRULANMALI]", text)
+
+
+def _split_clean_paragraphs(text: str) -> list[str]:
+    """Bir asistan yanıtını veya taslak metnini başlık/imza/meta satırlarını ayırarak anlamlı paragraflara böler."""
+    raw = (text or "").replace("\r\n", "\n").strip()
+    if not raw:
+        return []
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", raw) if b.strip()]
+    paragraphs: list[str] = []
+    for blk in blocks:
+        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        # Tek satırlık başlık veya Tarih/Konu/İmza meta bloklarını gövde paragrafından ayır
+        body_lines: list[str] = []
+        for ln in lines:
+            if ln.startswith("#"):
+                continue
+            if re.match(r"^(?:tarih|konu|sayı|sayi)\s*[:\-]", ln, flags=re.IGNORECASE) and len(ln) < 100:
+                continue
+            if re.match(
+                r"^(?:yetkili\s+imza|imza\s*[:\-]|adı\s+soyadı\s*/\s*unvanı)\b",
+                ln,
+                flags=re.IGNORECASE,
+            ):
+                continue
+            body_lines.append(ln)
+        joined = " ".join(body_lines).strip()
+        if len(joined) >= 25 and len(joined.split()) >= 4:
+            paragraphs.append(joined)
+    if not paragraphs and blocks:
+        for blk in blocks:
+            clean_b = re.sub(r"^#+\s*", "", blk).strip()
+            if clean_b:
+                paragraphs.append(clean_b)
+    return paragraphs
+
+
+def shorten_paragraph_deterministically(paragraph: str) -> str:
+    """Bir paragrafı ana fikrini ve ilk temel cümlesini koruyarak gerçek anlamda kısaltır."""
+    clean = " ".join((paragraph or "").strip().split())
+    if not clean:
+        return ""
+    # Türkçe unvan/şirket kısaltmalarındaki (A.Ş., Ltd., Şti., Tic., San., İnş., Müh., Dr., vb.) noktaları koru
+    abbr_pattern = re.compile(
+        r"\b(A\.Ş|Ltd|Şti|Tic|San|İnş|Müh|Dr|Prof|Doç|Av|No|vb|örn|vs)\.",
+        flags=re.IGNORECASE,
+    )
+    protected = abbr_pattern.sub(r"\1<DOT>", clean)
+    sentences = [
+        s.replace("<DOT>", ".").strip()
+        for s in re.split(r"(?<=[.!?])\s+", protected)
+        if s and s.strip()
+    ]
+    if len(sentences) >= 2:
+        first = sentences[0]
+        # İlk cümle zaten paragraftan belirgin biçimde kısaysa onu döndür
+        if len(first) <= int(len(clean) * 0.78):
+            if first[-1] not in ".!?":
+                first += "."
+            return first
+    # Tek uzun cümleyse veya ilk cümle çok uzunsa yan cümlecikleri (virgül/noktalı virgül/bağlaç) sadeleştir
+    clauses = [c.strip() for c in re.split(r"\s*[;–—]\s*|\s*,\s+", clean) if c.strip()]
+    if len(clauses) >= 2:
+        core = clauses[0]
+        if len(core.split()) < 5 and len(clauses) >= 2:
+            core = f"{clauses[0]}, {clauses[1]}"
+        # Yüklem sonda kaldıysa son parçadaki yüklemi koru
+        last_words = clauses[-1].split()
+        if not any(core.endswith(end) for end in ("dır.", "dir.", "dur.", "dür.", "tır.", "tir.", "tur.", "tür.", "acaktır.", "ecektir.", "mıştır.", "miştir.", "muştur.", "müştür.", "edilir.", "olunur.", ".")):
+            if len(last_words) >= 2:
+                tail_verb = " ".join(last_words[-2:])
+                if tail_verb.lower() not in core.lower():
+                    core = f"{core} {tail_verb}"
+        core = core.rstrip(".,;: ") + "."
+        if len(core) < len(clean):
+            return core
+    words = clean.split()
+    if len(words) > 10:
+        half = max(7, int(len(words) * 0.55))
+        short_txt = " ".join(words[:half]).rstrip(".,;: ") + "."
+        return short_txt
+    return clean
+
+
+def expand_paragraph_deterministically(
+    paragraph: str,
+    *,
+    paragraph_index: int = 0,
+    company: Optional[str] = None,
+    project: Optional[str] = None,
+    person: Optional[str] = None,
+) -> str:
+    """Bir taslak paragrafını özgün metnini ve tüm bilgilerini eksiksiz koruyarak kapsamlı biçimde genişletir."""
+    clean = " ".join((paragraph or "").strip().split())
+    if not clean:
+        return ""
+    if clean[-1] not in ".!?":
+        clean += "."
+    comp_label = (company or "").strip()
+    proj_label = (project or "").strip()
+    pers_label = (person or "").strip()
+
+    if paragraph_index == 0:
+        scope_parts: list[str] = []
+        if proj_label:
+            scope_parts.append(f"{proj_label} sahasındaki teknik uygulama, saha koordinasyonu ve denetim süreçleri")
+        else:
+            scope_parts.append("saha uygulama, teknik koordinasyon ve kalite kontrol süreçleri")
+        if comp_label:
+            scope_parts.append(f"{comp_label} kurumsal prosedürleri ve yürürlükteki mevzuat hükümleri doğrultusunda")
+        else:
+            scope_parts.append("ilgili teknik şartnameler ve yürürlükteki mevzuat hükümleri doğrultusunda")
+        if pers_label and pers_label.lower() not in clean.lower():
+            addition = (
+                f"Bu kapsamda {pers_label} sorumluluğunda yürütülecek {' '.join(scope_parts)} "
+                f"iş programına uygun olarak eksiksiz şekilde takip edilecektir."
+            )
+        else:
+            addition = (
+                f"Bu çerçevede {' '.join(scope_parts)} iş programına, iş sağlığı ve güvenliği "
+                f"standartlarına uygun olarak titizlikle yürütülecektir."
+            )
+    else:
+        addition = (
+            "Ayrıca yürütülen çalışmalara ilişkin tüm teknik kayıtlar, saha tespit tutanakları ve "
+            "ilerleme bildirimleri düzenli periyotlarla ilgili birimlere raporlanarak arşivlenecektir."
+        )
+    if addition.lower() in clean.lower():
+        addition = "Süreç kapsamındaki tüm uygulama ve denetim adımları kayıt altına alınarak ilgili paydaşlarla paylaşılmaktadır."
+    return f"{clean} {addition}"
+
 
 @dataclass
 class PreparedConversationContext:
@@ -107,13 +432,25 @@ class PreparedConversationContext:
     clarification_question: Optional[str] = None
     clarification_options: list[str] = field(default_factory=list)
     sanitized_history: list[dict[str, str]] = field(default_factory=list)
+    session_summary: dict[str, Any] = field(default_factory=dict)
+    referenced_messages: list[dict[str, Any]] = field(default_factory=list)
+    draft_versions: list[dict[str, Any]] = field(default_factory=list)
+    target_draft: Optional[dict[str, Any]] = None
 
 
 class ConversationContextService:
-    """B07 — Oturum bazlı ortak konuşma bağlamı ve referans çözümleyicisi."""
+    """B07 + Oturum Devamlılığı — Oturum bazlı ortak konuşma bağlamı, özet, mesaj geri çağırma ve taslak sürümü çözümleyicisi."""
 
-    def __init__(self, catalog: Optional[CatalogModel] = None) -> None:
+    def __init__(
+        self,
+        catalog: Optional[CatalogModel] = None,
+        *,
+        recent_window_messages: int = 8,
+        recent_char_budget: int = 7200,
+    ) -> None:
         self.catalog = catalog
+        self.recent_window_messages = max(4, int(recent_window_messages))
+        self.recent_char_budget = max(2000, int(recent_char_budget))
 
     @staticmethod
     def _extract_codes(text: str) -> list[str]:
@@ -131,50 +468,147 @@ class ConversationContextService:
         if not m:
             return None
         phrase = m.group(1).strip()
-        # Trim trailing generic connector/question words
         parts = [
             p for p in phrase.split()
-            if p not in {"icin", "olan", "ait", "gore", "nedir", "nelerdir", "kac", "toplam", "ortalama", "belge", "dosya"}
+            if p not in {
+                "icin", "olan", "ait", "gore", "nedir", "nelerdir", "kac", "toplam",
+                "ortalama", "belge", "dosya", "tarihi", "tarih", "kaldir", "sil",
+                "cikar", "ikinci", "birinci", "paragraf", "paragrafi", "tablo",
+            }
         ]
         if not parts:
             return None
         return " ".join(parts)
 
-    def _find_named_docs_in_text(self, text: str) -> list[dict[str, Any]]:
-        if self.catalog is None or not (text or "").strip():
+    @staticmethod
+    def _extract_company_mention(text: str, project_or_site: Optional[str] = None) -> Optional[str]:
+        """Kullanıcı mesajından ilk firma bildirimini veya sonraki firma düzeltmesini çıkarır."""
+        raw = " ".join((text or "").strip().split())
+        if not raw:
+            return None
+
+        # 1. Açık düzeltme / güncelleme kalıpları ("Firmayı X olarak güncelledik", "Firma adı X olsun", "Yeni firma X")
+        corr_patterns = (
+            r"(?:firmay[ıi]|şirketi|sirketi|firma\s+ad[ıi]n[ıi]|şirket\s+ad[ıi]n[ıi]|kurumu)\s+"
+            r"([A-ZÇĞİÖŞÜ0-9][A-Za-z0-9ÇĞİÖŞÜçğıöşü&\-.]*(?:\s+[A-Za-z0-9ÇĞİÖŞÜçğıöşü&\-.]+){1,7})\s+"
+            r"(?:olarak\s+(?:değiştir\w*|degistir\w*|düzelt\w*|duzelt\w*|güncelle\w*|guncelle\w*|kullan\w*|al\w*|belirle\w*)|yapal[ıi]m|yap\b|olsun\b)",
+            r"(?:güncel\s+firma(?:\s+ad[ıi])?|yeni\s+firma(?:\s+ad[ıi])?|firma\s+ad[ıi]|düzenleyen\s+firma|işveren\s+firma|firma|şirket\s+ad[ıi])\s*[:\-]?\s*"
+            r"([A-ZÇĞİÖŞÜ0-9][A-Za-z0-9ÇĞİÖŞÜçğıöşü&\-.]*(?:\s+[A-Za-z0-9ÇĞİÖŞÜçğıöşü&\-.]+){1,7}\s+"
+            r"(?:A\.?\s*Ş\.?|A\.?\s*S\.?|Ltd\.?\s*Şti\.?|Ltd\.?\s*Sti\.?|Limited\s+Şirketi|Anonim\s+Şirketi))",
+            r"(?:art[ıi]k|bundan\s+sonra|bunun\s+yerine)\s+"
+            r"([A-ZÇĞİÖŞÜ0-9][A-Za-z0-9ÇĞİÖŞÜçğıöşü&\-.]*(?:\s+[A-Za-z0-9ÇĞİÖŞÜçğıöşü&\-.]+){1,7}\s+"
+            r"(?:A\.?\s*Ş\.?|A\.?\s*S\.?|Ltd\.?\s*Şti\.?|Ltd\.?\s*Sti\.?|Limited\s+Şirketi|Anonim\s+Şirketi))",
+        )
+        for pat in corr_patterns:
+            m = re.search(pat, raw, flags=re.IGNORECASE)
+            if m:
+                cand = " ".join(m.group(1).split()).strip(" ,;\"'“”")
+                cand = re.sub(
+                    r"^(?:olarak|yerine|artık|artik|yeni|güncel|guncel|firma|şirket|sirket|adı|adi)\s+",
+                    "",
+                    cand,
+                    flags=re.IGNORECASE,
+                ).strip()
+                if cand and not is_forbidden_issuing_company(cand):
+                    if not project_or_site or normalize_turkish(cand.lower()) != normalize_turkish(project_or_site.lower()):
+                        return cand
+
+        # 2. Genel açık firma çıkarımı (A.Ş. / Ltd. Şti. / Firma: ...)
+        cand = _extract_explicit_company(raw, project_or_site=project_or_site)
+        if not cand:
+            cand = _extract_company_from_text(raw, project_or_site=project_or_site)
+        if cand:
+            # Baştaki "İlk mesajda / Merhaba / Firma olarak" gibi zarfları temizle
+            cand = re.sub(
+                r"^(?:merhaba\s*,?\s*|selam\s*,?\s*|lütfen\s+|lutfen\s+|bana\s+|biz\s+|"
+                r"firma\s+olarak\s+|şirket\s+olarak\s+|sirket\s+olarak\s+|"
+                r"firmay[ıi]\s+|şirketi\s+|sirketi\s+|güncel\s+firma\s+|yeni\s+firma\s+)+",
+                "",
+                cand,
+                flags=re.IGNORECASE,
+            ).strip(" ,;\"'“”")
+            if cand and not is_forbidden_issuing_company(cand):
+                return cand
+        return None
+
+    @staticmethod
+    def _extract_project_mention(text: str) -> Optional[str]:
+        raw = " ".join((text or "").strip().split())
+        if not raw:
+            return None
+        proj = _extract_project_or_site(raw) or _extract_project_from_text(raw)
+        if proj:
+            proj = re.sub(
+                r"^(?:proje\s+olarak\s+|şantiye\s+olarak\s+|santiye\s+olarak\s+|proje\s*[:\-]\s*|şantiye\s*[:\-]\s*)+",
+                "",
+                proj,
+                flags=re.IGNORECASE,
+            ).strip(" ,;\"'“”")
+        return proj
+
+    def _find_named_docs_in_text(
+        self,
+        text: str,
+        indexed_docs: Optional[Sequence[dict[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
+        if not (text or "").strip():
+            return []
+        if indexed_docs is None:
+            if self.catalog is None:
+                return []
+            docs = [
+                d for d in self.catalog.get_all_documents()
+                if d.get("is_indexed") == 1 and not d.get("is_deleted")
+            ]
+        else:
+            docs = list(indexed_docs)
+        if not docs:
             return []
         norm_q = normalize_turkish(text.lower())
         q_words = set(re.findall(r"[a-z0-9]+", norm_q))
         generic = {
             "belge", "belgesi", "dosya", "dosyasi", "rapor", "raporu",
             "sozlesme", "sozlesmesi", "ornek", "ozet", "ozeti", "kayit",
+            "teknik", "genel", "ticaret", "hakkinda", "tarih", "tarihli",
         }
-        docs = [
-            d for d in self.catalog.get_all_documents()
-            if d.get("is_indexed") == 1 and not d.get("is_deleted")
-        ]
         matched: list[tuple[float, dict[str, Any]]] = []
         for d in docs:
             fname = str(d.get("file_name") or "")
-            norm_fname = normalize_turkish(fname.lower())
-            if norm_fname and norm_fname in norm_q:
+            norm_fname = normalize_turkish(fname.lower()).strip()
+            if norm_fname and re.search(rf"(?<![a-z0-9]){re.escape(norm_fname)}(?![a-z0-9])", norm_q):
                 matched.append((10.0, d))
                 continue
             stem = fname.rsplit(".", 1)[0]
-            norm_stem = normalize_turkish(stem.lower())
+            norm_stem = normalize_turkish(stem.lower()).strip()
+            stem_spaced = " ".join(re.split(r"[_\-\s]+", norm_stem)).strip()
             tokens = [
                 t for t in re.split(r"[^a-z0-9]+", norm_stem)
                 if len(t) >= 4 and not t.isdigit() and t not in generic
             ]
-            score = 0.0
-            for tok in tokens:
-                if tok in q_words:
-                    score += 2.0
-                elif len(tok) >= 5 and any(qw.startswith(tok[:5]) or tok.startswith(qw[:5]) for qw in q_words if len(qw) >= 5):
-                    score += 1.5
-            if score >= 2.0:
-                matched.append((score, d))
+            if (
+                len(norm_stem) >= 6
+                and norm_stem not in generic
+                and re.search(rf"(?<![a-z0-9]){re.escape(norm_stem)}(?![a-z0-9])", norm_q)
+            ):
+                matched.append((8.0, d))
+                continue
+            if (
+                len(tokens) >= 2
+                and len(stem_spaced) >= 10
+                and re.search(rf"(?<![a-z0-9]){re.escape(stem_spaced)}(?![a-z0-9])", norm_q)
+            ):
+                matched.append((7.5, d))
+                continue
+            if len(tokens) >= 3:
+                exact_hits = sum(1 for tok in tokens if tok in q_words)
+                ratio = exact_hits / len(tokens)
+                if exact_hits >= 3 and ratio >= 0.75:
+                    matched.append((4.0 + ratio, d))
         matched.sort(key=lambda item: item[0], reverse=True)
+        if any(sc >= 7.5 for sc, _ in matched):
+            matched = [(sc, d) for sc, d in matched if sc >= 7.5]
+        elif matched:
+            matched = matched[:2]
         return [
             {
                 "doc_id": int(d["id"]),
@@ -205,15 +639,142 @@ class ConversationContextService:
         pool.append({"doc_id": doc_id, "file_name": fname or f"Belge #{doc_id}", "version_id": ver_id})
 
     @staticmethod
-    def _build_sanitized_history(prior_messages: Sequence[dict[str, Any]]) -> list[dict[str, str]]:
-        """Önceki asistan metnini ham kanıt yerine koymadan, güvenli sohbet özeti üretir."""
+    def _is_substantive_draft_message(content: str, file_exports: Sequence[dict[str, Any]] = ()) -> bool:
+        """Bir asistan mesajının düzenlenebilir/PDF yapılabilir bir yazı veya belge taslağı olup olmadığını belirler."""
+        clean = (content or "").strip()
+        if not clean:
+            return False
+        norm = normalize_turkish(clean.lower())
+        if any(
+            skip in norm
+            for skip in (
+                "asagidaki soru kartindan",
+                "bu belge icin hangi kaynagi kullanalim",
+                "eksik veya belirsiz bilgi",
+                "model yanit uretemedi",
+                "gorev kullanici istegiyle iptal edildi",
+                "dogrulama uyarisi",
+                "yanit yayinlanmadi",
+            )
+        ):
+            return False
+        if file_exports:
+            return True
+        paragraphs = _split_clean_paragraphs(clean)
+        if len(paragraphs) >= 2:
+            return True
+        if "|" in clean and "---" in clean:
+            return True
+        if len(clean) >= 140 and len(clean.split()) >= 18:
+            return True
+        return False
+
+    @staticmethod
+    def _looks_like_new_document_request(norm_q: str) -> bool:
+        """Sorgunun mevcut bir taslağı düzenlemek yerine yeni ve bağımsız bir belge/yazı üretimi
+        isteyip istemediğini ayırt eder."""
+        if not norm_q:
+            return False
+        has_followup_ref = any(
+            k in norm_q
+            for k in (
+                "onceki",
+                "ilk ",
+                "son ",
+                "mevcut",
+                "bu yazi",
+                "bu belge",
+                "bu metin",
+                "belgede",
+                "yazida",
+                "taslak",
+                "taslag",
+                "verdigin",
+                "yazdigin",
+                "yukaridaki",
+                "az onceki",
+                "paragraf",
+                "tarihi kaldir",
+                "guncel firma",
+                "yeni firma",
+                "duzelttigim firma",
+                "tc si de",
+                "tcsi de",
+                "tc'si de",
+                "kimlik numarasi da",
+                "yer almali",
+                "de olsun",
+                "de bulunsun",
+            )
+        )
+        if has_followup_ref:
+            return False
+        return bool(
+            re.search(
+                r"\b(?:atama|gorevlendirme|siparis|kontrol|ihtiyac|malzeme|tutanak|dilekce|teklif|sozlesme|bilgilendirme|rapor|yazi|belge|liste)\w*\s+(?:yaz|hazirla|olustur|duzenle|uret)\w*\b"
+                r"|\biki\s+paragraflik\b.*?\b(?:yazi|metin)\b",
+                norm_q,
+            )
+        )
+
+    @staticmethod
+    def _derive_draft_title(
+        content: str,
+        user_prompt: str = "",
+        version_number: int = 1,
+        file_exports: Sequence[dict[str, Any]] = (),
+    ) -> str:
+        """Taslak sürümü için okunabilir ve ayırt edici bir başlık üretir."""
+        for line in (content or "").splitlines():
+            s = line.strip()
+            if s.startswith("#"):
+                hdr = s.lstrip("#").strip()
+                if hdr and len(hdr) <= 85:
+                    return hdr
+            m_konu = re.match(r"^konu\s*[:\-]\s*(.+)$", s, flags=re.IGNORECASE)
+            if m_konu:
+                return m_konu.group(1).strip()[:85]
+        if file_exports:
+            first_exp = file_exports[0] if isinstance(file_exports[0], dict) else {}
+            fn = str(first_exp.get("file_name") or "").strip()
+            if fn:
+                return fn
+        up_clean = " ".join((user_prompt or "").split()).strip()
+        if up_clean:
+            return up_clean[:70] + ("…" if len(up_clean) > 70 else "")
+        first_p = (_split_clean_paragraphs(content) or [content[:70]])[0]
+        return f"Taslak v{version_number}: {first_p[:55]}…"
+
+    def _build_sanitized_history(
+        self,
+        prior_messages: Sequence[dict[str, Any]],
+        *,
+        is_verification_query: bool = False,
+    ) -> list[dict[str, str]]:
+        """Önceki asistan yanıtını konuşma kaydı olarak korur; doğrulama sorularında sayısal iddiaların kanıt sanılmasını önler.
+
+        Yerel kurum arşivinde T.C. kimlik numaraları maskelenmeden açık taşınır.
+        """
         out: list[dict[str, str]] = []
-        for msg in list(prior_messages)[-8:]:
+        recent_slice = list(prior_messages)[-self.recent_window_messages :]
+        used_chars = 0
+        budgeted_reversed: list[dict[str, Any]] = []
+        for msg in reversed(recent_slice):
+            c_len = min(1400, len(str(msg.get("content") or "")))
+            if budgeted_reversed and (used_chars + c_len) > self.recent_char_budget:
+                break
+            budgeted_reversed.append(msg)
+            used_chars += c_len
+        selected_recent = list(reversed(budgeted_reversed))
+
+        for msg in selected_recent:
+            msg_id = msg.get("id")
             role = str(msg.get("role") or "user").lower()
-            content = str(msg.get("content") or "").strip()
+            raw_content = redact_tc_numbers_in_text(str(msg.get("content") or "").strip())
+            id_tag = f"[msg_id={msg_id}] " if msg_id is not None else ""
             if role == "user":
-                if content:
-                    out.append({"role": "user", "content": content[:1400]})
+                if raw_content:
+                    out.append({"role": "user", "content": f"{id_tag}{raw_content[:1400]}"})
             else:
                 cites = [
                     c for c in (msg.get("citations") or [])
@@ -227,15 +788,30 @@ class ConversationContextService:
                 )
                 ctx_info = ((msg.get("coverage") or {}).get("context_used") or {})
                 filt_desc = ctx_info.get("active_filters") or {}
-                parts = []
+                meta_parts: list[str] = []
                 if cite_desc:
-                    parts.append(f"Dayanak belgeler: {cite_desc}")
+                    meta_parts.append(f"Dayanak belgeler: {cite_desc}")
                 if filt_desc:
-                    parts.append(f"Önceki filtreler: {filt_desc}")
-                parts.append(
-                    "Not: Önceki model yanıtı kanıt değildir; her sayısal değer ve hüküm güncel arşiv araçlarıyla doğrulanmalıdır."
+                    meta_parts.append(f"Önceki filtreler: {filt_desc}")
+                meta_parts.append(
+                    "Not: Önceki model yanıtı konuşma kaydıdır, özgün kanıt değildir; "
+                    "her sayısal değer ve hüküm güncel arşiv araçlarıyla doğrulanmalıdır."
                 )
-                out.append({"role": "assistant", "content": " | ".join(parts)})
+
+                if is_verification_query:
+                    # Doğrulama sorusunda önceki asistanın uydurma rakamı kanıt olarak sızmasın
+                    safe_assistant_body = _redact_numeric_claims_for_verification(raw_content[:900])
+                else:
+                    safe_assistant_body = raw_content[:1200]
+
+                if safe_assistant_body:
+                    combined = (
+                        f"{id_tag}[KAYITLI ASİSTAN YANITI (Düzenleme/Referans Kaydı)]: {safe_assistant_body}\n"
+                        f"[DOĞRULAMA METAVERİSİ]: {' | '.join(meta_parts)}"
+                    )
+                else:
+                    combined = f"{id_tag}{' | '.join(meta_parts)}"
+                out.append({"role": "assistant", "content": combined})
         return out
 
     def prepare(
@@ -250,12 +826,37 @@ class ConversationContextService:
         if not raw_q:
             return PreparedConversationContext(session_id=session_id, original_query="", resolved_query="")
 
-        history = list(prior_messages or [])
+        history: list[dict[str, Any]] = [dict(m) for m in (prior_messages or [])]
         if self.catalog is not None and session_id and not history:
-            # Strict session scoping: only read messages belonging to this exact session_id
-            history = self.catalog.get_session_context_messages(session_id, limit_messages=12)
+            # Strict session scoping: load ALL messages of this session_id in chronological order
+            history = self.catalog.get_session_context_messages(session_id, limit_messages=None)
 
-        # 1. Extract grounded context exclusively from THIS session's history
+        # Assign synthetic sequential turn IDs if caller passed in-memory messages without SQLite IDs
+        for idx, msg in enumerate(history, start=1):
+            if msg.get("id") is None:
+                msg["id"] = idx
+
+        session_db_drafts: list[dict[str, Any]] = []
+        session_db_questions: list[dict[str, Any]] = []
+        if self.catalog is not None and session_id:
+            if hasattr(self.catalog, "list_session_document_drafts"):
+                session_db_drafts = self.catalog.list_session_document_drafts(session_id)
+            if hasattr(self.catalog, "list_session_document_questions"):
+                session_db_questions = self.catalog.list_session_document_questions(session_id)
+
+        indexed_docs: Optional[list[dict[str, Any]]] = None
+        if self.catalog is not None:
+            indexed_docs = [
+                d for d in self.catalog.get_all_documents()
+                if d.get("is_indexed") == 1 and not d.get("is_deleted")
+            ]
+
+        norm_q = normalize_turkish(raw_q.lower().replace("’", "'"))
+        is_verification_query = any(m in norm_q for m in _ARCHIVE_REVERIFY_MARKERS)
+
+        # ------------------------------------------------------------------
+        # 1. Tam oturum geçmişini tarayarak varlık evrimini, taslak sürümlerini ve kart cevaplarını çıkar
+        # ------------------------------------------------------------------
         session_files: list[dict[str, Any]] = []
         last_turn_files: list[dict[str, Any]] = []
         prior_years: list[str] = []
@@ -263,28 +864,157 @@ class ConversationContextService:
         prior_roles: list[str] = []
         prior_user_topics: list[str] = []
 
+        user_messages: list[dict[str, Any]] = []
+        assistant_messages: list[dict[str, Any]] = []
+        draft_versions: list[dict[str, Any]] = []
+
+        company_history: list[dict[str, Any]] = []
+        project_history: list[dict[str, Any]] = []
+        person_history: list[dict[str, Any]] = []
+        preferences_state: dict[str, Any] = {}
+        card_answers_summary: list[dict[str, Any]] = []
+        open_questions_summary: list[dict[str, Any]] = []
+
+        last_user_msg: Optional[dict[str, Any]] = None
+
         for msg in history:
+            msg_id = int(msg["id"])
             role = str(msg.get("role") or "user").lower()
-            content = str(msg.get("content") or "").strip()
+            raw_content = str(msg.get("content") or "").strip()
+            safe_content = redact_tc_numbers_in_text(raw_content)
+
             if role == "user":
-                for y in self._extract_years(content):
+                user_entry = {
+                    "message_id": msg_id,
+                    "role": "user",
+                    "content": safe_content,
+                    "created_at": msg.get("created_at"),
+                }
+                user_messages.append(user_entry)
+                last_user_msg = user_entry
+
+                for y in self._extract_years(safe_content):
                     if y not in prior_years:
                         prior_years.append(y)
-                for c in self._extract_codes(content):
+                for c in self._extract_codes(safe_content):
                     if c not in prior_codes:
                         prior_codes.append(c)
-                rf = self._extract_role_filter(content)
+                rf = self._extract_role_filter(safe_content)
                 if rf and rf not in prior_roles:
                     prior_roles.append(rf)
-                named_in_u = self._find_named_docs_in_text(content)
+
+                proj_cand = self._extract_project_mention(safe_content)
+                if proj_cand:
+                    if not project_history or normalize_turkish(project_history[-1]["value"].lower()) != normalize_turkish(proj_cand.lower()):
+                        project_history.append({"message_id": msg_id, "value": proj_cand})
+
+                comp_cand = self._extract_company_mention(
+                    safe_content,
+                    project_or_site=proj_cand or (project_history[-1]["value"] if project_history else None),
+                )
+                if comp_cand:
+                    if not company_history or normalize_turkish(company_history[-1]["value"].lower()) != normalize_turkish(comp_cand.lower()):
+                        company_history.append({"message_id": msg_id, "value": comp_cand})
+
+                pers_cand = _extract_person_name(safe_content)
+                if pers_cand:
+                    if not person_history or normalize_turkish(person_history[-1]["value"].lower()) != normalize_turkish(pers_cand.lower()):
+                        person_history.append({"message_id": msg_id, "value": pers_cand})
+
+                # Tercih güncellemeleri (son kullanıcı düzeltmesi eski tercihin önüne geçer)
+                u_norm = normalize_turkish(safe_content.lower())
+                if re.search(r"\b(?:tarihsiz|tarih\s+ekleme\w*|tarih\s+satiri\s+olmasin|tarihi\s+kaldir\w*)\b", u_norm):
+                    preferences_state["date_pref"] = {"value": "none", "message_id": msg_id}
+                elif re.search(r"\b(?:bugunun\s+tarihi|bugun\s+tarihli)\b", u_norm):
+                    preferences_state["date_pref"] = {"value": "today", "message_id": msg_id}
+                if re.search(r"\b(?:imzasiz|imza\s+olmasin|imza\s+ekleme\w*)\b", u_norm):
+                    preferences_state["include_signature"] = {"value": False, "message_id": msg_id}
+                elif re.search(r"\b(?:imzali|imza\s+ekle\w*)\b", u_norm):
+                    preferences_state["include_signature"] = {"value": True, "message_id": msg_id}
+                if re.search(r"\b(?:resmi\s+uslup|resmi\s+dil|kurumsal\s+uslup)\b", u_norm):
+                    preferences_state["tone"] = {"value": "formal", "message_id": msg_id}
+                elif re.search(r"\b(?:sade\s+uslup|sade\s+dil)\b", u_norm):
+                    preferences_state["tone"] = {"value": "plain", "message_id": msg_id}
+
+                named_in_u = self._find_named_docs_in_text(safe_content, indexed_docs=indexed_docs)
                 for d in named_in_u:
                     self._merge_file_entry(session_files, d)
                 if named_in_u:
                     last_turn_files = list(named_in_u)
-                if content:
-                    prior_user_topics.append(content)
+                if safe_content:
+                    prior_user_topics.append(safe_content)
             else:
-                # Assistant turn: ONLY read grounded citations and verified structured context/filters!
+                file_exports = [
+                    fe for fe in (msg.get("file_exports") or [])
+                    if isinstance(fe, dict)
+                ]
+                has_cards = bool(msg.get("interactive_cards"))
+                msg_status = str(msg.get("status") or "").strip().lower()
+                asst_entry = {
+                    "message_id": msg_id,
+                    "role": "assistant",
+                    "content": safe_content,
+                    "citations": [c for c in (msg.get("citations") or []) if isinstance(c, dict)],
+                    "file_exports": file_exports,
+                    "created_at": msg.get("created_at"),
+                    "status": msg_status,
+                    "has_cards": has_cards,
+                }
+                assistant_messages.append(asst_entry)
+
+                # Taslak sürümü kaydı (soru kartı/netleştirme mesajları taslak sayılmaz)
+                if (
+                    not has_cards
+                    and msg_status != "needs_clarification"
+                    and self._is_substantive_draft_message(safe_content, file_exports=file_exports)
+                ):
+                    v_num = len(draft_versions) + 1
+                    paragraphs = _split_clean_paragraphs(safe_content)
+                    req_msg_id = last_user_msg["message_id"] if last_user_msg else None
+                    req_text = last_user_msg["content"] if last_user_msg else ""
+                    title = self._derive_draft_title(
+                        safe_content,
+                        user_prompt=req_text,
+                        version_number=v_num,
+                        file_exports=file_exports,
+                    )
+                    msg_cov = msg.get("coverage") if isinstance(msg.get("coverage"), dict) else {}
+                    cov_doc_id = str(msg_cov.get("document_id") or "").strip() or None
+                    draft_versions.append(
+                        {
+                            "version_number": v_num,
+                            "version_tag": f"v{v_num}",
+                            "message_id": msg_id,
+                            "request_message_id": req_msg_id,
+                            "request_text": req_text,
+                            "document_id": cov_doc_id,
+                            "title": title,
+                            "content": safe_content,
+                            "approved_markdown": None,
+                            "approved_title": None,
+                            "paragraphs": paragraphs,
+                            "paragraph_count": len(paragraphs),
+                            "file_exports": file_exports,
+                            "citations": list(asst_entry["citations"]),
+                        }
+                    )
+
+                # Kart durumları
+                for card in msg.get("interactive_cards") or []:
+                    if not isinstance(card, dict):
+                        continue
+                    c_status = str(card.get("status") or "pending")
+                    if c_status == "pending":
+                        open_questions_summary.append(
+                            {
+                                "question_id": card.get("question_id"),
+                                "document_id": card.get("document_id"),
+                                "field_id": card.get("field_id"),
+                                "field_label": card.get("field_label"),
+                                "message_id": msg_id,
+                            }
+                        )
+
                 cites = [c for c in (msg.get("citations") or []) if isinstance(c, dict)]
                 turn_cited: list[dict[str, Any]] = []
                 for c in cites:
@@ -306,18 +1036,663 @@ class ConversationContextService:
                 if prev_filters.get("role") and str(prev_filters["role"]) not in prior_roles:
                     prior_roles.append(str(prev_filters["role"]))
 
-        sanitized_hist = self._build_sanitized_history(history)
-        norm_q = normalize_turkish(raw_q.lower())
+        # Soru kartlarına verilen yanıtları ve resmî belge taslaklarını aynı oturum bağlamına işle
+        for q_row in session_db_questions:
+            q_status = str(q_row.get("status") or "pending")
+            q_doc_id = str(q_row.get("document_id") or "")
+            q_field = str(q_row.get("field_id") or "")
+            q_msg_id = q_row.get("message_id")
+            if q_status == "answered":
+                # Hassas alanlar (T.C.) asla ham kopyalanmaz; yalnızca maskeli gösterim ve document_id referansı tutulur
+                disp_ans = redact_tc_numbers_in_text(str(q_row.get("display_answer") or ""))
+                card_answers_summary.append(
+                    {
+                        "question_id": q_row.get("question_id"),
+                        "document_id": q_doc_id,
+                        "field_id": q_field,
+                        "field_label": q_row.get("field_label"),
+                        "display_answer": disp_ans,
+                        "answered_source": q_row.get("answered_source"),
+                        "is_sensitive": bool(q_row.get("is_sensitive")),
+                        "authorized_draft_ref": f"draft:{q_doc_id}" if q_doc_id else None,
+                        "message_id": q_msg_id,
+                    }
+                )
+            elif q_status == "pending":
+                if not any(oq.get("question_id") == q_row.get("question_id") for oq in open_questions_summary):
+                    open_questions_summary.append(
+                        {
+                            "question_id": q_row.get("question_id"),
+                            "document_id": q_doc_id,
+                            "field_id": q_field,
+                            "field_label": q_row.get("field_label"),
+                            "message_id": q_msg_id,
+                        }
+                    )
 
-        # 2. Detect explicit parameters/overrides in current query
+        for d_row in session_db_drafts:
+            d_id = str(d_row.get("document_id") or "")
+            d_fields = dict(d_row.get("fields") or {})
+            comp_val = str(d_fields.get("issuing_company") or "").strip()
+            if comp_val and not is_forbidden_issuing_company(comp_val):
+                if not company_history or normalize_turkish(company_history[-1]["value"].lower()) != normalize_turkish(comp_val.lower()):
+                    company_history.append({"message_id": None, "document_id": d_id, "value": comp_val})
+            proj_val = str(d_fields.get("project_or_site") or "").strip()
+            if proj_val:
+                if not project_history or normalize_turkish(project_history[-1]["value"].lower()) != normalize_turkish(proj_val.lower()):
+                    project_history.append({"message_id": None, "document_id": d_id, "value": proj_val})
+            pers_val = str(d_fields.get("assigned_person") or "").strip()
+            if pers_val:
+                if not person_history or normalize_turkish(person_history[-1]["value"].lower()) != normalize_turkish(pers_val.lower()):
+                    person_history.append({"message_id": None, "document_id": d_id, "value": pers_val})
+            for pref_key in ("language", "tone", "date_pref", "include_signature"):
+                if d_fields.get(pref_key) is not None:
+                    preferences_state[pref_key] = {
+                        "value": d_fields[pref_key],
+                        "document_id": d_id,
+                    }
+            # Yetkili taslakta T.C. kimlik numarası varsa açık olarak referansla
+            if d_fields.get("tc_kimlik_no"):
+                tc_open = redact_tc_numbers_in_text(str(d_fields.get("tc_kimlik_no"))).strip()
+                preferences_state["tc_kimlik_ref"] = {
+                    "authorized_document_id": d_id,
+                    "value": tc_open,
+                    "masked": tc_open,
+                }
+            # Eşleşen taslak sürümüne document_id, onaylı belge Markdown'ı, doğrulanmış alanlar ve provenance bağla
+            has_completed_material = bool(d_fields.get("approved_markdown") or d_row.get("pdf_export"))
+            matched_dv = next(
+                (
+                    dv
+                    for dv in draft_versions
+                    if dv.get("document_id") == d_id
+                    or any(
+                        isinstance(fe, dict) and fe.get("document_id") == d_id
+                        for fe in (dv.get("file_exports") or [])
+                    )
+                ),
+                None,
+            )
+            if matched_dv is None and has_completed_material:
+                if (
+                    draft_versions
+                    and draft_versions[-1].get("document_id") is None
+                    and (not d_row.get("pdf_export") or draft_versions[-1].get("file_exports"))
+                ):
+                    matched_dv = draft_versions[-1]
+                    matched_dv["document_id"] = d_id
+                else:
+                    v_num = len(draft_versions) + 1
+                    app_md = str(d_fields.get("approved_markdown") or "")
+                    app_title = str(d_fields.get("approved_title") or d_fields.get("visible_title") or f"Belge v{v_num}")
+                    matched_dv = {
+                        "version_number": v_num,
+                        "version_tag": f"v{v_num}",
+                        "message_id": None,
+                        "request_message_id": None,
+                        "request_text": str(d_row.get("user_request") or ""),
+                        "document_id": d_id,
+                        "title": app_title,
+                        "content": redact_tc_numbers_in_text(app_md),
+                        "approved_markdown": app_md or None,
+                        "approved_title": app_title or None,
+                        "paragraphs": _split_clean_paragraphs(app_md),
+                        "paragraph_count": len(_split_clean_paragraphs(app_md)),
+                        "file_exports": [d_row["pdf_export"]] if isinstance(d_row.get("pdf_export"), dict) else [],
+                        "citations": list(d_row.get("citations") or []),
+                    }
+                    draft_versions.append(matched_dv)
+            if matched_dv is not None:
+                if d_fields.get("approved_markdown"):
+                    matched_dv["approved_markdown"] = str(d_fields["approved_markdown"])
+                if d_fields.get("approved_title"):
+                    matched_dv["approved_title"] = str(d_fields["approved_title"])
+                    matched_dv["title"] = str(d_fields["approved_title"])
+                matched_dv["draft_document_type"] = str(d_row.get("document_type") or "")
+                matched_dv["has_revised_draft_markdown"] = bool(d_fields.get("revised_draft_markdown"))
+                matched_dv["require_tc_kimlik"] = bool(d_row.get("require_tc_kimlik"))
+                safe_draft_fields: dict[str, Any] = {}
+                for fk, fv in d_fields.items():
+                    if fk == "tc_kimlik_no":
+                        safe_draft_fields[fk] = redact_tc_numbers_in_text(str(fv)) if fv else ""
+                    elif isinstance(fv, str):
+                        safe_draft_fields[fk] = redact_tc_numbers_in_text(fv)
+                    else:
+                        safe_draft_fields[fk] = fv
+                matched_dv["draft_fields"] = safe_draft_fields
+                raw_prov = d_row.get("provenance") or {}
+                safe_prov: dict[str, Any] = {}
+                if isinstance(raw_prov, dict):
+                    for pk, pv in raw_prov.items():
+                        if isinstance(pv, dict):
+                            pv_copy = dict(pv)
+                            if pk == "tc_kimlik_no" or pv_copy.get("is_sensitive"):
+                                pv_copy["value"] = redact_tc_numbers_in_text(str(pv_copy.get("value") or ""))
+                            safe_prov[pk] = pv_copy
+                        else:
+                            safe_prov[pk] = pv
+                matched_dv["draft_provenance"] = safe_prov
+                if not matched_dv.get("citations") and d_row.get("citations"):
+                    matched_dv["citations"] = list(d_row.get("citations") or [])
+
+        # Mevcut sorguda yeni bir firma düzeltmesi varsa kaydet (ancak "ilk mesajda hangi firmayı söylemiştim" gibi soru değilse)
+        is_meta_company_q = any(m in norm_q for m in _FIRST_USER_MSG_MARKERS + _CURRENT_COMPANY_QUESTION_MARKERS)
+        if not is_meta_company_q:
+            curr_proj_mention = self._extract_project_mention(raw_q)
+            if curr_proj_mention:
+                if not project_history or normalize_turkish(project_history[-1]["value"].lower()) != normalize_turkish(curr_proj_mention.lower()):
+                    project_history.append({"message_id": "current", "value": curr_proj_mention})
+            curr_comp_mention = self._extract_company_mention(
+                raw_q,
+                project_or_site=curr_proj_mention or (project_history[-1]["value"] if project_history else None),
+            )
+            if curr_comp_mention:
+                if not company_history or normalize_turkish(company_history[-1]["value"].lower()) != normalize_turkish(curr_comp_mention.lower()):
+                    company_history.append({"message_id": "current", "value": curr_comp_mention})
+
+        initial_company = company_history[0]["value"] if company_history else None
+        current_company = company_history[-1]["value"] if company_history else None
+        initial_project = project_history[0]["value"] if project_history else None
+        current_project = project_history[-1]["value"] if project_history else None
+
+        # ------------------------------------------------------------------
+        # 2. Yapılandırılmış Oturum Özeti (`session_summary`) — özgün mesaj kimliklerine bağlı
+        # ------------------------------------------------------------------
+        recent_ids = {int(m["id"]) for m in history[-self.recent_window_messages :]}
+        older_messages = [m for m in history if int(m["id"]) not in recent_ids]
+
+        initial_request_summary: Optional[dict[str, Any]] = None
+        if user_messages:
+            first_u = user_messages[0]
+            initial_request_summary = {
+                "message_id": first_u["message_id"],
+                "text_preview": first_u["content"][:280],
+                "initial_company": initial_company,
+                "initial_project": initial_project,
+            }
+
+        corrections_list: list[dict[str, Any]] = []
+        if len(company_history) >= 2:
+            for prev_c, next_c in zip(company_history[:-1], company_history[1:]):
+                corrections_list.append(
+                    {
+                        "field": "company_name",
+                        "from": prev_c["value"],
+                        "from_message_id": prev_c.get("message_id"),
+                        "to": next_c["value"],
+                        "to_message_id": next_c.get("message_id"),
+                    }
+                )
+        if len(project_history) >= 2:
+            for prev_p, next_p in zip(project_history[:-1], project_history[1:]):
+                corrections_list.append(
+                    {
+                        "field": "project_name",
+                        "from": prev_p["value"],
+                        "from_message_id": prev_p.get("message_id"),
+                        "to": next_p["value"],
+                        "to_message_id": next_p.get("message_id"),
+                    }
+                )
+
+        session_summary: dict[str, Any] = {
+            "session_id": session_id,
+            "total_messages": len(history),
+            "older_messages_count": len(older_messages),
+            "recent_window_message_ids": sorted(recent_ids),
+            "initial_request": initial_request_summary,
+            "entities": {
+                "initial_company": initial_company,
+                "current_company": current_company,
+                "company_history": company_history,
+                "initial_project": initial_project,
+                "current_project": current_project,
+                "project_history": project_history,
+                "person_history": person_history,
+            },
+            "preferences": preferences_state,
+            "corrections": corrections_list,
+            "selected_sources": [
+                {"doc_id": sf["doc_id"], "file_name": sf["file_name"], "version_id": sf.get("version_id")}
+                for sf in session_files
+            ],
+            "card_answers": card_answers_summary,
+            "draft_versions": [
+                {
+                    "version_number": dv["version_number"],
+                    "version_tag": dv["version_tag"],
+                    "message_id": dv["message_id"],
+                    "request_message_id": dv["request_message_id"],
+                    "document_id": dv["document_id"],
+                    "title": dv["title"],
+                    "paragraph_count": dv["paragraph_count"],
+                }
+                for dv in draft_versions
+            ],
+            "open_questions": open_questions_summary,
+        }
+
+        # ------------------------------------------------------------------
+        # 3. Özgün Mesaj ve Taslak Sürümü Doğrudan Geri Çağırma (`referenced_messages` & `target_draft`)
+        # ------------------------------------------------------------------
+        referenced_messages: list[dict[str, Any]] = []
+        seen_ref_ids: set[int] = set()
+
+        def _add_referenced_msg(m_dict: dict[str, Any], reason: str) -> None:
+            mid = int(m_dict["message_id"])
+            if mid in seen_ref_ids:
+                return
+            seen_ref_ids.add(mid)
+            referenced_messages.append(
+                {
+                    "message_id": mid,
+                    "role": m_dict["role"],
+                    "content": redact_tc_numbers_in_text(str(m_dict.get("content") or "")),
+                    "reason": reason,
+                }
+            )
+
+        wants_first_user_msg = any(m in norm_q for m in _FIRST_USER_MSG_MARKERS)
+        wants_first_draft = any(m in norm_q for m in _FIRST_DRAFT_MARKERS)
+        wants_prior_assistant_recall = any(m in norm_q for m in _PRIOR_ASSISTANT_RECALL_MARKERS)
+        wants_current_company_q = any(m in norm_q for m in _CURRENT_COMPANY_QUESTION_MARKERS)
+
+        tc_pref_wants, tc_pref_suppress = detect_tc_preference(raw_q)
+        has_new_doc_intent = self._looks_like_new_document_request(norm_q)
+        wants_prior_reply_pdf = (not has_new_doc_intent) and (
+            any(m in norm_q for m in _PRIOR_REPLY_PDF_MARKERS)
+            or (
+                any(k in norm_q for k in ("pdf olarak ver", "pdf olarak kaydet", "pdf olarak hazirla"))
+                and any(
+                    cue in norm_q
+                    for cue in (
+                        "verdigin",
+                        "yazdigin",
+                        "bunu",
+                        "yanit",
+                        "cevab",
+                        "metn",
+                        "yaziyi",
+                        "taslag",
+                        "iste",
+                    )
+                )
+            )
+        )
+        wants_tc_draft_followup = (
+            (tc_pref_wants or tc_pref_suppress)
+            and not has_new_doc_intent
+            and bool(
+                draft_versions
+                or any(
+                    bool((d.get("fields") or {}).get("approved_markdown") or d.get("pdf_export"))
+                    for d in session_db_drafts
+                )
+            )
+        )
+        wants_draft_edit_or_export = (
+            any(m in norm_q for m in _DRAFT_EDIT_OR_EXPORT_MARKERS)
+            or wants_prior_reply_pdf
+            or wants_tc_draft_followup
+        )
+
+        if wants_first_user_msg and user_messages:
+            _add_referenced_msg(user_messages[0], reason="first_user_message")
+            # İlk kullanıcı mesajına karşılık gelen ilk asistan yanıtını da bağlama ekle
+            first_u_id = user_messages[0]["message_id"]
+            for am in assistant_messages:
+                if am["message_id"] > first_u_id:
+                    _add_referenced_msg(am, reason="first_assistant_response")
+                    break
+
+        if wants_first_draft:
+            if draft_versions:
+                first_dv = draft_versions[0]
+                if first_dv.get("message_id") is not None:
+                    _add_referenced_msg(
+                        {
+                            "message_id": first_dv["message_id"],
+                            "role": "assistant",
+                            "content": first_dv["content"],
+                        },
+                        reason="first_draft_version_v1",
+                    )
+                if user_messages:
+                    _add_referenced_msg(user_messages[0], reason="first_user_message")
+            elif assistant_messages:
+                _add_referenced_msg(assistant_messages[0], reason="first_assistant_response")
+
+        if wants_prior_assistant_recall and assistant_messages:
+            if wants_first_draft:
+                _add_referenced_msg(assistant_messages[0], reason="first_assistant_response")
+            else:
+                _add_referenced_msg(assistant_messages[-1], reason="latest_assistant_response")
+
+        # Firma geçmişi soruluyorsa ilgili firma mesajlarını da özgün ID'siyle getir
+        if (wants_first_user_msg or wants_current_company_q or "hangi firma" in norm_q) and company_history:
+            first_c_mid = company_history[0].get("message_id")
+            last_c_mid = company_history[-1].get("message_id")
+            for um in user_messages:
+                if um["message_id"] in {first_c_mid, last_c_mid}:
+                    _add_referenced_msg(um, reason="company_declaration_message")
+
+        # Hedef taslak sürümü çözümleme ("ilk yazdığın yazı..." vs "son taslak" vs belirsiz iki aday)
+        target_draft: Optional[dict[str, Any]] = None
+        edit_instructions: dict[str, Any] = {}
+
+        if wants_first_draft and draft_versions:
+            target_draft = dict(draft_versions[0])
+        elif wants_draft_edit_or_export and draft_versions:
+            if any(k in norm_q for k in ("ilk ", "birinci taslak", "1. taslak", "ilk yazdigin", "ilk taslak")):
+                target_draft = dict(draft_versions[0])
+            elif any(
+                k in norm_q
+                for k in (
+                    "son ",
+                    "ikinci taslak",
+                    "2. taslak",
+                    "son yazdigin",
+                    "son taslak",
+                    "verdigin yanit",
+                    "verdigin cevab",
+                    "verdigin cevap",
+                    "yazdigin yanit",
+                    "yazdigin cevab",
+                    "yazdigin cevap",
+                    "yazdigin met",
+                    "son yanit",
+                    "son cevab",
+                    "son cevap",
+                )
+            ):
+                target_draft = dict(draft_versions[-1])
+            elif len(draft_versions) == 1:
+                target_draft = dict(draft_versions[0])
+            else:
+                # Birden fazla taslak sürümü var: Kullanıcı başlık/konu/kişi/proje belirtti mi yoksa iki farklı bağımsız aday mı var?
+                matched_by_topic: list[dict[str, Any]] = []
+                for dv in draft_versions:
+                    dv_fields = dv.get("draft_fields") or {}
+                    search_blobs = [
+                        str(dv.get("title") or ""),
+                        str(dv_fields.get("assigned_person") or ""),
+                        str(dv_fields.get("project_or_site") or ""),
+                        str(dv_fields.get("issuing_company") or ""),
+                    ]
+                    dv_blob_norm = normalize_turkish(" ".join(search_blobs).lower())
+                    dv_words = [
+                        w
+                        for w in re.findall(r"[a-z0-9]{4,}", dv_blob_norm)
+                        if w not in {"taslak", "belge", "yazisi", "listesi", "raporu", "santiye", "santiyesi", "atama", "resmi"}
+                    ]
+                    if dv_words and any(re.search(rf"\b{re.escape(w)}", norm_q) for w in dv_words):
+                        matched_by_topic.append(dv)
+                if len(matched_by_topic) == 1:
+                    target_draft = dict(matched_by_topic[0])
+                else:
+                    # İki farklı konulu taslak varsa ve en son mesaj hemen bir taslak değilse veya kullanıcı belirsiz "bunu PDF yap / tarihi kaldır" dediyse
+                    distinct_titles: list[str] = []
+                    distinct_candidates: list[dict[str, Any]] = []
+                    for dv in draft_versions:
+                        t_key = normalize_turkish(dv["title"].lower())
+                        if t_key not in [normalize_turkish(x.lower()) for x in distinct_titles]:
+                            distinct_titles.append(dv["title"])
+                            distinct_candidates.append(dv)
+                    # Eğer son asistan mesajı bir taslaksa ve sadece aynı belgenin ardışık revizyonuysa son sürümü seç;
+                    # ancak konuşmada iki farklı makul aday taslak varsa ve soru hangisi olduğunu belirtmiyorsa netleştirme iste!
+                    if len(distinct_candidates) >= 2 and not any(
+                        k in norm_q
+                        for k in (
+                            "son ",
+                            "onceki",
+                            "yukaridaki",
+                            "az onceki",
+                            "verdigin yanit",
+                            "verdigin cevab",
+                            "verdigin cevap",
+                            "yazdigin yanit",
+                            "yazdigin cevab",
+                            "yazdigin cevap",
+                            "yazdigin met",
+                            "son yanit",
+                            "son cevab",
+                            "son cevap",
+                        )
+                    ):
+                        cand_labels = [
+                            f"{c['version_tag']} ({c['title']})"
+                            for c in distinct_candidates[:4]
+                        ]
+                        sanitized_hist = self._build_sanitized_history(
+                            history,
+                            is_verification_query=is_verification_query,
+                        )
+                        return PreparedConversationContext(
+                            session_id=session_id,
+                            original_query=raw_q,
+                            resolved_query=raw_q,
+                            prior_doc_ids=[d["doc_id"] for d in session_files],
+                            prior_files=session_files,
+                            needs_clarification=True,
+                            clarification_question=(
+                                f"Bu sohbette birden fazla belge/yazı taslağı bulunuyor: {', '.join(cand_labels)}. "
+                                "Hangi taslak üzerinde işlem yapmamı istersiniz?"
+                            ),
+                            clarification_options=cand_labels,
+                            context_used={
+                                "session_id": session_id,
+                                "applied": False,
+                                "needs_clarification": True,
+                                "reason": "ambiguous_target_draft",
+                                "candidates": cand_labels,
+                                "session_summary": session_summary,
+                            },
+                            sanitized_history=sanitized_hist,
+                            session_summary=session_summary,
+                            referenced_messages=referenced_messages,
+                            draft_versions=draft_versions,
+                            target_draft=None,
+                        )
+                    target_draft = dict(draft_versions[-1])
+        elif wants_draft_edit_or_export and not draft_versions and assistant_messages:
+            # Taslak eşiği (140 karakter / 18 kelime) altında kalan geçerli son asistan yanıtını PDF dönüştürme için hedefle
+            for am in reversed(assistant_messages):
+                am_content = str(am.get("content") or "").strip()
+                am_norm = normalize_turkish(am_content.lower())
+                if not am_content or am.get("has_cards") or am.get("status") == "needs_clarification":
+                    continue
+                if any(
+                    bad in am_norm
+                    for bad in (
+                        "dogrulama uyarisi",
+                        "yanit yayinlanmadi",
+                        "model yanit uretemedi",
+                        "gorev kullanici istegiyle iptal edildi",
+                        "asagidaki soru kartindan",
+                    )
+                ):
+                    continue
+                am_paras = _split_clean_paragraphs(am_content)
+                am_title = self._derive_draft_title(
+                    am_content,
+                    user_prompt=user_messages[-1]["content"] if user_messages else "",
+                    version_number=1,
+                    file_exports=am.get("file_exports") or (),
+                )
+                target_draft = {
+                    "version_number": 1,
+                    "version_tag": "v1",
+                    "message_id": am["message_id"],
+                    "request_message_id": user_messages[-1]["message_id"] if user_messages else None,
+                    "request_text": user_messages[-1]["content"] if user_messages else "",
+                    "document_id": None,
+                    "title": am_title,
+                    "content": am_content,
+                    "approved_markdown": None,
+                    "approved_title": None,
+                    "paragraphs": am_paras,
+                    "paragraph_count": len(am_paras),
+                    "file_exports": list(am.get("file_exports") or []),
+                    "citations": list(am.get("citations") or []),
+                }
+                break
+
+        if target_draft is not None:
+            if target_draft.get("message_id") is not None:
+                _add_referenced_msg(
+                    {
+                        "message_id": target_draft["message_id"],
+                        "role": "assistant",
+                        "content": target_draft["content"],
+                    },
+                    reason=f"target_draft_{target_draft['version_tag']}",
+                )
+            # Düzenleme talimatlarını çözümle
+            shorten_idx: Optional[int] = None
+            if re.search(r"\b(?:birinci|1\.|ilk)\s+paragraf\w*\s+(?:kisalt\w*|ozetle\w*)", norm_q) or (
+                "kisalt" in norm_q and re.search(r"\b(?:birinci|1\.|ilk)\s+paragraf", norm_q)
+            ):
+                shorten_idx = 0
+            elif re.search(r"\b(?:ikinci|2\.)\s+paragraf\w*\s+(?:kisalt\w*|ozetle\w*)", norm_q) or (
+                "kisalt" in norm_q and re.search(r"\b(?:ikinci|2\.)\s+paragraf", norm_q)
+            ):
+                shorten_idx = 1
+            elif re.search(r"\b(?:ucuncu|3\.)\s+paragraf\w*\s+(?:kisalt\w*|ozetle\w*)", norm_q) or (
+                "kisalt" in norm_q and re.search(r"\b(?:ucuncu|3\.)\s+paragraf", norm_q)
+            ):
+                shorten_idx = 2
+            elif "son paragraf" in norm_q and "kisalt" in norm_q:
+                shorten_idx = -1
+
+            replace_explanation_paragraph = bool(
+                re.search(
+                    r"\b(?:aciklama|etki|degerlendirme|yorum)\s+paragraf\w*",
+                    norm_q,
+                )
+            )
+            replace_para_idx: Optional[int] = None
+            if re.search(r"\b(?:degistir\w*|guncelle\w*|yeniden\s+yaz\w*|olarak\s+yaz\w*)\b", norm_q):
+                if re.search(r"\b(?:birinci|1\.|ilk)\s+paragraf", norm_q):
+                    replace_para_idx = 0
+                elif re.search(r"\b(?:ikinci|2\.)\s+paragraf", norm_q):
+                    replace_para_idx = 1
+                elif re.search(r"\b(?:ucuncu|3\.)\s+paragraf", norm_q):
+                    replace_para_idx = 2
+                elif "son paragraf" in norm_q:
+                    replace_para_idx = -1
+
+            replacement_text: Optional[str] = None
+            if replace_explanation_paragraph or replace_para_idx is not None:
+                # 1) İki nokta üst üste sonrası açık yeni paragraf metni
+                m_colon = re.search(
+                    r"(?:değiştir\w*|degistir\w*|güncelle\w*|guncelle\w*|yeniden\s+yaz\w*|şöyle\s+yaz\w*|soyle\s+yaz\w*|şu\s+şekilde\s+(?:değiştir\w*|yaz\w*|güncelle\w*)|su\s+sekilde\s+(?:degistir\w*|yaz\w*|guncelle\w*))\s*:\s*(.+)$",
+                    raw_q,
+                    flags=re.IGNORECASE | re.DOTALL,
+                )
+                if m_colon:
+                    cand_rep = m_colon.group(1).strip()
+                else:
+                    # 2) Tırnak içinde verilen yeni paragraf metni
+                    m_quote = re.search(r'["“«]([^"”»]{15,})["”»]', raw_q)
+                    cand_rep = m_quote.group(1).strip() if m_quote else ""
+                if cand_rep:
+                    # Sonundaki "PDF olarak kaydet / PDF yap" emirlerini temizle
+                    cand_rep = re.sub(
+                        r"[\s.,;]*(?:ve\s+)?(?:güncel\s+halini\s+|yeni\s+halini\s+|bunu\s+|tekrar\s+|yeniden\s+)?pdf(?:\s+olarak|\s+dosyası\s+olarak)?\s+(?:kaydet\w*|üret\w*|uret\w*|yap\w*|oluştur\w*|olustur\w*|çıkar\w*|cikar\w*)\.?$",
+                        "",
+                        cand_rep,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                    cand_rep = cand_rep.strip('"\'“”«» ').strip()
+                    if len(cand_rep) >= 12:
+                        replacement_text = cand_rep
+
+            remove_date_only = bool(
+                re.search(
+                    r"\b(?:sadece\s+tarihi\s+kaldir\w*|yalnizca\s+tarihi\s+kaldir\w*|tarihi\s+kaldir\w*|tarih\s+satirini\s+kaldir\w*|tarihsiz\s+yap)\b",
+                    norm_q,
+                )
+            )
+            apply_current_company = bool(
+                current_company
+                and (
+                    any(
+                        k in norm_q
+                        for k in (
+                            "guncel firma",
+                            "yeni firma",
+                            "son firma",
+                            "duzelttigim firma",
+                            "guncellenen firma",
+                        )
+                    )
+                    or (initial_company and current_company != initial_company)
+                )
+            )
+            wants_pdf_out = bool("pdf" in norm_q)
+            expand_draft = bool(
+                re.search(
+                    r"\b(?:genislet\w*|detaylandir\w*|ayrintilandir\w*|uzat\w*|daha\s+detayli|daha\s+ayrintili)\b",
+                    norm_q,
+                )
+            )
+            wants_tc_field, tc_suppressed = detect_tc_preference(raw_q)
+            add_tc = bool(wants_tc_field and not tc_suppressed)
+            suppress_tc = bool(tc_suppressed)
+            target_person = (
+                str((target_draft.get("draft_fields") or {}).get("assigned_person") or "").strip()
+                or _extract_person_name(raw_q)
+                or _extract_person_name(str(target_draft.get("content") or ""))
+                or (person_history[-1]["value"] if person_history else None)
+            )
+            edit_instructions = {
+                "target_version_number": target_draft["version_number"],
+                "target_version_tag": target_draft["version_tag"],
+                "target_message_id": target_draft["message_id"],
+                "shorten_paragraph_index": shorten_idx,
+                "replace_explanation_paragraph": replace_explanation_paragraph,
+                "replace_paragraph_index": replace_para_idx,
+                "replacement_text": replacement_text,
+                "expand_draft": expand_draft,
+                "add_tc": add_tc,
+                "suppress_tc": suppress_tc,
+                "target_person": target_person,
+                "remove_date": remove_date_only,
+                "apply_current_company": apply_current_company,
+                "initial_company": initial_company,
+                "current_company": current_company,
+                "initial_project": initial_project,
+                "current_project": current_project,
+                "export_pdf": wants_pdf_out,
+            }
+            target_draft["edit_instructions"] = edit_instructions
+
+        sanitized_hist = self._build_sanitized_history(
+            history,
+            is_verification_query=is_verification_query,
+        )
+
+        # ------------------------------------------------------------------
+        # 4. Mevcut B07 Belge / Yıl / Rol Filtresi Çözümlemesi
+        # ------------------------------------------------------------------
         curr_years = self._extract_years(raw_q)
         curr_codes = self._extract_codes(raw_q)
         curr_role = self._extract_role_filter(raw_q)
-        curr_named_docs = self._find_named_docs_in_text(raw_q)
+        curr_named_docs = self._find_named_docs_in_text(raw_q, indexed_docs=indexed_docs)
 
         active_filters: dict[str, Any] = dict(explicit_filters or {})
         overridden_filters: dict[str, Any] = {}
         used_sources: list[str] = []
+
+        if len(company_history) >= 2:
+            overridden_filters["company_name"] = {
+                "from": initial_company,
+                "to": current_company,
+            }
+        if current_company:
+            active_filters["company_name"] = current_company
+        if current_project:
+            active_filters["project_name"] = current_project
 
         # Year resolution (User override NEVER gets clobbered by prior year)
         resolved_years: list[str] = []
@@ -347,8 +1722,13 @@ class ConversationContextService:
                         "applied": False,
                         "needs_clarification": True,
                         "reason": "missing_prior_year",
+                        "session_summary": session_summary,
                     },
                     sanitized_history=sanitized_hist,
+                    session_summary=session_summary,
+                    referenced_messages=referenced_messages,
+                    draft_versions=draft_versions,
+                    target_draft=target_draft,
                 )
 
         # Role / restrictive filter resolution (User override ALWAYS wins)
@@ -357,14 +1737,16 @@ class ConversationContextService:
             if prior_roles and prior_roles[-1] != curr_role:
                 overridden_filters["role"] = {"from": prior_roles[-1], "to": curr_role}
         elif prior_roles and (wants_same_year or any(m in norm_q for m in _OTHER_DOC_MARKERS + _SAME_DOC_MARKERS)):
-            # Only carry restrictive role if query doesn't explicitly widen scope
             if not any(w in norm_q for w in ("tum personel", "herkes", "butun", "tumu", "genel")):
                 active_filters["role"] = prior_roles[-1]
                 used_sources.append(f"role={prior_roles[-1]}")
 
-        # 3. Document reference resolution
+        # Document reference resolution
         wants_other_doc = any(m in norm_q for m in _OTHER_DOC_MARKERS)
-        wants_same_doc = (not wants_other_doc) and any(m in norm_q for m in _SAME_DOC_MARKERS)
+        wants_same_doc = (not wants_other_doc) and (
+            any(m in norm_q for m in _SAME_DOC_MARKERS)
+            or (is_verification_query and bool(last_turn_files or session_files))
+        )
 
         target_docs: list[dict[str, Any]] = []
         excluded_doc_ids: list[int] = []
@@ -374,7 +1756,6 @@ class ConversationContextService:
             if session_files and {d["doc_id"] for d in session_files} != {d["doc_id"] for d in curr_named_docs}:
                 overridden_filters["documents"] = [d["file_name"] for d in curr_named_docs]
         elif wants_other_doc:
-            # Resolve "diğer belge" strictly from THIS session's discussed/cited docs
             last_ids = {d["doc_id"] for d in last_turn_files}
             remaining = [d for d in session_files if d["doc_id"] not in last_ids]
             if len(session_files) >= 2 and len(remaining) == 1:
@@ -382,14 +1763,9 @@ class ConversationContextService:
                 excluded_doc_ids = sorted(last_ids)
                 used_sources.append(f"other_doc={remaining[0]['file_name']}")
             else:
-                # Ambiguous: either <=1 doc in session or >1 candidate remaining docs
                 candidate_names = [d["file_name"] for d in (remaining if remaining else session_files)]
-                if not candidate_names and self.catalog is not None:
-                    candidate_names = [
-                        str(d["file_name"])
-                        for d in self.catalog.get_all_documents()
-                        if d.get("is_indexed") == 1 and not d.get("is_deleted")
-                    ][:4]
+                if not candidate_names and indexed_docs:
+                    candidate_names = [str(d["file_name"]) for d in indexed_docs][:4]
                 opts = candidate_names[:4]
                 opts_txt = f" ({', '.join(opts)})" if opts else ""
                 return PreparedConversationContext(
@@ -407,11 +1783,19 @@ class ConversationContextService:
                         "needs_clarification": True,
                         "reason": "ambiguous_other_document",
                         "candidates": opts,
+                        "session_summary": session_summary,
                     },
                     sanitized_history=sanitized_hist,
+                    session_summary=session_summary,
+                    referenced_messages=referenced_messages,
+                    draft_versions=draft_versions,
+                    target_draft=target_draft,
                 )
         elif wants_same_doc:
-            if len(last_turn_files) == 1:
+            # Eğer kullanıcı "bu belgeyi PDF yap" gibi kendi yazdığımız taslağı kastediyorsa ve arşiv belgesi yoksa taslak yoluna devam et
+            if target_draft is not None and not last_turn_files and not session_files:
+                pass
+            elif len(last_turn_files) == 1:
                 target_docs = [last_turn_files[0]]
                 used_sources.append(f"same_doc={last_turn_files[0]['file_name']}")
             elif len(last_turn_files) > 1:
@@ -431,8 +1815,13 @@ class ConversationContextService:
                         "needs_clarification": True,
                         "reason": "ambiguous_this_document",
                         "candidates": opts,
+                        "session_summary": session_summary,
                     },
                     sanitized_history=sanitized_hist,
+                    session_summary=session_summary,
+                    referenced_messages=referenced_messages,
+                    draft_versions=draft_versions,
+                    target_draft=target_draft,
                 )
             elif len(session_files) == 1:
                 target_docs = [session_files[0]]
@@ -451,17 +1840,29 @@ class ConversationContextService:
                         "applied": False,
                         "needs_clarification": True,
                         "reason": "missing_prior_document",
+                        "session_summary": session_summary,
                     },
                     sanitized_history=sanitized_hist,
+                    session_summary=session_summary,
+                    referenced_messages=referenced_messages,
+                    draft_versions=draft_versions,
+                    target_draft=target_draft,
                 )
 
-        # 4. Elliptical short follow-up resolution (e.g., "sadece mühendisler", "2025 için?")
+        # Elliptical short follow-up resolution
         meaningful_words = [
             w for w in re.findall(r"[a-z0-9]+", norm_q)
             if w not in _STOP_ONLY and not _YEAR_RE.fullmatch(w)
         ]
         is_short_followup = bool(
             history
+            and not (
+                wants_first_user_msg
+                or wants_first_draft
+                or wants_prior_assistant_recall
+                or wants_current_company_q
+                or target_draft is not None
+            )
             and (
                 curr_role is not None
                 or wants_same_year
@@ -474,7 +1875,6 @@ class ConversationContextService:
         )
         carried_topic = ""
         if is_short_followup and prior_user_topics:
-            # Find the most substantive prior user turn (not itself just a 1-2 word filter)
             for prev_u in reversed(prior_user_topics):
                 if len(prev_u.split()) >= 2:
                     carried_topic = prev_u
@@ -491,7 +1891,7 @@ class ConversationContextService:
                 active_filters["year"] = prior_years[-1]
                 used_sources.append(f"carried_year={prior_years[-1]}")
 
-        # 5. Build explicit, unambiguous resolved_query
+        # Build explicit, unambiguous resolved_query
         resolved_parts: list[str] = []
         if target_docs:
             doc_names_str = ", ".join(d["file_name"] for d in target_docs)
@@ -508,7 +1908,6 @@ class ConversationContextService:
         if active_filters.get("role") and str(active_filters["role"]) not in norm_q:
             resolved_parts.append(f"sadece {active_filters['role']}")
 
-        # Replace vague markers cleanly when forming explicit search text
         explicit_base = raw_q
         if target_docs and (wants_other_doc or wants_same_doc):
             doc_names_str = ", ".join(d["file_name"] for d in target_docs)
@@ -533,7 +1932,6 @@ class ConversationContextService:
             )
 
         if carried_topic and not any(w in norm_q for w in ("ozet", "karsilastir", "nedir", "toplam", "ortalama", "hesapla")):
-            # Strip conflicting old year/role from carried topic before combining
             cleaned_topic = _YEAR_RE.sub("", carried_topic)
             cleaned_topic = _RESTRICTIVE_FILTER_RE.sub("", cleaned_topic)
             cleaned_topic = " ".join(cleaned_topic.split()).strip(" ,.-")
@@ -550,7 +1948,21 @@ class ConversationContextService:
         else:
             resolved_query = explicit_base
 
-        applied = bool(used_sources or overridden_filters or resolved_query != raw_q or target_docs)
+        if referenced_messages:
+            used_sources.append(f"referenced_messages={[m['message_id'] for m in referenced_messages]}")
+        if target_draft is not None:
+            used_sources.append(
+                f"target_draft={target_draft['version_tag']}@msg_{target_draft['message_id']}"
+            )
+
+        applied = bool(
+            used_sources
+            or overridden_filters
+            or resolved_query != raw_q
+            or target_docs
+            or referenced_messages
+            or target_draft is not None
+        )
         context_used = {
             "session_id": session_id,
             "applied": applied,
@@ -562,6 +1974,12 @@ class ConversationContextService:
             "overridden_filters": overridden_filters,
             "used_prior_turns": len(history),
             "needs_clarification": False,
+            "requires_archive_reverification": is_verification_query,
+            "referenced_message_ids": [m["message_id"] for m in referenced_messages],
+            "target_draft_version": target_draft["version_tag"] if target_draft else None,
+            "target_draft_message_id": target_draft["message_id"] if target_draft else None,
+            "edit_instructions": edit_instructions if target_draft else None,
+            "session_summary": session_summary,
         }
 
         return PreparedConversationContext(
@@ -580,4 +1998,8 @@ class ConversationContextService:
             needs_clarification=False,
             clarification_question=None,
             sanitized_history=sanitized_hist,
+            session_summary=session_summary,
+            referenced_messages=referenced_messages,
+            draft_versions=draft_versions,
+            target_draft=target_draft,
         )

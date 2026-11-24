@@ -353,3 +353,178 @@ def test_stage2b_assistant_does_not_publish_rejected_or_failed_python_outputs(tm
         assert not (desktop_dir / "bozuk.pdf").exists()
     finally:
         main_vm.close()
+
+
+def test_stage2b_multiprocess_concurrent_20_iterations_same_filename_zero_collisions(tmp_path: Path):
+    """Kabul Madde 1: 20 tekrarda bağımsız OS süreçleri aynı dosya adına eşzamanlı yazarken sıfır çakışma + SHA-256/hücre paritesi."""
+    import os
+    import subprocess
+    import sys
+
+    project_root = Path(__file__).resolve().parents[1]
+    worker_code = """
+import json, os, sys, time
+from pathlib import Path
+from services.python_executor_service import PythonExecutorService
+
+export_dir = Path(sys.argv[1])
+desktop_dir = Path(sys.argv[2])
+work_root = Path(sys.argv[3])
+go_file = Path(sys.argv[4])
+ready_file = Path(sys.argv[5])
+label = sys.argv[6]
+amount = int(sys.argv[7])
+
+ready_file.write_text("ready", encoding="utf-8")
+deadline = time.monotonic() + 15.0
+while not go_file.exists() and time.monotonic() < deadline:
+    time.sleep(0.005)
+
+executor = PythonExecutorService(export_dir=export_dir, desktop_dir=desktop_dir, work_root=work_root)
+code = f'''
+import os, openpyxl
+from pathlib import Path
+wb = openpyxl.Workbook()
+ws = wb.active
+ws.append(["Proje", "Tutar"])
+ws.append(["{label}", {amount}])
+wb.save(Path(os.environ["IZ_DESKTOP_DIR"]) / "Ortak_Rapor.xlsx")
+'''
+res = executor.execute(code)
+print(json.dumps(res, ensure_ascii=False))
+"""
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONPATH"] = str(project_root)
+
+    seen_desktop_paths_total: list[str] = []
+    for iteration in range(1, 21):
+        iter_dir = tmp_path / f"iter_{iteration:02d}"
+        export_dir = iter_dir / "exports"
+        desktop_dir = iter_dir / "desktop"
+        work_root = iter_dir / "py_runs"
+        desktop_dir.mkdir(parents=True, exist_ok=True)
+
+        existing_user_file = None
+        existing_sha = None
+        if iteration % 2 == 0:
+            existing_user_file = desktop_dir / "Ortak_Rapor.xlsx"
+            existing_user_file.write_bytes(f"KULLANICI_ORIJINAL_{iteration}".encode("utf-8"))
+            existing_sha = compute_file_sha256(existing_user_file)
+
+        go_file = iter_dir / "go.flag"
+        ready_a = iter_dir / "ready_a.flag"
+        ready_b = iter_dir / "ready_b.flag"
+        label_a, amt_a = f"Proje_A_{iteration:02d}", 10000 + iteration * 111
+        label_b, amt_b = f"Proje_B_{iteration:02d}", 20000 + iteration * 222
+
+        p_a = subprocess.Popen(
+            [sys.executable, "-c", worker_code, str(export_dir), str(desktop_dir), str(work_root), str(go_file), str(ready_a), label_a, str(amt_a)],
+            cwd=str(project_root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        p_b = subprocess.Popen(
+            [sys.executable, "-c", worker_code, str(export_dir), str(desktop_dir), str(work_root), str(go_file), str(ready_b), label_b, str(amt_b)],
+            cwd=str(project_root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+
+        wait_dl = time.monotonic() + 15.0
+        while (not ready_a.exists() or not ready_b.exists()) and time.monotonic() < wait_dl:
+            time.sleep(0.005)
+        go_file.write_text("go", encoding="utf-8")
+
+        out_a_raw, err_a = p_a.communicate(timeout=30)
+        out_b_raw, err_b = p_b.communicate(timeout=30)
+        assert p_a.returncode == 0, err_a
+        assert p_b.returncode == 0, err_b
+
+        res_a = json.loads(out_a_raw.strip().splitlines()[-1])
+        res_b = json.loads(out_b_raw.strip().splitlines()[-1])
+        assert res_a["ok"] is True and res_b["ok"] is True
+
+        info_a = res_a["created_outputs"][0]
+        info_b = res_b["created_outputs"][0]
+        d_a = Path(info_a["desktop_path"])
+        d_b = Path(info_b["desktop_path"])
+        assert d_a != d_b
+        assert d_a.exists() and d_b.exists()
+        assert compute_file_sha256(d_a) == info_a["sha256"]
+        assert compute_file_sha256(d_b) == info_b["sha256"]
+        assert info_a["sha256"] != info_b["sha256"]
+        seen_desktop_paths_total.extend([str(d_a), str(d_b)])
+
+        wb_a = openpyxl.load_workbook(d_a, data_only=True)
+        wb_b = openpyxl.load_workbook(d_b, data_only=True)
+        try:
+            assert wb_a.active["A2"].value == label_a
+            assert wb_a.active["B2"].value == amt_a
+            assert wb_b.active["A2"].value == label_b
+            assert wb_b.active["B2"].value == amt_b
+        finally:
+            wb_a.close()
+            wb_b.close()
+
+        if existing_user_file is not None:
+            assert compute_file_sha256(existing_user_file) == existing_sha
+            assert d_a.name != "Ortak_Rapor.xlsx" and d_b.name != "Ortak_Rapor.xlsx"
+
+    assert len(seen_desktop_paths_total) == 40
+    assert len(set(seen_desktop_paths_total)) == 40
+
+
+def test_stage2b_interrupted_copy_cleans_up_and_publishes_no_download_url(tmp_path: Path, monkeypatch):
+    """Kopyalama yarıda kesilirse geçici/kısmi çıktı temizlenmeli, mevcut kullanıcı dosyası korunmalı ve indirme bağlantısı sunulmamalı."""
+    import shutil
+
+    export_dir = tmp_path / "exports"
+    desktop_dir = tmp_path / "desktop"
+    desktop_dir.mkdir(parents=True, exist_ok=True)
+    user_existing = desktop_dir / "Ortak_Rapor.xlsx"
+    user_existing.write_bytes(b"MEVCUT_KULLANICI_DOSYASI")
+    user_sha = compute_file_sha256(user_existing)
+
+    executor = PythonExecutorService(export_dir=export_dir, desktop_dir=desktop_dir, work_root=tmp_path / "py_runs")
+    real_copyfileobj = shutil.copyfileobj
+    calls = {"n": 0}
+
+    def failing_on_desktop_copy(fsrc, fdst, length=65536):
+        calls["n"] += 1
+        # 1. çağrı export_dir kopyası; 2. çağrı desktop_dir kopyası -> yarıda kes
+        if calls["n"] >= 2:
+            fdst.write(b"YARIM_BOZUK_BAYT")
+            raise IOError("Simüle edilen disk kopyalama kesintisi")
+        return real_copyfileobj(fsrc, fdst, length)
+
+    monkeypatch.setattr(shutil, "copyfileobj", failing_on_desktop_copy)
+
+    code = """
+import os, openpyxl
+from pathlib import Path
+wb = openpyxl.Workbook()
+ws = wb.active
+ws.append(["Proje", "Tutar"])
+ws.append(["Kesinti_Test", 7777])
+wb.save(Path(os.environ["IZ_DESKTOP_DIR"]) / "Ortak_Rapor.xlsx")
+"""
+    res = executor.execute(code)
+    assert res["ok"] is False
+    assert res["status"] == "delivery_failed"
+    assert res["created_outputs"] == []
+    assert res["created_pdfs"] == []
+    assert res["created_files"] == []
+
+    # Export ve desktop dizininde yarım veya geçici dosya kalmamalı; kullanıcının mevcut dosyası korunmalı
+    assert list(export_dir.glob("*")) == []
+    remaining_desktop = sorted(p.name for p in desktop_dir.iterdir())
+    assert remaining_desktop == ["Ortak_Rapor.xlsx"]
+    assert compute_file_sha256(user_existing) == user_sha
+
