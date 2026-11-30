@@ -13,6 +13,7 @@ from models.schemas import (
     ConfidentialityLevel,
     ExtractionResult,
     FileHealthStatus,
+    FileInventoryRecord,
     JobStatus,
     JobType,
     ProcessingJobRecord,
@@ -348,7 +349,7 @@ class IngestionService:
         due_only: bool = False,
     ) -> dict[str, Any]:
         """SQLite'a kalıcı yayımlanmış sürümler için bekleyen Qdrant etkinleştirme, eski sürüm ve yarım staging temizlik işlerini yürütür."""
-        staged_res = {"cleaned": 0, "failed": 0, "pending": 0, "errors": []}
+        staged_res: dict[str, Any] = {"cleaned": 0, "failed": 0, "pending": 0, "errors": []}
         if hasattr(self.catalog, "run_pending_staged_vector_cleanups"):
             staged_res = self.catalog.run_pending_staged_vector_cleanups(
                 self.vector_store,
@@ -387,6 +388,7 @@ class IngestionService:
             jd_id = int(job["doc_id"])
             keep_vid = int(job["keep_version_id"])
             needs_activate = False
+            sqlite_published = False
             eff_vid = keep_vid
             try:
                 doc_row = self.catalog._conn.execute(
@@ -716,19 +718,20 @@ class IngestionService:
                     ).fetchone()
                     stored_mdl = stored_mdl_row["embedding_model"] if stored_mdl_row else "stored"
                     # Yalnız vektör henüz doğrulanmamışsa veya hatalı/eksikse Qdrant senkronizasyonu yap
-                    old_vec_status = str(dict(old).get("vector_status") or "unmeasured")
+                    old_map: dict[str, Any] = {str(k): old[k] for k in old.keys()}
+                    old_vec_status = str(old_map.get("vector_status") or "unmeasured")
                     expected_mdl = getattr(self.vector_store, "expected_embedding_model", None) or getattr(self.ollama, "embedding_model", None)
                     model_same = True
                     if expected_mdl and stored_mdl and stored_mdl != "stored":
                         model_same = OllamaModel.embedding_models_match(expected_mdl, stored_mdl)
                     if old_vec_status == "synced" and model_same and self.vector_store and self.vector_store.enabled:
-                        pts_exp = int(dict(old).get("vector_points_expected") or 0)
-                        pts_wr = int(dict(old).get("vector_points_written") or 0)
+                        pts_exp = int(old_map.get("vector_points_expected") or 0)
+                        pts_wr = int(old_map.get("vector_points_written") or 0)
                         vec_info = {
                             "vector_status": "synced",
-                            "vector_model": dict(old).get("vector_model") or stored_mdl,
-                            "vector_dim": dict(old).get("vector_dim"),
-                            "vector_digest": dict(old).get("vector_digest"),
+                            "vector_model": old_map.get("vector_model") or stored_mdl,
+                            "vector_dim": old_map.get("vector_dim"),
+                            "vector_digest": old_map.get("vector_digest"),
                             "expected_points": pts_exp,
                             "written_points": pts_wr,
                             "error": None,
@@ -736,8 +739,8 @@ class IngestionService:
                         self.run_pending_vector_cleanups(doc_id=int(old['id']), limit=10)
                     elif old_vec_status == "activation_pending" and model_same and self.vector_store and self.vector_store.enabled:
                         _emit("qdrant_sync")
-                        pts_exp = int(dict(old).get("vector_points_expected") or 0)
-                        pts_wr = int(dict(old).get("vector_points_written") or 0)
+                        pts_exp = int(old_map.get("vector_points_expected") or 0)
+                        pts_wr = int(old_map.get("vector_points_written") or 0)
                         staged_count = 0
                         if hasattr(self.vector_store, "count_doc_version_points"):
                             try:
@@ -753,9 +756,9 @@ class IngestionService:
                                 {
                                     "vector_status": "activation_pending",
                                     "desired_vector_status": "synced",
-                                    "vector_model": dict(old).get("vector_model") or stored_mdl,
-                                    "vector_dim": dict(old).get("vector_dim"),
-                                    "vector_digest": dict(old).get("vector_digest"),
+                                    "vector_model": old_map.get("vector_model") or stored_mdl,
+                                    "vector_dim": old_map.get("vector_dim"),
+                                    "vector_digest": old_map.get("vector_digest"),
                                     "expected_points": pts_exp,
                                     "written_points": max(pts_wr, staged_count),
                                     "error": None,
@@ -934,17 +937,18 @@ class IngestionService:
                     )
                     doc_id = int(stage_info["doc_id"])
                     staged_doc_id = doc_id
-                    staged_ver_id = int(stage_info["version_id"])
+                    committed_ver_id = int(stage_info["version_id"])
+                    staged_ver_id = committed_ver_id
                     is_indexable = bool(stage_info["is_indexable"])
                     self.catalog._conn.execute(
                         'INSERT INTO source_extractions VALUES(?,?,?,?,?)',
-                        (staged_ver_id, signature, extraction.full_text,
+                        (committed_ver_id, signature, extraction.full_text,
                          json.dumps(asdict(extraction), ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
                     )
                     if self.build_profiles and extraction.sections:
                         bsh_kwargs: dict[str, Any] = {
                             "use_remote_embeddings": use_remote_embeddings,
-                            "version_id": staged_ver_id,
+                            "version_id": committed_ver_id,
                         }
                         if precomputed_profiles is not None:
                             try:
@@ -970,7 +974,7 @@ class IngestionService:
                         for table in ("chunks", "section_profiles", "document_profiles"):
                             for row in self.catalog._conn.execute(
                                 f"SELECT embedding_json, embedding_model FROM {table} WHERE doc_id=? AND version_id=?",
-                                (doc_id, staged_ver_id),
+                                (doc_id, committed_ver_id),
                             ).fetchall():
                                 if row[0]:
                                     vec = json.loads(row[0])
@@ -981,12 +985,12 @@ class IngestionService:
 
                     if auto_deep and (extraction.chunks or extraction.sections):
                         _emit("deep_enqueue")
-                        deep_enqueued = self._enqueue_deep_analysis_if_needed(doc_id, staged_ver_id)
+                        deep_enqueued = self._enqueue_deep_analysis_if_needed(doc_id, committed_ver_id)
 
                 _emit("qdrant_sync", chunks_expected=len(extraction.chunks), chunks_written=0)
                 vec_info = self._stage_doc_to_vector_store(
                     doc_id,
-                    staged_ver_id,
+                    committed_ver_id,
                     record.confidentiality.value,
                     emb_model_used,
                     require_vector_sync=require_vector_sync,
@@ -999,7 +1003,7 @@ class IngestionService:
                 with self.catalog.atomic(label="ingest_commit_version"):
                     self.catalog.commit_staged_document_version(
                         doc_id,
-                        staged_ver_id,
+                        committed_ver_id,
                         record,
                         extraction.chunks,
                         is_indexable,
@@ -1042,11 +1046,11 @@ class IngestionService:
                 raise
 
             # SQLite işlemi kalıcı olarak commit edildi; şimdi yeni sürümü Qdrant'ta aktif et ve eski noktaları iş ile temizle.
-            vec_info = self._publish_and_cleanup_vector_version(doc_id, staged_ver_id, vec_info)
+            vec_info = self._publish_and_cleanup_vector_version(doc_id, committed_ver_id, vec_info)
             _emit("done", vector_info=vec_info, changed=True, deep_enqueued=deep_enqueued)
             return {
                 'doc_id': doc_id,
-                'version_id': staged_ver_id,
+                'version_id': committed_ver_id,
                 'changed': True,
                 'record': record,
                 'vector': vec_info,
@@ -1078,7 +1082,9 @@ class IngestionService:
                     result = self.ingest_file(record.path, record)
                 else:
                     result = self.ingest_file(record.path, record, use_remote_embeddings=False)
-                record = result['record']
+                res_record = result.get('record')
+                if isinstance(res_record, FileInventoryRecord):
+                    record = res_record
             except PermissionError:
                 raise
             except Exception as exc:

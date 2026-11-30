@@ -19,24 +19,29 @@ Doğrulanan Faz 2 Gereksinimleri:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
 from models.catalog_model import CatalogModel
 from models.engine_model import EngineModel
-from models.schemas import (
-    FactType,
-    JobStatus,
-    JobType,
-    SecurityPolicy,
-)
+from models.schemas import SecurityPolicy
 from services.document_profile_service import DocumentProfileService
 from services.faz0_benchmark_service import build_pilot_archive
 
 
+class _Faz2Env(TypedDict):
+    root_dir: Path
+    db_file: Path
+    engine: EngineModel
+    catalog: CatalogModel
+    profile_service: DocumentProfileService
+
+
 @pytest.fixture(scope="module")
-def faz2_env(tmp_path_factory: pytest.TempPathFactory):
+def faz2_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Faz2Env]:
     root_dir = tmp_path_factory.mktemp("faz2_archive")
     db_file = tmp_path_factory.mktemp("faz2_db") / "catalog_faz2.sqlite"
     build_pilot_archive(root_dir)
@@ -49,13 +54,13 @@ def faz2_env(tmp_path_factory: pytest.TempPathFactory):
         build_hierarchical_profiles=True,
     )
     engine.scan_and_index([root_dir])
-    yield {
-        "root_dir": root_dir,
-        "db_file": db_file,
-        "engine": engine,
-        "catalog": engine.catalog,
-        "profile_service": engine.profile_service,
-    }
+    yield _Faz2Env(
+        root_dir=root_dir,
+        db_file=db_file,
+        engine=engine,
+        catalog=engine.catalog,
+        profile_service=engine.profile_service,
+    )
     engine.close()
 
 

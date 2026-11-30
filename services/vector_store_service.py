@@ -118,7 +118,7 @@ class VectorStoreService:
             if not _is_safe_qdrant_url(self.qdrant_url):
                 raise ValueError("Qdrant bağlantısı yalnızca yerel veya özel ağ adresine yapılabilir.")
             try:
-                client = QdrantClient(url=self.qdrant_url, timeout=10.0)
+                client = QdrantClient(url=self.qdrant_url, timeout=10)
                 client.get_collections()
                 self._client = client
                 self.enabled = True
@@ -429,7 +429,7 @@ class VectorStoreService:
         try:
             if not self._client.collection_exists(self.collection_name):
                 return 0
-            must = [models.FieldCondition(key="level", match=models.MatchValue(value=level))]
+            must: list[models.Condition] = [models.FieldCondition(key="level", match=models.MatchValue(value=level))]
             if active_only:
                 must.append(models.FieldCondition(key="is_active", match=models.MatchValue(value=True)))
             return int(
@@ -612,10 +612,12 @@ class VectorStoreService:
             item_mdl = item.get("embedding_model") or incoming_model
             if item_mdl and str(item_mdl).strip() != "stored":
                 payload["embedding_model"] = str(item_mdl)
+            vec_vals: list[float] = []
+            vec_vals.extend(float(x) for x in item["vector"])
             points.append(
                 models.PointStruct(
                     id=self.point_id(level, record_id, version_id=item_vid),
-                    vector=[float(x) for x in item["vector"]],
+                    vector=vec_vals,
                     payload=payload,
                 )
             )
@@ -782,7 +784,8 @@ class VectorStoreService:
             return
         try:
             if version_id is not None:
-                ids = [self.point_id(level, int(rid), version_id=int(version_id)) for rid in record_ids]
+                ids: list[int | str | uuid.UUID] = []
+                ids.extend(self.point_id(level, int(rid), version_id=int(version_id)) for rid in record_ids)
                 self._client.delete(
                     collection_name=self.collection_name,
                     points_selector=models.PointIdsList(points=ids),
@@ -852,10 +855,12 @@ class VectorStoreService:
                 )
 
         q_filter = models.Filter(must=must, must_not=must_not) if must_not else models.Filter(must=must)
+        q_vec_vals: list[float] = []
+        q_vec_vals.extend(float(x) for x in query_vector)
         try:
             response = self._client.query_points(
                 collection_name=self.collection_name,
-                query=[float(x) for x in query_vector],
+                query=q_vec_vals,
                 query_filter=q_filter,
                 limit=limit,
                 with_payload=True,
@@ -1566,7 +1571,7 @@ def sync_catalog_vectors(
         formatted_pairs = [_format_row_text_and_title(lvl, r) for r in todo_rows]
         texts = [p[0] for p in formatted_pairs]
         titles = [p[1] for p in formatted_pairs]
-        embed_kwargs = {"use_remote_if_available": use_remote_if_available, "batch_size": batch_size}
+        embed_kwargs: dict[str, Any] = {"use_remote_if_available": use_remote_if_available, "batch_size": batch_size}
         if is_eg2:
             embed_kwargs["input_role"] = "document"
             embed_kwargs["titles"] = titles

@@ -1,7 +1,7 @@
 """Read-only phase 0-2 release gate against the real catalog and pre-change backup."""
 import argparse,json,sqlite3,sys
 from pathlib import Path
-from collections import Counter
+from typing import Any
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from services.extraction_codec import decode_extraction
 from services.source_validation import validate_extraction
@@ -9,7 +9,7 @@ from services.source_validation import validate_extraction
 
 def audit(database,backup):
     c=sqlite3.connect(f'file:{Path(database).resolve().as_posix()}?mode=ro',uri=True);c.row_factory=sqlite3.Row
-    report={'integrity':c.execute('PRAGMA integrity_check').fetchone()[0],
+    report: dict[str, Any]={'integrity':c.execute('PRAGMA integrity_check').fetchone()[0],
             'foreign_key_errors':len(c.execute('PRAGMA foreign_key_check').fetchall()),'violations':[],
             'documents':c.execute('SELECT count(*) FROM documents WHERE is_deleted=0').fetchone()[0],
             'source_snapshots_validated':0,'section_cards_validated':0,'facts_validated':0,'exceptions':[]}

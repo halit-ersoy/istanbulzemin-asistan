@@ -8,7 +8,6 @@ from __future__ import annotations
 import io
 import json
 import threading
-import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +15,7 @@ from typing import Any
 import openpyxl
 import pytest
 from fastapi.testclient import TestClient
+from openpyxl.utils import get_column_letter
 
 from models.catalog_model import CatalogModel
 from models.schemas import (
@@ -197,7 +197,7 @@ def _seed_excel_doc(
     cells: list[ExtractedCell] = []
     for r_idx, row_cols in enumerate(rows, start=2):
         for c_idx, (hdr, val) in enumerate(row_cols, start=1):
-            col_letter = openpyxl.utils.get_column_letter(c_idx)
+            col_letter = get_column_letter(c_idx)
             cells.append(
                 ExtractedCell(
                     sheet_name=sheet_name,
@@ -438,7 +438,7 @@ def test_bulk_isg_scale_over_50_docs_and_all_edge_cases_with_verified_xlsx(tmp_p
         # Elif Arslan Veriler'de 1 satır, Olaylar'da 2 satır (son revizyon tercihli)
         elif_rows = [r for r in veriler_rows if r["name"] == "Elif Arslan"]
         assert len(elif_rows) == 1
-        assert int(elif_rows[0]["event_count"]) == 2
+        assert int(str(elif_rows[0]["event_count"] or 0)) == 2
         ws_events = wb["Olaylar"]
         ev_headers = [ws_events.cell(row=1, column=c).value for c in range(1, ws_events.max_column + 1)]
         ev_name_col = ev_headers.index("Ad Soyad") + 1

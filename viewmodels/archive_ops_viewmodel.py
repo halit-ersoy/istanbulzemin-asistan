@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from models.engine_model import EngineModel
 from models.settings_model import validate_archive_root_isolation
-from services.archive_watcher_service import ArchiveWatcherService, RUN_KIND_LABELS, WorkerLockConflictError
+from services.archive_watcher_service import ArchiveWatcherService, RUN_KIND_LABELS
 
 
 def _enrich_run(run: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:

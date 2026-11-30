@@ -41,7 +41,7 @@ class EvaluationSuiteService:
                 'returned_sources':[{'doc_id':h.doc_id,'file_path':h.file_path,'chunk_id':h.chunk_id} for h in hits]})
         retrieval=[r for r in results if r['abstention_correct'] is None]
         missing=[r for r in results if r['abstention_correct'] is not None]
-        latencies=sorted(r['latency_ms'] for r in results)
+        latencies:list[float]=sorted(float(r['latency_ms']) for r in results)
         return {'evaluated_at':datetime.now(timezone.utc).isoformat(),'dataset_name':dataset.get('name','unnamed'),
             'dataset_status':dataset.get('status','draft'),'scope':'retrieval_only',
             'question_count':len(results),'release_accepted':False,

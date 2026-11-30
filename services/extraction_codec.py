@@ -1,10 +1,12 @@
 """Decode versioned extraction snapshots without re-reading PDF/Office content."""
+from typing import Any
+
 from models.schemas import (ExtractionResult,FileHealthStatus,StructuralElementType,
     DocumentSection,ExtractedChunk,ExtractedCell,ExtractedTable,ExcelSheetSchema)
 
 
 def decode_extraction(payload):
-    data=dict(payload)
+    data:dict[str,Any]=dict(payload)
     data['health_status']=FileHealthStatus(data['health_status'])
     data['sections']=[DocumentSection(**dict(s,element_type=StructuralElementType(s['element_type']))) for s in data.get('sections',[])]
     for key,cls in [('chunks',ExtractedChunk),('cells',ExtractedCell),('tables',ExtractedTable),('excel_schemas',ExcelSheetSchema)]:

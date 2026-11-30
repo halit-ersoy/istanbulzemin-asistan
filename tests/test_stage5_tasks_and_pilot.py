@@ -10,19 +10,10 @@ import time
 from fastapi.testclient import TestClient
 import httpx
 import openpyxl
-import pytest
 
 from models.catalog_model import normalize_turkish
 from models.engine_model import EngineModel
-from models.schemas import (
-    ProcessingJobRecord,
-    JobStatus,
-    JobType,
-    ResearchPlan,
-    ResearchStrategy,
-    SecurityPolicy,
-)
-from services.pilot_audit_service import audit_pilot_catalog, benchmark_fts_queries_readonly
+from services.pilot_audit_service import benchmark_fts_queries_readonly
 from services.pilot_eval_service import (
     REQUIRED_PILOT_CATEGORIES,
     PilotAcceptanceThresholds,
@@ -143,13 +134,14 @@ def test_b09_task_registry_substeps_and_resume_preserves_completed_steps(tmp_pat
     try:
         vm.scan_vm.run_archive_scan([archive])
         search_spy = {"calls": 0}
-        orig_search = vm.engine.search_hybrid_rrf
+        engine: EngineModel = vm.engine
+        orig_search = engine.search_hybrid_rrf
 
         def tracked_search(*args, **kwargs):
             search_spy["calls"] += 1
             return orig_search(*args, **kwargs)
 
-        monkeypatch.setattr(vm.engine, "search_hybrid_rrf", tracked_search)
+        monkeypatch.setattr(engine, "search_hybrid_rrf", tracked_search)
 
         # İlk deneme: search başarılı, ardından run_python kasten başarısız dosya üretiyor
         turn = {"n": 0}

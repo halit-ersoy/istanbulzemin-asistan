@@ -18,13 +18,14 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 import pytest
 
-from models.catalog_model import CatalogBusyError, CatalogModel
+from models.catalog_model import CatalogModel
 from models.engine_model import EngineModel
 from models.schemas import SecurityPolicy
 from services.archive_watcher_service import WorkerLockConflictError
 from services.task_registry_service import TaskRegistryService
 from services.vector_store_service import VectorStoreService
 from viewmodels.main_viewmodel import MainViewModel
+from viewmodels.query_viewmodel import QueryViewModel
 from views.web_view import create_app
 
 
@@ -299,7 +300,8 @@ def test_009_part2_failed_v2_staging_preserves_v1_and_recovery_cleans_staging(tm
 
         # Sürüm 2 sırasında Qdrant yazımı hata fırlatsın -> v1 korunmalı ve staging satırı temizlenmeli
         doc_file.write_text("Sürüm 2 güncellenmiş içerik 440 kPa.", encoding="utf-8")
-        with patch.object(engine.vector_store, "upsert_points", side_effect=RuntimeError("Simüle Qdrant hatası")):
+        vector_store: VectorStoreService = engine.vector_store
+        with patch.object(vector_store, "upsert_points", side_effect=RuntimeError("Simüle Qdrant hatası")):
             with pytest.raises(RuntimeError, match="Simüle Qdrant hatası"):
                 engine.ingestion_service.ingest_file(doc_file)
 
@@ -400,7 +402,8 @@ def test_009_part3_chat_delete_lock_503_404_500_and_tombstone_cancellation(tmp_p
         assert resp_dup.status_code == 404
 
         # 2) Kilit dışı SQLite hatasında sahte 503 yerine 500 dönmeli
-        with patch.object(vm.query_vm, "delete_chat_session", side_effect=sqlite3.DatabaseError("disk image malformed")):
+        query_vm: QueryViewModel = vm.query_vm
+        with patch.object(query_vm, "delete_chat_session", side_effect=sqlite3.DatabaseError("disk image malformed")):
             resp_err = client.delete("/api/chats/herhangi")
             assert resp_err.status_code == 500
 

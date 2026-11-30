@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
 
 import httpx
 
@@ -1097,7 +1095,6 @@ def test_round2_fix1_preserve_intermediate_versions_citations_and_jobs_on_rollba
     """
     import json
     from models.schemas import JobStatus, JobType, ProcessingJobRecord
-    from models.settings_model import resolve_runtime_profile
     from services.profile_switch_service import switch_embedding_profile
     from services.task_registry_service import TaskRegistryService
     from viewmodels.main_viewmodel import MainViewModel
@@ -1820,7 +1817,6 @@ def test_round2_fix3_location_aware_excerpt_and_claim_level_verification(tmp_pat
     4) Sürüm belirlenemiyor (`version_id=None`) veya kaynak izi ilgisiz bir belgeye gidiyor -> aktif sürümle otomatik doldurulmamalı (`unverifiable` / `failed`).
     5) Doğru sürüm, sayfa/hücre, dolu alıntı ve doğru iddia -> 5 ölçütün her biri ayrı başarılı (`passed`).
     """
-    from models.schemas import StructuredTableRecord
     from scripts.evaluate_eg2_pilot import evaluate_hit_grounding_details, run_diagnostic_grounding_checks
 
     # 1) Sabit tanılayıcı 5 senaryo paketini çalıştır
@@ -2020,3 +2016,131 @@ def test_round2_fix3_location_aware_excerpt_and_claim_level_verification(tmp_pat
         cat.close()
 
 
+def test_profile_switch_skips_closed_and_unrelated_listeners_and_reloads_vm_engine_once(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Kapatılan veya farklı profile bağlı dinleyicilerin profil geçişinde yeniden yüklenmediğini
+    ve açık `MainViewModel.engine` örneğinin yalnızca tek kez yenilendiğini doğrular.
+    """
+    import json
+    from services import profile_switch_service as pss
+
+    archive = tmp_path / "archive_listeners"
+    archive.mkdir()
+    (archive / "ornek.md").write_text("# Deneme\nTemel sondaj verisi.\n", encoding="utf-8")
+
+    leg_db = tmp_path / "lst_leg.db"
+    leg_qd = tmp_path / "lst_leg.qdrant"
+    eg2_db = tmp_path / "lst_eg2.db"
+    eg2_qd = tmp_path / "lst_eg2.qdrant"
+    cfg_path = tmp_path / "lst_profile.json"
+
+    leg_digest = "aaaa1111222233334444555566667777888899990000aaaabbbbccccddddeeee"
+    eg2_digest = "c21dd30c1e38444d3b4faa091407b6fa97221447b4965d74931d43d7f09bbbfd"
+
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "active_profile": "temp_eg2",
+                "profiles": {
+                    "temp_legacy": {
+                        "db_path": str(leg_db),
+                        "qdrant_path": str(leg_qd),
+                        "collection_name": "lst_leg_col",
+                        "embedding_model": "embeddinggemma:latest",
+                        "expected_dim": 768,
+                        "model_digest": leg_digest,
+                    },
+                    "temp_eg2": {
+                        "db_path": str(eg2_db),
+                        "qdrant_path": str(eg2_qd),
+                        "collection_name": "lst_eg2_col",
+                        "embedding_model": "embeddinggemma-2:270m",
+                        "expected_dim": 768,
+                        "model_digest": eg2_digest,
+                    },
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("models.settings_model.DEFAULT_PROFILE_PATH", cfg_path)
+    monkeypatch.setattr(OllamaModel, "is_available", lambda self: True)
+
+    def _patched_embed(_self: OllamaModel, texts: list[str], **_kwargs: Any) -> tuple[list[list[float]], str]:
+        val = 0.17 if "embeddinggemma-2" in _self.embedding_model else 0.37
+        _self.last_embedding_dim = 768
+        _self.last_embed_model_used = _self.embedding_model
+        _self.last_embed_model_digest = eg2_digest if "embeddinggemma-2" in _self.embedding_model else leg_digest
+        _self.last_embed_used_fallback = False
+        return [[val] * 768 for _ in texts], _self.embedding_model
+
+    monkeypatch.setattr(OllamaModel, "embed_texts", _patched_embed)
+    monkeypatch.setattr(
+        OllamaModel,
+        "get_live_embedding_digest",
+        lambda self, force_refresh=False, cache_ttl_sec=5.0: (
+            eg2_digest if "embeddinggemma-2" in self.embedding_model else leg_digest
+        ),
+    )
+
+    eng_leg = EngineModel(security_policy=SecurityPolicy(allowed_roots=[archive]), profile_name="temp_legacy")
+    eng_leg.scan_and_index([archive])
+    sync_catalog_vectors(
+        catalog=eng_leg.catalog,
+        ollama=eng_leg.ollama,
+        vector_store=eng_leg.vector_store,
+        reindex_all=True,
+        model_digest=leg_digest,
+    )
+    eng_leg.close()
+
+    CatalogModel.clone_sqlite_candidate(leg_db, eg2_db, overwrite=True)
+    eng_eg2 = EngineModel(security_policy=SecurityPolicy(allowed_roots=[archive]), profile_name="temp_eg2")
+    sync_catalog_vectors(
+        catalog=eng_eg2.catalog,
+        ollama=eng_eg2.ollama,
+        vector_store=eng_eg2.vector_store,
+        reindex_all=True,
+        model_digest=eg2_digest,
+    )
+    eng_eg2.close()
+
+    # İzole özel DB motoru + kapatılan motor + canlı VM oluştur
+    custom_eng = EngineModel(security_policy=SecurityPolicy(allowed_roots=[archive]), db_path=tmp_path / "custom_only.db")
+    closed_vm = MainViewModel(allowed_roots=[archive], profile_name="temp_eg2")
+    closed_vm.close()
+    live_vm = MainViewModel(allowed_roots=[archive], profile_name="temp_eg2")
+
+    reload_calls: list[int] = []
+    orig_engine_reload = EngineModel.reload_runtime_profile
+
+    def _spy_engine_reload(self_eng: EngineModel, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        reload_calls.append(id(self_eng))
+        return orig_engine_reload(self_eng, *args, **kwargs)
+
+    monkeypatch.setattr(EngineModel, "reload_runtime_profile", _spy_engine_reload)
+
+    try:
+        with pss._LISTENERS_LOCK:
+            live_refs = [r() for r in pss._RUNTIME_LISTENERS if r() is not None]
+        assert closed_vm not in live_refs
+        assert closed_vm.engine not in live_refs
+        assert eng_leg not in live_refs
+        assert live_vm in live_refs
+
+        sw = pss.switch_embedding_profile(
+            to_profile="temp_legacy",
+            from_profile="temp_eg2",
+            profile_path=cfg_path,
+            reconcile_writes=True,
+        )
+        assert sw["runtime_verification"]["verified_ok"] is True
+        assert sw["runtime_verification"]["reloaded_runtime_instances"] == 1
+        assert reload_calls == [id(live_vm.engine)]
+        assert Path(custom_eng.catalog.db_path).resolve() == (tmp_path / "custom_only.db").resolve()
+    finally:
+        live_vm.close()
+        custom_eng.close()

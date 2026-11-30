@@ -38,9 +38,8 @@ def get_default_vm(
     roots = archive_roots()
     explicit_db: Optional[Path] = None
     if db_path:
-        explicit_db = Path(db_path)
-        if not explicit_db.is_absolute():
-            explicit_db = (project / explicit_db).resolve()
+        cand = Path(db_path)
+        explicit_db = cand if cand.is_absolute() else (project / cand).resolve()
 
     prof = resolve_runtime_profile(profile_name=profile, db_path=explicit_db)
     resolved_db = Path(prof["db_path"])
@@ -230,9 +229,8 @@ def cli_scan(
 
     explicit_db: Optional[Path] = None
     if db_path:
-        explicit_db = Path(db_path)
-        if not explicit_db.is_absolute():
-            explicit_db = (project / explicit_db).resolve()
+        cand = Path(db_path)
+        explicit_db = cand if cand.is_absolute() else (project / cand).resolve()
 
     prof = resolve_runtime_profile(profile_name=profile, db_path=explicit_db)
     resolved_db = Path(prof["db_path"])

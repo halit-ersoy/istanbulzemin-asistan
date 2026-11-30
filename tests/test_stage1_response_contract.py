@@ -8,12 +8,10 @@ import sqlite3
 from typing import Any
 
 from fastapi.testclient import TestClient
-import httpx
 import pymupdf
 
 from models.catalog_model import CatalogModel
 from models.engine_model import EngineModel
-from models.provider_model import ProviderModel
 from models.schemas import ConfidentialityLevel, ResearchPlan, ResearchStrategy, SearchHit, SecurityPolicy
 from services.answer_validation import (
     detect_entity_amount_mismatches,
@@ -21,7 +19,6 @@ from services.answer_validation import (
     verify_answer_claims,
 )
 from services.general_assistant_service import GeneralAssistantService
-from services.pdf_export_service import PdfExportService
 from tests.stage0_fixtures import build_stage0_synthetic_suite
 from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app

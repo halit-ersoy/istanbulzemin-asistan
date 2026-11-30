@@ -22,19 +22,13 @@ import shutil
 import threading
 import time
 from typing import Any, Callable, Optional
-import uuid
 
 from models.catalog_model import CatalogModel
 from models.filesystem_model import IGNORED_DIRS
 from models.ollama_model import OllamaModel
-from models.schemas import FileHealthStatus, SecurityPolicy
-from models.settings_model import (
-    archive_roots,
-    default_protected_runtime_paths,
-    resolve_runtime_profile,
-)
+from models.schemas import FileHealthStatus
+from models.settings_model import default_protected_runtime_paths
 from services.ingestion_service import IngestionService
-from services.vector_store_service import VectorStoreService
 
 logger = logging.getLogger(__name__)
 
@@ -779,11 +773,13 @@ class ArchiveWatcherService:
                 if (self.use_native_watcher and not is_unc and online)
                 else round(self._effective_poll_interval(stype) + self.stability_window_sec, 2)
             )
+            ro_val = existing.get("read_only")
+            we_val = existing.get("watch_enabled")
             if (
                 existing
                 and int(existing.get("is_active") or 0) == 1
-                and int(existing.get("read_only") if existing.get("read_only") is not None else 1) == 1
-                and int(existing.get("watch_enabled") if existing.get("watch_enabled") is not None else 1) == 1
+                and int(1 if ro_val is None else ro_val) == 1
+                and int(1 if we_val is None else we_val) == 1
                 and str(existing.get("source_type") or "") == stype
                 and str(existing.get("watch_mode") or "") == watch_mode
                 and abs(float(existing.get("max_detection_interval_sec") or 0.0) - float(interval)) < 1e-6
@@ -2162,8 +2158,9 @@ class ArchiveWatcherService:
                     vector_model=expected_model,
                     status="running",
                 )
-                run_id = str(run["run_id"])
-                cat.update_archive_run(run_id, current_stage="reconcile")
+                created_run_id = str(run["run_id"])
+                run_id = created_run_id
+                cat.update_archive_run(created_run_id, current_stage="reconcile")
 
             report: dict[str, Any] = {
                 "run_id": run_id,

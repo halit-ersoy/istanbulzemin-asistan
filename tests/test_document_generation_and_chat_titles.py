@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 
 import fitz
-import pytest
 from fastapi.testclient import TestClient
 
 from datetime import datetime
@@ -34,14 +33,11 @@ from models.schemas import (
     FileInventoryRecord,
 )
 from services.chat_title_service import (
-    ChatTitleService,
     build_fallback_title,
     build_provisional_title,
     sanitize_llm_generated_title,
 )
 from services.official_document_service import (
-    OfficialDocumentService,
-    extract_official_document_fields,
     validate_tc_kimlik_no,
     verify_pdf_against_draft,
 )
@@ -857,6 +853,7 @@ def test_chat_title_unit_guards_never_leak_tc_or_truncate_ugly() -> None:
     assert fb == "RAMS Ayazağa – Nuri Şahin’in Şantiye Şefi Ataması"
 
     cleaned = sanitize_llm_generated_title(f'"Başlık: Nuri Şahin ({SYNTH_TC_2}) Ataması"')
+    assert cleaned is not None
     assert SYNTH_TC_2 not in cleaned
     assert not cleaned.startswith("Başlık:")
     assert '"' not in cleaned

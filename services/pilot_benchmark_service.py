@@ -11,10 +11,9 @@
 
 from __future__ import annotations
 
-import json
 import time
 import tracemalloc
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -22,7 +21,7 @@ from typing import Any, Optional
 from models.catalog_model import CatalogModel
 from models.extractor_model import ExtractorModel
 from models.filesystem_model import FilesystemModel
-from models.schemas import ArchiveInventoryReport, SecurityPolicy
+from models.schemas import SecurityPolicy
 from services.document_structure_service import DocumentStructureService
 
 
@@ -241,6 +240,6 @@ class PilotBenchmarkService:
             projected_400gb_total_chunks_millions=proj_total_chunks_m,
             projected_400gb_indexing_hours=proj_hours,
             recommended_ram_gb=16,
-            pdf_backend_used=self.structure_service.pdf_backend,
+            pdf_backend_used=self.structure_service.pdf_backend or "native",
             readiness_notes=notes,
         )

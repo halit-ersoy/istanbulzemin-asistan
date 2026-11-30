@@ -9,8 +9,6 @@ from pathlib import Path
 import pymupdf
 from fastapi.testclient import TestClient
 
-from models.engine_model import EngineModel
-from models.schemas import SecurityPolicy
 from services.pdf_export_service import (
     PdfExportService,
     detect_pdf_layout_preferences,

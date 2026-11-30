@@ -268,8 +268,11 @@ def test_stage6_12_2_corporate_excel_5_sheets_formulas_charts_legend_and_missing
         ws_kaynak_v = wb_v["Kaynaklar"]
         ws_kontrol_v = wb_v["Kontroller"]
 
+        from openpyxl.worksheet.worksheet import Worksheet
+
         # Grafik ve Renk Anahtarı kontrolü
-        assert len(ws_ozet_f._charts) >= 1
+        assert isinstance(ws_ozet_f, Worksheet)
+        assert len(getattr(ws_ozet_f, "_charts", [])) >= 1
         ozet_labels = [ws_ozet_v.cell(r, 1).value for r in range(1, ws_ozet_v.max_row + 1)]
         assert "Renk Anahtarı (Legend)" in ozet_labels
 

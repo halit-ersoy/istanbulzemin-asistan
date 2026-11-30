@@ -22,7 +22,7 @@ def _utc_now() -> str:
 
 
 def normalize_manifest_sources(
-    citations: Optional[Sequence[dict[str, Any]]],
+    citations: Optional[Sequence[Any]],
 ) -> list[dict[str, Any]]:
     """Alıntı listesini kaynakça ve manifest için standart sürüm/SHA/konum kaydına dönüştürür."""
     out: list[dict[str, Any]] = []

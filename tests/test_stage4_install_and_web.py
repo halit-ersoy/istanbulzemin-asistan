@@ -9,13 +9,11 @@ import re
 import socket
 import sys
 import tomllib
-from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from httpcore._exceptions import ConnectError
 
-from models.schemas import SecurityPolicy
 from services.web_search_service import (
     WebSearchService,
     _PinnedSyncBackend,

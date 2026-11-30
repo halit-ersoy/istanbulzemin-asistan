@@ -19,6 +19,7 @@ from typing import Any, Optional
 import openpyxl
 import uvicorn
 from fastapi.testclient import TestClient
+from openpyxl.utils import get_column_letter
 
 from models.catalog_model import CatalogModel
 from models.schemas import (
@@ -37,7 +38,6 @@ from services.person_field_table_service import (
     STATUS_UNREADABLE,
     STATUS_USER_DECLARED,
     STATUS_VERIFIED,
-    PersonFieldTableService,
     parse_explicit_person_field_request,
 )
 from tests._mock_model_helpers import build_mock_assistant_response
@@ -227,7 +227,7 @@ def _seed_excel_doc(
     cells: list[ExtractedCell] = []
     for r_idx, row_cols in enumerate(rows, start=2):
         for c_idx, (hdr, val) in enumerate(row_cols, start=1):
-            col_letter = openpyxl.utils.get_column_letter(c_idx)
+            col_letter = get_column_letter(c_idx)
             cells.append(
                 ExtractedCell(
                     sheet_name=sheet_name,

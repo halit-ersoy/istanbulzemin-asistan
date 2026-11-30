@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from typing import Iterator, TypedDict
 
 import pytest
 from fastapi.testclient import TestClient
@@ -39,8 +40,17 @@ from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
 
+class _RetrievalEnv(TypedDict):
+    catalog: CatalogModel
+    ollama: OllamaModel
+    engine: EngineModel
+    retrieval: RetrievalService
+    doc1_id: int
+    doc2_id: int
+
+
 @pytest.fixture
-def test_env():
+def test_env() -> Iterator[_RetrievalEnv]:
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
         db_path = tmp_path / "test_retrieval.sqlite"
@@ -268,14 +278,14 @@ def test_env():
         )
 
         try:
-            yield {
-                "catalog": catalog,
-                "ollama": ollama,
-                "engine": engine,
-                "retrieval": engine.retrieval_service,
-                "doc1_id": doc1_id,
-                "doc2_id": doc2_id,
-            }
+            yield _RetrievalEnv(
+                catalog=catalog,
+                ollama=ollama,
+                engine=engine,
+                retrieval=engine.retrieval_service,
+                doc1_id=doc1_id,
+                doc2_id=doc2_id,
+            )
         finally:
             catalog.close()
             engine.catalog.close()

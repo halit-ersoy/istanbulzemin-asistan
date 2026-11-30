@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import main as app_main
 from models import settings_model
@@ -308,7 +309,7 @@ def test_model_pull_stream_cli_fallback_and_delete_endpoints(tmp_path: Path, mon
     archive.mkdir()
     main_vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "model_mgr.db")
     try:
-        installed = [
+        installed: list[dict[str, Any]] = [
             {
                 "name": "qwen3:8b",
                 "size": 5225388164,
@@ -467,7 +468,8 @@ def test_model_pull_stream_cli_fallback_and_delete_endpoints(tmp_path: Path, mon
         assert del_body["deleted"] is True
         assert del_body["switched_active"] is True
         assert del_body["active_model"] == "hf.co/ggml-org/Qwen3.6-35B-A3B-GGUF:Q4_K_M"
-        assert main_vm.engine.provider.ollama_model != "qwen3:8b"
+        actual_active_model = str(getattr(main_vm.engine.provider, "ollama_model", "") or "")
+        assert actual_active_model != "qwen3:8b"
 
         del_path_res = client.delete("/api/models/local/qwen3:4b-instruct")
         assert del_path_res.status_code == 200

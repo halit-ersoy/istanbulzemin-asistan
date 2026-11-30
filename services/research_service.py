@@ -951,30 +951,28 @@ class ResearchService:
         """Tam belge özeti: Özgün kaynağın tamamını sürüm-kilitli aralıklarla ve gerektiğinde bütçeli yığın senteziyle okur."""
         query_code = plan.target_documents[0] if plan.target_documents else plan.query
 
-        doc_id: Optional[int] = None
         summary_hit: Optional[MultiLevelSearchResult] = None
         target_doc_ids = list(getattr(plan, "target_doc_ids", None) or [])
+        resolved_doc_id: int
         if target_doc_ids:
-            doc_id = int(target_doc_ids[0])
-        elif not plan.target_documents:
-            named_docs = self._resolve_named_documents(plan.query)
-            if named_docs:
-                doc_id = int(named_docs[0]["id"])
-
-        if doc_id is None:
+            resolved_doc_id = int(target_doc_ids[0])
+        elif not plan.target_documents and (named_docs := self._resolve_named_documents(plan.query)):
+            resolved_doc_id = int(named_docs[0]["id"])
+        else:
             hits = self.retrieval.search_multi_level(query=query_code, top_k=3, include_level1=True)
-            if not hits:
+            if not hits or hits[0].doc_id is None:
                 unresolved.append(f"Özetlenecek '{query_code}' belgesi bulunamadı.")
                 return "Özetlenecek belge arşivde bulunamadı."
             summary_hit = hits[0]
-            doc_id = summary_hit.doc_id
+            resolved_doc_id = int(summary_hit.doc_id)
 
+        doc_id = resolved_doc_id
         doc_meta = self.catalog.get_document_by_id(doc_id)
-        file_name = doc_meta["file_name"] if doc_meta else f"Belge {doc_id}"
-        file_path = doc_meta["file_path"] if doc_meta else str(doc_id)
+        file_name = doc_meta["file_name"] if doc_meta else f"Belge {resolved_doc_id}"
+        file_path = doc_meta["file_path"] if doc_meta else str(resolved_doc_id)
         requested_vid = self._resolve_hit_version_id(
             summary_hit,
-            doc_id=doc_id,
+            doc_id=resolved_doc_id,
             fallback_version_id=getattr(plan, "version_id", None),
         )
 
@@ -982,14 +980,14 @@ class ResearchService:
             ResearchStepResult(
                 step_index=1,
                 action=f"'{file_name}' belgesi ve meta verileri getirildi.",
-                findings=f"Belge ID: {doc_id}",
+                findings=f"Belge ID: {resolved_doc_id}",
                 sources=[file_path],
                 success=True,
             )
         )
 
         canonical_info = self.catalog.get_document_canonical_text(
-            doc_id=doc_id,
+            doc_id=resolved_doc_id,
             version_id=requested_vid,
         )
         canonical = str(canonical_info.get("full_text") or "")
@@ -1023,9 +1021,10 @@ class ResearchService:
             })
             position = end
 
+        raw_start = getattr(plan, "start_offset", None)
         start_pos = (
-            int(plan.start_offset)
-            if getattr(plan, "start_offset", None) is not None
+            int(raw_start)
+            if raw_start is not None
             else (CatalogModel._parse_cursor_offset(getattr(plan, "cursor", None)) or 0)
         )
         start_pos = max(0, min(start_pos, max(0, total_chars - 1)))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Iterator
 from unittest.mock import MagicMock
 
 import httpx
@@ -13,14 +14,14 @@ from fastapi.testclient import TestClient
 
 from models.engine_model import EngineModel
 from models.provider_model import ProviderModel
-from models.schemas import ConfidentialityLevel, SecurityPolicy
+from models.schemas import ConfidentialityLevel, SearchHit, SecurityPolicy
 from viewmodels.main_viewmodel import MainViewModel
 from views import cli_view
 from views.web_view import create_app
 
 
 @pytest.fixture
-def cloud_engine(tmp_path: Path) -> EngineModel:
+def cloud_engine(tmp_path: Path) -> Iterator[EngineModel]:
     archive = tmp_path / "archive"
     archive.mkdir()
     (archive / "kadikoy_rapor.md").write_text(
@@ -81,7 +82,7 @@ def test_dispatch_auto_prefers_rest_when_key_present_else_antigravity_cli(tmp_pa
             json={"candidates": [{"content": {"parts": [{"text": "Gemini REST yaniti"}]}}]},
         )
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr("httpx.post", fake_post)
     assert provider._dispatch_gemini("Test promptu", api_key="dummy-key") == "Gemini REST yaniti"
     assert provider.last_cloud_backend == "gemini_rest_api"
 
@@ -101,7 +102,6 @@ def test_antigravity_cli_rejects_error_and_length_truncation(tmp_path: Path, mon
     assert provider._call_antigravity_cli("soru") is None
     assert "auth_failed" in (provider.last_cloud_error or "") or "çıkış=1" in (provider.last_cloud_error or "")
 
-    from models.schemas import SearchHit, ConfidentialityLevel
     def fake_timeout(*a, **k):
         raise subprocess.TimeoutExpired(cmd=a[0], timeout=90)
     monkeypatch.setattr(subprocess, "run", fake_timeout)
@@ -164,7 +164,7 @@ def test_api_research_and_query_support_prefer_cloud_with_confidential_guard(clo
     cloud_engine.provider.call_gemini_api.assert_not_called()
 
 
-def test_cli_ask_and_research_cloud_support(tmp_path: Path, capsys, monkeypatch):
+def test_cli_ask_and_research_cloud_support(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch):
     archive = tmp_path / "archive"
     archive.mkdir()
     (archive / "teknik.md").write_text("# Zemin\nTemel derinliği 3.5 m olarak belirlenmiştir.\n", encoding="utf-8")
@@ -179,11 +179,13 @@ def test_cli_ask_and_research_cloud_support(tmp_path: Path, capsys, monkeypatch)
 
     cli_view.cli_ask("Temel derinliği nedir?", provider="cloud", db_path=str(db_path), allow_cloud=True)
     out_ask = capsys.readouterr().out
+    assert isinstance(out_ask, str)
     assert "cloud_gemini" in out_ask
     assert "3.5 m" in out_ask
 
     cli_view.cli_research("Temel derinliği nedir?", provider="cloud", db_path=str(db_path), allow_cloud=True)
     out_res = capsys.readouterr().out
+    assert isinstance(out_res, str)
     assert "cloud_gemini" in out_res
     assert "3.5 m" in out_res
 
@@ -207,7 +209,7 @@ def test_ollama_think_mode_strips_trace_and_rejects_length(monkeypatch):
             },
         )
 
-    monkeypatch.setattr(httpx, "post", fake_post_stop)
+    monkeypatch.setattr("httpx.post", fake_post_stop)
     out = provider._post_ollama_generate("Test")
     assert out == "Tapu ve vergi ödemeleri mevcuttur."
     assert captured["json"]["think"] is True
@@ -226,7 +228,7 @@ def test_ollama_think_mode_strips_trace_and_rejects_length(monkeypatch):
             },
         )
 
-    monkeypatch.setattr(httpx, "post", fake_post_length)
+    monkeypatch.setattr("httpx.post", fake_post_length)
     assert provider._post_ollama_generate("Test") is None
 
 
@@ -237,7 +239,7 @@ def test_numeric_guard_allows_markdown_heading_ordinals_and_iso_date_reformat():
     assert unsupported_numbers(ans, src) == []
 
 
-def test_confidential_and_pii_can_route_to_cloud_when_enabled(tmp_path: Path, capsys, monkeypatch):
+def test_confidential_and_pii_can_route_to_cloud_when_enabled(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch):
     archive = tmp_path / "archive"
     archive.mkdir()
     (archive / "personel_bordro_gizli.md").write_text(
@@ -278,6 +280,7 @@ def test_confidential_and_pii_can_route_to_cloud_when_enabled(tmp_path: Path, ca
         allow_confidential_cloud=True,
     )
     out = capsys.readouterr().out
+    assert isinstance(out, str)
     assert "cloud_gemini" in out
     assert "85.000 TL" in out
 

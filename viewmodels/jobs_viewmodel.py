@@ -16,7 +16,6 @@ from models.engine_model import EngineModel
 from models.schemas import JobStatus, JobType, ProcessingJobRecord
 from services.deep_index_service import DeepIndexService
 from services.task_registry_service import TaskRegistryService
-from workers.indexing_worker import IndexingWorker
 
 
 class JobsViewModel:
@@ -179,7 +178,7 @@ class JobsViewModel:
 
         progress_percent = round((completed / total * 100), 1) if total > 0 else 0.0
         is_running = bool(self._thread and self._thread.is_alive()) or self.worker.is_running
-        live_status = (
+        live_status: dict[str, Any] = (
             self.worker.get_live_status()
             if hasattr(self.worker, "get_live_status")
             else {"phase": "idle", "recent_events": []}
@@ -194,19 +193,18 @@ class JobsViewModel:
 
         # Çalışırken canlı hızı, bitince son döngü hızını kullan; ölçüm yoksa açıkça belirt
         queue_by_type = self.engine.catalog.get_job_counts_by_type(active_only=True)
-        live_speed = live_status.get("live_speed_jobs_per_sec")
-        last_speed = self.last_run_stats.get("processing_speed_jobs_per_sec")
-        if is_running and live_speed and live_speed > 0:
-            raw_sp = float(live_speed)
-            speed: Optional[float] = round(raw_sp, 4 if raw_sp < 0.1 else 2)
+        raw_live_speed = live_status.get("live_speed_jobs_per_sec")
+        raw_last_speed = self.last_run_stats.get("processing_speed_jobs_per_sec")
+        live_speed = float(raw_live_speed) if isinstance(raw_live_speed, (int, float)) else 0.0
+        last_speed = float(raw_last_speed) if isinstance(raw_last_speed, (int, float)) else 0.0
+        if is_running and live_speed > 0:
+            speed: Optional[float] = round(live_speed, 4 if live_speed < 0.1 else 2)
             speed_is_live = True
-        elif last_speed and last_speed > 0:
-            raw_sp = float(last_speed)
-            speed = round(raw_sp, 4 if raw_sp < 0.1 else 2)
+        elif last_speed > 0:
+            speed = round(last_speed, 4 if last_speed < 0.1 else 2)
             speed_is_live = False
-        elif live_speed and live_speed > 0:
-            raw_sp = float(live_speed)
-            speed = round(raw_sp, 4 if raw_sp < 0.1 else 2)
+        elif live_speed > 0:
+            speed = round(live_speed, 4 if live_speed < 0.1 else 2)
             speed_is_live = True
         else:
             speed = None

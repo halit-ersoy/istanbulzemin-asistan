@@ -77,9 +77,10 @@ def main():
                 model,
                 enable_grouped_batching=bool(a.grouped),
             )
+            raw_digest = result["readiness"].get("model_digest") if isinstance(result.get("readiness"), dict) else None
             result['worker'] = IndexingWorker(deep_svc, vector_store).run_worker_cycle(
                 max_jobs=a.max_jobs, max_seconds=a.max_seconds,
-                model_digest=result['readiness']['model_digest'])
+                model_digest=str(raw_digest) if raw_digest else None)
             result['jobs'] = catalog.get_job_counts(active_only=True)
             result['evidence_candidates'] = {
                 'accepted_source_matches': catalog._conn.execute('SELECT count(*) FROM analysis_evidence WHERE accepted=1').fetchone()[0],

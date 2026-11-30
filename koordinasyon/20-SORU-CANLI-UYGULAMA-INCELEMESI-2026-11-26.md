@@ -201,14 +201,14 @@ Sonuç: Turna Kuzey sahasının resmi açılış yılı arşivdeki mevcut kayıt
 
 **Deniz Arın**
 *   **Görev / Ünvan:** Saha Teknikeri
-    *   Kaynak: [Deniz_Arin_Calisma.txt (v3)](#source:doc=3&ver=3) · Sayfa 1 · Satır 2
+    *   Kaynak: `[Deniz_Arin_Calisma.txt (v3)](#source:doc=3&ver=3)` · Sayfa 1 · Satır 2
 *   **Proje Detayları:**
     *   Turna Kuzey Projesi: 01.03.2025 - 05.03.2025 arası çalışmıştır.
     *   Sedir Batı Projesi: 10.03.2025 - 12.03.2025 arası çalışmıştır.
 
 **Ekin Doruk**
 *   **Görev / Ünvan:** Ölçüm Uzmanı
-    *   Kaynak: [Ekin_Doruk_Gorev.txt (v4)](#source:doc=4&ver=4) · Sayfa 1 · Satır 2
+    *   Kaynak: `[Ekin_Doruk_Gorev.txt (v4)](#source:doc=4&ver=4)` · Sayfa 1 · Satır 2
 
 *Not:* Arşiv sorgulama sonuçları kısmi kanıt olarak işaretlenmiştir; bazı alanlar veya ipuçları doğrulanamamış olabilir.
 
@@ -494,6 +494,7 @@ Talebinize uygun olarak, önceki belgedeki toplantı saatinin 09.30'tan 10.15'e 
 *   **Tarih Durumu:** Belgede tarih bilgisi bulunmamaktadır (tarih ekleme isteği yapılmamıştır).
 
 Dosyayı görüntülemek için dosya yöneticinizden yukarıdaki adımdaki dosya adını kullanabilirsiniz.
+```
 
 </details>
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -325,8 +324,7 @@ class _FailedPackagePythonProvider:
             yield {"type": "token", "delta": call_str}
         else:
             # Model araç hatasından sonra boş dönsün
-            return
-            yield {"type": "token", "delta": ""}
+            yield from ()
 
     stream_gemini_api = stream_ollama_api
 

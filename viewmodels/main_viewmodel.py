@@ -31,6 +31,7 @@ class MainViewModel:
         embedding_model: Optional[str] = None,
         profile_name: Optional[str] = None,
     ) -> None:
+        self._closed = False
         if engine is not None:
             self.engine = engine
             self.security_policy = engine.filesystem.security_policy
@@ -284,6 +285,12 @@ class MainViewModel:
         }
 
     def close(self) -> None:
+        self._closed = True
+        try:
+            from services.profile_switch_service import unregister_profile_switch_listener
+            unregister_profile_switch_listener(self)
+        except Exception:
+            pass
         try:
             if getattr(self, "archive_ops_vm", None) is not None:
                 self.archive_ops_vm.stop()

@@ -6,7 +6,7 @@ Kullanım:
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -26,7 +26,7 @@ if str(ROOT) not in sys.path:
 
 from models.settings_model import archive_roots, resolve_runtime_profile
 from scripts.run_ws2_ws3_acceptance import ensure_local_ollama
-from services.pdf_export_service import inspect_pdf_visual_layout, render_pdf_pages_to_images
+from services.pdf_export_service import inspect_pdf_visual_layout
 from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
@@ -351,6 +351,11 @@ def main() -> int:
                 wb_f.close()
                 wb_v.close()
 
+            def _as_float(cell_val: Any) -> float:
+                if isinstance(cell_val, (int, float)) and not isinstance(cell_val, bool):
+                    return float(cell_val)
+                return 0.0
+
             excel_checks = {
                 "http_export_status": xlsx_export_resp.status_code,
                 "http_download_status": xlsx_dl.status_code,
@@ -373,10 +378,10 @@ def main() -> int:
                 "source_col_sum_cached": c_sum_val,
                 "formulas_and_values_ok": (
                     sum_formula_str.startswith("=SUM(")
-                    and abs(float(pct_val_1 or 0) - 83.33) < 0.05
-                    and abs(float(pct_val_2 or 0) - 16.67) < 0.05
-                    and abs(float(sum_val or 0) - 100.0) < 0.1
-                    and abs(float(c_sum_val or 0) - 4800.0) < 0.1
+                    and abs(_as_float(pct_val_1) - 83.33) < 0.05
+                    and abs(_as_float(pct_val_2) - 16.67) < 0.05
+                    and abs(_as_float(sum_val) - 100.0) < 0.1
+                    and abs(_as_float(c_sum_val) - 4800.0) < 0.1
                 ),
                 "formula_errors": xlsx_meta.get("formula_errors") or [],
                 "approved_source_in_kaynaklar": (expected_fname in kaynak_text) and (expected_sha_prefix in kaynak_text if expected_sha_prefix else True),

@@ -29,7 +29,7 @@ import urllib.request
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Optional
 
 from services.atomic_file_delivery import atomic_deliver_file, atomic_reserve_destination
 from services.output_validator import compute_file_sha256, validate_output_file
@@ -248,8 +248,8 @@ class PythonExecutorService:
     ) -> dict[str, Any]:
         """Uygulamaya ait yanlış import veya sembol adını internet kullanmadan yerel proje ağacından düzeltir."""
         target_mod = (missing_module or symbol_from_module or "").strip()
-        resolved_mod = self._resolve_local_module_name(target_mod)
-        if not resolved_mod:
+        resolved_mod_opt = self._resolve_local_module_name(target_mod)
+        if not resolved_mod_opt:
             pkg_root = target_mod.split(".")[0] if target_mod else "services"
             avail = self._discover_local_package_modules(pkg_root)
             return {
@@ -264,6 +264,7 @@ class PythonExecutorService:
                     f"(mevcut '{pkg_root}' modülleri: {', '.join(avail) or 'yok'})."
                 ),
             }
+        resolved_mod: str = resolved_mod_opt
 
         patched_code = code
         rewritten_symbols: dict[str, str] = {}
@@ -1444,9 +1445,10 @@ class PythonExecutorService:
                     try:
                         from services.excel_formatter import polish_excel_file_with_report
 
-                        excel_rep = polish_excel_file_with_report(staged_file)
-                        excel_reports.append(excel_rep)
-                        for w in excel_rep.get("warnings") or []:
+                        polished_rep = polish_excel_file_with_report(staged_file)
+                        excel_rep = polished_rep
+                        excel_reports.append(polished_rep)
+                        for w in polished_rep.get("warnings") or []:
                             if w not in exec_warnings:
                                 exec_warnings.append(w)
                     except Exception as exc:

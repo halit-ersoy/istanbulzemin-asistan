@@ -9,24 +9,10 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
-from fastapi.testclient import TestClient
-
 from models.engine_model import EngineModel
-from models.schemas import (
-    ConfidentialityLevel,
-    ExtractedChunk,
-    FileCategory,
-    FileHealthStatus,
-    FileInventoryRecord,
-    JobStatus,
-    JobType,
-    ProcessingJobRecord,
-    SecurityPolicy,
-)
-from services.deep_index_service import AnalysisPaused, DeepIndexService
+from models.schemas import SecurityPolicy
+from services.deep_index_service import AnalysisPaused
 from viewmodels.main_viewmodel import MainViewModel
-from views.web_view import create_app
 
 
 def _make_engine(tmp_path: Path, arch_dir: Path, name: str = "cat.db") -> EngineModel:

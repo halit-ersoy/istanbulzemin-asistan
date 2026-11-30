@@ -1,7 +1,5 @@
 """Phase 0-2 acceptance tests for immutable evidence and honest extraction."""
-from pathlib import Path
 from unittest.mock import MagicMock
-import json
 import pytest
 import openpyxl
 from docx import Document
@@ -118,7 +116,7 @@ def test_docx_reading_order_and_unknown_pages(tmp_path):
     t=doc.add_table(rows=2, cols=2)
     for row, vals in zip(t.rows,[['Name','Cost'],['Alpha','100 USD']]):
         for cell,value in zip(row.cells,vals): cell.text=value
-    doc.add_paragraph('After table.');doc.add_heading('Second',1);doc.add_paragraph('Final text.');doc.save(path)
+    doc.add_paragraph('After table.');doc.add_heading('Second',1);doc.add_paragraph('Final text.');doc.save(str(path))
     result=DocumentStructureService().extract_structured(path)
     assert result.full_text.index('Before table.') < result.full_text.index('Alpha') < result.full_text.index('After table.') < result.full_text.index('Final text.')
     assert result.tables[0].section_id == result.sections[1].section_id

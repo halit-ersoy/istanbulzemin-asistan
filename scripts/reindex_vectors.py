@@ -100,7 +100,7 @@ def main() -> int:
         return 0 if (probe.get("ready") and probe.get("probe_ok")) else 1
 
     readiness = ollama.embedding_readiness()
-    result = {
+    result: dict[str, Any] = {
         "profile": {
             "profile_name": prof["profile_name"],
             "source_db": str(args.source_db.resolve()) if args.source_db else None,
@@ -192,9 +192,10 @@ def main() -> int:
             progress_callback=_progress,
         )
         duration = round(time.perf_counter() - t0, 3)
-        run_updated = int(
-            sync_report.get("run_updated_records")
-            if sync_report.get("run_updated_records") is not None
+        raw_updated = sync_report.get("run_updated_records")
+        run_updated = (
+            int(raw_updated)
+            if raw_updated is not None
             else sum(int(v) for v in (sync_report.get("updated") or {}).values())
         )
         run_rps = round(run_updated / max(0.001, duration), 2) if run_updated > 0 else 0.0

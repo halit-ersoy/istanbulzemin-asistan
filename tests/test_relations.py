@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from typing import Iterator, TypedDict
 
 import pytest
 from fastapi.testclient import TestClient
@@ -38,8 +39,17 @@ from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
 
+class _RelationsEnv(TypedDict):
+    catalog: CatalogModel
+    engine: EngineModel
+    relation_service: RelationService
+    doc1_id: int
+    doc2_id: int
+    doc3_id: int
+
+
 @pytest.fixture
-def relations_env():
+def relations_env() -> Iterator[_RelationsEnv]:
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
         db_path = tmp_path / "test_relations.sqlite"
@@ -301,14 +311,14 @@ def relations_env():
         )
 
         try:
-            yield {
-                "catalog": catalog,
-                "engine": engine,
-                "relation_service": engine.relation_service,
-                "doc1_id": doc1_id,
-                "doc2_id": doc2_id,
-                "doc3_id": doc3_id,
-            }
+            yield _RelationsEnv(
+                catalog=catalog,
+                engine=engine,
+                relation_service=engine.relation_service,
+                doc1_id=doc1_id,
+                doc2_id=doc2_id,
+                doc3_id=doc3_id,
+            )
         finally:
             catalog.close()
             engine.catalog.close()

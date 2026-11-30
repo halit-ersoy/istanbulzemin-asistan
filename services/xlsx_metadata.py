@@ -11,8 +11,14 @@ def merged_ranges(path):
     with ZipFile(path) as package:
         relations={r.get('Id'):r.get('Target') for r in ET.fromstring(package.read('xl/_rels/workbook.xml.rels'))}
         workbook=ET.fromstring(package.read('xl/workbook.xml'))
-        for sheet in workbook.find(main+'sheets'):
-            target=relations[sheet.get(rel+'id')]
+        sheets_el = workbook.find(main + 'sheets')
+        if sheets_el is None:
+            return result
+        for sheet in sheets_el:
+            rel_id = sheet.get(rel + 'id')
+            target = relations.get(rel_id) if rel_id else None
+            if not isinstance(target, str) or not target:
+                continue
             name=target.lstrip('/') if target.startswith('/') else posixpath.normpath('xl/'+target)
             ranges=[]
             with package.open(name) as xml:

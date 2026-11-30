@@ -10,7 +10,6 @@ Görevleri:
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from typing import Any, Optional
 
 from models.catalog_model import CatalogModel

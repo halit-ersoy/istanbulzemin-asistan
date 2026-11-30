@@ -27,6 +27,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Iterator, Optional
 import urllib.error
@@ -34,7 +35,7 @@ import urllib.request
 
 DEFAULT_MARKER = "-live-"
 MAX_LOG_BYTES = 5 * 1024 * 1024
-_STOP_SIGNAL_RECEIVED = False
+_STOP_EVENT = threading.Event()
 
 
 def _utc_now_iso() -> str:
@@ -723,9 +724,8 @@ def check_and_apply_live_update(
 
 def _install_loop_signals() -> None:
     def _handle(sig_num: int, frame: Any) -> None:
-        global _STOP_SIGNAL_RECEIVED
         _ = (sig_num, frame)
-        _STOP_SIGNAL_RECEIVED = True
+        _STOP_EVENT.set()
 
     for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         sig = getattr(signal, sig_name, None)
@@ -816,7 +816,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"GitHub '{args.marker}' izleyicisi başlatıldı (remote={args.remote}/{args.branch}, aralık={args.poll_seconds}s).",
         )
         poll_sec = max(10, int(args.poll_seconds))
-        while not _STOP_SIGNAL_RECEIVED:
+        while not _STOP_EVENT.is_set():
             try:
                 check_and_apply_live_update(
                     repo_dir=repo_dir,
@@ -836,10 +836,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
             except Exception as exc:
                 logger.log("ERROR", f"Denetim döngüsünde geçici hata (yeniden denenecek): {exc}")
-            for _ in range(poll_sec):
-                if _STOP_SIGNAL_RECEIVED:
-                    break
-                time.sleep(1.0)
+            if _STOP_EVENT.wait(timeout=float(poll_sec)):
+                break
         logger.log("INFO", "GitHub LiveUpdater güvenli şekilde kapatıldı.")
     return 0
 

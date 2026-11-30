@@ -23,6 +23,7 @@ from typing import Any, Optional
 
 import openpyxl
 from fastapi.testclient import TestClient
+from openpyxl.utils import get_column_letter
 
 from models.catalog_model import CatalogModel
 from models.schemas import (
@@ -39,7 +40,6 @@ from services.person_field_table_service import (
     OUTPUT_FORMAT_TABLE,
     REQUESTED_FIELD_PROFILE,
     REQUESTED_FIELD_TCKN,
-    STATUS_CONFLICT,
     STATUS_NOT_FOUND,
     STATUS_PARTIAL,
     STATUS_VERIFIED,
@@ -244,7 +244,7 @@ def _seed_excel_doc(
     cells: list[ExtractedCell] = []
     for r_idx, row_cols in enumerate(rows, start=2):
         for c_idx, (hdr, val) in enumerate(row_cols, start=1):
-            col_letter = openpyxl.utils.get_column_letter(c_idx)
+            col_letter = get_column_letter(c_idx)
             cells.append(
                 ExtractedCell(
                     sheet_name=sheet_name,

@@ -15,6 +15,7 @@ Faz 0 gereksinimlerinin tamamını doğrular:
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Iterator, TypedDict
 
 import pytest
 from fastapi.testclient import TestClient
@@ -28,7 +29,7 @@ from models.ollama_model import OllamaModel
 from models.provider_model import ProviderModel
 from models.schemas import (
     ConfidentialityLevel,
-    FileCategory,
+    EvaluationQuestion,
     FileHealthStatus,
     SecurityPolicy,
 )
@@ -40,8 +41,18 @@ from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
 
+class _PilotEnv(TypedDict):
+    root_dir: Path
+    db_file: Path
+    created_files: dict[str, Path]
+    main_vm: MainViewModel
+    scan_summary: dict[str, Any]
+    questions: list[EvaluationQuestion]
+    eval_summary: dict[str, Any]
+
+
 @pytest.fixture(scope="module")
-def pilot_env(tmp_path_factory: pytest.TempPathFactory):
+def pilot_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_PilotEnv]:
     root_dir = tmp_path_factory.mktemp("faz0_pilot_archive")
     db_file = tmp_path_factory.mktemp("faz0_db") / "catalog_faz0.sqlite"
     created_files = build_pilot_archive(root_dir)
@@ -49,7 +60,7 @@ def pilot_env(tmp_path_factory: pytest.TempPathFactory):
     scan_summary = main_vm.scan_vm.run_archive_scan([root_dir])
     questions = build_evaluation_dataset_120()
     eval_summary = main_vm.eval_vm.run_baseline_evaluation(questions, top_k=10)
-    yield {
+    env: _PilotEnv = {
         "root_dir": root_dir,
         "db_file": db_file,
         "created_files": created_files,
@@ -58,6 +69,7 @@ def pilot_env(tmp_path_factory: pytest.TempPathFactory):
         "questions": questions,
         "eval_summary": eval_summary,
     }
+    yield env
     main_vm.close()
 
 
@@ -295,8 +307,9 @@ def test_28_hybrid_rrf_combines_fts_and_vector(pilot_env):
 def test_29_confidential_bordro_forces_local_model(pilot_env, monkeypatch):
     """Yol Haritası Bölüm 8 Kural 5: Gizli belgelerde tamamen yerel cevaplama zorunludur."""
     engine: EngineModel = pilot_env["main_vm"].engine
-    monkeypatch.setattr(engine.provider, 'call_ollama_api', lambda prompt: 'Yerel test yanıtı')
-    monkeypatch.setattr(engine.provider, 'call_gemini_api', lambda prompt: (_ for _ in ()).throw(AssertionError('Gizli veri buluta gönderilemez')))
+    provider: ProviderModel = engine.provider
+    monkeypatch.setattr(provider, 'call_ollama_api', lambda prompt: 'Yerel test yanıtı')
+    monkeypatch.setattr(provider, 'call_gemini_api', lambda prompt: (_ for _ in ()).throw(AssertionError('Gizli veri buluta gönderilemez')))
     ans = engine.answer_question(
         "Personel_Maas_Bordro_2025_Gizli tablosunda PER-1001 net maaş nedir?",
         prefer_cloud=True,
@@ -307,7 +320,8 @@ def test_29_confidential_bordro_forces_local_model(pilot_env, monkeypatch):
 
 def test_30_internal_document_allows_cloud_provider_when_permitted(pilot_env, monkeypatch):
     engine: EngineModel = pilot_env["main_vm"].engine
-    monkeypatch.setattr(engine.provider, 'call_gemini_api', lambda prompt: 'Bulut test yanıtı')
+    provider: ProviderModel = engine.provider
+    monkeypatch.setattr(provider, 'call_gemini_api', lambda prompt: 'Bulut test yanıtı')
     ans = engine.answer_question(
         "IZM-2024-101 Kadıköy Fikirtepe projesinde beton sınıfı nedir?",
         prefer_cloud=True,

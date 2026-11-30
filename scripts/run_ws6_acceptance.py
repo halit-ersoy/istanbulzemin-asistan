@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
-import statistics
 import sys
 import tempfile
 import threading
@@ -24,7 +23,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from models.catalog_model import CatalogModel
 from models.engine_model import EngineModel
 from models.schemas import SecurityPolicy
 from models.settings_model import archive_roots, resolve_runtime_profile

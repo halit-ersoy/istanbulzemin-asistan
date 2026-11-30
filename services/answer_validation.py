@@ -8,7 +8,7 @@ import sqlite3
 import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Any, Optional, Sequence
+from typing import AbstractSet, Any, Optional, Sequence
 
 _NUMBER = re.compile(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)")
 
@@ -71,7 +71,7 @@ def _canonical_num(token: str) -> Optional[str]:
 
 def _strip_citation_and_section_ordinals(text: str, *, include_section_keywords: bool = False) -> str:
     """Atıf indekslerini ([1], [1, 2]), liste/başlık sıra numaralarını ve çok parçalı bölüm numaralarını ayıklar."""
-    out = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*\]", "", text or "")
+    out = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*]", "", text or "")
     # Satır veya tablo hücresi başındaki liste / başlık / bölüm numaraları (ör. "5.5. Bentonit", "### 2. Başlık", "1.2.3)")
     out = re.sub(
         r"(?:(?<=^)|(?<=[\n|]))\s*(?:[-*•]\s+)?(?:#{1,6}\s+)?(?:\*{1,2})?\d+(?:\.\d+)*[.)]\s+",
@@ -92,7 +92,7 @@ def _strip_citation_and_section_ordinals(text: str, *, include_section_keywords:
     return out
 
 
-def _calculation_allowed_tokens(calculations: Optional[Sequence[dict[str, Any]]]) -> set[str]:
+def _calculation_allowed_tokens(calculations: Optional[Sequence[Any]]) -> set[str]:
     allowed: set[str] = set()
     if not calculations:
         return allowed
@@ -215,7 +215,7 @@ _PROPER_PHRASE_RE = re.compile(
     r"\b([A-ZÇĞİÖŞÜ][a-zçğıöşüA-ZÇĞİÖŞÜ0-9_-]{1,}(?:\s+[A-ZÇĞİÖŞÜ][a-zçğıöşüA-ZÇĞİÖŞÜ0-9_-]{1,}){1,4})\b"
 )
 _LABEL_PREFIX_RE = re.compile(
-    r"^\s*(?:[-*•]\s*)?([A-Za-zçğıöşüÇĞİÖŞÜ][A-Za-zçğıöşüÇĞİÖŞÜ0-9 _.-]{1,40}?)\s*(?::|\|)\s*(.+)$"
+    r"^\s*(?:[-*•]\s*)?([A-Za-zçğıöşüÇĞİÖŞÜ][A-Za-zçğıöşüÇĞİÖŞÜ0-9 _.-]{1,40}?)\s*[:|]\s*(.+)$"
 )
 _UNIT_NUMBER_RE = re.compile(
     r"(?<!\w)(\d+(?:[.,]\d+)*)\s*(?:tl|try|usd|eur|₺|\$|€|%|kg|gr|g|m|cm|mm|gun|gün|ay|yil|yıl|adet|porsiyon|saat)?(?!\w)",
@@ -262,7 +262,7 @@ def _strip_structural_ordinals_and_dates(seg: str) -> str:
     cleaned = re.sub(r"(?<![\w.,/-])\d{1,4}\.(?=\s+[A-ZÇĞİÖŞÜ]{2,})", " ", cleaned)
     # Standart ve telefon/faks numaraları (ör. "EN 12620", "TS 500", "212 285 39 89")
     cleaned = re.sub(r"\b(?:EN|TS|TSE|ISO|DIN|ASTM|IEC|API)\s+\d+(?:[-/]\d+)*\b", " ", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"(?<!\w)(?:\+?\d{1,3}[\s-]+)?(?:\(?0?\d{3}\)?[\s.-]+)\d{3}[\s.-]+\d{2}[\s.-]+\d{2}(?!\w)", " ", cleaned)
+    cleaned = re.sub(r"(?<!\w)(?:\+?\d{1,3}[\s-]+)?\(?0?\d{3}\)?[\s.-]+\d{3}[\s.-]+\d{2}[\s.-]+\d{2}(?!\w)", " ", cleaned)
     cleaned = re.sub(r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b", " ", cleaned)
     cleaned = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", cleaned)
     cleaned = re.sub(
@@ -439,7 +439,7 @@ def detect_entity_amount_mismatches(
             calc_nums.add(c)
 
     # Scan answer line-by-line / sentence-by-sentence
-    clean_answer = re.sub(r"\[\d+\]", "", answer)
+    clean_answer = re.sub(r"\[\d+]", "", answer)
     answer_lines = clean_answer.splitlines()
     mismatches: list[str] = []
     seen_msgs: set[str] = set()
@@ -570,8 +570,8 @@ _POLARITY_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
     ),
     (
         "izin",
-        re.compile(r"\bizin(?:i|ler(?:i)?)?\s+verilme\w*\b|\bizni\s+yoktur\b|\bizinli\s+degil\w*\b"),
-        re.compile(r"\bizin(?:i|ler(?:i)?)?\s+veril(?:ir|mektedir|mistir|di)\b|\bizinlidir\b"),
+        re.compile(r"\bizin(?:i|leri?)?\s+verilme\w*\b|\bizni\s+yoktur\b|\bizinli\s+degil\w*\b"),
+        re.compile(r"\bizin(?:i|leri?)?\s+veril(?:ir|mektedir|mistir|di)\b|\bizinlidir\b"),
     ),
     (
         "uygunluk",
@@ -590,8 +590,8 @@ _POLARITY_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
     ),
     (
         "fesih",
-        re.compile(r"\bfeshedilemez\b|\bfesh(?:i)?\s+edilemez\b|\biptal\s+edilemez\b"),
-        re.compile(r"\bfeshedilebilir\b|\bfesh(?:i)?\s+edilebilir\b|\biptal\s+edilebilir\b"),
+        re.compile(r"\bfeshedilemez\b|\bfeshi?\s+edilemez\b|\biptal\s+edilemez\b"),
+        re.compile(r"\bfeshedilebilir\b|\bfeshi?\s+edilebilir\b|\biptal\s+edilebilir\b"),
     ),
     (
         "ceza_kesinti",
@@ -784,7 +784,7 @@ def detect_person_profile_attribution_errors(
         if any(skip in s_fold for skip in ("dogrulama reddi", "tamamlama yapilmadi", "eksik veya gecersiz hane", "***", "esdegerlik olmadan")):
             continue
         m_tc = re.search(
-            r"(?:t\.?\s*c\.?\s*kimlik(?:\s*numaras[ıi]\w*|\s*no\w*)?|tc\s*kimlik(?:\s*numaras[ıi]\w*|\s*no\w*)?|tckn\w*)\s*(?:[:\-]|\s+(?:ise|dir|dır|dur|dür|olan)?)\s*(?:\*{0,2})\s*([0-9][0-9\s\-]{4,})",
+            r"(?:t\.?\s*c\.?\s*kimlik(?:\s*numaras[ıi]\w*|\s*no\w*)?|tc\s*kimlik(?:\s*numaras[ıi]\w*|\s*no\w*)?|tckn\w*)\s*(?:[:\-]|\s+(?:ise|dir|dır|dur|dür|olan)?)\s*\*{0,2}\s*([0-9][0-9\s\-]{4,})",
             s,
             flags=re.IGNORECASE,
         )
@@ -835,7 +835,7 @@ def detect_person_profile_attribution_errors(
 
         if len(name_tokens) >= 3:
             middle_toks = set(name_tokens[1:-1])
-            m_baba = re.search(r"(?:baba\s*ad[ıi])\s*[:\-]\s*(?:\*{0,2})\s*([^\n—|]+)", sec_body, flags=re.IGNORECASE)
+            m_baba = re.search(r"baba\s*ad[ıi]\s*[:\-]\s*\*{0,2}\s*([^\n—|]+)", sec_body, flags=re.IGNORECASE)
             if m_baba:
                 baba_fold = _fold_tr(m_baba.group(1))
                 baba_words = set(re.findall(r"[a-z]+", baba_fold))
@@ -875,7 +875,7 @@ def detect_person_profile_attribution_errors(
             claim_segments = [sg.strip() for sg in re.split(r"\s*\|\s*", fval_full) if sg.strip()]
             for seg_full in claim_segments:
                 # Kaynak markdown bağlantısını ayırıp asıl değeri al
-                fval_core = re.split(r"\s+—\s+|\[[^\]]+\]\(#source:", seg_full, maxsplit=1)[0].strip()
+                fval_core = re.split(r"\s+—\s+|\[[^]]+]\(#source:", seg_full, maxsplit=1)[0].strip()
                 scope_info = _parse_claim_scope_from_text(seg_full, is_bordro=flabel_f.startswith("bordro"))
                 fval_core = re.sub(r"\([^)]*\)$", "", fval_core).strip() if flabel_f.startswith("bordro") else fval_core
                 if not fval_core or "belirsiz" in _fold_tr(seg_full) or "kullanici beyani" in _fold_tr(seg_full):
@@ -936,7 +936,7 @@ def detect_person_profile_attribution_errors(
                         claimed_curr_norm = claimed_main[2]
                     elif re.search(r"\b(?:tl|try)\b|₺", val_key):
                         claimed_curr_norm = "TL"
-                    elif re.search(r"\beur(?:o)?\b|€", val_key):
+                    elif re.search(r"\beuro?\b|€", val_key):
                         claimed_curr_norm = "EUR"
                     elif re.search(r"\b(?:usd|dolar)\b|\$", val_key):
                         claimed_curr_norm = "USD"
@@ -986,7 +986,7 @@ def detect_person_profile_attribution_errors(
                                         seg_curr = ""
                                         if re.search(r"\b(?:tl|try)\b|₺", cv_f):
                                             seg_curr = "TL"
-                                        elif re.search(r"\beur(?:o)?\b|€", cv_f):
+                                        elif re.search(r"\beuro?\b|€", cv_f):
                                             seg_curr = "EUR"
                                         elif re.search(r"\b(?:usd|dolar)\b|\$", cv_f):
                                             seg_curr = "USD"
@@ -1014,7 +1014,7 @@ def detect_person_profile_attribution_errors(
                                             continue
                                         lbl_curr = _canon_currency_code(sk)
                                         if not lbl_curr:
-                                            if re.search(r"\beur(?:o)?\b", sk_f) or "€" in sk:
+                                            if re.search(r"\beuro?\b", sk_f) or "€" in sk:
                                                 lbl_curr = "EUR"
                                             elif re.search(r"\b(?:usd|dolar)\b", sk_f) or "$" in sk:
                                                 lbl_curr = "USD"
@@ -1197,7 +1197,7 @@ def _canon_person_field_key(raw_label: str) -> str:
 def detect_person_row_attribution_errors(
     answer: str,
     *,
-    person_records: Optional[Sequence[dict[str, Any]]] = None,
+    person_records: Optional[Sequence[Any]] = None,
     evidence_entries: Sequence[dict[str, Any]] = (),
 ) -> list[str]:
     """Nihai yanıtta geçen her kişi–alan–değer eşleşmesini doğrulanmış kişi satırları ve kanıtlarla karşılaştırır."""
@@ -1493,9 +1493,9 @@ def detect_person_row_attribution_errors(
     def _fmt_owners(owner_pks: set[str]) -> str:
         return ", ".join(sorted(people[o]["label"] for o in owner_pks if o in people))
 
-    clean_ans = re.sub(r"\s*—\s*\[[^\]]+\]\(#source:[^)]+\)(?:\s*·\s*[^\n|]+)?", "", answer)
-    clean_ans = re.sub(r"\[([^\]]+)\]\(#source:[^)]+\)", "", clean_ans)
-    clean_ans = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*\]", "", clean_ans)
+    clean_ans = re.sub(r"\s*—\s*\[[^]]+]\(#source:[^)]+\)(?:\s*·\s*[^\n|]+)?", "", answer)
+    clean_ans = re.sub(r"\[([^]]+)]\(#source:[^)]+\)", "", clean_ans)
+    clean_ans = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*]", "", clean_ans)
     clean_ans = clean_ans.replace("**", "").replace("__", "")
 
     errors: list[str] = []
@@ -1901,8 +1901,8 @@ def _extract_person_names_from_question(question: str) -> list[str]:
 
     # 2) Satır içi virgül / "ve" / "ile" kişi listeleri (yüklem öncesindeki kısım)
     head = re.split(
-        r"(?:\b(?:t\.?\s*c\.?\s*kimlik|tckn|kimlik|kimdir|kimlerdir|g[oö]rev\w*|[uü]nvan\w*|"
-        r"bilgi\w*|profil\w*|bordro\w*|maa[şs]\w*|[üu]cret\w*|hakk[ıi]nda|nedir|nelerdir|ka[çc]t[ıi]r)\b)",
+        r"\b(?:t\.?\s*c\.?\s*kimlik|tckn|kimlik|kimdir|kimlerdir|g[oö]rev\w*|[uü]nvan\w*|"
+        r"bilgi\w*|profil\w*|bordro\w*|maa[şs]\w*|[üu]cret\w*|hakk[ıi]nda|nedir|nelerdir|ka[çc]t[ıi]r)\b",
         raw,
         maxsplit=1,
         flags=re.IGNORECASE,
@@ -2116,9 +2116,9 @@ def detect_person_request_coverage_issues(
         spans.sort(key=lambda x: x[0])
         return spans
 
-    clean_ans = re.sub(r"\s*—\s*\[[^\]]+\]\(#source:[^)]+\)(?:\s*·\s*[^\n|]+)?", "", answer or "")
-    clean_ans = re.sub(r"\[([^\]]+)\]\(#source:[^)]+\)", "", clean_ans)
-    clean_ans = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*\]", "", clean_ans)
+    clean_ans = re.sub(r"\s*—\s*\[[^]]+]\(#source:[^)]+\)(?:\s*·\s*[^\n|]+)?", "", answer or "")
+    clean_ans = re.sub(r"\[([^]]+)]\(#source:[^)]+\)", "", clean_ans)
+    clean_ans = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*]", "", clean_ans)
     clean_ans = clean_ans.replace("**", "").replace("__", "")
     ans_fold = _fold_tr(clean_ans)
 
@@ -2420,7 +2420,7 @@ def build_verified_person_table_markdown(
         person_label: str,
         txt: str,
         *,
-        skip_fields: set[str] = (),
+        skip_fields: AbstractSet[str] = frozenset(),
     ) -> None:
         raw_lines = str(txt or "").splitlines()
         block_held_sec: set[str] = set()
@@ -2737,7 +2737,7 @@ def _parse_location_metadata(loc_str: str) -> tuple[str, Optional[int], list[str
         cells = [
             c.strip().upper()
             for c in m_cells.group(1).split(",")
-            if re.fullmatch(r"(?:[A-Za-z]{1,3}\d+|R\d+C\d+)", c.strip(), re.IGNORECASE)
+            if re.fullmatch(r"[A-Za-z]{1,3}\d+|R\d+C\d+", c.strip(), re.IGNORECASE)
         ]
         if cells:
             core = s[: m_cells.start()].strip()
@@ -2766,7 +2766,7 @@ def _parse_claim_scope_from_text(seg_full: str, *, is_bordro: bool = False) -> d
         if m_tail:
             sheet_name, row_num, cells = _parse_location_metadata(m_tail.group(1))
 
-    before_src = re.split(r"\s+—\s+|\[[^\]]+\]\(#source:", s, maxsplit=1)[0].strip()
+    before_src = re.split(r"\s+—\s+|\[[^]]+]\(#source:", s, maxsplit=1)[0].strip()
     periods: set[str] = set()
     m_paren = re.search(r"\(([^)]+)\)\s*$", before_src)
     if m_paren:
@@ -2902,7 +2902,8 @@ def _filter_entries_by_claim_scope(
         if r_pool:
             parsed_pool = r_pool
 
-    claim_periods = set(scope.get("periods") or ())
+    raw_periods = scope.get("periods")
+    claim_periods: set[str] = {str(p) for p in raw_periods} if isinstance(raw_periods, (list, tuple, set, frozenset)) else set()
     if claim_periods and any(pers for _, (_, _, _, pers) in parsed_pool):
         p_pool = [(e, meta) for e, meta in parsed_pool if _periods_compatible(claim_periods, meta[3])]
         if strict_bordro and not p_pool:
@@ -2980,8 +2981,8 @@ def detect_sign_inversions(
         segs = [sg.strip() for sg in ls_no_bullet.split("|") if sg.strip()] if "|" in ls_no_bullet else [ls_no_bullet]
         for seg in segs:
             scope = _parse_claim_scope_from_text(seg, is_bordro=has_line_payroll_ctx)
-            seg_no_src = re.sub(r"\s+—\s+\[[^\]]+\]\(#source:[^)]+\)(?:\s*·\s*[^|]+)?", "", seg)
-            seg_no_src = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*\]", "", seg_no_src)
+            seg_no_src = re.sub(r"\s+—\s+\[[^]]+]\(#source:[^)]+\)(?:\s*·\s*[^|]+)?", "", seg)
+            seg_no_src = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*]", "", seg_no_src)
             seg_f = _fold_tr(seg_no_src)
             has_payroll_ctx = has_line_payroll_ctx or any(
                 k in seg_f for k in ("bordro", "ucret", "maas", "tutar", "net", "brut", "kesinti", "odeme")
@@ -3569,12 +3570,20 @@ def verify_citation_location_and_claim(
                 f"SELECT doc_id, version_id FROM {tbl} WHERE id = ?",
                 (int(sid),),
             ).fetchone()
-            if row:
-                if int(row["doc_id"]) != p_doc_id:
-                    reasons.append(f"Kaynak kaydı ({tbl}#{sid}) farklı bir belgeye (doc_id={row['doc_id']} != {p_doc_id}) işaret ediyor.")
+            if row is None:
+                reasons.append(f"Kaynak kaydı ({tbl}#{sid}) katalogda bulunamadı.")
+                resolved_from_source_id = -1
+            elif int(row["doc_id"]) != p_doc_id:
+                reasons.append(f"Kaynak kaydı ({tbl}#{sid}) farklı bir belgeye (doc_id={row['doc_id']} != {p_doc_id}) işaret ediyor.")
+                resolved_from_source_id = -1
+            elif row["version_id"] is not None:
+                resolved_from_source_id = int(row["version_id"])
+                if explicit_ver_id is not None and int(explicit_ver_id) != resolved_from_source_id:
+                    reasons.append(
+                        f"Kaynak kaydı ({tbl}#{sid}) sürümü (version_id={resolved_from_source_id}) "
+                        f"atıftaki version_id={explicit_ver_id} ile uyuşmuyor."
+                    )
                     resolved_from_source_id = -1
-                elif row["version_id"] is not None:
-                    resolved_from_source_id = int(row["version_id"])
 
     # Kaynak izi (trace) kontrolü
     trace_mismatch = False
@@ -4040,7 +4049,7 @@ _METADATA_DATE_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATED_FIELD_LINE_RE = re.compile(
-    r"(?:bilinmiyor|bilinmemektedir|yer\s+almiyor|belirtilmemis|bulunamadi|bulamadim|yoktur|mevcut\s+degil|tespit\s+edilemedi)",
+    r"bilinmiyor|bilinmemektedir|yer\s+almiyor|belirtilmemis|bulunamadi|bulamadim|yoktur|mevcut\s+degil|tespit\s+edilemedi",
     re.IGNORECASE,
 )
 _COMMERCE_NOISE_CUES = (
@@ -4174,7 +4183,7 @@ _TRAILING_EXPORT_DIRECTIVE_RE = re.compile(
     r"(?:[.,;]*\s*(?:ve\s+)?(?:bunu|sonucu|cevaplari)?\s*"
     r"(?:pdf|excel|xlsx|csv|word|docx)(?:\s+dosyasi)?(?:\s+olarak)?\s+"
     r"(?:kaydet\w*|ver\w*|hazirla\w*|uret\w*|olustur\w*|indir\w*|cikar\w*)|"
-    r"\s*(?:ve\s+)?(?:bilgilerini|sonuclari|cevaplari)?\s*alt\s+alta\s+yaz\w*|"\
+    r"\s*(?:ve\s+)?(?:bilgilerini|sonuclari|cevaplari)?\s*alt\s+alta\s+yaz\w*|"
     r"\s*(?:ve\s+)?masaustune\s+kaydet\w*)\.?$",
     re.IGNORECASE,
 )
@@ -4183,7 +4192,7 @@ _TARGET_CONJUNCTION_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 _PROPER_ENTITY_PHRASE_RE = re.compile(
-    r"(?:[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü0-9'’-]{1,28}(?:\s+(?:[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü0-9'’-]{1,28}|ve)){0,5})"
+    r"[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü0-9'’-]{1,28}(?:\s+(?:[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü0-9'’-]{1,28}|ve)){0,5}"
 )
 _GENERIC_ENTITY_SKIP = {
     "istanbul", "türkiye", "turkiye", "bizim", "şirketimiz", "sirketimiz", "kurumumuz",
@@ -4290,7 +4299,7 @@ def _extract_clean_web_title(raw_title: str) -> str:
     txt = str(raw_title or "").strip()
     if not txt:
         return ""
-    return re.split(r"\s+(?:—|–|\||-)\s+", txt, maxsplit=1)[0].strip()
+    return re.split(r"\s+[—–|-]\s+", txt, maxsplit=1)[0].strip()
 
 
 def _web_entity_target_phrases(entity_tokens: list[str]) -> list[list[str]]:
@@ -4576,7 +4585,7 @@ _ADMIN_MODIFIER_RAW_RE = re.compile(
 )
 
 _LOCATION_LABEL_VALUE_RAW_RE = re.compile(
-    r"\b(?:il[çc]e(?:si|de|dir)?|konum(?:u)?|adres(?:i)?|yer(?:i|le[sş]imi)?|mahalle(?:si)?|semt(?:i)?|b[öo]lge(?:si)?|mevki(?:i)?|il(?:i)?)\s*"
+    r"\b(?:il[çc]e(?:si|de|dir)?|konumu?|adresi?|yer(?:i|le[sş]imi)?|mahallesi?|semti?|b[öo]lgesi?|mevkii?|ili?)\s*"
     r"[:=\-—–]\s*([^\n|;]+)",
     re.IGNORECASE,
 )
@@ -4590,7 +4599,7 @@ _CITY_GENITIVE_DISTRICT_RAW_RE = re.compile(
 )
 
 _APOSTROPHE_LOCATIVE_RAW_RE = re.compile(
-    r"([A-ZÇĞİÖŞÜ][a-zçğıöşü]{2,})\s*['’]\s*(?:n?[dt][ae](?:ki)?(?:d[ıiuü]r)?)\b"
+    r"([A-ZÇĞİÖŞÜ][a-zçğıöşü]{2,})\s*['’]\s*n?[dt][ae](?:ki)?(?:d[ıiuü]r)?\b"
 )
 
 _PLAIN_LOCATIVE_RAW_RE = re.compile(
@@ -4724,7 +4733,7 @@ def _extract_supporting_location_lines(
 
 def _isolate_entity_location_clauses(sent: str, entity_tokens: list[str]) -> str:
     """Tek cümlede saat gibi yardımcı hedef ifadeleri varsa yalnızca varlığa ait bölümleri bırakır."""
-    parts = [p.strip() for p in re.split(r"(?:;|\bolup\b|\bve\b(?=\s+[A-ZÇĞİÖŞÜ])|\bayrıca\b)", sent, flags=re.IGNORECASE) if p.strip()]
+    parts = [p.strip() for p in re.split(r";|\bolup\b|\bve\b(?=\s+[A-ZÇĞİÖŞÜ])|\bayrıca\b", sent, flags=re.IGNORECASE) if p.strip()]
     if len(parts) <= 1:
         return sent
     kept: list[str] = []
@@ -4770,7 +4779,7 @@ def _extract_answer_location_claims(
         return []
     masked_plain = re.sub(r"[*_`]", "", masked).strip()
     masked_plain = re.sub(
-        r"\(\s*(?:Kaynak(?:lar)?|Source)\s*:[^)]*\)|\[\s*(?:Kaynak(?:lar)?|Source)\s*:[^\]]*\]",
+        r"\(\s*(?:Kaynak(?:lar)?|Source)\s*:[^)]*\)|\[\s*(?:Kaynak(?:lar)?|Source)\s*:[^]]*]",
         " ",
         masked_plain,
         flags=re.IGNORECASE,

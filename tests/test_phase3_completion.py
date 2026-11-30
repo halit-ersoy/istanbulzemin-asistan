@@ -1,14 +1,16 @@
+from collections.abc import Iterator
 from unittest.mock import MagicMock
 import httpx
 import pytest
 from models.engine_model import EngineModel
 from models.ollama_model import OllamaModel
 from models.schemas import SecurityPolicy
-from services.deep_index_service import PROMPT_TEMPLATE_VERSION
+from services.deep_index_service import DeepIndexService, PROMPT_TEMPLATE_VERSION
+from workers.indexing_worker import IndexingWorker
 
 
 @pytest.fixture
-def engine(tmp_path):
+def engine(tmp_path) -> Iterator[EngineModel]:
     root = tmp_path / 'source'
     root.mkdir()
     (root/'report.md').write_text('# İş kapsamı\nTemel inşaatı 45 gün sürer. Bedel 12500 TL.\n', encoding='utf-8')
@@ -57,7 +59,7 @@ def test_generation_uses_local_schema_and_rejects_truncation(monkeypatch):
     model = OllamaModel()
     monkeypatch.setattr(model, 'is_available', lambda: True)
     call = MagicMock(return_value=httpx.Response(200, request=httpx.Request('POST','http://localhost'), json={'response':'{}','done':True,'done_reason':'length'}))
-    monkeypatch.setattr(httpx, 'post', call)
+    monkeypatch.setattr('httpx.post', call)
     with pytest.raises(RuntimeError):
         model.generate_structured_json('source', {'type':'object'})
     assert call.call_args.kwargs['trust_env'] is False
@@ -104,7 +106,8 @@ def test_profile_and_success_commit_together(engine, monkeypatch):
     c = engine.catalog._conn
     previous = c.execute('SELECT summary,analysis_state FROM section_profiles').fetchone()
     engine.ollama.generate_structured_json = MagicMock(return_value=output())
-    monkeypatch.setattr(engine.deep_index_service, '_record_run', MagicMock(side_effect=RuntimeError('disk failure')))
+    deep_index: DeepIndexService = engine.deep_index_service
+    monkeypatch.setattr(deep_index, '_record_run', MagicMock(side_effect=RuntimeError('disk failure')))
     assert engine.deep_index_service.process_pending_jobs(1)['failed_count'] == 1
     assert tuple(previous) == tuple(c.execute('SELECT summary,analysis_state FROM section_profiles').fetchone())
     assert engine.catalog.get_job_counts()['completed'] == 0
@@ -386,15 +389,17 @@ def test_start_worker_cycle_passes_live_model_digest(tmp_path, monkeypatch):
 
     vm = MainViewModel(allowed_roots=[tmp_path], db_path=tmp_path / 'digest_test.db')
     try:
-        monkeypatch.setattr(vm.engine.ollama, 'is_available', lambda: True)
-        monkeypatch.setattr(vm.engine.ollama, 'readiness', lambda: {'ready': True, 'model_digest': 'sha256-live'})
+        ollama: OllamaModel = vm.engine.ollama
+        worker: IndexingWorker = vm.jobs_vm.worker
+        monkeypatch.setattr(ollama, 'is_available', lambda: True)
+        monkeypatch.setattr(ollama, 'readiness', lambda: {'ready': True, 'model_digest': 'sha256-live'})
         captured = {}
 
         def _fake_cycle(**kwargs):
             captured.update(kwargs)
             return {'total_processed': 0}
 
-        monkeypatch.setattr(vm.jobs_vm.worker, 'run_worker_cycle', _fake_cycle)
+        monkeypatch.setattr(worker, 'run_worker_cycle', _fake_cycle)
         vm.jobs_vm.start_worker_cycle(max_jobs=10, max_seconds=None)
         assert captured['model_digest'] == 'sha256-live'
         assert captured['max_seconds'] is None

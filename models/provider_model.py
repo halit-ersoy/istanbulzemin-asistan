@@ -34,9 +34,12 @@ def _clean_excerpt_for_display(text: str) -> str:
     if not raw:
         return ""
     # Arka arkaya 6+ satır boyunca yalnızca 1-2 rakam varsa tek satırda birleştir
+    def _join_digit_run(m: re.Match[str]) -> str:
+        return "".join(re.findall(r"\d+", m.group(0)))
+
     raw = re.sub(
         r"(?:(?<=\n)|^)(\d{1,2})(?:\r?\n(\d{1,2})){5,}(?=\r?\n|$)",
-        lambda m: "".join(re.findall(r"\d+", m.group(0))),
+        _join_digit_run,
         raw,
     )
     # 3+ ardışık boş satırı tek boş satıra indir
@@ -611,7 +614,7 @@ class ProviderModel:
         cleaned = ProviderModel._strip_thinking_trace(text or "")
         if not cleaned:
             return None
-        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+        fenced = re.search(r"```(?:json)?\s*(\{.*?})\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
         candidates = [fenced.group(1)] if fenced else []
         candidates.append(cleaned)
         start = cleaned.find("{")

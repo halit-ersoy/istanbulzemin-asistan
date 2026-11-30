@@ -19,8 +19,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from models.engine_model import EngineModel
 from models.schemas import SecurityPolicy, StructuralElementType
 from services.document_structure_service import DocumentStructureService

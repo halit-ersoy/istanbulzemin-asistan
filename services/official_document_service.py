@@ -31,7 +31,6 @@ from services.pdf_export_service import (
     PdfExportService,
     derive_clean_pdf_title,
     detect_pdf_layout_preferences,
-    has_date_suppression_preference,
     resolve_pdf_document_date,
     sanitize_and_validate_date_value,
 )
@@ -752,8 +751,8 @@ def _extract_custom_duty_clause(
         ):
             continue
         if re.fullmatch(
-            r"(?:pdf\s*(?:olarak\s*)?(?:kaydet|ver|yap|hazirla)|once\s+bana\s+sor|tarihsiz\s*olsun|tarih\s*ekleme|"
-            r"bos\s+birak\w*|eksikleri\s+bos\s+birak\w*|ayrintili\s+(?:bir\s+)?yazi\s+olsun|detayli\s+(?:bir\s+)?yazi\s+olsun)",
+            r"pdf\s*(?:olarak\s*)?(?:kaydet|ver|yap|hazirla)|once\s+bana\s+sor|tarihsiz\s*olsun|tarih\s*ekleme|"
+            r"bos\s+birak\w*|eksikleri\s+bos\s+birak\w*|ayrintili\s+(?:bir\s+)?yazi\s+olsun|detayli\s+(?:bir\s+)?yazi\s+olsun",
             cl_norm,
         ):
             continue
@@ -914,7 +913,7 @@ def _extract_project_from_text(text: str) -> Optional[str]:
 
 _NEW_RECORD_LINE_RE = re.compile(
     r"^\s*(?:"
-    r"\d+\s*[\.\)\-]\s+"
+    r"\d+\s*[.)-]\s+"
     r"|[-*•]\s*(?:ad[ıi]\s*soyad[ıi]|personel|çalışan|calisan|isim)\s*[:\-]"
     r"|(?:ad[ıi]\s*soyad[ıi]|personel(?:\s+ad[ıi])?|çalışan|calisan|isim|görevlendirilen)\s*[:\-]"
     r"|---+|===+"
@@ -923,7 +922,7 @@ _NEW_RECORD_LINE_RE = re.compile(
 )
 
 _TC_LABEL_LINE_RE = re.compile(
-    r"(?:t\.?\s*c\.?|tckn|kimlik\s*(?:no|numara))",
+    r"t\.?\s*c\.?|tckn|kimlik\s*(?:no|numara)",
     flags=re.IGNORECASE,
 )
 
@@ -934,7 +933,7 @@ def _line_looks_like_tabular_or_list_row(line: str) -> bool:
         return False
     if "|" in s or "\t" in s or ";" in s:
         return True
-    if re.match(r"^\s*\d+\s*[\.\)]\s+", s):
+    if re.match(r"^\s*\d+\s*[.)]\s+", s):
         return True
     if re.match(r"^\s*[-*•]\s+[A-ZÇĞİÖŞÜ]", s) and not re.match(
         r"^\s*[-*•]\s*(?:ad[ıi]\s*soyad[ıi]|personel|çalışan|isim)\s*[:\-]",
@@ -2647,7 +2646,7 @@ class OfficialDocumentService:
                     person_ambiguous = True
                     for idx, c in enumerate(active_clusters, start=1):
                         distinguishing = [
-                            x
+                            str(x)
                             for x in (
                                 c.get("company_name"),
                                 c.get("project_or_site"),
@@ -3092,7 +3091,7 @@ class OfficialDocumentService:
             f1, f2 = extracted_findings[0], extracted_findings[1]
             m1 = f1["measures"][0] if f1["measures"] else None
             m2 = f2["measures"][0] if f2["measures"] else None
-            if m1 and m2:
+            if isinstance(m1, tuple) and isinstance(m2, tuple):
                 val1, unit1, phrase1 = m1
                 val2, unit2, phrase2 = m2
                 diff_val = abs(val2 - val1)
@@ -4012,7 +4011,7 @@ class OfficialDocumentService:
         question: str,
         core_entity: str,
         prompt_text: str,
-        candidates: Sequence[dict[str, Any]],
+        candidates: Sequence[Any],
         allow_web_search: bool = True,
         allow_archive_search: bool = True,
         provider: Optional[str] = None,
@@ -4176,9 +4175,9 @@ class OfficialDocumentService:
         if not draft:
             return None
         questions = self.catalog.list_official_document_questions(document_id)
-        safe_fields = dict(draft["fields"])
+        safe_fields: dict[str, Any] = {str(k): v for k, v in (draft.get("fields") or {}).items()}
         if safe_fields.get("tc_kimlik_no"):
-            safe_fields["tc_kimlik_no"] = mask_tc_kimlik_no(safe_fields["tc_kimlik_no"])
+            safe_fields["tc_kimlik_no"] = mask_tc_kimlik_no(str(safe_fields["tc_kimlik_no"]))
         return {
             "document_id": draft["document_id"],
             "task_id": draft["task_id"],
@@ -4305,16 +4304,18 @@ class OfficialDocumentService:
             if opt_id == "leave_blank" or eff_action == "leave_blank":
                 eff_action = "leave_blank"
 
-            fields = dict(draft["fields"])
-            provenance = dict(draft["provenance"])
-            options_ctx = dict(draft["options_context"])
+            fields: dict[str, Any] = {str(k): v for k, v in (draft.get("fields") or {}).items()}
+            provenance: dict[str, Any] = {str(k): v for k, v in (draft.get("provenance") or {}).items()}
+            options_ctx: dict[str, Any] = {str(k): v for k, v in (draft.get("options_context") or {}).items()}
             require_tc = bool(draft["require_tc_kimlik"])
             display_answer = ""
             answered_source = "user_provided"
 
             # Alan bazlı doğrulama ve güncelleme
             if field_id == "tc_source_conflict":
-                tc_sources = list(options_ctx.get("archive_tc_sources") or [])
+                tc_sources: list[dict[str, Any]] = [
+                    s for s in (options_ctx.get("archive_tc_sources") or []) if isinstance(s, dict)
+                ]
                 if eff_action == "leave_blank":
                     fields["tc_kimlik_no"] = ""
                     provenance["tc_kimlik_no"] = self._build_field_provenance("", "user_skipped", is_sensitive=True)
@@ -4539,7 +4540,9 @@ class OfficialDocumentService:
                     answered_source = "user_skipped"
                 else:
                     chosen_firm: Optional[dict[str, Any]] = None
-                    cand_firms = list(options_ctx.get("candidate_firms") or [])
+                    cand_firms: list[dict[str, Any]] = [
+                        cf for cf in (options_ctx.get("candidate_firms") or []) if isinstance(cf, dict)
+                    ]
                     if opt_id:
                         chosen_firm = next((cf for cf in cand_firms if cf.get("option_id") == opt_id), None)
                     if chosen_firm is not None:
@@ -4588,7 +4591,7 @@ class OfficialDocumentService:
                                 "card": self._question_row_to_card_payload(q_row, draft),
                             }
                         company_text = raw_text
-                        sig_in_line = re.search(r"(?:/|\|)\s*(?:yetkili\s*[:\-]?\s*)?(.+)$", raw_text, flags=re.IGNORECASE)
+                        sig_in_line = re.search(r"[/|]\s*(?:yetkili\s*[:\-]?\s*)?(.+)$", raw_text, flags=re.IGNORECASE)
                         if sig_in_line:
                             company_text = raw_text[: sig_in_line.start()].strip()
                             sig_raw = sig_in_line.group(1).strip()
@@ -4670,7 +4673,9 @@ class OfficialDocumentService:
                     answered_source = "user_provided"
 
             elif field_id == "assigned_person_choice":
-                cand_persons = list(options_ctx.get("candidate_persons") or [])
+                cand_persons: list[dict[str, Any]] = [
+                    cp for cp in (options_ctx.get("candidate_persons") or []) if isinstance(cp, dict)
+                ]
                 chosen_p = next((cp for cp in cand_persons if cp.get("option_id") == opt_id), None) if opt_id else None
                 if chosen_p is None and not raw_text:
                     return {
@@ -5659,17 +5664,17 @@ class OfficialDocumentService:
             built = self._general_pdf_builder(draft)
         else:
             built = self._default_build_general_pdf(draft, now=now)
-        pdf_res = dict(built["pdf_export"])
+        pdf_res: dict[str, Any] = {str(k): v for k, v in (built.get("pdf_export") or {}).items()}
         visible_title = str(built.get("title") or (draft.get("fields") or {}).get("topic_title") or "Belge")
         approved_md = str(built.get("markdown_text") or "").strip()
 
-        fields_to_save = dict(draft.get("fields") or {})
+        fields_to_save: dict[str, Any] = {str(k): v for k, v in (draft.get("fields") or {}).items()}
         if approved_md:
             fields_to_save["approved_markdown"] = approved_md
         fields_to_save["approved_title"] = visible_title
 
         pdf_verification = verify_pdf_against_draft(
-            pdf_res.get("file_path") or "",
+            str(pdf_res.get("file_path") or ""),
             draft,
             is_general_pdf=True,
         )
@@ -5685,7 +5690,7 @@ class OfficialDocumentService:
             pdf_export=pdf_res,
         ) or draft
 
-        fields = dict(updated_draft.get("fields") or {})
+        fields: dict[str, Any] = {str(k): v for k, v in (updated_draft.get("fields") or {}).items()}
         lang_raw = str(fields.get("language") or "tr")
         lang_disp = "Türkçe" if lang_raw == "tr" else ("İngilizce" if lang_raw == "en" else lang_raw)
         tone_disp = "Resmî" if fields.get("tone") == "formal" else "Sade"
@@ -5830,7 +5835,7 @@ class OfficialDocumentService:
             base_draft = self.catalog.get_official_document_draft(clean_linked_id)
         if base_draft is None and session_id and is_chat_wrapper:
             try:
-                sess_drafts = self.catalog.list_official_document_drafts(session_id=session_id, limit=10)
+                sess_drafts = self.catalog.list_session_document_drafts(session_id)[-10:]
             except Exception:
                 sess_drafts = []
             for d_cand in reversed(sess_drafts):
@@ -6441,7 +6446,7 @@ class OfficialDocumentService:
         append_chat_message: bool,
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
-        fields = dict(draft["fields"])
+        fields: dict[str, Any] = {str(k): v for k, v in (draft.get("fields") or {}).items()}
         require_tc = bool(draft["require_tc_kimlik"]) and not bool(fields.get("tc_suppressed"))
         revised_draft_md = str(fields.get("revised_draft_markdown") or "").strip()
 
@@ -6478,8 +6483,9 @@ class OfficialDocumentService:
             pdf_layout_mode = "official_letter"
             pdf_doc_type = "official_letter"
 
-        pdf_res = dict(
-            self.pdf_export.export_markdown_to_pdf(
+        pdf_res: dict[str, Any] = {
+            str(k): v
+            for k, v in self.pdf_export.export_markdown_to_pdf(
                 title=visible_title,
                 markdown_text=letter_md,
                 save_to_desktop=bool(draft.get("save_to_desktop")),
@@ -6491,8 +6497,8 @@ class OfficialDocumentService:
                 official_letter_date=None if fields.get("date_suppressed") else (fields.get("document_date") or None),
                 suppress_document_date=bool(fields.get("date_suppressed")),
                 now=now,
-            )
-        )
+            ).items()
+        }
 
         # İndirilen nihai PDF dosyasını açıp taslaktaki doğrulanmış kullanıcı talepleriyle karşılaştır
         pdf_verification = verify_pdf_against_draft(
@@ -6526,7 +6532,7 @@ class OfficialDocumentService:
             if fields.get("date_suppressed") or not pdf_res.get("document_date")
             else str(pdf_res.get("document_date"))
         )
-        sig_disp = " · ".join(x for x in (fields.get("signatory_name"), fields.get("signatory_title")) if x) or "Boş bırakıldı (imza alanı hazır)"
+        sig_disp = " · ".join(str(x) for x in (fields.get("signatory_name"), fields.get("signatory_title")) if x) or "Boş bırakıldı (imza alanı hazır)"
 
         if revised_draft_md:
             tc_val_disp = str(fields.get("tc_kimlik_no") or "").strip()

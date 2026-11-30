@@ -7,9 +7,25 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# IDE & İşletim Sistemi
-.idea/
+# IDE & İşletim Sistemi (yalnızca taşınabilir proje ayarları paylaşılır; kişisel/makineye özgü dosyalar hariç tutulur)
+.idea/*
+!.idea/modules.xml
+!.idea/sqldialects.xml
+!.idea/inspectionProfiles/
+.idea/inspectionProfiles/*
+!.idea/inspectionProfiles/Project_Default.xml
+.idea/dataSources.xml
+.idea/dataSources.local.xml
+.idea/dataSources/
+.idea/misc.xml
+.idea/workspace.xml
+.idea/vcs.xml
+.idea/db-forest-config.xml
+.idea/material_theme_project_new.xml
+.idea/codeStyles/
+.idea/shelf/
 *.iml
+!istanbulzemin-asistan.iml
 .DS_Store
 Thumbs.db
 

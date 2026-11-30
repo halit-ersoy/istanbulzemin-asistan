@@ -104,7 +104,7 @@ def _safe_text_cell_value(val: Any, *, allow_formula: bool = False) -> Any:
 
 def _write_cell_safe(ws: Worksheet, row_idx: int, col_idx: int, val: Any, *, allow_formula: bool = False) -> None:
     """Hücreyi birleşik hücre çakışması olmadan ve metin korumasıyla yazar."""
-    cell = ws.cell(row=row_idx, column=col_idx)
+    cell: Any = ws.cell(row=row_idx, column=col_idx)
     safe_val = _safe_text_cell_value(val, allow_formula=allow_formula)
     if isinstance(safe_val, str):
         cell.number_format = "@"
@@ -137,7 +137,7 @@ def _style_flat_table_sheet(
     # Başlık satırı stili
     ws.row_dimensions[header_row].height = 24
     for c_idx in range(1, max_col + 1):
-        cell = ws.cell(row=header_row, column=c_idx)
+        cell: Any = ws.cell(row=header_row, column=c_idx)
         cell.fill = HEADER_FILL
         cell.font = HEADER_FONT
         cell.border = HEADER_BORDER
@@ -149,7 +149,7 @@ def _style_flat_table_sheet(
         row_fill = ZEBRA_FILL if is_zebra else WHITE_FILL
         ws.row_dimensions[r_idx].height = 20
         for c_idx in range(1, max_col + 1):
-            cell = ws.cell(row=r_idx, column=c_idx)
+            cell: Any = ws.cell(row=r_idx, column=c_idx)
             cell.border = CELL_BORDER
             cell.fill = row_fill
             cell.font = BODY_FONT
@@ -292,6 +292,8 @@ def build_verified_bulk_excel(
 
     # 1) Özet sayfası
     ws_summary = wb.active
+    if not isinstance(ws_summary, Worksheet):
+        ws_summary = wb.create_sheet()
     ws_summary.title = sanitize_sheet_name("Özet", used_names)
     summary_headers = ["Alan", "Değer", "Açıklama"]
     for c_i, h in enumerate(summary_headers, start=1):
@@ -344,8 +346,9 @@ def build_verified_bulk_excel(
     event_sheet_name: Optional[str] = None
     event_columns: list[dict[str, str]] = list(dataset.get("event_columns") or [])
     if event_columns:
-        event_sheet_name = sanitize_sheet_name("Olaylar", used_names)
-        ws_events = wb.create_sheet(title=event_sheet_name)
+        ev_sheet_title = sanitize_sheet_name("Olaylar", used_names)
+        event_sheet_name = ev_sheet_title
+        ws_events = wb.create_sheet(title=ev_sheet_title)
         ev_keys = [c["key"] for c in event_columns]
         ev_labels = [c["label"] for c in event_columns]
         for c_i, label in enumerate(ev_labels, start=1):

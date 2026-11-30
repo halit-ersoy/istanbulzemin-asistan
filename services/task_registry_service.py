@@ -13,7 +13,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import threading
-import time
 from typing import Any, Optional, Sequence
 import uuid
 
@@ -47,8 +46,8 @@ def _parse_iso(ts: Optional[str]) -> Optional[float]:
 
 
 def _merge_source_versions(
-    existing: Sequence[dict[str, Any]],
-    new_items: Optional[Sequence[dict[str, Any]]],
+    existing: Sequence[Any],
+    new_items: Optional[Sequence[Any]],
 ) -> list[dict[str, Any]]:
     merged: dict[str, dict[str, Any]] = {}
     order: list[str] = []

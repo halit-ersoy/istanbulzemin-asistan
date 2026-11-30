@@ -1,7 +1,6 @@
 """Completion acceptance tests for phase 0/1/2, without model network calls."""
-from pathlib import Path
 from unittest.mock import MagicMock
-import json,zipfile
+import zipfile
 import pytest
 import openpyxl
 from docx import Document
@@ -38,7 +37,8 @@ def test_confident_ocr_does_not_rotate_needlessly():
 
 
 def test_auto_ocr_only_receives_missing_pages_and_keeps_native_text(monkeypatch,tmp_path):
-    adapter=MagicMock();adapter.convert.return_value={'pages':[(2,'Recovered second page 12500 USD.')],
+    adapter=MagicMock()
+    adapter.convert.return_value={'pages':[(2,'Recovered second page 12500 USD.')],
         'document':{'selected_pages':[2]},'ocr_enabled':True,'status':'success','errors':[]}
     svc=DocumentStructureService(pdf_backend='auto',docling_adapter=adapter)
     monkeypatch.setattr(svc,'_native_pdf_pages',lambda path:[(1,'# Native\nOriginal first page.'),(2,'')])
@@ -60,7 +60,7 @@ def test_structural_elements_and_real_word_footnotes(tmp_path):
     path=tmp_path/'notes.docx';doc=Document();doc.add_heading('Contract',0)
     doc.add_paragraph('Terms apply.');doc.add_paragraph('- Listed condition.')
     table=doc.add_table(rows=2,cols=2);table.cell(0,0).merge(table.cell(0,1)).text='Merged heading'
-    table.cell(1,0).text='Item';table.cell(1,1).text='20 EUR';doc.save(path)
+    table.cell(1,0).text='Item';table.cell(1,1).text='20 EUR';doc.save(str(path))
     with zipfile.ZipFile(path) as z:files={n:z.read(n) for n in z.namelist()}
     files['word/document.xml']=files['word/document.xml'].replace(b'Terms apply.</w:t>',b'Terms apply.</w:t><w:footnoteReference w:id="1"/>')
     files['word/footnotes.xml']=b'<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:t>Source footnote.</w:t></w:r></w:p></w:footnote></w:footnotes>'
@@ -111,7 +111,8 @@ def test_source_hierarchy_and_original_are_version_bound(engine):
 
 
 def test_evaluation_records_measurements_without_claiming_acceptance(engine):
-    e,path=engine;data={'name':'Pilot','status':'draft','questions':[
+    e,path=engine
+    data={'name':'Pilot','status':'draft','questions':[
         {'question_id':'q1','question':'Foundation report','expected_file_path':str(path)},
         {'question_id':'q2','question':'zxqnovalue submarine quasar','should_abstain':True}]}
     result=EvaluationSuiteService(e).run(data)

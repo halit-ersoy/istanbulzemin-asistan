@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
 
-from models.schemas import ConfidentialityLevel, FileCategory
+from models.schemas import FileCategory
 from services.answer_validation import (
     detect_contradicted_missing_info_claims,
     detect_entity_amount_mismatches,
@@ -22,10 +23,8 @@ from services.answer_validation import (
 from services.web_search_service import WebSearchService
 from tests._mock_model_helpers import install_offline_mock_provider
 from tests.test_multi_person_profile_010 import (
-    _DummyOllama,
     _DummyProvider,
     _build_temp_app,
-    _extract_done_payload,
     _seed_text_doc,
 )
 
@@ -67,7 +66,7 @@ class _CountingFakeWebSearch(WebSearchService):
 
     def search_and_extract_with_status(
         self,
-        queries: list[str],
+        queries: Sequence[str] | list[str],
         max_results_per_query: int = 4,
         fetch_top_pages: int = 2,
     ) -> dict[str, Any]:
@@ -169,7 +168,7 @@ def test_011_clock_fixed_advancing_midnight_year_hour_only_utc_and_doc_date_coun
         if "ARAÇ SONUCU (get_current_time)" not in prompt:
             tz = "UTC" if "UTC" in q_part else "Europe/Istanbul"
             return json.dumps({"tool": "get_current_time", "args": {"timezone": tz}}, ensure_ascii=False)
-        m_clk = re.search(r"\[ARAÇ SONUCU \(get_current_time\)\]\n(\{.*?\})", prompt, flags=re.DOTALL)
+        m_clk = re.search(r"\[ARAÇ SONUCU \(get_current_time\)]\n(\{.*?})", prompt, flags=re.DOTALL)
         clk = json.loads(m_clk.group(1)) if m_clk else {}
         if "Sadece saati yaz" in q_part:
             return str(clk.get("time_hh_mm") or "")

@@ -184,6 +184,7 @@ class ExtractorModel:
             page_texts: list[str] = []
             empty_pages = 0
             chunk_idx = 0
+            num_pages = 0
 
             if use_fitz:
                 doc = _pymupdf.open(path_str)
@@ -201,7 +202,8 @@ class ExtractorModel:
                             health_status=FileHealthStatus.EMPTY,
                             status_detail="PDF içerisinde sayfa bulunmuyor.",
                         )
-                    for page_num, page in enumerate(doc, start=1):
+                    for page_num in range(1, num_pages + 1):
+                        page = doc.load_page(page_num - 1)
                         page_txt = (page.get_text("text") or "").strip()
                         if len(page_txt) < 15:
                             empty_pages += 1

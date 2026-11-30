@@ -17,19 +17,19 @@ from __future__ import annotations
 
 import io
 import math
-import os
+import operator
 import re
 import shutil
 import subprocess
 import tempfile
 import zipfile
+from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional
 
 import openpyxl
 from lxml import etree
-from openpyxl.cell.cell import Cell
 from openpyxl.formula import Tokenizer
 from openpyxl.formula.tokenizer import Token
 from openpyxl.formatting.formatting import ConditionalFormattingList
@@ -875,7 +875,9 @@ class _WorkbookFormulaEvaluator:
 
     def __init__(self, wb: openpyxl.Workbook) -> None:
         self.wb = wb
-        self.sheet_map: dict[str, Worksheet] = {ws.title.casefold(): ws for ws in wb.worksheets}
+        self.sheet_map: dict[str, Worksheet] = {
+            str(ws.title).casefold(): ws for ws in wb.worksheets if isinstance(ws, Worksheet)
+        }
         self.cache: dict[tuple[str, str], Any] = {}
         self.visiting: set[tuple[str, str]] = set()
 
@@ -939,7 +941,7 @@ class _WorkbookFormulaEvaluator:
         cell = ws[norm_coord]
         val = cell.value
         if isinstance(val, ArrayFormula):
-            formula_text = val.text
+            formula_text = str(val.text or "")
         elif isinstance(val, str) and val.startswith("="):
             formula_text = val
         else:
@@ -947,7 +949,7 @@ class _WorkbookFormulaEvaluator:
 
         self.visiting.add(key)
         try:
-            computed = self.evaluate_formula(formula_text, ws.title)
+            computed = self.evaluate_formula(formula_text, str(ws.title))
             self.cache[key] = computed
             return computed
         finally:
@@ -1197,32 +1199,28 @@ class _WorkbookFormulaEvaluator:
         elif right is None and isinstance(left, str):
             right = ""
 
-        if isinstance(left, str) and isinstance(right, str):
-            l_cmp: Any = left.casefold()
-            r_cmp: Any = right.casefold()
-        elif isinstance(left, (int, float)) and not isinstance(left, bool) and isinstance(right, (int, float)) and not isinstance(right, bool):
-            l_cmp = float(left)
-            r_cmp = float(right)
-        else:
-            l_cmp = left
-            r_cmp = right
+        cmp_ops = {
+            "=": operator.eq,
+            "<>": operator.ne,
+            "<": operator.lt,
+            "<=": operator.le,
+            ">": operator.gt,
+            ">=": operator.ge,
+        }
+        fn = cmp_ops.get(op)
+        if fn is None:
+            raise _UnsupportedFormula(f"Karşılaştırma hatası: {op}")
 
+        if isinstance(left, str) and isinstance(right, str):
+            return bool(fn(left.casefold(), right.casefold()))
+        if isinstance(left, (int, float)) and not isinstance(left, bool) and isinstance(right, (int, float)) and not isinstance(right, bool):
+            return bool(fn(float(left), float(right)))
         try:
-            if op == "=":
-                return l_cmp == r_cmp
-            if op == "<>":
-                return l_cmp != r_cmp
-            if op == "<":
-                return l_cmp < r_cmp
-            if op == "<=":
-                return l_cmp <= r_cmp
-            if op == ">":
-                return l_cmp > r_cmp
-            if op == ">=":
-                return l_cmp >= r_cmp
+            lhs_any: Any = left
+            rhs_any: Any = right
+            return bool(fn(lhs_any, rhs_any))
         except TypeError:
             return op == "<>"
-        raise _UnsupportedFormula(f"Karşılaştırma hatası: {op}")
 
     def _iter_numeric_args(self, args: list[Any]) -> list[float]:
         nums: list[float] = []
@@ -1296,7 +1294,7 @@ class _WorkbookFormulaEvaluator:
         if name == "SUMPRODUCT":
             if not args:
                 raise _UnsupportedFormula("SUMPRODUCT boş")
-            arrays: list[list[float]] = []
+            arrays: list[Sequence[float]] = []
             for a in args:
                 if isinstance(a, _RangeValue):
                     arrays.append([
@@ -1754,6 +1752,8 @@ def build_corporate_excel_report(
 
     wb = openpyxl.Workbook()
     ws_ozet = wb.active
+    if not isinstance(ws_ozet, Worksheet):
+        ws_ozet = wb.create_sheet("Özet", 0)
     ws_ozet.title = "Özet"
     ws_veriler = wb.create_sheet("Veriler")
     ws_hesap = wb.create_sheet("Hesaplamalar")
@@ -2089,7 +2089,7 @@ def build_corporate_excel_report(
         chart.set_categories(cats_ref)
         chart.width = 16
         chart.height = 9
-        ws_ozet.add_chart(chart, "F4")
+        ws_ozet.add_chart(chart, anchor="F4")
 
     # ------------------------------------------------------------------
     # Sayfa 5: Kontroller (Eksik alanlar, tutarsızlıklar, doğrulama)

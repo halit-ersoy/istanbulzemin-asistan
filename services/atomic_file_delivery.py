@@ -83,8 +83,9 @@ def atomic_verified_copy_to_reserved(
     tmp_path = (dest_path.parent / tmp_name).resolve()
 
     try:
+        from typing import IO, cast
         with open(src_path, "rb") as rf, open(tmp_path, "wb") as wf:
-            shutil.copyfileobj(rf, wf, length=65536)
+            shutil.copyfileobj(rf, cast(IO[bytes], wf), length=65536)
             wf.flush()
             os.fsync(wf.fileno())
 

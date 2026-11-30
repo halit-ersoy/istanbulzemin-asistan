@@ -93,8 +93,11 @@ def test_stage2a_tokenizer_preserves_string_literals_and_function_names():
 
 
 def test_stage2a_shifts_defined_names_tables_cf_charts_and_lower_merges(tmp_path: Path):
+    from openpyxl.worksheet.worksheet import Worksheet
+
     wb = openpyxl.Workbook()
     ws = wb.active
+    assert isinstance(ws, Worksheet)
     ws.title = "Veri"
     ws.append(["Kalem", "Tutar", "Not"])
     ws.append(["Sondaj", 100, "Grup Notu"])
@@ -123,7 +126,10 @@ def test_stage2a_shifts_defined_names_tables_cf_charts_and_lower_merges(tmp_path
 
     wb2 = openpyxl.load_workbook(out_path, data_only=False)
     try:
+        from openpyxl.worksheet.worksheet import Worksheet
+
         ws2 = wb2["Veri"]
+        assert isinstance(ws2, Worksheet)
         assert ws2["A1"].value == "Proje Tablosu"
         assert ws2["B6"].value == "=SUM(B4:B5)"
         merges = {str(r) for r in ws2.merged_cells.ranges}
@@ -131,7 +137,7 @@ def test_stage2a_shifts_defined_names_tables_cf_charts_and_lower_merges(tmp_path
         assert wb2.defined_names["Tutarlar"].attr_text == "Veri!$B$4:$B$5"
         assert [t.ref for t in ws2.tables.values()] == ["A3:C6"]
         assert [str(cf.sqref) for cf in ws2.conditional_formatting] == ["B4:B5"]
-        s0 = ws2._charts[0].series[0]
+        s0 = getattr(ws2, "_charts")[0].series[0]
         assert s0.val.numRef.f == "'Veri'!$B$4:$B$5"
         assert s0.cat.numRef.f == "'Veri'!$A$4:$A$5"
     finally:
@@ -139,8 +145,11 @@ def test_stage2a_shifts_defined_names_tables_cf_charts_and_lower_merges(tmp_path
 
 
 def test_stage2a_idempotent_second_style_and_polish_even_on_single_column(tmp_path: Path):
+    from openpyxl.worksheet.worksheet import Worksheet
+
     wb = openpyxl.Workbook()
     ws = wb.active
+    assert isinstance(ws, Worksheet)
     ws.title = "TekSutun"
     ws.append(["Deger"])
     ws.append([100])
@@ -171,8 +180,11 @@ def test_stage2a_idempotent_second_style_and_polish_even_on_single_column(tmp_pa
 
 
 def test_stage2a_preserves_explicit_text_format_and_leading_zeros(tmp_path: Path):
+    from openpyxl.worksheet.worksheet import Worksheet
+
     wb = openpyxl.Workbook()
     ws = wb.active
+    assert isinstance(ws, Worksheet)
     ws.append(["Kişi", "TC Kimlik No", "Sicil Kodu", "Telefon", "Ozel Metin Kod"])
     ws.append(["Ali Veli", "11537478422", "001245", "05321234567", "123456"])
     ws["E2"].number_format = "@"

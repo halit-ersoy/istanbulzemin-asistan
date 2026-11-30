@@ -12,7 +12,6 @@ from typing import Iterator
 from unittest.mock import MagicMock
 
 import httpx
-import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
@@ -287,7 +286,7 @@ def test_client_disconnect_propagates_cancel_event_and_unblocks_followup(tmp_pat
             turn_idx["n"] += 1
             if turn_idx["n"] == 1:
                 ce = kwargs.get("cancel_event")
-                assert ce is not None
+                assert isinstance(ce, threading.Event)
                 captured_cancel["ev"] = ce
                 yield {"type": "status", "stage": "plan", "task_id": "task-abort-1", "message": "Uzun görev başladı"}
                 ce.wait(timeout=5.0)

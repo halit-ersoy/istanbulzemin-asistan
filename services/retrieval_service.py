@@ -683,6 +683,7 @@ class RetrievalService:
         )
         use_qdrant = False
         q_blocked_reason: Optional[str] = None
+        aligned_q: list[float] = list(query_vector)
         if has_qdrant:
             q_ok, aligned_q, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
             q_blocked_reason = q_stat.get("fallback_reason")
@@ -822,6 +823,7 @@ class RetrievalService:
         if not rows:
             return []
         use_sqlite_vec = False
+        aligned_q: list[float] = list(query_vector)
         if not use_qdrant and not q_blocked_reason:
             s_ok, aligned_q, _ = self._check_sqlite_compatibility(
                 query, query_vector, rows, query_model=query_model

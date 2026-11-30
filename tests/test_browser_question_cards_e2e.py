@@ -126,7 +126,8 @@ class _MinimalWS:
 
     def recv_text(self) -> str:
         fragments = bytearray()
-        while True:
+        fin = False
+        while not fin:
             b1, b2 = self._recv_exact(2)
             fin = (b1 & 0x80) != 0
             opcode = b1 & 0x0F
@@ -144,11 +145,13 @@ class _MinimalWS:
                 raise EOFError("WebSocket close")
             if opcode == 0x9:
                 self.sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
+                fin = False
                 continue
             if opcode in (0x1, 0x2, 0x0):
                 fragments.extend(data)
-                if fin:
-                    return fragments.decode("utf-8", errors="replace")
+            else:
+                fin = False
+        return fragments.decode("utf-8", errors="replace")
 
     def close(self) -> None:
         try:
@@ -201,7 +204,7 @@ class _CDPBrowser:
                 time.sleep(0.15)
         if not ws_url:
             raise RuntimeError("Chrome CDP bağlantısı kurulamadı.")
-        self.ws = _MinimalWS(ws_url, timeout=20.0)
+        self.ws = _MinimalWS(str(ws_url), timeout=20.0)
         self.send("Page.enable")
         self.send("Runtime.enable")
         self.send(

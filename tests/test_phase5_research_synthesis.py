@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -11,10 +12,11 @@ import pytest
 from models.engine_model import EngineModel
 from models.provider_model import ProviderModel
 from models.schemas import ConfidentialityLevel, ResearchStrategy, SecurityPolicy
+from services.vector_store_service import VectorStoreService
 
 
 @pytest.fixture
-def faz5_engine(tmp_path: Path) -> EngineModel:
+def faz5_engine(tmp_path: Path) -> Iterator[EngineModel]:
     archive = tmp_path / "archive"
     archive.mkdir()
     (archive / "kadikoy_zemin.md").write_text(
@@ -60,7 +62,7 @@ def test_provider_ollama_think_false_and_localhost_guard(monkeypatch):
         req = httpx.Request("POST", url)
         return httpx.Response(200, request=req, json={"response": "Yerel sentez cevabı"})
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr("httpx.post", fake_post)
     provider = ProviderModel(SecurityPolicy())
     out = provider._post_ollama_generate("Test sorusu")
 
@@ -116,7 +118,8 @@ def test_research_agent_abstains_on_ungrounded_dense_qdrant_hits(faz5_engine: En
     # Simulate dense 768-dim Qdrant returning low-similarity unrelated hit
     from services.retrieval_service import MultiLevelSearchResult
 
-    monkeypatch.setattr(faz5_engine.vector_store, "collection_dim", lambda: 768)
+    vs: VectorStoreService = faz5_engine.vector_store
+    monkeypatch.setattr(vs, "collection_dim", lambda: 768)
     fake_hit = MultiLevelSearchResult(
         level=3,
         doc_id=1,

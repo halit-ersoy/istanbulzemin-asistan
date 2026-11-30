@@ -95,7 +95,7 @@ def build_mock_assistant_response(prompt: str, *, allow_single_person: bool = Fa
     # 1. Araç sonucu geri döndüyse modeli taklit ederek nihai metni sun
     tool_results = list(
         re.finditer(
-            r"\[ARAÇ SONUCU \(([^)]+)\)\]\n(.*?)(?=\n\n\[(?:ASİSTAN|ARAÇ SONUCU|SİSTEM)|\n\nYANIT VEYA ARAÇ ÇAĞRISI:|$)",
+            r"\[ARAÇ SONUCU \(([^)]+)\)]\n(.*?)(?=\n\n\[(?:ASİSTAN|ARAÇ SONUCU|SİSTEM)|\n\nYANIT VEYA ARAÇ ÇAĞRISI:|$)",
             turn_suffix,
             flags=re.DOTALL,
         )
@@ -113,15 +113,15 @@ def build_mock_assistant_response(prompt: str, *, allow_single_person: bool = Fa
         } or (last_tool == "edit_session_draft" and last_body.startswith("Durum:")):
             cleaned = re.sub(r"^Durum:\s*\S+\n?", "", last_body).strip()
             cleaned = re.sub(
-                r"\n?\[ETKİLEŞİMLİ KART BEKLENİYOR \([^)]*\):.*?\]\s*(?=\n\[ÜRETİLEN DOSYALAR:|$)",
+                r"\n?\[ETKİLEŞİMLİ KART BEKLENİYOR \([^)]*\):.*?]\s*(?=\n\[ÜRETİLEN DOSYALAR:|$)",
                 "",
                 cleaned,
                 flags=re.DOTALL,
             ).strip()
-            cleaned = re.sub(r"\n?\[ÜRETİLEN DOSYALAR:[^\]]*\]\s*$", "", cleaned, flags=re.DOTALL).strip()
+            cleaned = re.sub(r"\n?\[ÜRETİLEN DOSYALAR:[^]]*]\s*$", "", cleaned, flags=re.DOTALL).strip()
             return cleaned
         if last_tool == "edit_session_draft":
-            cleaned = re.sub(r"\n*\[PDF oluşturuldu:[^\]]+\]\s*$", "", last_body).strip()
+            cleaned = re.sub(r"\n*\[PDF oluşturuldu:[^]]+]\s*$", "", last_body).strip()
             return cleaned
         if last_tool in {"read_archive_document", "search_archive"}:
             return last_body

@@ -10,14 +10,12 @@ import sys
 import time
 from typing import Any
 from unittest.mock import patch
-from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 import pytest
 
 from models.catalog_model import CatalogModel
 from models.engine_model import EngineModel
-from models.ollama_model import OllamaModel
 from models.schemas import SecurityPolicy
 from models.settings_model import validate_archive_root_isolation
 from services.archive_watcher_service import ArchiveWatcherService, WorkerLockConflictError, is_ignored_archive_path
@@ -1208,14 +1206,17 @@ def test_qdrant_activation_failure_update_preserves_v1_restart_and_auto_recovers
         doc_path.write_text(f"{v2_token}: Güncel zemin taşıma gücü 900 kPa.", encoding="utf-8")
         run2 = watcher.start_background_scan([archive], run_kind="file_update", wait_for_discovery=True)
         run2_id = run2["run_id"]
-        assert _wait_until(
-            lambda: (
-                (r2 := (client.get(f"/api/archive/runs/{run2_id}").json() or {})).get("current_stage") == "activation_pending"
-                and (ops := (client.get("/api/archive/operations").json() or {})).get("active_run") is None
+
+        def _check_v2_pending() -> bool:
+            r2 = client.get(f"/api/archive/runs/{run2_id}").json() or {}
+            ops = client.get("/api/archive/operations").json() or {}
+            return (
+                r2.get("current_stage") == "activation_pending"
+                and ops.get("active_run") is None
                 and (ops.get("focus_run") or {}).get("current_stage") == "activation_pending"
-            ),
-            timeout=12.0,
-        )
+            )
+
+        assert _wait_until(_check_v2_pending, timeout=12.0)
 
         # Katalogda v2 active görünse bile searchable_version_id hâlâ v1 ve vector_status='activation_pending'
         docs_mid = client.get("/api/archive/documents").json()
@@ -1567,14 +1568,17 @@ def test_qdrant_activation_ack_timeout_preserves_v1_and_candidate_limit_before_r
         doc_path.write_text(_make_multichunk_v2_text(shared_phrase, v2_token), encoding="utf-8")
         run2 = vm.archive_ops_vm.watcher.start_background_scan([archive], run_kind="file_update", wait_for_discovery=True)
         run2_id = run2["run_id"]
-        assert _wait_until(
-            lambda: (
-                (r2 := (client.get(f"/api/archive/runs/{run2_id}").json() or {})).get("current_stage") == "activation_pending"
-                and (ops := (client.get("/api/archive/operations").json() or {})).get("active_run") is None
+
+        def _check_v2_pending2() -> bool:
+            r2 = client.get(f"/api/archive/runs/{run2_id}").json() or {}
+            ops = client.get("/api/archive/operations").json() or {}
+            return (
+                r2.get("current_stage") == "activation_pending"
+                and ops.get("active_run") is None
                 and (ops.get("focus_run") or {}).get("current_stage") == "activation_pending"
-            ),
-            timeout=12.0,
-        )
+            )
+
+        assert _wait_until(_check_v2_pending2, timeout=12.0)
 
         docs_mid = client.get("/api/archive/documents").json()
         v2_id = int(docs_mid[0]["active_version_id"])
@@ -1751,14 +1755,17 @@ def test_sqlite_publish_commit_failure_preserves_v1_restart_and_auto_recovers(
         doc_path.write_text(_make_multichunk_v2_text(shared_phrase, v2_token), encoding="utf-8")
         run2 = vm.archive_ops_vm.watcher.start_background_scan([archive], run_kind="file_update", wait_for_discovery=True)
         run2_id = run2["run_id"]
-        assert _wait_until(
-            lambda: (
-                (r2 := (client.get(f"/api/archive/runs/{run2_id}").json() or {})).get("current_stage") == "activation_pending"
-                and (ops := (client.get("/api/archive/operations").json() or {})).get("active_run") is None
+
+        def _check_v2_pending3() -> bool:
+            r2 = client.get(f"/api/archive/runs/{run2_id}").json() or {}
+            ops = client.get("/api/archive/operations").json() or {}
+            return (
+                r2.get("current_stage") == "activation_pending"
+                and ops.get("active_run") is None
                 and (ops.get("focus_run") or {}).get("current_stage") == "activation_pending"
-            ),
-            timeout=12.0,
-        )
+            )
+
+        assert _wait_until(_check_v2_pending3, timeout=12.0)
 
         docs_mid = client.get("/api/archive/documents").json()
         v2_id = int(docs_mid[0]["active_version_id"])
@@ -2136,7 +2143,7 @@ def test_watcher_start_does_not_block_on_initial_root_walk(tmp_path: Path):
     engine = EngineModel(security_policy=SecurityPolicy(allowed_roots=[archive]), db_path=db_path)
     _mock_dense_embeddings(engine, dim=8)
     vm = MainViewModel(engine=engine)
-    watcher = vm.archive_ops_vm.watcher
+    watcher: ArchiveWatcherService = vm.archive_ops_vm.watcher
 
     def _slow_walk(*args: Any, **kwargs: Any):
         time.sleep(2.5)

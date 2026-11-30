@@ -63,7 +63,7 @@ class AnalyticsService:
             unit = "%"
 
         # Rakamlar ve ayraçlar dışındakileri temizle
-        clean = re.sub(r"[^\d,\.\-]", "", text)
+        clean = re.sub(r"[^\d,.-]", "", text)
         if not clean:
             return None, unit
 
@@ -189,16 +189,14 @@ class AnalyticsService:
                         if cell_obj and cell_obj.get("column_header") and self._looks_like_header_text(cell_obj["column_header"]):
                             candidate_name = str(cell_obj["column_header"]).strip()
                             break
-                if not candidate_name:
-                    sample_cell = next((by_row[r].get(c_idx) for r in sorted_rows if by_row[r].get(c_idx)), None)
-                    candidate_name = self._col_letter_from_addr(sample_cell["cell_address"] if sample_cell else "", c_idx)
+                sample_cell = next((by_row[r].get(c_idx) for r in sorted_rows if by_row[r].get(c_idx)), None)
+                resolved_name = candidate_name or self._col_letter_from_addr(sample_cell["cell_address"] if sample_cell else "", c_idx)
 
-                if candidate_name in used_names:
-                    sample_cell = next((by_row[r].get(c_idx) for r in sorted_rows if by_row[r].get(c_idx)), None)
+                if resolved_name in used_names:
                     suffix = self._col_letter_from_addr(sample_cell["cell_address"] if sample_cell else "", c_idx)
-                    candidate_name = f"{candidate_name} ({suffix})"
-                used_names.add(candidate_name)
-                sheet_headers[c_idx] = candidate_name
+                    resolved_name = f"{resolved_name} ({suffix})"
+                used_names.add(resolved_name)
+                sheet_headers[c_idx] = resolved_name
 
             # Vertical aggregates summarize prior rows; horizontal SUM is a normal
             # calculated column. A blank row after a total ends this table block.
@@ -218,7 +216,7 @@ class AnalyticsService:
                         if "tarih" not in normalize_turkish(name):
                             continue
                         value = str(row_cells.get(c_idx, {}).get("raw_value", ""))
-                        if value and not re.search(r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[./]\d{1,2}[./]\d{4})", value):
+                        if value and not re.search(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[./]\d{1,2}[./]\d{4}", value):
                             incompatible = True
                     if incompatible:
                         break
@@ -306,7 +304,7 @@ class AnalyticsService:
                 recognized_values.extend(matches)
                 if len(matches) > 1 and " veya " not in q:
                     raise ValueError(f"{column} için birden fazla koşul var; VE/VEYA seçimi gerekli.")
-                filters.append(lambda row, col=column, vals=matches: normalize_turkish(str(row.get(col, ''))).strip() in vals)
+                filters.append(lambda row, col=column, vals=frozenset(matches): normalize_turkish(str(row.get(col, ''))).strip() in vals)
                 labels.append(f"{column}: {', '.join(sorted(matches))}")
         years = set(re.findall(r"(?<![\w-])(?:19|20)\d{2}(?![\w-])", q))
         if years:
@@ -358,7 +356,7 @@ class AnalyticsService:
         if target_column not in table.headers:
             raise ValueError(f"Sütun bulunamadı: {target_column}")
         contributing_cells: list[dict[str, Any]] = []
-        values: list[float] = []
+        values: list[Decimal] = []
         detected_unit: Optional[str] = None
 
         for idx, row in enumerate(table.rows, start=1):
@@ -398,15 +396,15 @@ class AnalyticsService:
             )
 
         if op == "SUM":
-            result = sum(values)
+            result = sum(values, Decimal("0"))
         elif op == "AVG":
-            result = sum(values) / len(values)
+            result = sum(values, Decimal("0")) / Decimal(len(values))
         elif op == "MIN":
             result = min(values)
         elif op == "MAX":
             result = max(values)
         elif op == "COUNT":
-            result = float(len(values))
+            result = Decimal(len(values))
         else:
             raise ValueError(f"Desteklenmeyen işlem türü: {operation}")
 

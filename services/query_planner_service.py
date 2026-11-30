@@ -83,8 +83,8 @@ _PUBLIC_FACT_CUES_RE = re.compile(
 )
 
 _DOC_REF_RE = re.compile(
-    r"(?:\b[\w\-.]+\.(?:txt|md|pdf|docx?|xlsx?|csv)\b|"
-    r"\b(?:belge\w*|dosya\w*|tutanak\w*|tutana[gğ]\w*|sozlesme\w*|rapor\w*|fatura\w*|bildirge\w*|dilekce\w*|yaz[ıi](?:s[ıi]|y[ıi]|da|dan|na|lar\w*|n[ıi]n)?|form\w*|ek\w*|teblig\w*)\b)",
+    r"\b[\w\-.]+\.(?:txt|md|pdf|docx?|xlsx?|csv)\b|"
+    r"\b(?:belge\w*|dosya\w*|tutanak\w*|tutana[gğ]\w*|sozlesme\w*|rapor\w*|fatura\w*|bildirge\w*|dilekce\w*|yaz[ıi](?:s[ıi]|y[ıi]|da|dan|na|lar\w*|n[ıi]n)?|form\w*|ek\w*|teblig\w*)\b",
     re.IGNORECASE,
 )
 
@@ -291,8 +291,8 @@ class QueryPlannerService:
             "timezone": tz_name,
         }
 
+    @staticmethod
     def _extract_target_entity_and_qualifier(
-        self,
         text: str,
         *,
         prepared_context: Optional[Any] = None,
@@ -328,7 +328,7 @@ class QueryPlannerService:
             return False
 
         phrase_matches = re.findall(
-            r"(?:[A-ZÇĞİÖŞÜ][a-zçğıöşü0-9'’-]+(?:\s+(?:ve|ile|de|da)?\s*[A-ZÇĞİÖŞÜ][a-zçğıöşü0-9'’-]+)*)",
+            r"[A-ZÇĞİÖŞÜ][a-zçğıöşü0-9'’-]+(?:\s+(?:ve|ile|de|da)?\s*[A-ZÇĞİÖŞÜ][a-zçğıöşü0-9'’-]+)*",
             clean,
         )
         best_phrase: Optional[str] = None

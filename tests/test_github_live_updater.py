@@ -6,12 +6,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import time
 
 from fastapi.testclient import TestClient
 
-from scripts.github_live_updater import check_and_apply_live_update, run_git
+from scripts.github_live_updater import check_and_apply_live_update
 from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 

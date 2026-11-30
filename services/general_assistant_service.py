@@ -38,8 +38,6 @@ from services.bulk_research_service import BulkResearchService
 from services.chat_title_service import ChatTitleService
 from services.clock_service import DEFAULT_TIMEZONE, get_current_time_info
 from services.conversation_context_service import (
-    ConversationContextService,
-    _split_clean_paragraphs,
     expand_paragraph_deterministically,
     shorten_paragraph_deterministically,
 )
@@ -57,7 +55,6 @@ from services.pdf_export_service import (
 from services.person_field_table_service import (
     PersonFieldTableService,
     parse_explicit_person_field_request,
-    parse_multi_person_profile_request,
     parse_person_profile_request,
 )
 from services.python_executor_service import PythonExecutorService
@@ -142,7 +139,9 @@ class GeneralAssistantService:
                 if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
             ]
             if positional:
-                return lambda: provider_fn(timezone_name)
+                def _call(_fn: Callable[..., datetime] = provider_fn, _tz: str = timezone_name) -> datetime:
+                    return _fn(_tz)
+                return _call
         except (TypeError, ValueError):
             pass
         return provider_fn
@@ -595,7 +594,7 @@ class GeneralAssistantService:
                 rows.append({
                     "row_index": len(rows),
                     "person_name": p_name,
-                    "assigned_doc_id": int(p_doc_id) if p_doc_id is not None else None,
+                    "assigned_doc_id": int(str(p_doc_id)) if p_doc_id is not None else None,
                     "date_hint": None,
                     "date_hints": [],
                     "sgk_hint": None,
@@ -751,10 +750,10 @@ class GeneralAssistantService:
                 return "run_python", {"code": fenced_code}
 
         candidates: list[str] = []
-        tc_match = re.search(r"<tool_call>\s*(\{.*\})\s*</tool_call>", raw, flags=re.DOTALL | re.IGNORECASE)
+        tc_match = re.search(r"<tool_call>\s*({.*})\s*</tool_call>", raw, flags=re.DOTALL | re.IGNORECASE)
         if tc_match:
             candidates.append(tc_match.group(1))
-        fenced = re.search(r"```(?:json|tool)?\s*(\{.*\})\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
+        fenced = re.search(r"```(?:json|tool)?\s*({.*})\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
         if fenced:
             candidates.append(fenced.group(1))
         candidates.append(raw)
@@ -797,7 +796,7 @@ class GeneralAssistantService:
             t_name = t_match.group(1).strip()
             if t_name.lower() == "run_python":
                 code_match = re.search(
-                    r'"(?:code|script)"\s*:\s*"(.*)"\s*\}+\s*(?:</tool_call>|```)?\s*$',
+                    r'"(?:code|script)"\s*:\s*"(.*)"\s*}+\s*(?:</tool_call>|```)?\s*$',
                     sub,
                     flags=re.DOTALL,
                 )
@@ -852,7 +851,7 @@ class GeneralAssistantService:
             return {"tool_calls": tool_calls, "final_answer": None, "subgoals": [], "action": "tool_calls", "expect_file": None}
 
         candidates: list[str] = []
-        fenced = re.search(r"```(?:json|tool)?\s*([\[{].*[\]}])\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
+        fenced = re.search(r"```(?:json|tool)?\s*([\[{].*[]}])\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
         if fenced:
             candidates.append(fenced.group(1).strip())
         candidates.append(raw)
@@ -920,7 +919,7 @@ class GeneralAssistantService:
                     if tool_calls:
                         return {"tool_calls": tool_calls, "final_answer": None, "subgoals": [], "action": "tool_calls", "expect_file": None}
                 elif isinstance(parsed_val, dict):
-                    seq_vals = [parsed_val]
+                    seq_vals: list[Any] = [parsed_val]
                     seq_vals.extend(_iter_sequential_json(decoder, s[idx0:], parsed_end))
                     if len(seq_vals) >= 2:
                         seq_calls: list[tuple[str, dict[str, Any]]] = []
@@ -1207,17 +1206,19 @@ class GeneralAssistantService:
         """Metin içindeki eski firma unvanını (ve varsa kısa kök adını) güncel firma unvanıyla değiştirir."""
         if not text or not old_company or not new_company or old_company == new_company:
             return text
-        updated = re.sub(re.escape(old_company), new_company, text, flags=re.IGNORECASE)
+        old_comp_s = str(old_company)
+        new_comp_s = str(new_company)
+        updated = re.sub(re.escape(old_comp_s), new_comp_s, text, flags=re.IGNORECASE)
         if updated == text:
             # Ticari unvan eki olmadan geçmişse (ör. "Kuzey Zemin Mühendislik") onu da güncelle
             old_core = re.sub(
                 r"\s+(?:A\.?\s*Ş\.?|A\.?\s*S\.?|Ltd\.?\s*Şti\.?|Ltd\.?\s*Sti\.?|Limited\s+Şirketi|Anonim\s+Şirketi)\s*$",
                 "",
-                old_company,
+                old_comp_s,
                 flags=re.IGNORECASE,
             ).strip()
             if len(old_core) >= 6:
-                updated = re.sub(re.escape(old_core), new_company, text, flags=re.IGNORECASE)
+                updated = re.sub(re.escape(old_core), new_comp_s, text, flags=re.IGNORECASE)
         return updated
 
     def _try_resolve_session_continuity_turn(
@@ -1581,7 +1582,7 @@ class GeneralAssistantService:
             if (replace_expl or replace_idx is not None) and prose_indices:
                 target_block_i: Optional[int] = None
                 if replace_idx is not None:
-                    eff_p = (len(prose_indices) - 1) if replace_idx == -1 else int(replace_idx)
+                    eff_p = (len(prose_indices) - 1) if replace_idx == -1 else int(str(replace_idx))
                     if 0 <= eff_p < len(prose_indices):
                         target_block_i = prose_indices[eff_p]
                 elif replace_expl:
@@ -1625,7 +1626,7 @@ class GeneralAssistantService:
             # 2b) Belirli bir paragrafın kısaltılması istendiyse YALNIZCA o paragrafı kısalt, diğerlerini AYNEN koru!
             shorten_idx = instr.get("shorten_paragraph_index")
             if shorten_idx is not None and prose_indices and not (replace_expl and replacement_text):
-                eff_idx = (len(prose_indices) - 1) if shorten_idx == -1 else int(shorten_idx)
+                eff_idx = (len(prose_indices) - 1) if shorten_idx == -1 else int(str(shorten_idx))
                 if 0 <= eff_idx < len(prose_indices):
                     blk_i = prose_indices[eff_idx]
                     structured_blocks[blk_i]["text"] = shorten_paragraph_deterministically(
@@ -2776,7 +2777,7 @@ class GeneralAssistantService:
             d_status = str(d_payload.get("status") or "completed")
             d_cov = dict(d_payload.get("coverage") or {})
             d_answer = str(d_payload.get("answer_text") or "").strip()
-            d_cits = list(d_payload.get("citations") or [])
+            d_cits: list[Any] = list(d_payload.get("citations") or [])
             if d_cits:
                 d_cits = enrich_citations(d_cits, self.engine.catalog)
                 for c in d_cits:
@@ -2946,6 +2947,7 @@ class GeneralAssistantService:
                 "rejected_namesakes": list(tool_meta_acc["archive_namesake_files"]),
             }
 
+        turn_error: Optional[str] = None
         step = 0
         while step < max_steps:
             if _is_cancelled():
@@ -3097,17 +3099,19 @@ class GeneralAssistantService:
                                     streamed_raw_tokens = True
                                     turn_buf = ""
                     elif ev_type == "error":
-                        turn_error = str(ev.get("message") or "Model akışı tamamlanamadı.")
-                        notes.append(turn_error)
+                        err_msg = str(ev.get("message") or "Model akışı tamamlanamadı.")
+                        turn_error = err_msg
+                        notes.append(err_msg)
                         stream_error = True
                         if ev.get("truncated"):
                             stream_truncated = True
-                        stream_warnings.append(turn_error)
+                        stream_warnings.append(err_msg)
             except Exception as exc:
-                turn_error = f"Seçili model çağrısı başarısız oldu: {exc}"
-                notes.append(turn_error)
+                exc_msg = f"Seçili model çağrısı başarısız oldu: {exc}"
+                turn_error = exc_msg
+                notes.append(exc_msg)
                 stream_error = True
-                stream_warnings.append(turn_error)
+                stream_warnings.append(exc_msg)
 
             if is_cancelled or _is_cancelled():
                 is_cancelled = True
@@ -3541,12 +3545,17 @@ class GeneralAssistantService:
                         structured_expected_output = "pdf"
 
                     if isinstance(turn_tool_meta.get("delegated_payload"), dict):
-                        cont_res = dict(turn_tool_meta["delegated_payload"])
+                        cont_res: dict[str, Any] = {
+                            str(k): v for k, v in turn_tool_meta["delegated_payload"].items()
+                        }
                         cont_res.setdefault("provider_used", "official_document_workflow")
-                        cont_res.setdefault(
-                            "document_type",
-                            (cont_res.get("pdf_export") or {}).get("document_type") or "plain",
-                        )
+                        pdf_exp_meta = cont_res.get("pdf_export")
+                        doc_type_fb = (
+                            pdf_exp_meta.get("document_type")
+                            if isinstance(pdf_exp_meta, dict)
+                            else None
+                        ) or "plain"
+                        cont_res.setdefault("document_type", doc_type_fb)
                         result_text = _merge_delegated_result("edit_session_draft", cont_res)
 
                     if new_sources:
@@ -3560,10 +3569,16 @@ class GeneralAssistantService:
                         yield {"type": "sources", "sources": list(sources)}
 
                     if norm_tool == "run_python":
-                        last_exec = executed_scripts[-1] if executed_scripts else {"ok": False, "returncode": -1, "status": "failed"}
-                        out_count = len(last_exec.get("created_outputs") or [])
+                        last_exec: dict[str, Any] = (
+                            executed_scripts[-1]
+                            if executed_scripts
+                            else {"ok": False, "returncode": -1, "status": "failed"}
+                        )
+                        raw_outs = last_exec.get("created_outputs")
+                        out_list = list(raw_outs) if isinstance(raw_outs, (list, tuple)) else []
+                        out_count = len(out_list)
                         notes.append(
-                            f"Python çalıştırıldı (exit={last_exec['returncode']})"
+                            f"Python çalıştırıldı (exit={last_exec.get('returncode')})"
                             + (f" · {out_count} dosya üretildi" if file_made else "")
                         )
                         if last_exec.get("ok") and (out_count > 0 or bool(created_outputs)):
@@ -3572,7 +3587,9 @@ class GeneralAssistantService:
                                     w for w in stream_warnings if w not in transient_python_warnings
                                 ]
                                 transient_python_warnings.clear()
-                        for exec_w in last_exec.get("warnings") or []:
+                        raw_warns = last_exec.get("warnings")
+                        exec_warns = [str(w) for w in raw_warns] if isinstance(raw_warns, (list, tuple)) else []
+                        for exec_w in exec_warns:
                             if exec_w not in stream_warnings:
                                 stream_warnings.append(exec_w)
                             if not last_exec.get("ok") and exec_w not in transient_python_warnings:
@@ -3601,7 +3618,7 @@ class GeneralAssistantService:
                                 active_task_id,
                                 "produce",
                                 output_data={
-                                    "created_outputs": list(last_exec.get("created_outputs") or []),
+                                    "created_outputs": out_list,
                                     "task_dir": last_exec.get("task_dir"),
                                     "manifest_path": last_exec.get("manifest_path"),
                                 },
@@ -3609,12 +3626,14 @@ class GeneralAssistantService:
                             )
                             completed_tool_steps.add("produce")
                         else:
-                            fail_msg = "; ".join(last_exec.get("warnings") or []) or str(last_exec.get("stderr") or "Python başarısız.")
+                            fail_msg = "; ".join(exec_warns) or str(last_exec.get("stderr") or "Python başarısız.")
+                            raw_rej = last_exec.get("rejected_outputs")
+                            rej_list = list(raw_rej) if isinstance(raw_rej, (list, tuple)) else []
                             self.task_registry.fail_step(
                                 active_task_id,
                                 "produce",
                                 fail_msg[:400],
-                                output_data={"rejected_outputs": list(last_exec.get("rejected_outputs") or [])},
+                                output_data={"rejected_outputs": rej_list},
                             )
                     elif norm_tool == "get_current_time":
                         clk_meta = turn_tool_meta.get("clock_info")
@@ -4615,7 +4634,8 @@ class GeneralAssistantService:
                     if fb_calcs:
                         fb_kwargs["calculations"] = fb_calcs
                 pdf_info = self.pdf_export.export_markdown_to_pdf(**fb_kwargs)
-                created_outputs.append(pdf_info)
+                if isinstance(pdf_info, dict):
+                    created_outputs.append(pdf_info)
                 notes.append("Yedek PDF dönüştürücü ile PDF hazırlandı.")
                 self.task_registry.complete_step(active_task_id, "produce", output_data={"created_outputs": [pdf_info]})
                 completed_tool_steps.add("produce")

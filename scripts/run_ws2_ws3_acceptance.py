@@ -33,9 +33,7 @@ if str(ROOT) not in sys.path:
 from fastapi.testclient import TestClient
 
 from models.catalog_model import CatalogModel, normalize_turkish
-from models.engine_model import EngineModel
 from models.ollama_model import OllamaModel
-from models.schemas import SecurityPolicy
 from models.settings_model import archive_roots, resolve_ollama_models_dir, resolve_runtime_profile
 from scripts.evaluate_eg2_pilot import PILOT_EG2_EVAL_QUESTIONS
 from services.answer_validation import (
@@ -359,7 +357,7 @@ def finalize_ws2() -> dict[str, Any]:
 
     sorted_lat = sorted(latencies_ms)
     passed = (top1_hits >= 72) and (top5_hits >= 78) and (crit_top5_hits == crit_total)
-    report = {
+    report: dict[str, Any] = {
         "workstream": "WS2",
         "timestamp": _now_iso(),
         "dataset": str(EVAL_PATH.relative_to(ROOT)).replace("\\", "/"),

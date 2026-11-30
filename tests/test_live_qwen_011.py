@@ -15,7 +15,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import pytest
 from fastapi.testclient import TestClient
@@ -47,7 +47,7 @@ class _FakePublicWeb(WebSearchService):
 
     def search_and_extract_with_status(
         self,
-        queries: list[str],
+        queries: Sequence[str] | list[str],
         max_results_per_query: int = 4,
         fetch_top_pages: int = 2,
     ) -> dict[str, Any]:

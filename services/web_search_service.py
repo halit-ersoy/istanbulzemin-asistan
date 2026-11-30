@@ -20,7 +20,6 @@ import typing
 from typing import Any, Callable, Optional, Sequence
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
-import httpcore
 from httpcore._backends.sync import SyncBackend, SyncStream
 from httpcore._exceptions import ConnectError, ConnectTimeout, map_exceptions
 import httpx
@@ -55,7 +54,7 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def is_public_ip(ip_val: str | ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+def is_public_ip(ip_val: str | ipaddress.IPv4Address | ipaddress.IPv6Address | object) -> bool:
     """IPv4 veya IPv6 adresinin gerçekten genel (routable) internet adresi olduğunu doğrular."""
     if isinstance(ip_val, str):
         raw = ip_val.strip()
@@ -73,10 +72,12 @@ def is_public_ip(ip_val: str | ipaddress.IPv4Address | ipaddress.IPv6Address) ->
         return False
 
     if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            return is_public_ip(ip.ipv4_mapped)
-        if ip.sixtofour is not None:
-            return is_public_ip(ip.sixtofour)
+        v4_mapped = ip.ipv4_mapped
+        if v4_mapped is not None:
+            return is_public_ip(v4_mapped)
+        six_to_four = ip.sixtofour
+        if six_to_four is not None:
+            return is_public_ip(six_to_four)
         if ip.teredo is not None:
             return False
         if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL or ip in _DISCARD_PREFIX:
@@ -229,7 +230,10 @@ class _PinnedSyncBackend(SyncBackend):
         family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
         target = (str(ip_obj), int(port), 0, 0) if family == socket.AF_INET6 else (str(ip_obj), int(port))
         opts = list(socket_options or [])
-        exc_map = {socket.timeout: ConnectTimeout, OSError: ConnectError}
+        exc_map: dict[type[Exception], type[Exception]] = {
+            socket.timeout: ConnectTimeout,
+            OSError: ConnectError,
+        }
 
         with map_exceptions(exc_map):
             sock = socket.socket(family, socket.SOCK_STREAM)
@@ -344,7 +348,7 @@ class WebSearchService:
 
         client, backend = self._build_pinned_client(eff_timeout)
         try:
-            while True:
+            while redirects_done <= eff_redirects:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return {
@@ -518,6 +522,17 @@ class WebSearchService:
             }
         finally:
             client.close()
+        return {
+            "ok": False,
+            "status_code": 0,
+            "url": current_url,
+            "headers": {},
+            "text": "",
+            "bytes_read": 0,
+            "redirects": redirects_done,
+            "accessed_at": _utc_now_iso(),
+            "error": "too_many_redirects",
+        }
 
     def _use_legacy_monkeypatched_http(self, method: str) -> bool:
         if self.transport is not None or self.dns_resolver is not None:

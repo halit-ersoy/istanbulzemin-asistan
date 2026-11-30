@@ -25,7 +25,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional, Sequence
+from typing import Any, Iterator, Optional
 
 from models.catalog_model import CatalogModel, normalize_turkish
 from services.atomic_file_delivery import atomic_deliver_file

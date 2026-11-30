@@ -30,13 +30,10 @@ from typing import Any, Callable, Optional
 from models.catalog_model import CatalogModel, normalize_turkish
 from models.ollama_model import LocalModelCancelled, LocalModelUnavailable, OllamaModel
 from models.schemas import (
-    DocumentProfileCard,
     ExtractedFactRecord,
     FactType,
     JobStatus,
     JobType,
-    ProcessingJobRecord,
-    SectionProfileCard,
 )
 from services.answer_validation import (
     _fold_tr,
@@ -53,14 +50,12 @@ SCHEMA_VERSION = "schema-v2"
 MAX_VALIDATION_RETRIES = 2
 
 _DATE_OR_DURATION_RE = re.compile(
-    r"(?:"
     r"\d{1,2}[./-]\d{1,2}[./-]\d{2,4}"
     r"|\b(?:19|20)\d{2}\b"
     r"|\b\d+(?:[.,]\d+)?\s*(?:gün|gun|ay|yıl|yil|hafta|saat|dakika|dk|dönem|donem|vade)\b"
     r"|\b(?:ocak|şubat|subat|mart|nisan|mayıs|mayis|haziran|temmuz|ağustos|agustos|eylül|eylul|ekim|kasım|kasim|aralık|aralik)\b"
     r"|\b(?:bir|iki|üç|uc|dört|dort|beş|bes|altı|alti|yedi|sekiz|dokuz|on|yirmi|otuz|kırk|kirk|elli)\s+(?:gün|gun|ay|yıl|yil|hafta|hesap\s+dönemi|hesap\s+donemi|dönem|donem)\b"
-    r"|\b(?:yıllık|yillik|aylık|aylik|haftalık|haftalik|günlük|gunluk)\b"
-    r")",
+    r"|\b(?:yıllık|yillik|aylık|aylik|haftalık|haftalik|günlük|gunluk)\b",
     re.IGNORECASE,
 )
 
@@ -70,7 +65,7 @@ _NON_DATE_STATUS_RE = re.compile(
 )
 
 _META_PURPOSE_RE = re.compile(
-    r"(?:bölümleri\s+özetle|bolumleri\s+ozetle|arşiv\s+analiz|arsiv\s+analiz|anlam\s+kartı\s+oluştur|anlam\s+karti\s+olustur|section\s+profile|document\s+profile)",
+    r"bölümleri\s+özetle|bolumleri\s+ozetle|arşiv\s+analiz|arsiv\s+analiz|anlam\s+kartı\s+oluştur|anlam\s+karti\s+olustur|section\s+profile|document\s+profile",
     re.IGNORECASE,
 )
 
@@ -168,7 +163,7 @@ class DeepIndexService:
         self.ollama = ollama or OllamaModel()
         self.profile_service = profile_service or DocumentProfileService(catalog=catalog)
         self.enable_grouped_batching: bool = bool(enable_grouped_batching)
-        self.should_stop = lambda: False
+        self.should_stop: Callable[[], bool] = lambda: False
         self.on_progress: Optional[Callable[[dict[str, Any]], None]] = None
         self._init_storage_tables()
 
@@ -337,7 +332,7 @@ class DeepIndexService:
                 json.dumps(output, ensure_ascii=False),
             ),
         )
-        return int(cur.lastrowid)
+        return int(cur.lastrowid or 0)
 
     @staticmethod
     def _split_content_segments(content: str, max_chars: int) -> list[tuple[int, str]]:
@@ -907,8 +902,10 @@ class DeepIndexService:
         cell_line = ""
         if cell_refs:
             preview = "; ".join(
-                f"{c.get('sheet') + '!' if c.get('sheet') else ''}{c.get('cell_address')}"
-                f"{' (' + c['column_header'] + ')' if c.get('column_header') else ''}: {c.get('value')}"
+                (f"{c.get('sheet')}!" if c.get("sheet") else "")
+                + f"{c.get('cell_address')}"
+                + (f" ({c.get('column_header')})" if c.get("column_header") else "")
+                + f": {c.get('value')}"
                 for c in cell_refs[:12]
             )
             cell_line = f"İlgili Hücre Referansları: {preview}\n"

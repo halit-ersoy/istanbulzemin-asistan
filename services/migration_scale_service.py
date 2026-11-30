@@ -31,7 +31,6 @@ from typing import Any, Callable, Optional, Sequence
 import uuid
 
 from models.catalog_model import CatalogModel
-from models.extractor_model import ExtractorModel
 from models.filesystem_model import FilesystemModel
 from models.schemas import (
     FileCategory,
@@ -43,10 +42,9 @@ from models.schemas import (
     SecurityPolicy,
 )
 from services.backup_service import BackupService
-from services.document_structure_service import DocumentStructureService
 from services.ingestion_service import IngestionService, PIPELINE_VERSION
 from services.pilot_audit_service import audit_pilot_catalog
-from services.vector_store_service import VectorStoreService, sync_catalog_vectors
+from services.vector_store_service import VectorStoreService
 
 
 @dataclass
@@ -523,9 +521,10 @@ class MigrationScaleService:
         return round(total / (1024 * 1024), 4)
 
     def _qdrant_size_mb(self) -> float:
-        if not self.vector_store or not getattr(self.vector_store, "storage_path", None):
+        spath = getattr(self.vector_store, "storage_path", None) if self.vector_store else None
+        if not spath:
             return 0.0
-        qdir = Path(self.vector_store.storage_path)
+        qdir = Path(spath)
         if not qdir.exists():
             return 0.0
         total = 0

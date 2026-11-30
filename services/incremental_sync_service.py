@@ -14,11 +14,10 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from models.catalog_model import CatalogModel
 from models.extractor_model import ExtractorModel
-from models.filesystem_model import FilesystemModel
 from models.schemas import (
     IncrementalSyncReport,
     NetworkShareConfig,
@@ -40,7 +39,7 @@ class IncrementalSyncService:
         extractor: Optional[ExtractorModel] = None,
         scanner_service: Optional[NetworkScannerService] = None,
         structure_service: Optional[DocumentStructureService] = None,
-        vector_store: Optional[object] = None,
+        vector_store: Optional[Any] = None,
     ) -> None:
         self.catalog = catalog
         self.security_policy = security_policy or SecurityPolicy()

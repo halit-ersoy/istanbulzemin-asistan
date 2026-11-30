@@ -9,7 +9,7 @@ from pathlib import Path
 import os
 import threading
 import time
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, Sequence
 
 from models.engine_model import EngineModel
 from services.conversation_context_service import (
@@ -237,11 +237,8 @@ class QueryViewModel:
         coverage = payload.get("coverage") if isinstance(payload.get("coverage"), dict) else {}
         calculations = payload.get("calculations") if isinstance(payload.get("calculations"), list) else []
         warnings = payload.get("warnings") if isinstance(payload.get("warnings"), list) else []
-        interactive_cards = (
-            payload.get("interactive_cards")
-            if isinstance(payload.get("interactive_cards"), list)
-            else []
-        )
+        raw_cards = payload.get("interactive_cards")
+        interactive_cards: list[Any] = list(raw_cards) if isinstance(raw_cards, list) else []
         saved_msg = self.engine.catalog.append_chat_message(
             session_id=session_id,
             role="assistant",
@@ -874,7 +871,7 @@ class QueryViewModel:
         assumptions: Optional[list[dict[str, Any]]] = None,
         calculation_specs: Optional[list[dict[str, Any]]] = None,
         citations: Optional[list[dict[str, Any]]] = None,
-        calculations: Optional[list[dict[str, Any]]] = None,
+        calculations: Optional[Sequence[Any]] = None,
         warnings: Optional[list[str]] = None,
         inconsistencies: Optional[list[str]] = None,
         coverage: Optional[dict[str, Any]] = None,
@@ -882,7 +879,6 @@ class QueryViewModel:
         enforce_verified: bool = False,
     ) -> dict[str, Any]:
         from datetime import datetime
-        import shutil
         import uuid
         from services.excel_formatter import build_corporate_excel_report
         from services.pdf_export_service import sanitize_pdf_filename
@@ -1381,9 +1377,10 @@ class QueryViewModel:
                                 model_name="person_field_table_workflow",
                                 meta_label=meta_str,
                             )
-                        ev = {"type": "done", "payload": payload}
+                        done_ev: dict[str, Any] = {"type": "done", "payload": payload}
                         if is_replay:
-                            ev["idempotent_replay"] = True
+                            done_ev["idempotent_replay"] = True
+                        ev = done_ev
                     elif ev.get("type") == "cancelled" and ev.get("payload"):
                         payload = dict(ev.get("payload") or {})
                         if sid and not ev.get("idempotent_replay"):

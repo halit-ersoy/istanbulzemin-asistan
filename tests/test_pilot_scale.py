@@ -81,6 +81,7 @@ def test_faz10_03_cli_scan_supports_custom_db_pdf_backend_and_relations(tmp_path
     )
 
     out = capsys.readouterr().out
+    assert isinstance(out, str)
     assert "[1/1]" in out and "%100.0" in out
     assert custom_db.exists()
     cat = CatalogModel(db_path=custom_db)
@@ -173,7 +174,7 @@ def test_faz10_06_single_pass_pdf_extraction_avoids_duplicate_reader(tmp_path: P
         open_count += 1
         return orig_reader(*args, **kwargs)
 
-    monkeypatch.setattr(dss, "PdfReader", counting_reader)
+    monkeypatch.setattr("services.document_structure_service.PdfReader", counting_reader)
     svc = dss.DocumentStructureService(pdf_backend="native")
     res = svc.extract_structured(pdf_path)
 
@@ -183,7 +184,6 @@ def test_faz10_06_single_pass_pdf_extraction_avoids_duplicate_reader(tmp_path: P
 
 def test_faz10_07_cli_scan_fast_mode_skips_remote_embeddings(tmp_path: Path, monkeypatch, capsys):
     """CLI scan --fast bayrağı Ollama HTTP embedding çağrılarını atlayıp FTS5, hücreler ve ilişkileri hızlıca indekslemelidir."""
-    import httpx
     import openpyxl
     from models.catalog_model import CatalogModel
     from models.ollama_model import OllamaModel
@@ -198,7 +198,7 @@ def test_faz10_07_cli_scan_fast_mode_skips_remote_embeddings(tmp_path: Path, mon
         post_calls.append(str(url))
         raise AssertionError(f"--fast modunda Ollama HTTP çağrısı yapılmamalı: {url}")
 
-    monkeypatch.setattr(httpx, "post", fail_if_embed_post)
+    monkeypatch.setattr("httpx.post", fail_if_embed_post)
 
     sample_dir = tmp_path / "fast_sample"
     sample_dir.mkdir()
@@ -208,6 +208,7 @@ def test_faz10_07_cli_scan_fast_mode_skips_remote_embeddings(tmp_path: Path, mon
     )
     wb = openpyxl.Workbook()
     ws = wb.active
+    assert ws is not None
     ws.title = "Kesif"
     ws.append(["Proje_Kodu", "Kalem", "Tutar_TL"])
     ws.append(["IZM-2026-888", "Fore Kazik", 125000])
@@ -224,6 +225,7 @@ def test_faz10_07_cli_scan_fast_mode_skips_remote_embeddings(tmp_path: Path, mon
     )
 
     out = capsys.readouterr().out
+    assert isinstance(out, str)
     assert "Hızlı Yerel 512d (--fast)" in out
     assert post_calls == []
 

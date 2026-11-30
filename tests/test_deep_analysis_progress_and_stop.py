@@ -12,7 +12,8 @@ from unittest.mock import MagicMock
 import httpx
 from fastapi.testclient import TestClient
 
-from models.schemas import JobStatus, JobType
+from models.ollama_model import OllamaModel
+from models.schemas import JobType
 from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
@@ -102,11 +103,11 @@ def test_live_progress_speed_eta_stages_and_segments_during_execution(tmp_path: 
     (archive / "doc1.md").write_text("# Doc 1\nİlk belge içeriği 100 TL.\n", encoding="utf-8")
     (archive / "doc2.md").write_text("# Doc 2\n" + ("Uzun metin bloğu. " * 900), encoding="utf-8")
 
+    release_doc2_seg2 = threading.Event()
     vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "live_prog.db")
     try:
         vm.engine.scan_and_index([archive])
         entered_doc2_seg2 = threading.Event()
-        release_doc2_seg2 = threading.Event()
         call_counter = {"n": 0}
 
         def _fake_json(prompt, json_schema, fallback_data=None):
@@ -122,8 +123,9 @@ def test_live_progress_speed_eta_stages_and_segments_during_execution(tmp_path: 
             time.sleep(0.12)
             return _make_doc_out("Belge özeti.")
 
-        vm.engine.ollama.generate_structured_json = MagicMock(side_effect=_fake_json)
-        monkeypatch.setattr(vm.engine.ollama, "is_available", lambda: False)
+        ollama: OllamaModel = vm.engine.ollama
+        ollama.generate_structured_json = MagicMock(side_effect=_fake_json)
+        monkeypatch.setattr(ollama, "is_available", lambda: False)
 
         app = create_app(vm)
         client = TestClient(app)
@@ -182,11 +184,12 @@ def test_safe_stop_aborts_streaming_ollama_and_preserves_segments_and_retries(tm
         sec_row = vm.engine.catalog._conn.execute("SELECT id, content FROM sections LIMIT 1").fetchone()
         assert len(sec_row["content"]) > 6000  # Multi-segment
 
-        monkeypatch.setattr(vm.engine.ollama, "is_available", lambda: True)
-        monkeypatch.setattr(vm.engine.ollama, "_fetch_tags", lambda timeout=2.0: [])
+        ollama: OllamaModel = vm.engine.ollama
+        monkeypatch.setattr(ollama, "is_available", lambda: True)
+        monkeypatch.setattr(ollama, "_fetch_tags", lambda timeout=2.0: [])
         monkeypatch.setattr("workers.indexing_worker.sync_catalog_vectors", lambda *a, **kw: None)
         monkeypatch.setattr(
-            vm.engine.ollama,
+            ollama,
             "readiness",
             lambda: {"ready": True, "service_available": True, "model_digest": None},
         )
@@ -231,7 +234,7 @@ def test_safe_stop_aborts_streaming_ollama_and_preserves_segments_and_retries(tm
                 ]
             yield _FakeStreamResp(lines)
 
-        monkeypatch.setattr(httpx, "stream", _fake_stream)
+        monkeypatch.setattr("httpx.stream", _fake_stream)
 
         app = create_app(vm)
         client = TestClient(app)
@@ -280,7 +283,7 @@ def test_safe_stop_aborts_streaming_ollama_and_preserves_segments_and_retries(tm
                 '{"response": ' + __import__("json").dumps(__import__("json").dumps(out, ensure_ascii=False)) + ', "done": true}'
             ])
 
-        monkeypatch.setattr(httpx, "stream", _resume_stream)
+        monkeypatch.setattr("httpx.stream", _resume_stream)
         res_start2 = client.post("/api/jobs/start")
         assert res_start2.status_code == 200
         vm.jobs_vm._thread.join(timeout=6.0)
@@ -307,16 +310,17 @@ def test_pre_start_stop_race_condition_does_not_clear_stop_signal(tmp_path: Path
         entered_readiness = threading.Event()
         release_readiness = threading.Event()
 
-        monkeypatch.setattr(vm.engine.ollama, "is_available", lambda: True)
+        ollama: OllamaModel = vm.engine.ollama
+        monkeypatch.setattr(ollama, "is_available", lambda: True)
 
         def _slow_readiness():
             entered_readiness.set()
             release_readiness.wait(timeout=6.0)
             return {"ready": True, "service_available": True, "model_digest": None}
 
-        monkeypatch.setattr(vm.engine.ollama, "readiness", _slow_readiness)
+        monkeypatch.setattr(ollama, "readiness", _slow_readiness)
         model_mock = MagicMock(side_effect=AssertionError("Model must not be called after pre-start stop"))
-        vm.engine.ollama.generate_structured_json = model_mock
+        ollama.generate_structured_json = model_mock
 
         app = create_app(vm)
         client = TestClient(app)
@@ -350,9 +354,10 @@ def test_model_not_installed_aborts_cleanly_without_burning_retries(tmp_path: Pa
     vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "missing_model.db")
     try:
         vm.engine.scan_and_index([archive])
-        monkeypatch.setattr(vm.engine.ollama, "is_available", lambda: True)
+        ollama: OllamaModel = vm.engine.ollama
+        monkeypatch.setattr(ollama, "is_available", lambda: True)
         monkeypatch.setattr(
-            vm.engine.ollama,
+            ollama,
             "readiness",
             lambda: {"ready": False, "service_available": True, "model_digest": None},
         )
@@ -442,11 +447,12 @@ def test_live_stream_thinking_and_generating_progress_and_fast_prepare(tmp_path:
         assert (time.perf_counter() - t0) < 2.0
         assert vm.engine.catalog.get_current_index_version_id() == v_id
 
-        monkeypatch.setattr(vm.engine.ollama, "is_available", lambda: True)
-        monkeypatch.setattr(vm.engine.ollama, "_fetch_tags", lambda timeout=2.0: [])
+        ollama: OllamaModel = vm.engine.ollama
+        monkeypatch.setattr(ollama, "is_available", lambda: True)
+        monkeypatch.setattr(ollama, "_fetch_tags", lambda timeout=2.0: [])
         monkeypatch.setattr("workers.indexing_worker.sync_catalog_vectors", lambda *a, **kw: None)
         monkeypatch.setattr(
-            vm.engine.ollama,
+            ollama,
             "readiness",
             lambda: {"ready": True, "service_available": True, "model_digest": "fast-digest-1"},
         )
@@ -477,7 +483,7 @@ def test_live_stream_thinking_and_generating_progress_and_fast_prepare(tmp_path:
         def _fake_stream(method, url, json=None, timeout=None, trust_env=False):
             yield _StreamResp()
 
-        monkeypatch.setattr(httpx, "stream", _fake_stream)
+        monkeypatch.setattr("httpx.stream", _fake_stream)
         app = create_app(vm)
         client = TestClient(app)
 
@@ -505,7 +511,6 @@ def test_live_stream_thinking_and_generating_progress_and_fast_prepare(tmp_path:
 
 def test_deterministic_noise_toc_and_schema_min_length(tmp_path: Path):
     """Boş olmayan tüm bölümler (İçindekiler, URL, sayısal, büyük harf dahil) modele ulaşmalı; yalnızca gerçek boş kaynak atlanmalıdır."""
-    from models.schemas import ExtractionResult, FileHealthStatus
     from services.deep_index_service import DOCUMENT_PROFILE_JSON_SCHEMA, SECTION_SUMMARY_JSON_SCHEMA
 
     assert SECTION_SUMMARY_JSON_SCHEMA["properties"]["summary"].get("minLength") == 1
@@ -604,8 +609,6 @@ def test_pdf_micro_section_coalescing_and_heading_filters():
 
 def test_rolling_speed_excludes_preparing_delay_and_compact_ctx(tmp_path: Path, monkeypatch):
     """Canlı hız hazırlık gecikmesini hariç tutmalı ve kısa yapılandırılmış JSON çağrıları kompakt num_ctx kullanmalıdır."""
-    from models.ollama_model import OllamaModel
-
     ollama = OllamaModel()
     monkeypatch.setattr(ollama, "is_available", lambda: True)
     captured_opts: list[dict] = []
@@ -614,7 +617,7 @@ def test_rolling_speed_excludes_preparing_delay_and_compact_ctx(tmp_path: Path, 
         captured_opts.append((json or {}).get("options") or {})
         return httpx.Response(200, request=httpx.Request("POST", url), json={"done": True, "response": '{"summary": "Özet."}'})
 
-    monkeypatch.setattr(httpx, "post", _fake_post)
+    monkeypatch.setattr("httpx.post", _fake_post)
     ollama.generate_structured_json("Bölüm kısa metin " * 40, {"type": "object"})
     assert captured_opts[0]["num_ctx"] == 4096
     assert captured_opts[0]["num_predict"] == 1536

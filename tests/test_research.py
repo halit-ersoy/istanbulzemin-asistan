@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from typing import Iterator, TypedDict
 
 import pytest
 from fastapi.testclient import TestClient
@@ -43,8 +44,17 @@ from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
 
+class _ResearchEnv(TypedDict):
+    planner: QueryPlannerService
+    engine: EngineModel
+    research: ResearchService
+    catalog: CatalogModel
+    doc1_id: int
+    doc2_id: int
+
+
 @pytest.fixture
-def research_env():
+def research_env() -> Iterator[_ResearchEnv]:
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
         db_path = tmp_path / "test_research.sqlite"
@@ -222,14 +232,14 @@ def research_env():
         )
 
         try:
-            yield {
-                "planner": QueryPlannerService(security_policy=policy),
-                "engine": engine,
-                "research": engine.research_service,
-                "catalog": catalog,
-                "doc1_id": doc1_id,
-                "doc2_id": doc2_id,
-            }
+            yield _ResearchEnv(
+                planner=QueryPlannerService(security_policy=policy),
+                engine=engine,
+                research=engine.research_service,
+                catalog=catalog,
+                doc1_id=doc1_id,
+                doc2_id=doc2_id,
+            )
         finally:
             catalog.close()
             engine.catalog.close()

@@ -27,9 +27,10 @@ from pypdf import PdfReader
 
 _ORIG_PDF_READER = PdfReader
 try:
-    import pymupdf as _pymupdf
+    import pymupdf as _pymupdf_mod
 except ImportError:
-    _pymupdf = None
+    _pymupdf_mod = None
+_pymupdf: Any = _pymupdf_mod
 
 from models.extractor_model import ExtractorModel
 from models.schemas import (
@@ -61,13 +62,13 @@ RE_UPPER_HEADING = re.compile(r"^[A-ZÇĞİÖŞÜ0-9\s\-–—/()]{4,80}$")
 RE_LIST_ITEM = re.compile(r"^(?:[-*•]|\d+\)|[a-zA-Z]\))\s+.+$")
 # Dipnot: [1] Açıklama, * Dipnot:, Dipnot 1:, Not:
 RE_FOOTNOTE = re.compile(
-    r"^(?:\[\d+\]|\*{1,2}\s*\w+|Dipnot\s*\d*[:.]|Not[:.])\s*.+$",
+    r"^(?:\[\d+]|\*{1,2}\s*\w+|Dipnot\s*\d*[:.]|Not[:.])\s*.+$",
     re.IGNORECASE,
 )
 # Tablo başlığı (caption): Tablo 1:, Tablo 2.1 -
 RE_TABLE_CAPTION = re.compile(r"^(Tablo\s+\d+(?:\.\d+)*\s*[-–:—.]?\s*.*)$", re.IGNORECASE)
 # İçindekiler nokta satırı: 4.2. Kuruluşlar .............. 13
-RE_TOC_DOT_LEADER = re.compile(r"(?:\.{4,}|…{2,}|\.\s\.\s\.)")
+RE_TOC_DOT_LEADER = re.compile(r"\.{4,}|…{2,}|\.\s\.\s\.")
 # 4 basamaklı yıl başlangıcı: 2024. YILINDA, 2019. MALİ REHBER
 RE_YEAR_PREFIX = re.compile(r"^(?:19|20)\d{2}\.\s+")
 _COMMON_SINGLE_HEADINGS = frozenset({
@@ -263,9 +264,9 @@ class DocumentStructureService:
         current = None
         caption = None
 
-        def open_section(title, level, kind, page):
+        def open_section(title: str, level: int, kind: StructuralElementType, page: int) -> DocumentSection:
             nonlocal current
-            parent = next((stack[n] for n in range(level-1, 0, -1) if n in stack), None)
+            parent = next((stack[n] for n in range(level - 1, 0, -1) if n in stack), None)
             for n in list(stack):
                 if n >= level:
                     del stack[n]
@@ -277,16 +278,16 @@ class DocumentStructureService:
                 char_start=0, char_end=0, content="")
             sections.append(current)
             stack[level] = current
+            return current
 
-        def append_body(text, page, kind="paragraph"):
-            if current is None:
-                open_section("Belge Girişi", 1, StructuralElementType.TITLE, page)
-            start = len(current.content)
-            current.content += text + "\n"
-            current.page_spans.append({"start": start, "end": len(current.content), "page": page})
-            current.page_end = page
-            elements.append({"type":kind,"section_id":current.section_id,"page_number":page or None,
-                             "char_start":start,"char_end":start+len(text),"text":text})
+        def append_body(text: str, page: int, kind: str = "paragraph") -> None:
+            sec = current if current is not None else open_section("Belge Girişi", 1, StructuralElementType.TITLE, page)
+            start = len(sec.content)
+            sec.content += text + "\n"
+            sec.page_spans.append({"start": start, "end": len(sec.content), "page": page})
+            sec.page_end = page
+            elements.append({"type": kind, "section_id": sec.section_id, "page_number": page or None,
+                             "char_start": start, "char_end": start + len(text), "text": text})
 
         for page, content in page_blocks or [(page_number, base_res.full_text)]:
             lines = content.splitlines()
@@ -310,16 +311,15 @@ class DocumentStructureService:
                         if not all(v and set(v) <= {'-', ':'} for v in values):
                             rows.append(values)
                     if rows:
-                        if current is None:
-                            open_section("Tablo", 1, StructuralElementType.TABLE, page)
+                        sec_tbl = current if current is not None else open_section("Tablo", 1, StructuralElementType.TABLE, page)
                         table_text = "\n".join(" | ".join(row) for row in rows)
-                        start = len(current.content)
+                        start = len(sec_tbl.content)
                         append_body(table_text, page, "table")
                         tables.append(ExtractedTable(
                             table_id=f"TBL-{len(tables)+1:03d}", caption=caption,
                             headers=rows[0], rows=rows[1:], page_number=page,
-                            section_id=current.section_id, markdown_text=table_text,
-                            char_start=start, char_end=start+len(table_text)))
+                            section_id=sec_tbl.section_id, markdown_text=table_text,
+                            char_start=start, char_end=start + len(table_text)))
                         caption = None
                     continue
                 kind, level, title = self.classify_line(line)
@@ -559,7 +559,8 @@ class DocumentStructureService:
                         native_pages: list[tuple[int, str]] = []
                         empty_pages = 0
                         has_any_text = False
-                        for number, page in enumerate(doc, 1):
+                        for number in range(1, num_pages + 1):
+                            page = doc.load_page(number - 1)
                             txt = (page.get_text("text") or "").strip()
                             native_pages.append((number, txt))
                             if len(txt) < 15:
@@ -699,12 +700,15 @@ class DocumentStructureService:
         )
 
     def _native_pdf_pages(self, file_path):
-        if _pymupdf is not None and PdfReader is _ORIG_PDF_READER:
+        if _pymupdf is not None and globals().get("PdfReader") is _ORIG_PDF_READER:
             doc = _pymupdf.open(str(file_path))
             try:
                 if doc.needs_pass:
                     doc.authenticate("")
-                return [(number, (page.get_text("text") or '').strip()) for number, page in enumerate(doc, 1)]
+                return [
+                    (number, (doc.load_page(number - 1).get_text("text") or "").strip())
+                    for number in range(1, doc.page_count + 1)
+                ]
             finally:
                 doc.close()
         blocks = []

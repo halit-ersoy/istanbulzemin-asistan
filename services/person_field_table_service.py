@@ -20,7 +20,6 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import inspect
-import os
 import queue
 import re
 import threading
@@ -103,10 +102,10 @@ _EXPLICIT_PERSON_PREFIX_RE = re.compile(
 
 # Doğrudan TCKN kabul edilen açık etiketler (eşdeğerlik notu olmadan SGK/Referans kabul edilmez!)
 _EXPLICIT_TC_LABEL_RE = re.compile(
-    r"(?:t\.?\s*c\.?\s*kimlik\s*(?:numaras[ıi]|numarasi|no\.?)?|"
+    r"t\.?\s*c\.?\s*kimlik\s*(?:numaras[ıi]|numarasi|no\.?)?|"
     r"t\.?\s*c\.?\s*k\.?\s*n\.?o?|tckn|tckno|"
     r"t\.?\s*c\.?\s*(?:kimlik)?\s*(?:no\.?|numaras[ıi]|numarasi)?|"
-    r"kimlik\s*(?:numaras[ıi]|numarasi|no\.?))",
+    r"kimlik\s*(?:numaras[ıi]|numarasi|no\.?)",
     re.IGNORECASE,
 )
 
@@ -120,10 +119,10 @@ _EQUIV_LABEL_PREFIX_RE = re.compile(
 )
 
 _EXCLUDED_NON_TC_LABEL_RE = re.compile(
-    r"(?:i[şs]yeri\s+sicil|vergi\s*(?:kimlik|no)|mersis|ticaret\s+sicil|"
+    r"i[şs]yeri\s+sicil|vergi\s*(?:kimlik|no)|mersis|ticaret\s+sicil|"
     r"referans\s*(?:no|numaras[ıi]|kodu)|belge\s*(?:no|numaras[ıi]|kodu)|"
     r"sertifika\s*(?:no|numaras[ıi]|kodu)|evrak\s*(?:no|numaras[ıi]|say[ıi])|"
-    r"telefon|gsm|cep|iban|hesap\s*no)",
+    r"telefon|gsm|cep|iban|hesap\s*no",
     re.IGNORECASE,
 )
 
@@ -133,10 +132,10 @@ _NON_TARGET_PERSON_LABEL_RE = re.compile(
     r"i[şs]veren(?:\s+ad[ıi])?|yetkili(?:\s+imza)?|kurum|"
     r"amir(?:i|inin)?(?:\s+ad[ıi]?(?:\s+soyad[ıi]?)?)?|"
     r"y[oö]netici(?:si)?(?:\s+ad[ıi]?(?:\s+soyad[ıi]?)?)?|"
-    r"m[uü]d[uü]r(?:[uü])?(?:\s+ad[ıi]?(?:\s+soyad[ıi]?)?)?|"
-    r"ekip\s*ba[şs][ıi]|şef(?:i)?|sorumlu(?:su)?|ustaba[şs][ıi]|"
+    r"m[uü]d[uü]r[uü]?(?:\s+ad[ıi]?(?:\s+soyad[ıi]?)?)?|"
+    r"ekip\s*ba[şs][ıi]|şefi?|sorumlu(?:su)?|ustaba[şs][ıi]|"
     r"veli(?:si)?(?:\s+ad[ıi]?(?:\s+soyad[ıi]?)?)?|vasi(?:si)?|ebeveyn|"
-    r"tan[ıi][kğ](?:[ıi])?|[şs]ahit(?:\s+ad[ıi])?|"
+    r"tan[ıi][kğ][ıi]?|[şs]ahit(?:\s+ad[ıi])?|"
     r"imzac[ıi]|imzalayan|imza|onaylayan|d[uü]zenleyen|haz[ıi]rlayan|"
     r"a[çc][ıi]klama(?:lar)?|not(?:lar)?)\b",
     re.IGNORECASE,
@@ -359,7 +358,7 @@ def _extract_structured_hints_from_text(text: str) -> dict[str, Any]:
         r"(e[ğg]itim\s+tarih\w*|"
         r"i[şs]e\s+giri[şs](?:\s+bildirge\w*)?(?:\s+tarih\w*)?|"
         r"i[şs]ten\s+(?:ayr[ıi]l[ıi][şs]|ç[ıi]k[ıi][şs])(?:\s+bildirge\w*)?(?:\s+tarih\w*)?)"
-        r"\s*[:\-]?\s*([^\n;|]+?)(?=(?:\s+(?:sgk|sicil|e[ğg]itim|i[şs]e\s+giri[şs]|i[şs]ten|doc_id|belge_id)\b)|$|\n|;|\|)",
+        r"\s*[:\-]?\s*([^\n;|]+?)(?=\s+(?:sgk|sicil|e[ğg]itim|i[şs]e\s+giri[şs]|i[şs]ten|doc_id|belge_id)\b|$|\n|;|\|)",
         re.IGNORECASE,
     )
     consumed_for_typed: set[str] = set()
@@ -1112,7 +1111,7 @@ def _extract_digits_within_field_boundary(
     """Satırlara bölünmüş rakamları yalnızca aynı alan sınırları içinde birleştirir (sayfadan rastgele toplamaz)."""
     limit_end = len(lines) if max_end_idx is None else min(len(lines), max_end_idx)
     first_tail = lines[label_line_idx][after_col:]
-    first_tail = re.split(r"\||;", first_tail, maxsplit=1)[0]
+    first_tail = re.split(r"[|;]", first_tail, maxsplit=1)[0]
     m_next_lbl = re.search(
         r"\b(?:ad[ıi]?\s*soyad[ıi]?|sgk|sicil|doğum|dogum|baba|ana|tarih|şantiye|santiye|firma|referans|belge)\b",
         first_tail,
@@ -1164,7 +1163,7 @@ def _extract_identity_hints(block_text: str) -> dict[str, str]:
     )
     if m_b:
         hints["birth_date"] = _clean_line(m_b.group(1))
-    m_f = re.search(r"(?:baba\s*ad[ıi])\s*[:\-]?\s*(?:\[Bölüm:[^>\]]*>\s*)?([^\n|;\]]+)", block_text, flags=re.IGNORECASE)
+    m_f = re.search(r"baba\s*ad[ıi]\s*[:\-]?\s*(?:\[Bölüm:[^]>]*>\s*)?([^]\n|;]+)", block_text, flags=re.IGNORECASE)
     if m_f:
         fval = _clean_line(m_f.group(1))
         if fval and not fval.isdigit():
@@ -1177,10 +1176,10 @@ def _extract_identity_hints(block_text: str) -> dict[str, str]:
 
 def _unwrap_section_tag_value(raw_ln: str) -> str:
     s = raw_ln.strip()
-    m = re.match(r"^\[Bölüm:[^>\]]*>\s*(.+?)\]$", s, flags=re.IGNORECASE)
+    m = re.match(r"^\[Bölüm:[^]>]*>\s*(.+?)]$", s, flags=re.IGNORECASE)
     if m:
         return _clean_line(m.group(1))
-    if re.match(r"^\[Bölüm:.*\]$", s, flags=re.IGNORECASE):
+    if re.match(r"^\[Bölüm:.*]$", s, flags=re.IGNORECASE):
         return ""
     return _clean_line(s)
 
@@ -1394,7 +1393,7 @@ def _classify_person_column_detail(hdr: str) -> dict[str, Any]:
     if _NON_PERSON_COL_TAIL_FOLD_RE.search(norm):
         return {"role": "non_person", "split_part": None, "qual_tokens": [], "has_explicit_name": False}
 
-    is_plain_name_slash = bool(re.fullmatch(r"(?:adi\s*/\s*ismi|ad\s*/\s*soyad)", norm))
+    is_plain_name_slash = bool(re.fullmatch(r"adi\s*/\s*ismi|ad\s*/\s*soyad", norm))
     if not is_plain_name_slash and re.search(r"[a-z0-9]+\s*/\s*[a-z0-9]+", norm):
         return {"role": "ambiguous_person", "split_part": "full", "qual_tokens": [], "has_explicit_name": True}
     if _PERSON_COL_AMBIG_FOLD_RE.search(norm) or re.search(r"\bveya\b", norm):
@@ -1448,7 +1447,7 @@ _PROFILE_ATTR_STRIP_RE = re.compile(
     r"net\s*ucret\w*|brut\s*ucret\w*|net\s*maas\w*|brut\s*maas\w*|odenecek\s*tutar\w*|"
     r"toplam\s*kazanc\w*|kazanc\w*|tahakkuk\w*|ucret\w*|maas\w*|tutar\w*|"
     r"net|brut|donem\w*|numara\w*|no|tarih\w*|bildirge\w*|adi|ad|yeri|"
-    r"tl|try|eur|usd|birim\w*|para|bilgi\w*"
+    r"tl|try|eur|usd|para|bilgi\w*"
     r")\b"
 )
 
@@ -1462,7 +1461,7 @@ _MONTH_YEAR_FOLD_PAT = re.compile(
 
 
 _PAYROLL_CURR_TOKEN_RE = re.compile(
-    r"(?:[₺€$]|(?<![A-Za-zÇĞİÖŞÜçğıöşü])(?:TL|TRY|EUR|EURO|USD|DOLAR)(?![A-Za-zÇĞİÖŞÜçğıöşü]))",
+    r"[₺€$]|(?<![A-Za-zÇĞİÖŞÜçğıöşü])(?:TL|TRY|EUR|EURO|USD|DOLAR)(?![A-Za-zÇĞİÖŞÜçğıöşü])",
     flags=re.IGNORECASE,
 )
 
@@ -1558,7 +1557,7 @@ def _parse_payroll_amount_and_currency(raw_val: str, *, raw_label: str = "") -> 
     if raw_label and inline_curr:
         lbl_curr = ""
         lbl_n = _fold(raw_label)
-        if re.search(r"\beur(?:o)?\b", lbl_n) or "€" in str(raw_label):
+        if re.search(r"\beuro?\b", lbl_n) or "€" in str(raw_label):
             lbl_curr = "EUR"
         elif re.search(r"\b(?:usd|dolar)\b", lbl_n) or "$" in str(raw_label):
             lbl_curr = "USD"
@@ -1701,7 +1700,7 @@ def _parse_aux_col_details(hdr: str) -> Optional[dict[str, Any]]:
         return None
     is_currency = bool(
         re.search(r"\b(?:para\s*birim\w*|doviz\w*|kur\s*birim\w*|currency)\b", norm)
-        or re.fullmatch(r"(?:birim|kur)", norm)
+        or re.fullmatch(r"birim|kur", norm)
         or (
             re.search(r"\b(?:birim\w*|kur)\b", norm)
             and re.search(r"\b(?:ortak|genel|tum|ucret\w*|maas\w*|bordro\w*|para)\b", norm)
@@ -1712,7 +1711,7 @@ def _parse_aux_col_details(hdr: str) -> Optional[dict[str, Any]]:
         and (
             re.search(r"\b(?:donem\w*|period|aylik\s*donem)\b", norm)
             or re.search(r"\b(?:bordro|ucret|maas|odeme)\s+ay[i]?\b", norm)
-            or re.fullmatch(r"(?:ay|ayi)", norm)
+            or re.fullmatch(r"ay|ayi", norm)
         )
     )
     if not is_currency and not is_period:
@@ -2564,7 +2563,7 @@ def _extract_tabular_row_candidates(
     if matched_ambig_col or matched_roles:
         for tc in ambiguous_tc_cols:
             raw_v = cell_by_col.get(tc["col_idx"], ("", None))[0]
-            d = re.sub(r"\D+", "", raw_v)
+            d = re.sub(r"\D+", "", str(raw_v or ""))
             if _is_valid_tc_digits_shape(d):
                 ambiguous_ownership = True
                 break
@@ -2574,7 +2573,7 @@ def _extract_tabular_row_candidates(
     for role in matched_roles:
         for tc in bound_tc_by_role.get(role, []):
             raw_v, caddr = cell_by_col.get(tc["col_idx"], ("", None))
-            d = re.sub(r"\D+", "", raw_v)
+            d = re.sub(r"\D+", "", str(raw_v or ""))
             if _is_valid_tc_digits_shape(d):
                 fk = (d, int(tc["col_idx"]))
                 if fk not in seen_vals:
@@ -2590,7 +2589,7 @@ def _extract_tabular_row_candidates(
     if not found and not ambiguous_ownership and unmatched_tc_cols:
         for tc in unmatched_tc_cols:
             raw_v = cell_by_col.get(tc["col_idx"], ("", None))[0]
-            d = re.sub(r"\D+", "", raw_v)
+            d = re.sub(r"\D+", "", str(raw_v or ""))
             if _is_valid_tc_digits_shape(d):
                 ambiguous_ownership = True
                 break
@@ -2603,10 +2602,9 @@ def _extract_tabular_row_candidates(
 
 
 _INLINE_COL_TOKEN_RE = re.compile(
-    r"(?:"
     r"(?:t\.?\s*c\.?\s*kimlik\s*(?:numarasi|no\.?)?|t\.?\s*c\.?\s*k\.?\s*n\.?o?|tckn|tckno|"
     r"t\.?\s*c\.?\s*(?:kimlik)?\s*(?:no\.?|numarasi)|kimlik\s*(?:numarasi|no\.?))\.?|"
-    r"(?:amir(?:i|inin)?|yonetici(?:si)?|mudur(?:u)?|ekip\s*basi|sef(?:i)?|sorumlu(?:su)?|ustabasi|"
+    r"(?:amir(?:i|inin)?|yonetici(?:si)?|muduru?|ekip\s*basi|sefi?|sorumlu(?:su)?|ustabasi|"
     r"veli(?:si)?|vasi(?:si)?|tanik|tanigi|sahit|egitimi\s+veren|egitmen|egitici)"
     r"(?:\s+(?:adi?\s*(?:ve\s*)?soyadi?|adi|soyadi?))?|"
     r"yedek\s+(?:personel|kisi|calisan)|kisi\s*[12]|diger\s+(?:kisi|personel)|"
@@ -2615,8 +2613,7 @@ _INLINE_COL_TOKEN_RE = re.compile(
     r"personel|calisan|katilimci|sigortali|kursiyer|ogrenci|stajyer|"
     r"adi|soyadi?|soyisim|"
     r"sgk\s*(?:sicil\s*)?(?:numarasi|no\.?)|sicil(?:\s*(?:no\.?|numarasi))?|isi|gorevi?|bolumu?|birimi?|santiye|proje|firma|sirket|"
-    r"aciklama(?:lar)?|not(?:lar)?|tarih(?:i)?|dogum\s+tarihi?|baba\s+adi?|ana\s+adi?|unvani?|telefon\w*|sira(?:\s*no\.?)?"
-    r")"
+    r"aciklama(?:lar)?|not(?:lar)?|tarihi?|dogum\s+tarihi?|baba\s+adi?|ana\s+adi?|unvani?|telefon\w*|sira(?:\s*no\.?)?"
 )
 
 _INLINE_PROSE_STOPWORDS = frozenset({
@@ -2795,7 +2792,7 @@ def _find_authorized_tc_fields_in_range(
                 if m_eq_j:
                     ok_eq, eq_note, owner_role = _classify_tc_column_owner(m_eq_j.group(0))
                     if ok_eq:
-                        m_end_next = re.match(r"^(?:(?:t\.?\s*c\.?\s*)?(?:kimlik\s*)?(?:numara\w*|no\.?)\s*[):\-]*\s*)", nxt_s, flags=re.IGNORECASE)
+                        m_end_next = re.match(r"^(?:t\.?\s*c\.?\s*)?(?:kimlik\s*)?(?:numara\w*|no\.?)\s*[):\-]*\s*", nxt_s, flags=re.IGNORECASE)
                         after_col = m_end_next.end() if m_end_next else len(nxt_s)
                         label_spans.append((m_eq_j.start(), li + 1, after_col, eq_note, bln.strip(), owner_role))
                 elif not label_spans:
@@ -2803,7 +2800,7 @@ def _find_authorized_tc_fields_in_range(
                     if m_tc_j:
                         ok_tc, eq_note, owner_role = _classify_tc_column_owner(joined[:m_tc_j.end()])
                         if ok_tc:
-                            m_end_next = re.match(r"^(?:(?:kimlik\s*)?(?:numara\w*|no\.?)\s*[):\-]*\s*)", nxt_s, flags=re.IGNORECASE)
+                            m_end_next = re.match(r"^(?:kimlik\s*)?(?:numara\w*|no\.?)\s*[):\-]*\s*", nxt_s, flags=re.IGNORECASE)
                             after_col = m_end_next.end() if m_end_next else len(nxt_s)
                             label_spans.append((m_tc_j.start(), li + 1, after_col, eq_note, bln.strip(), owner_role))
 
@@ -3055,7 +3052,10 @@ def _extract_candidates_from_text_block(
                         continue
                     table_lines_used.add(i)
                     cells = [c.strip() for c in row_raw.strip("|").split("|")]
-                    cell_by_col = {idx: (val, None) for idx, val in enumerate(cells)}
+                    empty_equiv: Optional[str] = None
+                    cell_by_col: dict[int, tuple[str, Optional[str]]] = {
+                        idx: (val, empty_equiv) for idx, val in enumerate(cells)
+                    }
                     matched_tc_list, row_seen, row_ambig = _extract_tabular_row_candidates(
                         person_name=person_name,
                         binding=binding,
@@ -3166,7 +3166,10 @@ def _extract_candidates_from_text_block(
                 if len(row_parts) < 2 and len(headers_delim) >= 2:
                     break
                 table_lines_used.add(j)
-                cell_by_col = {idx: (val, None) for idx, val in enumerate(row_parts)}
+                empty_equiv_delim: Optional[str] = None
+                cell_by_col: dict[int, tuple[str, Optional[str]]] = {
+                    idx: (str(val), empty_equiv_delim) for idx, val in enumerate(row_parts)
+                }
                 matched_tc_list, row_seen, row_ambig = _extract_tabular_row_candidates(
                     person_name=person_name,
                     binding=binding,
@@ -3328,7 +3331,7 @@ def _extract_candidates_from_text_block(
         is_divider = s.startswith(("---", "===", "***"))
         is_new_form = (
             saw_person_in_chunk
-            and bool(re.search(r"(?:SİGORTALI\s+İŞE\s+GİRİŞ\s+BİLDİRGESİ|İŞTEN\s+AYRILIŞ\s+BİLDİRGESİ)", s, flags=re.IGNORECASE))
+            and bool(re.search(r"SİGORTALI\s+İŞE\s+GİRİŞ\s+BİLDİRGESİ|İŞTEN\s+AYRILIŞ\s+BİLDİRGESİ", s, flags=re.IGNORECASE))
             and not s.startswith("[Bölüm:")
         )
         if any(a["start"] <= idx <= a["end"] for a in anchors):
@@ -3591,12 +3594,12 @@ def _extract_candidates_from_cells(
             if not has_11d:
                 if col_headers:
                     # İlk satırın değerleri zaten sütun başlıklarıyla birebir örtüşüyorsa veri satırı olarak işleme
-                    hdr_matches = sum(
-                        1
-                        for cell in first_row
-                        if (val := str(cell.get("cached_value") or cell.get("raw_value") or "").strip())
-                        and _fold(val) == _fold(col_headers.get(int(cell.get("col_index") or 0), ""))
-                    )
+                    hdr_matches = 0
+                    val = ""
+                    for cell in first_row:
+                        val = str(cell.get("cached_value") or cell.get("raw_value") or "").strip()
+                        if val and _fold(val) == _fold(col_headers.get(int(cell.get("col_index") or 0), "")):
+                            hdr_matches += 1
                     if hdr_matches >= max(1, len(first_row) // 2):
                         header_row_idx = sorted_r[0]
                 else:
@@ -3802,7 +3805,7 @@ def _classify_profile_attribute_label(raw_label: str) -> Optional[tuple[str, str
         re.search(r"\b(?:net\s*ucret|brut\s*ucret|net\s*maas|brut\s*maas|odenecek\s*tutar|toplam\s*kazanc|ucret|maas)\b", norm)
         and "hesap" not in norm
         and not re.search(r"\b(?:para\s*birim\w*|doviz\w*|kur\s*birim\w*|currency)\b", norm)
-        and not re.fullmatch(r"(?:donem\w*|period|ayi|ay)", tail_word)
+        and not re.fullmatch(r"donem\w*|period|ayi|ay", tail_word)
         and not re.search(r"\b(?:ucret|maas|bordro|odeme)\s+(?:donem\w*|ayi?|period)\b", norm)
     ):
         return ("bordro_ucret", clean)
@@ -3833,14 +3836,14 @@ def _clean_profile_value_for_field(
             return None
         return m_d.group(1)
     if field_key in ("baba_adi", "anne_adi", "dogum_yeri"):
-        v_clean = re.sub(r"^(?:\[Bölüm:[^>\]]*>\s*)", "", v).strip(" []")
+        v_clean = re.sub(r"^\[Bölüm:[^]>]*>\s*", "", v).strip(" []")
         if not v_clean or v_clean.isdigit() or len(v_clean) < 2:
             return None
         if re.search(r"(?<!\d)\d{8,}(?!\d)", v_clean):
             return None
         return v_clean
     if field_key in ("gorev_unvan", "santiye_proje", "calisma_durumu"):
-        if field_key == "santiye_proje" and re.fullmatch(r"(?:tl|try|usd|eur|gbp|₺|\$|€)", _fold(v)):
+        if field_key == "santiye_proje" and re.fullmatch(r"tl|try|usd|eur|gbp|₺|\$|€", _fold(v)):
             return None
         if len(v) < 2 or v.isdigit():
             return None
@@ -3855,7 +3858,7 @@ def _clean_profile_value_for_field(
         curr = str(parsed.get("inline_currency") or "").strip()
         if not curr:
             lbl_n = _fold(raw_label)
-            if re.search(r"\beur(?:o)?\b", lbl_n) or "€" in str(raw_label or ""):
+            if re.search(r"\beuro?\b", lbl_n) or "€" in str(raw_label or ""):
                 curr = "EUR"
             elif re.search(r"\b(?:usd|dolar)\b", lbl_n) or "$" in str(raw_label or ""):
                 curr = "USD"
@@ -3894,8 +3897,10 @@ def _resolve_page_for_line(
         c_pos = line_starts[line_idx]
         for sp in page_spans:
             try:
-                cs = int(sp.get("char_start") if sp.get("char_start") is not None else -1)
-                ce = int(sp.get("char_end") if sp.get("char_end") is not None else -1)
+                cs_raw = sp.get("char_start")
+                ce_raw = sp.get("char_end")
+                cs = int(cs_raw) if cs_raw is not None else -1
+                ce = int(ce_raw) if ce_raw is not None else -1
             except (TypeError, ValueError):
                 continue
             if cs <= c_pos <= max(cs, ce):
@@ -4235,7 +4240,10 @@ def _extract_profile_claims_from_doc(
                             continue
                         table_lines_used.add(i)
                         cells_ln = [c.strip() for c in row_raw.strip("|").split("|")]
-                        cell_by_col = {idx: (val, None) for idx, val in enumerate(cells_ln)}
+                        empty_equiv_prof: Optional[str] = None
+                        cell_by_col: dict[int, tuple[str, Optional[str]]] = {
+                            idx: (val, empty_equiv_prof) for idx, val in enumerate(cells_ln)
+                        }
                         row_res = _extract_tabular_row_profile_claims(
                             person_name=person_name,
                             binding=binding,
@@ -4358,7 +4366,7 @@ def _extract_profile_claims_from_doc(
             is_divider = s.startswith(("---", "===", "***"))
             is_new_form = (
                 saw_person_in_chunk
-                and bool(re.search(r"(?:SİGORTALI\s+İŞE\s+GİRİŞ\s+BİLDİRGESİ|İŞTEN\s+AYRILIŞ\s+BİLDİRGESİ|NÜFUS\s+KAYIT|PERSONEL\s+KARTI)", s, flags=re.IGNORECASE))
+                and bool(re.search(r"SİGORTALI\s+İŞE\s+GİRİŞ\s+BİLDİRGESİ|İŞTEN\s+AYRILIŞ\s+BİLDİRGESİ|NÜFUS\s+KAYIT|PERSONEL\s+KARTI", s, flags=re.IGNORECASE))
                 and not s.startswith("[Bölüm:")
             )
             if any(a["start"] <= idx_l <= a["end"] for a in anchors):
@@ -4735,7 +4743,7 @@ def _evaluate_hint_checks(
 
     for td in hints.get("training_dates") or []:
         st, mc, ov = _find_date_match(str(td), ("egitim_tarihi",))
-        entry = {"hint_type": "egitim_tarihi", "hint_label": "Eğitim Tarihi", "hint_value": str(td), "status": st}
+        entry: dict[str, Any] = {"hint_type": "egitim_tarihi", "hint_label": "Eğitim Tarihi", "hint_value": str(td), "status": st}
         if mc:
             entry.update({k: mc.get(k) for k in ("doc_id", "version_id", "file_name", "location_label")})
         elif ov:
@@ -4744,7 +4752,7 @@ def _evaluate_hint_checks(
 
     for hd in hints.get("hire_dates") or []:
         st, mc, ov = _find_date_match(str(hd), ("ise_giris_tarihi",))
-        entry = {"hint_type": "ise_giris_tarihi", "hint_label": "İşe Giriş Tarihi", "hint_value": str(hd), "status": st}
+        entry: dict[str, Any] = {"hint_type": "ise_giris_tarihi", "hint_label": "İşe Giriş Tarihi", "hint_value": str(hd), "status": st}
         if mc:
             entry.update({k: mc.get(k) for k in ("doc_id", "version_id", "file_name", "location_label")})
         elif ov:
@@ -4753,7 +4761,7 @@ def _evaluate_hint_checks(
 
     for ed in hints.get("exit_dates") or []:
         st, mc, ov = _find_date_match(str(ed), ("isten_ayrilis_tarihi",))
-        entry = {"hint_type": "isten_ayrilis_tarihi", "hint_label": "İşten Ayrılış Tarihi", "hint_value": str(ed), "status": st}
+        entry: dict[str, Any] = {"hint_type": "isten_ayrilis_tarihi", "hint_label": "İşten Ayrılış Tarihi", "hint_value": str(ed), "status": st}
         if mc:
             entry.update({k: mc.get(k) for k in ("doc_id", "version_id", "file_name", "location_label")})
         elif ov:
@@ -4763,7 +4771,7 @@ def _evaluate_hint_checks(
     if not (hints.get("training_dates") or hints.get("hire_dates") or hints.get("exit_dates")):
         for ad in hints.get("all_dates") or []:
             st, mc, ov = _find_date_match(str(ad), ("egitim_tarihi", "ise_giris_tarihi", "isten_ayrilis_tarihi", "dogum_tarihi"))
-            entry = {"hint_type": "tarih", "hint_label": "Tarih İpucu", "hint_value": str(ad), "status": st}
+            entry: dict[str, Any] = {"hint_type": "tarih", "hint_label": "Tarih İpucu", "hint_value": str(ad), "status": st}
             if mc:
                 entry.update({k: mc.get(k) for k in ("doc_id", "version_id", "file_name", "location_label")})
             elif ov:
@@ -5320,7 +5328,7 @@ class PersonFieldTableService:
             fn_prio = (
                 0
                 if re.search(
-                    r"(?:ozluk|kimlik|nufus|isegiris|giris|ayrilis|egitim|sertifika|bordro|maas|sgk|sicil|kart|sozlesme|personel)",
+                    r"ozluk|kimlik|nufus|isegiris|giris|ayrilis|egitim|sertifika|bordro|maas|sgk|sicil|kart|sozlesme|personel",
                     fn_f,
                 )
                 else 1
@@ -6844,7 +6852,7 @@ class PersonFieldTableService:
                         src_currs.add(in_c)
                     hdr_c = ""
                     hdr_f = _fold(fee_hdr)
-                    if re.search(r"\beur(?:o)?\b", hdr_f) or "€" in fee_hdr:
+                    if re.search(r"\beuro?\b", hdr_f) or "€" in fee_hdr:
                         hdr_c = "EUR"
                     elif re.search(r"\b(?:usd|dolar)\b", hdr_f) or "$" in fee_hdr:
                         hdr_c = "USD"
@@ -7060,7 +7068,7 @@ class PersonFieldTableService:
                             has_fact_ln = True
                             if strip_links:
                                 cleaned = re.sub(
-                                    r"\s+—\s+\[[^\]]+\]\(#source:[^)]+\)(?:\s*·\s*[^|]+)?",
+                                    r"\s+—\s+\[[^]]+]\(#source:[^)]+\)(?:\s*·\s*[^|]+)?",
                                     "",
                                     ls,
                                 )
@@ -7299,10 +7307,12 @@ class PersonFieldTableService:
         rows_spec_in = list(parsed_request.get("rows") or [])
         rows_spec: list[dict[str, Any]] = []
         for idx, r in enumerate(rows_spec_in):
-            rc = dict(r)
+            rc: dict[str, Any] = {str(k): v for k, v in r.items()}
             rc.setdefault("row_index", idx)
-            hints = dict(rc.get("hints") or {})
-            rs = dict(rc.get("read_scope") or {})
+            hints_raw = rc.get("hints")
+            hints: dict[str, Any] = dict(hints_raw) if isinstance(hints_raw, dict) else {}
+            rs_raw = rc.get("read_scope")
+            rs: dict[str, Any] = dict(rs_raw) if isinstance(rs_raw, dict) else {}
             if hints:
                 rs["hints"] = hints
             rs.setdefault("searched_queries", [])
@@ -7849,13 +7859,14 @@ class PersonFieldTableService:
                 return _invalid("Geçersiz kaynak seçeneği. Lütfen listedeki kaynaklardan birini seçin.")
             chosen_cand = chosen
             new_status = STATUS_VERIFIED
-            new_val = str(chosen["value"])
+            val_str = str(chosen["value"])
+            new_val = val_str
             new_val_src = "archive"
             src_doc_id = chosen.get("doc_id")
             src_ver_id = chosen.get("version_id")
             src_fname = chosen.get("file_name")
             src_dtype = chosen.get("doc_type_label")
-            val_disp = _mask_tc_for_card(new_val) if is_tc_conflict else new_val
+            val_disp = _mask_tc_for_card(val_str) if is_tc_conflict else val_str
             display_answer = f"{src_fname} (v{src_ver_id}) · {val_disp}"
             answered_source = "archive"
         elif opt_id == "manual_tc" or eff_action == "manual_entry" or raw_text:

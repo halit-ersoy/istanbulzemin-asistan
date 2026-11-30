@@ -21,26 +21,20 @@ from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Self, Sequence, cast
 
 from models.settings_model import DEFAULT_DEEP_ANALYSIS_MODEL
 from models.schemas import (
     BaselineQualityReport,
-    ConfidentialityLevel,
     DocumentProfileCard,
     DocumentRelationRecord,
     DocumentSection,
-    DocumentVersionRecord,
     ExtractedCell,
     ExtractedChunk,
     ExtractedFactRecord,
-    FactType,
-    FileCategory,
     FileHealthStatus,
     FileInventoryRecord,
-    IndexVersionRecord,
     JobStatus,
-    JobType,
     ProcessingJobRecord,
     SearchHit,
     SectionProfileCard,
@@ -81,71 +75,78 @@ def is_sqlite_lock_error(exc: BaseException) -> bool:
 
 
 class CatalogCursor(sqlite3.Cursor):
-    def _ensure_open(self):
+    def _ensure_open(self) -> None:
         if getattr(self.connection, "_closed", False):
             raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
 
-    def execute(self, *args, **kwargs):
-        with self.connection.operation_lock:
-            self._ensure_open()
-            return super().execute(*args, **kwargs)
+    @property
+    def _lock(self) -> threading.RLock:
+        return cast("CatalogConnection", self.connection).operation_lock
 
-    def executemany(self, *args, **kwargs):
-        with self.connection.operation_lock:
+    def execute(self, *args: Any, **kwargs: Any) -> Self:
+        with self._lock:
             self._ensure_open()
-            return super().executemany(*args, **kwargs)
+            super().execute(*args, **kwargs)
+            return self
 
-    def executescript(self, *args, **kwargs):
-        with self.connection.operation_lock:
+    def executemany(self, *args: Any, **kwargs: Any) -> Self:
+        with self._lock:
             self._ensure_open()
-            return super().executescript(*args, **kwargs)
+            super().executemany(*args, **kwargs)
+            return self
 
-    def fetchone(self):
-        with self.connection.operation_lock:
+    def executescript(self, *args: Any, **kwargs: Any) -> "CatalogCursor":
+        with self._lock:
+            self._ensure_open()
+            super().executescript(*args, **kwargs)
+            return self
+
+    def fetchone(self) -> Any:
+        with self._lock:
             self._ensure_open()
             return super().fetchone()
 
-    def fetchall(self):
-        with self.connection.operation_lock:
+    def fetchall(self) -> list[Any]:
+        with self._lock:
             self._ensure_open()
             return super().fetchall()
 
-    def __next__(self):
-        with self.connection.operation_lock:
+    def __next__(self) -> Any:
+        with self._lock:
             self._ensure_open()
             return super().__next__()
 
 
 class CatalogConnection(sqlite3.Connection):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.atomic_depth = 0
         self._closed = False
         self.operation_lock = threading.RLock()
 
-    def cursor(self, factory=CatalogCursor):
-        return super().cursor(factory)
+    def cursor(self, factory: Any = CatalogCursor) -> CatalogCursor:
+        return cast(CatalogCursor, super().cursor(factory))
 
-    def execute(self, *args, **kwargs):
+    def execute(self, *args: Any, **kwargs: Any) -> CatalogCursor:
         return self.cursor().execute(*args, **kwargs)
 
-    def executemany(self, *args, **kwargs):
+    def executemany(self, *args: Any, **kwargs: Any) -> CatalogCursor:
         return self.cursor().executemany(*args, **kwargs)
 
-    def executescript(self, *args, **kwargs):
+    def executescript(self, *args: Any, **kwargs: Any) -> CatalogCursor:
         return self.cursor().executescript(*args, **kwargs)
 
-    def commit(self):
+    def commit(self) -> None:
         with self.operation_lock:
             if not self._closed and not self.atomic_depth:
                 super().commit()
 
-    def rollback(self):
+    def rollback(self) -> None:
         with self.operation_lock:
             if not self._closed:
                 super().rollback()
 
-    def close(self):
+    def close(self) -> None:
         with self.operation_lock:
             if not self._closed:
                 self._closed = True
@@ -155,9 +156,19 @@ class CatalogConnection(sqlite3.Connection):
 class CatalogModel:
     """SQLite katalog, 3 seviyeli RAPTOR hiyerarşik veri modeli, FTS5 ve iş kuyruğu katmanı."""
 
+    @staticmethod
+    def _row_dict(row: Any) -> dict[str, Any]:
+        return dict(row)
+
     def __init__(self, db_path: Path | str = ":memory:") -> None:
         self.db_path = str(db_path)
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30, isolation_level=None, factory=CatalogConnection)
+        self._conn: CatalogConnection = sqlite3.connect(
+            self.db_path,
+            check_same_thread=False,
+            timeout=30,
+            isolation_level=None,
+            factory=CatalogConnection,
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout = 30000;")
         self._write_lock = self._conn.operation_lock
@@ -1081,11 +1092,14 @@ class CatalogModel:
         self._conn.commit()
 
     def _resolve_active_catalog(self) -> "CatalogModel":
-        cur = self
+        cur: CatalogModel = self
         seen: set[int] = set()
-        while getattr(cur, "_reloaded_catalog", None) is not None and id(cur) not in seen:
+        while True:
+            nxt = getattr(cur, "_reloaded_catalog", None)
+            if not isinstance(nxt, CatalogModel) or id(cur) in seen:
+                break
             seen.add(id(cur))
-            cur = cur._reloaded_catalog
+            cur = nxt
         return cur
 
     def bind_active_profile(self, profile_file: Optional[Path | str], profile_name: Optional[str]) -> None:
@@ -1233,20 +1247,30 @@ class CatalogModel:
                 "recent_transactions": recent,
             }
 
-    def get_extraction(self, version_id):
+    def get_extraction(self, version_id: int) -> Optional[dict[str, Any]]:
         row = self._conn.execute("SELECT * FROM source_extractions WHERE version_id=?", (version_id,)).fetchone()
-        return dict(row) if row else None
+        return self._row_dict(row) if row else None
 
-    def get_version_hierarchy(self, doc_id, version_id):
-        output = {}
-        for table in ('sections', 'document_profiles', 'section_profiles', 'extracted_facts'):
-            output[table] = [dict(row) for row in self._conn.execute(
-                f'SELECT * FROM {table} WHERE doc_id=? AND version_id=? ORDER BY id', (doc_id,version_id))]
+    def get_version_hierarchy(self, doc_id: int, version_id: int) -> dict[str, list[dict[str, Any]]]:
+        output: dict[str, list[dict[str, Any]]] = {}
+        for table in ("sections", "document_profiles", "section_profiles", "extracted_facts"):
+            output[table] = [
+                self._row_dict(row)
+                for row in self._conn.execute(
+                    f"SELECT * FROM {table} WHERE doc_id=? AND version_id=? ORDER BY id",
+                    (doc_id, version_id),
+                )
+            ]
         return output
 
-    def get_document_versions(self, doc_id):
-        return [dict(r) for r in self._conn.execute(
-            "SELECT * FROM document_versions WHERE doc_id=? ORDER BY version_number DESC", (doc_id,))]
+    def get_document_versions(self, doc_id: int) -> list[dict[str, Any]]:
+        return [
+            self._row_dict(r)
+            for r in self._conn.execute(
+                "SELECT * FROM document_versions WHERE doc_id=? ORDER BY version_number DESC",
+                (doc_id,),
+            )
+        ]
 
     @staticmethod
     def _merge_overlapping_chunks(chunk_rows: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
@@ -1325,7 +1349,7 @@ class CatalogModel:
                 "SELECT * FROM document_versions WHERE id = ? AND doc_id = ?",
                 (int(version_id), int(doc_id)),
             ).fetchone()
-            version = dict(ver_row) if ver_row else None
+            version = self._row_dict(ver_row) if ver_row else None
         else:
             version = self.get_searchable_document_version(doc_id)
 
@@ -1347,15 +1371,15 @@ class CatalogModel:
 
         ver_id = int(version["id"])
         snapshot = self.get_extraction(ver_id)
-        sec_rows = [
-            dict(r)
+        sec_rows: list[dict[str, Any]] = [
+            self._row_dict(r)
             for r in self._conn.execute(
                 "SELECT * FROM sections WHERE doc_id = ? AND version_id = ? ORDER BY char_start ASC, id ASC",
                 (int(doc_id), ver_id),
             ).fetchall()
         ]
-        chunk_rows = [
-            dict(r)
+        chunk_rows: list[dict[str, Any]] = [
+            self._row_dict(r)
             for r in self._conn.execute(
                 "SELECT * FROM chunks WHERE doc_id = ? AND version_id = ? ORDER BY chunk_index ASC",
                 (int(doc_id), ver_id),
@@ -1749,7 +1773,7 @@ class CatalogModel:
         )
         if getattr(self._conn, "atomic_depth", 0) == 0:
             self._conn.commit()
-        return int(cur.lastrowid)
+        return int(cur.lastrowid or 0)
 
     def get_current_index_version_id(self) -> int:
         """Aktif (`is_current = 1`) indeks/model sürümü kimliğini döner; yoksa varsayılanı oluşturur."""
@@ -1798,7 +1822,7 @@ class CatalogModel:
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
-        return int(cur.lastrowid)
+        return int(cur.lastrowid or 0)
 
     def upsert_document(self, *args, **kwargs):
         target = self._prepare_write_target()
@@ -1846,15 +1870,16 @@ class CatalogModel:
             return int(existing["id"])
 
         if existing:
-            doc_id = int(existing["id"])
+            ex_dict = self._row_dict(existing)
+            doc_id = int(ex_dict["id"])
             cur.execute("UPDATE documents SET is_deleted=0 WHERE id=?", (doc_id,))
-            keep_fts_vid = existing["searchable_version_id"] if "searchable_version_id" in existing.keys() else None
+            keep_fts_vid = ex_dict.get("searchable_version_id")
             if keep_fts_vid is not None:
                 old_chunk_ids = [
                     r["id"]
                     for r in cur.execute(
                         "SELECT id FROM chunks WHERE doc_id = ? AND version_id != ?",
-                        (doc_id, int(keep_fts_vid)),
+                        (doc_id, int(keep_fts_vid or 0)),
                     ).fetchall()
                 ]
             else:
@@ -1929,7 +1954,7 @@ class CatalogModel:
                     len(chunks) if is_indexable else 0,
                 ),
             )
-            doc_id = int(cur.lastrowid)
+            doc_id = int(cur.lastrowid or 0)
 
         version_id = self._record_document_version(
             doc_id=doc_id,
@@ -2007,7 +2032,7 @@ class CatalogModel:
                         emb_dim,
                     ),
                 )
-                chunk_id = int(cur.lastrowid)
+                chunk_id = int(cur.lastrowid or 0)
                 cur.execute(
                     """
                     INSERT INTO chunks_fts (rowid, text, normalized_text, file_name, section_title)
@@ -2141,7 +2166,7 @@ class CatalogModel:
                     resolved_source_id,
                 ),
             )
-            doc_id = int(cur.lastrowid)
+            doc_id = int(cur.lastrowid or 0)
             next_ver = 1
 
         cur.execute(
@@ -2162,7 +2187,7 @@ class CatalogModel:
                 clean_target_col,
             ),
         )
-        version_id = int(cur.lastrowid)
+        version_id = int(cur.lastrowid or 0)
 
         if is_indexable:
             if sections:
@@ -2290,13 +2315,14 @@ class CatalogModel:
             "SELECT searchable_version_id FROM documents WHERE id = ?",
             (int(doc_id),),
         ).fetchone()
-        keep_fts_vid = existing["searchable_version_id"] if (existing and "searchable_version_id" in existing.keys()) else None
+        ex_map = self._row_dict(existing) if existing else {}
+        keep_fts_vid = ex_map.get("searchable_version_id")
         if keep_fts_vid is not None:
             old_chunk_ids = [
                 r["id"]
                 for r in cur.execute(
                     "SELECT id FROM chunks WHERE doc_id = ? AND version_id != ? AND version_id != ?",
-                    (int(doc_id), int(keep_fts_vid), int(version_id)),
+                    (int(doc_id), int(keep_fts_vid or 0), int(version_id)),
                 ).fetchall()
             ]
         else:
@@ -3002,7 +3028,7 @@ class CatalogModel:
         cur_idx_id = self._current_index_version_id_fast()
         winners: dict[tuple[Any, ...], tuple[tuple[int, int, int], dict[str, Any]]] = {}
         for r in rows:
-            d = dict(r)
+            d = self._row_dict(r)
             pkey = tuple(d.get(k) for k in partition_keys)
             score = self._profile_priority_key(d, cur_idx_id)
             prev = winners.get(pkey)
@@ -3075,7 +3101,7 @@ class CatalogModel:
                     datetime.now(timezone.utc).isoformat(),
                 ),
             )
-            return int(cur.lastrowid)
+            return int(cur.lastrowid or 0)
 
     def save_document_profile(
         self,
@@ -3137,7 +3163,7 @@ class CatalogModel:
                     datetime.now(timezone.utc).isoformat(),
                 ),
             )
-            return int(cur.lastrowid)
+            return int(cur.lastrowid or 0)
 
     def get_document_profile(
         self,
@@ -3325,9 +3351,8 @@ class CatalogModel:
         if small_fallback:
             # Compatibility for small/offline pilots; never load a large archive.
             rows = self._conn.execute(base + " ORDER BY p.id LIMIT 513").fetchall()
-            deduped = self._dedupe_preferred_profile_rows(rows, part_keys)
-            if len(deduped) <= 512:
-                return deduped
+            if len(rows) <= 512:
+                return self._dedupe_preferred_profile_rows(rows, part_keys)
         if not ids:
             return []
         rows = self._conn.execute(base + " AND p.id IN (" + ','.join('?' for _ in ids) + ")", ids).fetchall()
@@ -3917,7 +3942,7 @@ class CatalogModel:
                     datetime.now(timezone.utc).isoformat(),
                 ),
             )
-            return int(cur.lastrowid)
+            return int(cur.lastrowid or 0)
 
     def enqueue_processing_job(self, job: ProcessingJobRecord) -> int:
         """Kalıcı iş kuyruğuna (`processing_jobs`) yeni görev ekler veya mevcut görevi döner."""
@@ -3959,7 +3984,7 @@ class CatalogModel:
                     job.completed_at,
                 ),
             )
-            return int(cur.lastrowid)
+            return int(cur.lastrowid or 0)
 
     def update_job_status(
         self,
@@ -4553,7 +4578,7 @@ class CatalogModel:
         ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
-            d = dict(r)
+            d = self._row_dict(r)
             d["scope_summary"] = self._json_loads_dict(d.pop("scope_summary_json", "{}"))
             d["rollback_plan"] = self._json_loads_list(d.pop("rollback_plan_json", "[]"))
             out.append(d)
@@ -4583,7 +4608,7 @@ class CatalogModel:
                 f"SELECT id, chunk_index, page_number, char_start, char_end, section_id, section_path, text FROM chunks WHERE id IN ({placeholders}) ORDER BY chunk_index ASC",
                 tuple(chunk_ids),
             ).fetchall()
-            chunks_data = [dict(r) for r in c_rows]
+            chunks_data = [self._row_dict(r) for r in c_rows]
 
         return SourceTraceabilityChain(
             level=2,
@@ -4623,7 +4648,7 @@ class CatalogModel:
             "SELECT id, chunk_index, page_number, char_start, char_end, section_id, section_path, text FROM chunks WHERE doc_id = ? AND version_id=? ORDER BY chunk_index ASC",
             (doc_id, row["version_id"]),
         ).fetchall()
-        chunks_data = [dict(r) for r in c_rows]
+        chunks_data = [self._row_dict(r) for r in c_rows]
         max_char = max((int(c["char_end"]) for c in chunks_data), default=0)
 
         return SourceTraceabilityChain(
@@ -4634,8 +4659,8 @@ class CatalogModel:
             file_name=str(row["file_name"]),
             sha256=row["sha256"],
             version_number=int(row["version_number"]),
-            page_start=min((c["page_number"] for c in chunks_data if c["page_number"]), default=0),
-            page_end=max((c["page_number"] for c in chunks_data if c["page_number"]), default=0),
+            page_start=min((int(c["page_number"]) for c in chunks_data if c.get("page_number")), default=0),
+            page_end=max((int(c["page_number"]) for c in chunks_data if c.get("page_number")), default=0),
             char_start=0,
             char_end=max_char,
             section_id="ROOT",
@@ -4802,6 +4827,9 @@ class CatalogModel:
                 json.dumps(payload, ensure_ascii=False),
             ),
         )
+        self._conn.commit()
+        return int(cur.lastrowid or 0)
+
     def clear_outgoing_relations(self, source_doc_id: int) -> int:
         """Faz 7: Belgenin mevcut giden ilişkilerini yeniden oluşturma öncesinde temizler."""
         cur = self._conn.cursor()
@@ -4831,7 +4859,7 @@ class CatalogModel:
             ),
         )
         self._conn.commit()
-        return int(cur.lastrowid)
+        return int(cur.lastrowid or 0)
 
     def get_relations_by_project_code(self, project_code: str) -> list[dict[str, Any]]:
         """Belirli bir proje koduna (örn. IZM-2024-101) bağlı tüm ilişkileri ve belgeleri çeker."""
@@ -4913,7 +4941,7 @@ class CatalogModel:
         }
         out: list[dict[str, Any]] = []
         for r in rows:
-            d = dict(r)
+            d = self._row_dict(r)
             vstat = str(d.get("vector_status") or "unmeasured")
             d["vector_status_label"] = status_labels.get(vstat, vstat)
             d["activation_pending"] = vstat == "activation_pending"
@@ -5047,7 +5075,7 @@ class CatalogModel:
             title_source = "provisional"
             title_locked = 0
         clean_mode = (mode or "assistant").strip() or "assistant"
-        deleted_payload = {
+        deleted_payload: dict[str, Any] = {
             "id": sid,
             "title": "Silinmiş sohbet",
             "title_source": "deleted",
@@ -5077,7 +5105,7 @@ class CatalogModel:
                             return deleted_payload
                     existing = self._conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
                     if existing:
-                        row_dict = dict(existing)
+                        row_dict = self._row_dict(existing)
                         row_dict.setdefault("message_count", 0)
                         row_dict.setdefault("preview", "")
                         return row_dict
@@ -5128,7 +5156,7 @@ class CatalogModel:
         ).fetchall()
         items: list[dict[str, Any]] = []
         for r in rows:
-            d = dict(r)
+            d = self._row_dict(r)
             d["title_locked"] = bool(d.get("title_locked"))
             preview = " ".join(str(d.pop("last_content", "") or "").split())
             d["preview"] = preview if len(preview) <= 90 else preview[:87].rstrip() + "…"
@@ -5142,7 +5170,7 @@ class CatalogModel:
         row = self._conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
         if not row:
             return None
-        session = dict(row)
+        session = self._row_dict(row)
         session["title_locked"] = bool(session.get("title_locked"))
         session.setdefault("title_source", "provisional")
         msg_rows = self._conn.execute(
@@ -5468,7 +5496,7 @@ class CatalogModel:
                             now,
                         ),
                     )
-                    msg_id = int(cur.lastrowid)
+                    msg_id = int(cur.lastrowid or 0)
         except sqlite3.IntegrityError as exc:
             if "deleted_chat_session_tombstone" in str(exc):
                 return deleted_msg_payload
@@ -5717,7 +5745,7 @@ class CatalogModel:
                 ),
             )
             self._conn.commit()
-            pid = int(cur.lastrowid)
+            pid = int(cur.lastrowid or 0)
         return self.get_organization_profile(pid) or {}
 
     def update_organization_profile(
@@ -6702,11 +6730,12 @@ class CatalogModel:
             """,
             tuple(params),
         ).fetchall()
-        return {int(r["id"]): 1.0 for r in rows}
+        base_score: float | int = 1.0
+        return {int(r["id"]): base_score for r in rows}
 
     @staticmethod
-    def _bulk_plan_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-        d = dict(row)
+    def _bulk_plan_row_to_dict(row: Any) -> dict[str, Any]:
+        d = CatalogModel._row_dict(row)
         for j_col, out_col, default_val in (
             ("filters_json", "filters", {}),
             ("requested_columns_json", "requested_columns", []),
@@ -7065,7 +7094,7 @@ class CatalogModel:
         ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
-            d = dict(r)
+            d = self._row_dict(r)
             try:
                 d["fields"] = json.loads(d.get("fields_json") or "{}")
             except ValueError:
@@ -7192,7 +7221,7 @@ class CatalogModel:
             ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
-            d = dict(r)
+            d = self._row_dict(r)
             if d.get("is_signed") is not None:
                 d["is_signed"] = bool(d["is_signed"])
             d["is_template_or_blank"] = bool(d.get("is_template_or_blank"))
@@ -7864,7 +7893,7 @@ class CatalogModel:
         row = self._conn.execute("SELECT * FROM archive_runs WHERE run_id = ?", (run_id,)).fetchone()
         if not row:
             return None
-        d = dict(row)
+        d = self._row_dict(row)
         d["discovery_complete"] = bool(d.get("discovery_complete"))
         d["eta_measured"] = bool(d.get("eta_measured"))
         d["qdrant_verified"] = bool(d.get("qdrant_verified"))
@@ -7886,7 +7915,7 @@ class CatalogModel:
                 "SELECT * FROM archive_run_files WHERE run_id = ? ORDER BY id ASC",
                 (run_id,),
             ).fetchall()
-            d["files"] = [dict(fr) for fr in frows]
+            d["files"] = [self._row_dict(fr) for fr in frows]
         return d
 
     def list_archive_runs(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -8269,9 +8298,9 @@ class CatalogModel:
                         now,
                     ),
                 )
-                qid = int(cur.lastrowid)
+                qid = int(cur.lastrowid or 0)
         row = self._conn.execute("SELECT * FROM archive_ingestion_queue WHERE id = ?", (qid,)).fetchone()
-        return dict(row) if row else {"id": qid, "file_path": file_path}
+        return self._row_dict(row) if row else {"id": qid, "file_path": file_path}
 
     def list_ingestion_queue(self, limit: int = 100, statuses: Optional[list[str]] = None) -> list[dict[str, Any]]:
         if statuses:
@@ -8539,7 +8568,7 @@ class CatalogModel:
         ).fetchone()
         if not row:
             return None
-        d = dict(row)
+        d = self._row_dict(row)
         try:
             d["payload"] = json.loads(d.get("payload_json") or "{}")
         except Exception:
@@ -8637,7 +8666,7 @@ class CatalogModel:
         ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
-            d = dict(r)
+            d = self._row_dict(r)
             for jcol, key in (
                 ("read_scope_json", "read_scope"),
                 ("candidates_json", "candidates"),
@@ -8696,7 +8725,7 @@ class CatalogModel:
         ).fetchone()
         if not row:
             return None
-        d = dict(row)
+        d = self._row_dict(row)
         for jcol, key in (
             ("read_scope_json", "read_scope"),
             ("candidates_json", "candidates"),

@@ -9,9 +9,7 @@ from pathlib import Path
 
 import openpyxl
 
-from models.engine_model import EngineModel
-from models.schemas import SecurityPolicy
-from services.output_validator import compute_file_sha256, validate_output_file
+from services.output_validator import compute_file_sha256
 from services.python_executor_service import PythonExecutorService
 from tests.stage0_fixtures import build_stage0_synthetic_suite
 from viewmodels.main_viewmodel import MainViewModel

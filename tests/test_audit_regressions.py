@@ -11,8 +11,6 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
-
 from models.engine_model import EngineModel
 from models.provider_model import ProviderModel
 from models.schemas import (

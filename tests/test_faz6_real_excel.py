@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
@@ -20,8 +22,14 @@ from models.schemas import (
 )
 
 
+class _RealExcelEnv(TypedDict):
+    catalog: CatalogModel
+    engine: EngineModel
+    doc_id: int
+
+
 @pytest.fixture
-def real_excel_env():
+def real_excel_env() -> Iterator[_RealExcelEnv]:
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
         db_path = tmp_path / "faz6_real.db"
@@ -101,7 +109,7 @@ def real_excel_env():
 
         engine = EngineModel(security_policy=policy, db_path=db_path)
         try:
-            yield {"catalog": catalog, "engine": engine, "doc_id": doc_id}
+            yield _RealExcelEnv(catalog=catalog, engine=engine, doc_id=doc_id)
         finally:
             catalog.close()
             engine.close()

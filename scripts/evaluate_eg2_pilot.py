@@ -489,15 +489,70 @@ def evaluate_hit_grounding_details(
     )
 
 
+def _resolve_search_hit_source_and_version(hit: Any) -> dict[str, Any]:
+    """L1/L2 sonuçlarından profil kimliğini, L3 sonucundan parça kimliğini ve yayımlanmış sürümü çıkarır.
+
+    Kimlik eksikse `doc_id` veya aktif sürümle otomatik doldurmaz (`None` döner).
+    """
+    level = int(getattr(hit, "level", 0) or 0)
+    meta = dict(getattr(hit, "metadata", None) or {})
+    source_kind: str | None = None
+
+    if level in (1, 2):
+        raw_sid = meta.get("profile_id")
+        if raw_sid is None:
+            raw_sid = meta.get("source_id")
+    elif level == 3:
+        raw_sid = getattr(hit, "chunk_id", None)
+        if raw_sid is None:
+            raw_sid = meta.get("chunk_id")
+        if raw_sid is None:
+            raw_sid = meta.get("source_id")
+    else:
+        raw_sid = meta.get("source_id")
+
+    source_id: int | None = None
+    if raw_sid is not None:
+        try:
+            cand_sid = int(raw_sid)
+            if cand_sid > 0:
+                source_id = cand_sid
+        except (TypeError, ValueError):
+            source_id = None
+
+    if level == 3 and source_id is not None:
+        source_kind = "chunk"
+
+    raw_vid = meta.get("version_id")
+    if raw_vid is None:
+        raw_vid = getattr(hit, "version_id", None)
+    version_id: int | None = None
+    if raw_vid is not None:
+        try:
+            cand_vid = int(raw_vid)
+            if cand_vid > 0:
+                version_id = cand_vid
+        except (TypeError, ValueError):
+            version_id = None
+
+    return {
+        "level": level,
+        "source_id": source_id,
+        "version_id": version_id,
+        "source_kind": source_kind,
+    }
+
+
 def _enrich_cached_item_with_live_catalog(
     catalog: Any,
     question_spec: dict[str, Any],
     item_rec: dict[str, Any],
+    source_vm: Any = None,
 ) -> dict[str, Any]:
     """Önbellekten gelen veya yeni çalışan soru sonucuna granüler sürüm/sayfa/bölüm/alıntı doğrulamasını ekler.
 
-    ÖNEMLİ: `source_id` ve `level` mevcutsa yalnızca o kaydın gerçek `version_id` ve `page_number` bilgisi okunur;
-    kayıtsız bir atfa aktif sürüm veya `expected_page` otomatik atanmaz!
+    ÖNEMLİ: `source_id` ve `level` mevcutsa yalnızca o kaydın gerçek `doc_id` ve `version_id` eşleşmesi doğrulanır;
+    kayıtsız bir atfa `doc_id`, aktif sürüm veya `expected_page` otomatik atanmaz!
     """
     top_results = list(item_rec.get("top_results") or [])
     for tr in top_results:
@@ -505,37 +560,66 @@ def _enrich_cached_item_with_live_catalog(
         if did is not None and catalog is not None:
             lvl = int(tr.get("level") or 3)
             sid = tr.get("source_id")
-            row = None
-            if lvl == 3 and sid:
-                row = catalog._conn.execute(
-                    "SELECT text, version_id, page_number, section_title, section_id FROM chunks WHERE id = ? AND doc_id = ?",
-                    (int(sid), int(did)),
-                ).fetchone()
-            elif lvl == 2 and sid:
-                row = catalog._conn.execute(
-                    "SELECT summary AS text, version_id, page_start AS page_number, section_title, section_id FROM section_profiles WHERE id = ? AND doc_id = ?",
-                    (int(sid), int(did)),
-                ).fetchone()
-            elif lvl == 1 and sid:
-                row = catalog._conn.execute(
-                    "SELECT overall_summary AS text, version_id, NULL AS page_number, subject AS section_title, NULL AS section_id FROM document_profiles WHERE id = ? AND doc_id = ?",
-                    (int(sid), int(did)),
-                ).fetchone()
-            if row:
-                if not tr.get("excerpt"):
-                    tr["excerpt"] = str(row["text"] or "")[:240]
-                if tr.get("version_id") is None and row["version_id"] is not None:
-                    tr["version_id"] = int(row["version_id"])
-                if tr.get("page_number") is None and row["page_number"] is not None:
-                    tr["page_number"] = int(row["page_number"])
-                if not tr.get("section_title") and row["section_title"]:
-                    tr["section_title"] = row["section_title"]
-                if not tr.get("section_id") and row["section_id"]:
-                    tr["section_id"] = row["section_id"]
+            if lvl == 3 and sid and not tr.get("source_kind"):
+                tr["source_kind"] = "chunk"
+            tbl = {1: "document_profiles", 2: "section_profiles", 3: "chunks"}.get(lvl)
+            if sid and tbl:
+                if lvl == 3:
+                    sql = "SELECT doc_id, text, version_id, page_number, section_title, section_id FROM chunks WHERE id = ?"
+                elif lvl == 2:
+                    sql = "SELECT doc_id, summary AS text, version_id, page_start AS page_number, section_title, section_id FROM section_profiles WHERE id = ?"
+                else:
+                    sql = "SELECT doc_id, overall_summary AS text, version_id, NULL AS page_number, subject AS section_title, NULL AS section_id FROM document_profiles WHERE id = ?"
+                row = catalog._conn.execute(sql, (int(sid),)).fetchone()
+                if row is None:
+                    tr["catalog_record_verified"] = False
+                    tr["catalog_mismatch_reason"] = f"{tbl}#{sid} katalogda bulunamadı"
+                elif int(row["doc_id"]) != int(did):
+                    tr["catalog_record_verified"] = False
+                    tr["catalog_mismatch_reason"] = (
+                        f"{tbl}#{sid} farklı belgeye ait (row.doc_id={row['doc_id']} != {did})"
+                    )
+                elif (
+                    tr.get("version_id") is not None
+                    and row["version_id"] is not None
+                    and int(tr["version_id"]) != int(row["version_id"])
+                ):
+                    tr["catalog_record_verified"] = False
+                    tr["catalog_mismatch_reason"] = (
+                        f"{tbl}#{sid} sürüm uyuşmazlığı (row.version_id={row['version_id']} != {tr['version_id']})"
+                    )
+                else:
+                    eff_ver = tr.get("version_id") if tr.get("version_id") is not None else row["version_id"]
+                    ver_ok = True
+                    if eff_ver is not None:
+                        ver_row = catalog._conn.execute(
+                            "SELECT id FROM document_versions WHERE id = ? AND doc_id = ?",
+                            (int(eff_ver), int(did)),
+                        ).fetchone()
+                        if ver_row is None:
+                            ver_ok = False
+                            tr["catalog_record_verified"] = False
+                            tr["catalog_mismatch_reason"] = (
+                                f"version_id={eff_ver} katalogda doc_id={did} altında bulunamadı"
+                            )
+                    if ver_ok:
+                        tr["catalog_record_verified"] = True
+                        if not tr.get("excerpt"):
+                            tr["excerpt"] = str(row["text"] or "")[:240]
+                        if tr.get("version_id") is None and row["version_id"] is not None:
+                            tr["version_id"] = int(row["version_id"])
+                        if tr.get("page_number") is None and row["page_number"] is not None:
+                            tr["page_number"] = int(row["page_number"])
+                        if not tr.get("section_title") and row["section_title"]:
+                            tr["section_title"] = row["section_title"]
+                        if not tr.get("section_id") and row["section_id"]:
+                            tr["section_id"] = row["section_id"]
+            else:
+                tr["catalog_record_verified"] = None
             if tr.get("excerpt") and len(str(tr["excerpt"])) > 180:
                 tr["excerpt"] = str(tr["excerpt"])[:180]
 
-    grounding = evaluate_hit_grounding_details(catalog, question_spec, top_results)
+    grounding = evaluate_hit_grounding_details(catalog, question_spec, top_results, source_vm=source_vm)
     item_rec["grounding"] = grounding
     return item_rec
 
@@ -591,6 +675,8 @@ def evaluate_profile_questions(
     top_k: int = 5,
     cache_path: Path | None = None,
 ) -> dict[str, Any]:
+    from viewmodels.source_viewmodel import SourceViewModel
+
     prof = resolve_runtime_profile(profile_name=profile_name)
     roots = archive_roots()
     engine = EngineModel(
@@ -601,6 +687,7 @@ def evaluate_profile_questions(
         embedding_model=prof["embedding_model"],
         profile_name=prof["profile_name"],
     )
+    source_vm = SourceViewModel(engine)
     q_list = questions or PILOT_EG2_EVAL_QUESTIONS
     existing_items: dict[str, dict[str, Any]] = {}
     if cache_path and cache_path.exists():
@@ -620,7 +707,9 @@ def evaluate_profile_questions(
         for idx_q, q in enumerate(q_list, start=1):
             qid = str(q["id"])
             if qid in existing_items:
-                enriched_cached = _enrich_cached_item_with_live_catalog(engine.catalog, q, dict(existing_items[qid]))
+                enriched_cached = _enrich_cached_item_with_live_catalog(
+                    engine.catalog, q, dict(existing_items[qid]), source_vm=source_vm
+                )
                 items.append(enriched_cached)
                 continue
 
@@ -645,20 +734,23 @@ def evaluate_profile_questions(
                 matched = (int(h.doc_id) in exp_ids) or (str(h.file_name).casefold() in exp_names)
                 if matched and found_rank is None:
                     found_rank = idx
-                top_docs.append(
-                    {
-                        "rank": idx,
-                        "doc_id": int(h.doc_id),
-                        "file_name": h.file_name,
-                        "level": int(h.level),
-                        "source_id": int(h.source_id),
-                        "page_number": h.page_number,
-                        "section_id": h.section_id,
-                        "section_title": h.title,
-                        "excerpt": str(h.content or "")[:180],
-                        "score": round(float(h.score), 5),
-                    }
-                )
+                ident = _resolve_search_hit_source_and_version(h)
+                hit_entry: dict[str, Any] = {
+                    "rank": idx,
+                    "doc_id": int(h.doc_id),
+                    "version_id": ident["version_id"],
+                    "file_name": h.file_name,
+                    "level": ident["level"],
+                    "source_id": ident["source_id"],
+                    "page_number": h.page_number,
+                    "section_id": h.section_id,
+                    "section_title": h.title,
+                    "excerpt": str(h.content or "")[:180],
+                    "score": round(float(h.score), 5),
+                }
+                if ident["source_kind"] is not None:
+                    hit_entry["source_kind"] = ident["source_kind"]
+                top_docs.append(hit_entry)
 
             dense_rank = None
             for idx, vh in enumerate(vec_hits[:top_k], start=1):
@@ -685,7 +777,9 @@ def evaluate_profile_questions(
                 "dense_latency_ms": dt_vec_ms,
                 "top_results": top_docs,
             }
-            item_rec = _enrich_cached_item_with_live_catalog(engine.catalog, q, item_rec)
+            item_rec = _enrich_cached_item_with_live_catalog(
+                engine.catalog, q, item_rec, source_vm=source_vm
+            )
             items.append(item_rec)
 
             if idx_q % 5 == 0 or idx_q == len(q_list):
@@ -1229,7 +1323,9 @@ def verify_application_flow_and_resilience(profile_name: str = "pilot_eg2") -> d
                 opened_source = vm.source_vm.source(doc_id, int(ver_id))
             if top_cit.get("level") and top_cit.get("source_id"):
                 try:
-                    trace_info = vm.source_vm.trace(int(top_cit["level"]), int(top_cit["source_id"]))
+                    cit_lvl = int(top_cit["level"])
+                    cit_sk = top_cit.get("source_kind") or ("chunk" if cit_lvl == 3 else None)
+                    trace_info = vm.source_vm.trace(cit_lvl, int(top_cit["source_id"]), source_kind=cit_sk)
                 except Exception as exc:
                     trace_info = {"error": str(exc)}
 
@@ -1252,6 +1348,7 @@ def verify_application_flow_and_resilience(profile_name: str = "pilot_eg2") -> d
                         "section_title": c.get("section_title"),
                         "level": c.get("level"),
                         "source_id": c.get("source_id"),
+                        "source_kind": c.get("source_kind") or ("chunk" if int(c.get("level") or 0) == 3 and c.get("source_id") else None),
                         "excerpt": str(c.get("excerpt") or c.get("snippet") or "").strip(),
                     }
                     for c in citations

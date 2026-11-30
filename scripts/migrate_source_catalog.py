@@ -1,6 +1,7 @@
 """Resume bounded catalog migration; never discovers or scans new archive files."""
 import argparse,json,os,sqlite3,subprocess,sys,time
 from pathlib import Path
+from typing import Any
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from models.engine_model import EngineModel
 from models.settings_model import archive_roots
@@ -28,6 +29,7 @@ def main():
     a=p.parse_args()
     if a.one is not None:
         a.report.write_text(json.dumps(ingest_one(a.database,a.one),ensure_ascii=False),encoding='utf-8');return
+    checkpoint: dict[str, Any]
     if a.report.exists():
         checkpoint=json.loads(a.report.read_text(encoding='utf-8'))
         if checkpoint['pipeline']!=PIPELINE_VERSION:raise ValueError('İşlem hattı değişti; yeni rapor yolu kullanın.')

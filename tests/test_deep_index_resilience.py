@@ -16,10 +16,12 @@ Doğrulanan Faz 3 Kriterleri:
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TypedDict
 from unittest.mock import MagicMock
 
 import pytest
 
+from models.catalog_model import CatalogModel
 from models.engine_model import EngineModel
 from models.schemas import JobStatus, JobType, ProcessingJobRecord, SecurityPolicy
 from services.deep_index_service import (
@@ -31,8 +33,17 @@ from services.faz0_benchmark_service import build_pilot_archive
 from workers.indexing_worker import IndexingWorker
 
 
+class _Faz3Env(TypedDict):
+    root_dir: Path
+    db_file: Path
+    engine: EngineModel
+    catalog: CatalogModel
+    service: DeepIndexService
+    worker: IndexingWorker
+
+
 @pytest.fixture
-def faz3_env(tmp_path: Path):
+def faz3_env(tmp_path: Path) -> _Faz3Env:
     root_dir = tmp_path / "archive"
     db_file = tmp_path / "catalog_faz3.sqlite"
     build_pilot_archive(root_dir)

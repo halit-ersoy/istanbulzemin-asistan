@@ -58,6 +58,10 @@ class ProfileSwitchInProgressError(RuntimeError):
 
 _bypass_local = threading.local()
 _RUNTIME_LISTENERS: list[weakref.ref[Any]] = []
+
+
+def _row_dict(row: Any) -> dict[str, Any]:
+    return {str(k): row[k] for k in row.keys()}
 _LISTENERS_LOCK = threading.RLock()
 
 
@@ -134,6 +138,17 @@ def register_profile_switch_listener(instance: Any) -> None:
                     already = True
         if not already:
             alive.append(weakref.ref(instance))
+        _RUNTIME_LISTENERS[:] = alive
+
+
+def unregister_profile_switch_listener(instance: Any) -> None:
+    """Kapatılan `MainViewModel` veya `EngineModel` örneğini profil geçişi bildirim listesinden çıkarır."""
+    with _LISTENERS_LOCK:
+        alive: list[weakref.ref[Any]] = []
+        for ref in _RUNTIME_LISTENERS:
+            obj = ref()
+            if obj is not None and obj is not instance:
+                alive.append(ref)
         _RUNTIME_LISTENERS[:] = alive
 
 
@@ -304,7 +319,7 @@ def _write_gate_guard(
             unique_paths.append(rp)
 
     gate_files: list[Path] = []
-    state = {"hold_gate_open_on_exit": False, "hold_error": None}
+    state: dict[str, Any] = {"hold_gate_open_on_exit": False, "hold_error": None}
     payload = {
         "gated": True,
         "from_profile": from_profile,
@@ -382,11 +397,11 @@ def inspect_catalog_divergence(
     to_conn = to_catalog._conn
 
     from_docs = {
-        str(r["file_path"]): dict(r)
+        str(r["file_path"]): _row_dict(r)
         for r in from_conn.execute("SELECT * FROM documents ORDER BY id ASC").fetchall()
     }
     to_docs = {
-        str(r["file_path"]): dict(r)
+        str(r["file_path"]): _row_dict(r)
         for r in to_conn.execute("SELECT * FROM documents ORDER BY id ASC").fetchall()
     }
 
@@ -399,7 +414,7 @@ def inspect_catalog_divergence(
     for fpath, fdoc in from_docs.items():
         tdoc = to_docs.get(fpath)
         f_versions = [
-            dict(v)
+            _row_dict(v)
             for v in from_conn.execute(
                 "SELECT * FROM document_versions WHERE doc_id = ? ORDER BY version_number ASC, id ASC",
                 (int(fdoc["id"]),),
@@ -423,7 +438,7 @@ def inspect_catalog_divergence(
         t_del = int(tdoc.get("is_deleted") or 0)
 
         t_versions = [
-            dict(v)
+            _row_dict(v)
             for v in to_conn.execute(
                 "SELECT * FROM document_versions WHERE doc_id = ? ORDER BY version_number ASC, id ASC",
                 (int(tdoc["id"]),),
@@ -855,9 +870,9 @@ def _copy_and_reembed_document_versions(
     f_conn = from_catalog._conn
     t_conn = to_catalog._conn
 
-    f_doc = dict(f_conn.execute("SELECT * FROM documents WHERE id = ?", (from_doc_id,)).fetchone())
+    f_doc = _row_dict(f_conn.execute("SELECT * FROM documents WHERE id = ?", (from_doc_id,)).fetchone())
     f_versions = [
-        dict(r)
+        _row_dict(r)
         for r in f_conn.execute(
             "SELECT * FROM document_versions WHERE doc_id = ? ORDER BY version_number ASC, id ASC",
             (from_doc_id,),
@@ -865,7 +880,7 @@ def _copy_and_reembed_document_versions(
     ]
     t_versions = (
         [
-            dict(r)
+            _row_dict(r)
             for r in t_conn.execute(
                 "SELECT * FROM document_versions WHERE doc_id = ? ORDER BY version_number ASC, id ASC",
                 (int(to_doc_id),),
@@ -889,21 +904,21 @@ def _copy_and_reembed_document_versions(
         ver_id = int(f_ver["id"])
         ver_is_active = int(f_ver.get("is_active") or 0) == 1 and int(f_doc.get("is_deleted") or 0) == 0
         f_chunks = [
-            dict(r)
+            _row_dict(r)
             for r in f_conn.execute(
                 "SELECT * FROM chunks WHERE doc_id = ? AND version_id = ? ORDER BY chunk_index ASC, id ASC",
                 (from_doc_id, ver_id),
             ).fetchall()
         ]
         f_sec_profiles = [
-            dict(r)
+            _row_dict(r)
             for r in f_conn.execute(
                 "SELECT * FROM section_profiles WHERE doc_id = ? AND version_id = ? ORDER BY id ASC",
                 (from_doc_id, ver_id),
             ).fetchall()
         ]
         f_doc_profiles = [
-            dict(r)
+            _row_dict(r)
             for r in f_conn.execute(
                 "SELECT * FROM document_profiles WHERE doc_id = ? AND version_id = ? ORDER BY id ASC",
                 (from_doc_id, ver_id),
@@ -1030,7 +1045,7 @@ def _copy_and_reembed_document_versions(
                     f_doc["indexed_at"],
                 ),
             )
-            target_doc_id = int(cur.lastrowid)
+            target_doc_id = int(cur.lastrowid or 0)
 
         id_maps["doc"][from_doc_id] = target_doc_id
         target_idx_ver_id = to_catalog.ensure_default_index_version(embedding_model=emb_model_used)
@@ -1070,26 +1085,26 @@ def _copy_and_reembed_document_versions(
             doc_vecs = ver_bundle["doc_vecs"]
 
             f_sections = [
-                dict(r)
+                _row_dict(r)
                 for r in f_conn.execute(
                     "SELECT * FROM sections WHERE doc_id = ? AND version_id = ? ORDER BY id ASC",
                     (from_doc_id, f_ver_id),
                 ).fetchall()
             ]
             f_cells = [
-                dict(r)
+                _row_dict(r)
                 for r in f_conn.execute(
                     "SELECT * FROM cells WHERE doc_id = ? AND version_id = ? ORDER BY id ASC",
                     (from_doc_id, f_ver_id),
                 ).fetchall()
             ]
             f_extraction = (
-                dict(r)
+                _row_dict(r)
                 if (r := f_conn.execute("SELECT * FROM source_extractions WHERE version_id = ?", (f_ver_id,)).fetchone())
                 else None
             )
             f_facts = [
-                dict(r)
+                _row_dict(r)
                 for r in f_conn.execute(
                     "SELECT * FROM extracted_facts WHERE doc_id = ? AND version_id = ? ORDER BY id ASC",
                     (from_doc_id, f_ver_id),
@@ -1112,7 +1127,7 @@ def _copy_and_reembed_document_versions(
                     1 if ver_is_active else 0,
                 ),
             )
-            target_ver_id = int(cur.lastrowid)
+            target_ver_id = int(cur.lastrowid or 0)
             id_maps["version"][f_ver_id] = target_ver_id
             if ver_is_active:
                 target_active_ver_id = target_ver_id
@@ -1158,7 +1173,7 @@ def _copy_and_reembed_document_versions(
                         sec["content"],
                     ),
                 )
-                new_sec_id = int(cur.lastrowid)
+                new_sec_id = int(cur.lastrowid or 0)
                 sec_id_map[int(sec["id"])] = new_sec_id
                 id_maps["section"][int(sec["id"])] = new_sec_id
 
@@ -1195,7 +1210,7 @@ def _copy_and_reembed_document_versions(
                         vec_dim,
                     ),
                 )
-                new_cid = int(cur.lastrowid)
+                new_cid = int(cur.lastrowid or 0)
                 chunk_id_map[int(ch["id"])] = new_cid
                 id_maps["chunk"][int(ch["id"])] = new_cid
 
@@ -1304,7 +1319,7 @@ def _copy_and_reembed_document_versions(
                         sp["created_at"],
                     ),
                 )
-                new_sp_id = int(cur.lastrowid)
+                new_sp_id = int(cur.lastrowid or 0)
                 sp_id_map[int(sp["id"])] = new_sp_id
                 id_maps["section_profile"][int(sp["id"])] = new_sp_id
                 if ver_is_active and vec is not None:
@@ -1374,7 +1389,7 @@ def _copy_and_reembed_document_versions(
                         dp["created_at"],
                     ),
                 )
-                new_dp_id = int(cur.lastrowid)
+                new_dp_id = int(cur.lastrowid or 0)
                 id_maps["document_profile"][int(dp["id"])] = new_dp_id
                 if ver_is_active and vec is not None:
                     qdrant_points.append(
@@ -1435,7 +1450,7 @@ def _copy_and_reembed_document_versions(
                         fact["created_at"],
                     ),
                 )
-                id_maps["fact"][int(fact["id"])] = int(cur.lastrowid)
+                id_maps["fact"][int(fact["id"])] = int(cur.lastrowid or 0)
 
             copied_versions_meta.append(
                 {
@@ -1547,7 +1562,7 @@ def _reconcile_chat_history(
     copied_messages = 0
     remapped_citations = 0
 
-    from_sessions = [dict(r) for r in f_conn.execute("SELECT * FROM chat_sessions ORDER BY created_at ASC").fetchall()]
+    from_sessions = [_row_dict(r) for r in f_conn.execute("SELECT * FROM chat_sessions ORDER BY created_at ASC").fetchall()]
     with _bypass_write_gate(), to_catalog.atomic():
         cur = t_conn.cursor()
         for fsess in from_sessions:
@@ -1580,7 +1595,7 @@ def _reconcile_chat_history(
                 )
 
             f_msgs = [
-                dict(m)
+                _row_dict(m)
                 for m in f_conn.execute(
                     "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
                     (sid,),
@@ -1691,7 +1706,7 @@ def _reconcile_processing_jobs_and_tasks(
                 idx_ver_map[int(f_iv["id"])] = target_default_idx_id
 
         # processing_jobs aktarımı
-        f_jobs = [dict(r) for r in f_conn.execute("SELECT * FROM processing_jobs ORDER BY id ASC").fetchall()]
+        f_jobs = [_row_dict(r) for r in f_conn.execute("SELECT * FROM processing_jobs ORDER BY id ASC").fetchall()]
         for fj in f_jobs:
             old_job_id = int(fj["id"])
             old_doc_id = int(fj["doc_id"])
@@ -1754,7 +1769,7 @@ def _reconcile_processing_jobs_and_tasks(
                         completed_at,
                     ),
                 )
-                new_job_id = int(cur.lastrowid)
+                new_job_id = int(cur.lastrowid or 0)
                 inserted_jobs += 1
             else:
                 new_job_id = int(existing_job["id"])
@@ -1811,7 +1826,7 @@ def _reconcile_processing_jobs_and_tasks(
                     )
 
         # task_runs ve task_steps aktarımı
-        f_tasks = [dict(r) for r in f_conn.execute("SELECT * FROM task_runs ORDER BY started_at ASC").fetchall()]
+        f_tasks = [_row_dict(r) for r in f_conn.execute("SELECT * FROM task_runs ORDER BY started_at ASC").fetchall()]
         for ft in f_tasks:
             tid = str(ft["task_id"])
             raw_t_status = str(ft.get("status") or "pending")
@@ -1880,7 +1895,7 @@ def _reconcile_processing_jobs_and_tasks(
             synced_tasks += 1
 
             f_steps = [
-                dict(s)
+                _row_dict(s)
                 for s in f_conn.execute(
                     "SELECT * FROM task_steps WHERE task_id = ? ORDER BY step_order ASC, id ASC",
                     (tid,),
@@ -2081,17 +2096,77 @@ def _verify_target_profile_before_cutover(
     }
 
 
+def _listener_is_closed(obj: Any) -> bool:
+    if bool(getattr(obj, "_closed", False)):
+        return True
+    eng = getattr(obj, "engine", obj)
+    if bool(getattr(eng, "_closed", False)):
+        return True
+    cat = getattr(eng, "catalog", None)
+    if cat is not None:
+        if bool(getattr(cat, "_is_closed", False)):
+            return True
+        conn = getattr(cat, "_conn", None)
+        if conn is not None and bool(getattr(conn, "_closed", False)):
+            return True
+    return False
+
+
+def _listener_matches_profile_path(obj: Any, target_cfg: Path) -> bool:
+    eng = getattr(obj, "engine", obj)
+    rp = getattr(eng, "runtime_profile", None)
+    pname = str(rp.get("profile_name") or "") if isinstance(rp, dict) else ""
+    if pname in {"custom", "memory"}:
+        return False
+    raw_pf: Any = rp.get("profile_file") if isinstance(rp, dict) else None
+    if not raw_pf:
+        cat = getattr(eng, "catalog", None)
+        raw_pf = getattr(cat, "_bound_profile_file", None)
+    if not raw_pf:
+        return False
+    try:
+        return Path(str(raw_pf)).resolve() == target_cfg
+    except Exception:
+        return False
+
+
 def _reload_registered_runtime_instances(profile_path: Path) -> list[dict[str, Any]]:
     reloaded: list[dict[str, Any]] = []
+    target_cfg = Path(profile_path).resolve()
     with _LISTENERS_LOCK:
-        listeners = [ref() for ref in _RUNTIME_LISTENERS]
+        alive_refs: list[weakref.ref[Any]] = []
+        listeners: list[Any] = []
+        for ref in _RUNTIME_LISTENERS:
+            obj = ref()
+            if obj is not None and not _listener_is_closed(obj):
+                alive_refs.append(ref)
+                listeners.append(obj)
+        _RUNTIME_LISTENERS[:] = alive_refs
+
+    wrapper_listeners: list[Any] = []
+    direct_listeners: list[Any] = []
     for obj in listeners:
-        if obj is None:
+        if getattr(obj, "engine", None) is not None:
+            wrapper_listeners.append(obj)
+        else:
+            direct_listeners.append(obj)
+
+    reloaded_engines: set[int] = set()
+    for obj in (*wrapper_listeners, *direct_listeners):
+        if _listener_is_closed(obj) or not _listener_matches_profile_path(obj, target_cfg):
+            continue
+        owned_engine = getattr(obj, "engine", None)
+        if owned_engine is None and id(obj) in reloaded_engines:
             continue
         reload_fn = getattr(obj, "reload_runtime_profile", None)
         if callable(reload_fn):
             info = reload_fn(profile_path=profile_path)
-            reloaded.append(info)
+            if owned_engine is not None:
+                reloaded_engines.add(id(owned_engine))
+            else:
+                reloaded_engines.add(id(obj))
+            if isinstance(info, dict):
+                reloaded.append(info)
     return reloaded
 
 

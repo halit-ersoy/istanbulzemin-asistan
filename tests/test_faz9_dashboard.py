@@ -15,7 +15,6 @@ Kapsanan Senaryolar:
 from pathlib import Path
 from fastapi.testclient import TestClient
 
-from models.catalog_model import CatalogModel
 from models.schemas import (
     ConfidentialityLevel,
     ExtractedChunk,
@@ -433,8 +432,6 @@ def test_faz9_09_end_to_end_scan_analytics_and_backup_via_http(tmp_path: Path):
 
 def test_faz9_10_deep_analysis_model_and_thinking_selection(tmp_path: Path, monkeypatch):
     """Derin analiz paneli modeli ve düşünme modu bağımsız olarak seçilip doğrulanabilmelidir."""
-    import httpx
-
     main_vm = MainViewModel(allowed_roots=[tmp_path], db_path=tmp_path / "deep_model_test.db")
     try:
         fake_tags = [

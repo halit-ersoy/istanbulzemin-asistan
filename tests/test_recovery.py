@@ -11,12 +11,10 @@ Kapsanan Senaryolar:
 8. FastAPI Faz 8 Uç Noktaları Entegrasyon Testi.
 """
 
-import json
 from pathlib import Path
 from fastapi.testclient import TestClient
 
 from models.catalog_model import CatalogModel
-from models.extractor_model import ExtractorModel
 from models.schemas import (
     ConfidentialityLevel,
     ExtractedChunk,
@@ -24,7 +22,6 @@ from models.schemas import (
     FileHealthStatus,
     FileInventoryRecord,
     NetworkShareConfig,
-    SearchHit,
     SecurityPolicy,
     ShareStatus,
     UserProfile,

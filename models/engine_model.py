@@ -36,9 +36,7 @@ from models.schemas import (
     CalculationResult,
     DiscrepancyReport,
     DocumentRelationRecord,
-    FileHealthStatus,
     ProjectGraphNetwork,
-    ResearchPlan,
     ResearchResult,
     ResearchStrategy,
     SearchHit,
@@ -78,6 +76,7 @@ class EngineModel:
         from models.settings_model import resolve_runtime_profile
 
         self.security_policy = security_policy
+        self._closed = False
         self.use_structural_chunking = use_structural_chunking
         self.build_hierarchical_profiles = build_hierarchical_profiles
         clean_profile_name = (
@@ -331,7 +330,8 @@ class EngineModel:
         if not is_mocked and not self.ollama.is_available():
             return None
         try:
-            return analyze_fn(question)
+            res = analyze_fn(question)
+            return res if isinstance(res, dict) else None
         except Exception:
             return None
 
@@ -398,9 +398,9 @@ class EngineModel:
                     ent for ent in plan.target_entities
                     if not any(ent.lower() in ae for ae in ai_lower)
                 ]
-                plan.target_entities = list(dict.fromkeys([*ai_entities, *extra_rule_entities]))
+                plan.target_entities = list(dict.fromkeys(list(ai_entities) + list(extra_rule_entities)))
             if ai_codes:
-                plan.target_documents = list(dict.fromkeys([*plan.target_documents, *ai_codes]))
+                plan.target_documents = list(dict.fromkeys(list(plan.target_documents) + list(ai_codes)))
             ai_intent = str(ai_analysis.get("intent") or "").lower()
             if (
                 ai_intent == "entity_lookup"
@@ -582,7 +582,7 @@ class EngineModel:
                 """,
                 tuple(chunk_ids),
             ).fetchall()
-            by_id = {int(r["chunk_id"]): dict(r) for r in c_rows}
+            by_id: dict[int, dict[str, Any]] = {int(r["chunk_id"]): dict(r) for r in c_rows}
             scored: list[SearchHit] = []
             for qh in filtered_hits:
                 cid = int(qh["record_id"])
@@ -612,11 +612,16 @@ class EngineModel:
             if hasattr(self.catalog, "_searchable_version_sql")
             else "c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)"
         )
-        rows = [dict(r) for r in self.catalog._conn.execute(f"""
-            SELECT c.*, c.id AS chunk_id, d.file_path, d.file_name FROM chunks c
-            JOIN documents d ON d.id=c.doc_id
-            WHERE d.is_deleted=0 AND {searchable_sql} LIMIT 513
-        """).fetchall()]
+        rows: list[dict[str, Any]] = [
+            dict(r)
+            for r in self.catalog._conn.execute(
+                f"""
+                SELECT c.*, c.id AS chunk_id, d.file_path, d.file_name FROM chunks c
+                JOIN documents d ON d.id=c.doc_id
+                WHERE d.is_deleted=0 AND {searchable_sql} LIMIT 513
+                """
+            ).fetchall()
+        ]
         if len(rows) > 512:
             self.retrieval_service.last_retrieval_status = {
                 "mode": "fts_lexical_only",
@@ -1700,7 +1705,7 @@ class EngineModel:
             if ev.get("type") == "sources":
                 ev = {**ev, "sources": enrich_citations(ev.get("sources") or [], catalog=self.catalog)}
             elif ev.get("type") == "done" and isinstance(ev.get("payload"), dict):
-                p = dict(ev["payload"])
+                p: dict[str, Any] = dict(ev["payload"])
                 p["question"] = question
                 p["citations"] = enrich_citations(p.get("citations") or [], catalog=self.catalog)
                 cov = dict(p.get("coverage") or {})
@@ -1836,5 +1841,11 @@ class EngineModel:
         return report
 
     def close(self) -> None:
+        self._closed = True
+        try:
+            from services.profile_switch_service import unregister_profile_switch_listener
+            unregister_profile_switch_listener(self)
+        except Exception:
+            pass
         self.vector_store.close()
         self.catalog.close()

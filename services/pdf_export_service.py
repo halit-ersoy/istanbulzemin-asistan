@@ -101,7 +101,7 @@ def _format_cell_or_inline_html(
         links.append((lbl, m.group(2)))
         return f"@@IZLNK{idx}@@"
 
-    stashed = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", _stash_link, src)
+    stashed = re.sub(r"\[([^]]+)]\((https?://[^)\s]+)\)", _stash_link, src)
     if soft_wrap:
         stashed = _add_soft_wrap_breaks(stashed)
 
@@ -336,7 +336,7 @@ def markdown_to_html_segments(
             i += 1
             continue
 
-        ul_match = re.match(r"^(?:[-*•])\s+(.+)$", trimmed)
+        ul_match = re.match(r"^[-*•]\s+(.+)$", trimmed)
         if ul_match:
             if in_ol:
                 current_out.append("</ol>")
@@ -1128,11 +1128,9 @@ _ANY_DATE_PAT = rf"(?:{_NUMERIC_DATE_PAT}|{_ISO_DATE_PAT}|{_TEXTUAL_DATE_PAT})"
 _BLANK_DATE_TEMPLATE_RE = re.compile(r"^\.{3,6}\s*/\s*\.{3,6}\s*/\s*\d{4}$")
 
 _CODE_DATE_EXPR_RE = re.compile(
-    r"(?:"
-    r"\{[^}\n]*(?:date\.today|datetime\.now|datetime\.today|strftime|time\.strftime)[^}\n]*\}"
+    r"\{[^}\n]*(?:date\.today|datetime\.now|datetime\.today|strftime|time\.strftime)[^}\n]*}"
     r"|(?:datetime\.)?(?:date\.today|datetime\.now|datetime\.today)\(\)(?:\.strftime\([^)\n]*\))?"
-    r"|time\.strftime\([^)\n]*\)"
-    r")",
+    r"|time\.strftime\([^)\n]*\)",
     flags=re.IGNORECASE,
 )
 
@@ -2011,8 +2009,10 @@ def _dedupe_leading_heading(markdown_text: str, title: str) -> tuple[str, str]:
     norm_h = re.sub(r"[^a-z0-9]+", " ", _norm_tr_lower(heading_text)).strip()
     norm_t = re.sub(r"[^a-z0-9]+", " ", _norm_tr_lower(clean_title)).strip()
 
+    strip_idx = int(first_idx)
+
     def _strip_heading() -> str:
-        remaining = lines[:first_idx] + lines[first_idx + 1 :]
+        remaining = lines[:strip_idx] + lines[strip_idx + 1 :]
         while remaining and not remaining[0].strip():
             remaining.pop(0)
         return "\n".join(remaining)
@@ -2134,7 +2134,8 @@ def _stamp_headers_footers_and_prune(
 
         should_stamp_pages = stamp_corporate or (stamp_page_numbers and total_pages > 1)
         if should_stamp_pages:
-            for page_idx, page in enumerate(doc, start=1):
+            for page_idx in range(1, total_pages + 1):
+                page = doc[page_idx - 1]
                 rect = page.rect
                 w, h = rect.width, rect.height
                 if font_file:
@@ -2207,7 +2208,8 @@ def render_pdf_pages_to_images(
     images: list[Path] = []
     doc = pymupdf.open(str(src))
     try:
-        for i, page in enumerate(doc, start=1):
+        for i in range(1, len(doc) + 1):
+            page = doc[i - 1]
             pix = page.get_pixmap(dpi=dpi)
             img_path = out_dir / f"{src.stem}_page_{i:02d}.png"
             pix.save(str(img_path))
@@ -2231,7 +2233,8 @@ def inspect_pdf_visual_layout(
     issues: list[str] = []
     page_summaries: list[dict[str, Any]] = []
     try:
-        for idx, page in enumerate(doc, start=1):
+        for idx in range(1, len(doc) + 1):
+            page = doc[idx - 1]
             rect = page.rect
             text = (page.get_text("text") or "").strip()
             if not text:
@@ -2361,7 +2364,7 @@ class PdfExportService:
         methodology: Optional[str] = None,
         filters: Optional[Sequence[str]] = None,
         units: Optional[Sequence[str]] = None,
-        appendices: Optional[Sequence[dict[str, Any]]] = None,
+        appendices: Optional[Sequence[Any]] = None,
         landscape_wide_tables: bool = True,
         repeat_table_headers: bool = True,
         corporate_template: Optional[bool] = None,
@@ -2457,7 +2460,7 @@ class PdfExportService:
                 "date_suppressed": True,
             }
         include_doc_date = bool(date_info["include_date"] and date_info["document_date"])
-        resolved_doc_date: Optional[str] = date_info["document_date"] if include_doc_date else None
+        resolved_doc_date: Optional[str] = str(date_info["document_date"]) if include_doc_date else None
 
         raw_title = (title or ("İstanbulzemin AI Raporu" if is_corporate else "Belge")).strip()
         letter_parts: Optional[dict[str, Any]] = None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from unittest.mock import MagicMock
 
 import pymupdf
@@ -601,7 +602,6 @@ def test_local_model_listing_and_switching_with_thinking_toggle(tmp_path: Path, 
 
 
 def test_thinking_loop_guard_repeat_penalty_and_recovery(tmp_path: Path, monkeypatch):
-    import httpx
     from models.provider_model import ProviderModel
     from models.schemas import SecurityPolicy
 

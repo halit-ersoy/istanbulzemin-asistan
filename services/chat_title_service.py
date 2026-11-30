@@ -233,10 +233,10 @@ def sanitize_llm_generated_title(raw_title: str) -> Optional[str]:
     cand = lines[0]
     cand = cand.strip(" \"'`“”‘’*#")
     cand = re.sub(r"^(?:başlık|baslik|sohbet\s+başlığı|sohbet\s+basligi|title)\s*[:\-]\s*", "", cand, flags=re.IGNORECASE)
-    cand = re.sub(r"^[#*\-•\d.\)\s]+", "", cand)
+    cand = re.sub(r"^[#*\-•\d.)\s]+", "", cand)
     cand = cand.strip(" \"'`“”‘’*#")
     cand = scrub_sensitive_title_text(cand)
-    cand = re.sub(r"\(\s*\)|\[\s*\]", "", cand)
+    cand = re.sub(r"\(\s*\)|\[\s*]", "", cand)
     cand = " ".join(cand.split()).strip(" -–—,:;")
     if not cand or len(cand) < 4:
         return None

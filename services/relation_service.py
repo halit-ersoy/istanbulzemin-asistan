@@ -98,7 +98,7 @@ class RelationService:
         else:
             return None, None
 
-        clean = re.sub(r"[^\d,\.]", "", raw)
+        clean = re.sub(r"[^\d,.]", "", raw)
         if not clean:
             return None, unit
         if "," in clean and "." in clean:

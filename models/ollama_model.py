@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from urllib.parse import urlparse
 import math
 import re
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 import httpx
 
@@ -132,7 +132,7 @@ class OllamaModel:
         self,
         texts: list[str],
         input_role: str = "document",
-        titles: Optional[list[Optional[str]]] = None,
+        titles: Optional[Sequence[Optional[str]]] = None,
     ) -> list[str]:
         """Girdileri aktif modele uygun öneklerle yalnızca bir kez biçimlendirir."""
         if not self.is_embeddinggemma2_model(self.embedding_model):
@@ -160,12 +160,12 @@ class OllamaModel:
         return formatted
 
     @staticmethod
-    def _validate_dense_vectors(vectors: list[list[float]]) -> int:
+    def _validate_dense_vectors(vectors: Sequence[Sequence[float]]) -> int:
         if not vectors:
             raise ValueError("Ollama boş vektör listesi döndürdü.")
         expected_dim: Optional[int] = None
         for vec in vectors:
-            if not isinstance(vec, list) or not vec:
+            if not isinstance(vec, Sequence) or not vec:
                 raise ValueError("Ollama boş vektör döndürdü.")
             if expected_dim is None:
                 expected_dim = len(vec)
@@ -407,7 +407,7 @@ class OllamaModel:
         return 65536
 
     @staticmethod
-    def _extract_context_length_from_show(show_payload: dict[str, Any]) -> Optional[int]:
+    def _extract_context_length_from_show(show_payload: Any) -> Optional[int]:
         """Ollama /api/show yanıtındaki model_info içinden *.context_length değerini ayıklar."""
         if not isinstance(show_payload, dict):
             return None
@@ -422,7 +422,7 @@ class OllamaModel:
                             return val
                     except (TypeError, ValueError):
                         continue
-        direct = show_payload.get("context_length")
+        direct: Any = show_payload.get("context_length")
         if direct is not None:
             try:
                 val = int(direct)
@@ -560,7 +560,7 @@ class OllamaModel:
         use_remote_if_available: bool = True,
         batch_size: int = 64,
         input_role: str = "document",
-        titles: Optional[list[Optional[str]]] = None,
+        titles: Optional[Sequence[Optional[str]]] = None,
     ) -> tuple[list[list[float]], str]:
         """Metin listesi için toplu yoğun vektör üretir; model yoksa deterministik hash yedeğine düşer."""
         if not texts:
@@ -589,7 +589,11 @@ class OllamaModel:
                                 embs = data.get("embeddings")
                                 if not isinstance(embs, list) or len(embs) != len(chunk_items):
                                     raise ValueError("Ollama /api/embed eksik vektör döndürdü.")
-                                batch_vecs = [[float(x) for x in vec] for vec in embs]
+                                batch_vecs: list[list[float]] = []
+                                for vec in embs:
+                                    row_vec: list[float] = []
+                                    row_vec.extend(float(x) for x in vec)
+                                    batch_vecs.append(row_vec)
                                 batch_dim = self._validate_dense_vectors(batch_vecs)
                                 if expected_dim is None:
                                     expected_dim = batch_dim
@@ -609,7 +613,8 @@ class OllamaModel:
                                     vec = single.json().get("embedding")
                                     if not isinstance(vec, list) or not vec:
                                         raise ValueError("Ollama /api/embeddings boş vektör döndürdü.")
-                                    float_vec = [float(x) for x in vec]
+                                    float_vec: list[float] = []
+                                    float_vec.extend(float(x) for x in vec)
                                     self._validate_dense_vectors([float_vec])
                                     out_vecs.append(float_vec)
                                 return out_vecs
@@ -934,7 +939,6 @@ class OllamaModel:
         last_completed = 0
         last_total = 0
         last_percent = 0.0
-        saw_error = False
         needs_cli_fallback = False
 
         try:
@@ -978,7 +982,6 @@ class OllamaModel:
                             if "no_cloud" in err_msg.lower() or "cloud models" in err_msg.lower():
                                 needs_cli_fallback = True
                                 break
-                            saw_error = True
                             yield {
                                 "type": "error",
                                 "model": normalized_ref,
@@ -1018,9 +1021,6 @@ class OllamaModel:
 
         if needs_cli_fallback:
             yield from self._stream_pull_via_cli(normalized_ref, cancel_event=cancel_event)
-            return
-
-        if saw_error:
             return
 
         self._model_ctx_cache.pop(normalized_ref.lower(), None)

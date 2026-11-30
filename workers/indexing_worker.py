@@ -15,7 +15,7 @@ import time
 import threading
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from services.deep_index_service import DeepIndexService
 from services.vector_store_service import VectorStoreService, sync_catalog_vectors
@@ -359,6 +359,10 @@ class IndexingWorker:
         """İşçi döngüsünü çalıştırır; belirlenen süre, iş ve donanım sınırlarına kadar kuyruktan görev tüketir."""
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Derin analiz işçisi zaten çalışıyor.")
+        msvcrt_mod: Any = None
+        if os.name == "nt":
+            import msvcrt as _msvcrt
+            msvcrt_mod = _msvcrt
         process_lock = None
         try:
             if self.service.catalog.db_path != ":memory:":
@@ -368,9 +372,8 @@ class IndexingWorker:
                     process_lock.write(b"0")
                     process_lock.flush()
                 process_lock.seek(0)
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(process_lock.fileno(), msvcrt.LK_NBLCK, 1)
+                if msvcrt_mod is not None:
+                    msvcrt_mod.locking(process_lock.fileno(), msvcrt_mod.LK_NBLCK, 1)
                 else:
                     import fcntl
                     fcntl.flock(process_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -418,14 +421,20 @@ class IndexingWorker:
             self._live_state["stop_requested"] = self._is_stop_requested()
 
         previous_stop = self.service.should_stop
-        previous_progress = getattr(self.service, "on_progress", None)
+        previous_progress: Any = getattr(self.service, "on_progress", None)
         self.service.should_stop = lambda: self._is_stop_requested() or (
             max_seconds is not None and time.monotonic() - start_time >= max_seconds
         )
-        if previous_progress is not None and previous_progress is not self._handle_service_progress:
-            def _chained_progress(payload: dict[str, Any]) -> None:
+        if callable(previous_progress) and previous_progress is not self._handle_service_progress:
+            _cb: Callable[[dict[str, Any]], Any] = previous_progress
+
+            def _chained_progress(
+                payload: dict[str, Any],
+                _prev: Callable[[dict[str, Any]], Any] = _cb,
+            ) -> None:
                 self._handle_service_progress(payload)
-                previous_progress(payload)
+                _prev(payload)
+
             self.service.on_progress = _chained_progress
         else:
             self.service.on_progress = self._handle_service_progress
@@ -596,9 +605,9 @@ class IndexingWorker:
                         else "Kuyrukta işlenecek bekleyen görev kalmadı."
                     )
             if process_lock:
-                if os.name == "nt":
+                if msvcrt_mod is not None:
                     process_lock.seek(0)
-                    msvcrt.locking(process_lock.fileno(), msvcrt.LK_UNLCK, 1)
+                    msvcrt_mod.locking(process_lock.fileno(), msvcrt_mod.LK_UNLCK, 1)
                 process_lock.close()
             self._run_lock.release()
 

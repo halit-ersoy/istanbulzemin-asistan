@@ -27,7 +27,6 @@ from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
 from models.catalog_model import CatalogModel, normalize_turkish
-from services.clock_service import infer_requested_timezone
 from services.official_document_service import (
     _extract_company_from_text,
     _extract_explicit_company,
@@ -1027,7 +1026,7 @@ class ConversationContextService:
                 ]
                 has_cards = bool(msg.get("interactive_cards"))
                 msg_status = str(msg.get("status") or "").strip().lower()
-                asst_entry = {
+                asst_entry: dict[str, Any] = {
                     "message_id": msg_id,
                     "role": "assistant",
                     "content": safe_content,

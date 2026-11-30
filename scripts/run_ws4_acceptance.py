@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import socket
 import subprocess
 import sys
@@ -29,10 +28,8 @@ from models.catalog_model import CatalogModel
 from models.engine_model import EngineModel
 from models.ollama_model import OllamaModel
 from models.schemas import JobStatus, JobType, ProcessingJobRecord, SecurityPolicy
-from models.settings_model import resolve_runtime_profile
 from scripts.run_ws2_ws3_acceptance import ensure_local_ollama
 from services.backup_service import BackupService
-from services.profile_switch_service import ProfileSwitchInProgressError, switch_embedding_profile
 from services.task_registry_service import TaskRegistryService
 from services.vector_store_service import sync_catalog_vectors
 

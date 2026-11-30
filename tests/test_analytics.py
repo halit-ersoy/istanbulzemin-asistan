@@ -13,7 +13,9 @@ Kapsam:
 from __future__ import annotations
 
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 from fastapi.testclient import TestClient
@@ -33,8 +35,15 @@ from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
 
+class _AnalyticsEnv(TypedDict):
+    catalog: CatalogModel
+    engine: EngineModel
+    analytics: AnalyticsService
+    doc1_id: int
+
+
 @pytest.fixture
-def analytics_env():
+def analytics_env() -> Iterator[_AnalyticsEnv]:
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
         db_path = tmp_path / "test_analytics.sqlite"
@@ -107,12 +116,12 @@ def analytics_env():
         )
 
         try:
-            yield {
-                "catalog": catalog,
-                "engine": engine,
-                "analytics": engine.analytics_service,
-                "doc1_id": doc1_id,
-            }
+            yield _AnalyticsEnv(
+                catalog=catalog,
+                engine=engine,
+                analytics=engine.analytics_service,
+                doc1_id=doc1_id,
+            )
         finally:
             catalog.close()
             engine.catalog.close()

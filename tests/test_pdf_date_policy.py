@@ -8,7 +8,6 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 import pymupdf
 
-import services.pdf_export_service as pdf_mod
 from services.pdf_export_service import PdfExportService, resolve_pdf_document_date
 from tests._mock_model_helpers import install_offline_mock_provider
 from viewmodels.main_viewmodel import MainViewModel

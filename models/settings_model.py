@@ -2,7 +2,7 @@
 import json
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DEEP_ANALYSIS_MODEL = "qwen3.5:4b"
@@ -65,15 +65,17 @@ def default_protected_runtime_paths(
 ) -> dict[str, Path]:
     """Çıktı, çalışma, model ve indeks dizinlerini çözer."""
     protected: dict[str, Path] = {}
-    eff_work = Path(work_dir).expanduser().resolve() if work_dir else (
-        Path(os.getenv("ISTANBULZEMIN_WORK_DIR")).expanduser().resolve()
-        if os.getenv("ISTANBULZEMIN_WORK_DIR", "").strip()
-        else (PROJECT_ROOT / "work").resolve()
+    env_work = os.getenv("ISTANBULZEMIN_WORK_DIR", "").strip()
+    eff_work = (
+        Path(work_dir).expanduser().resolve()
+        if work_dir
+        else (Path(env_work).expanduser().resolve() if env_work else (PROJECT_ROOT / "work").resolve())
     )
-    eff_exports = Path(exports_dir).expanduser().resolve() if exports_dir else (
-        Path(os.getenv("ISTANBULZEMIN_EXPORTS_DIR")).expanduser().resolve()
-        if os.getenv("ISTANBULZEMIN_EXPORTS_DIR", "").strip()
-        else (PROJECT_ROOT / "exports").resolve()
+    env_exports = os.getenv("ISTANBULZEMIN_EXPORTS_DIR", "").strip()
+    eff_exports = (
+        Path(exports_dir).expanduser().resolve()
+        if exports_dir
+        else (Path(env_exports).expanduser().resolve() if env_exports else (PROJECT_ROOT / "exports").resolve())
     )
     eff_models = Path(models_dir).expanduser().resolve() if models_dir else resolve_ollama_models_dir().resolve()
     eff_docling = Path(docling_cache_dir).expanduser().resolve() if docling_cache_dir else resolve_docling_cache_dir().resolve()
@@ -99,7 +101,7 @@ def default_protected_runtime_paths(
 
 
 def validate_archive_root_isolation(
-    roots: list[Path | str],
+    roots: Sequence[Path | str],
     db_path: Optional[Path | str] = None,
     qdrant_path: Optional[Path | str] = None,
     work_dir: Optional[Path | str] = None,
