@@ -1,0 +1,358 @@
+"""İstanbulzemin AI — Arşiv İşlemleri, İlerleme ve Otomatik İzleme ViewModel'i."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from models.engine_model import EngineModel
+from models.settings_model import validate_archive_root_isolation
+from services.archive_watcher_service import ArchiveWatcherService, RUN_KIND_LABELS, WorkerLockConflictError
+
+
+def _enrich_run(run: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if not run:
+        return None
+    d = dict(run)
+    d["run_kind_label"] = RUN_KIND_LABELS.get(str(d.get("run_kind") or ""), str(d.get("run_kind") or "Tarama"))
+    succeeded = int(d.get("succeeded_files") or 0)
+    unchanged = int(d.get("unchanged_files") or 0)
+    skipped = int(d.get("skipped_files") or 0)
+    failed = int(d.get("failed_files") or 0)
+    d["ready_files"] = succeeded + unchanged
+    d["non_ready_files"] = skipped + failed
+    if not d.get("eta_note"):
+        d["eta_note"] = "Henüz ölçülmedi"
+    return d
+
+
+class ArchiveOpsViewModel:
+    """`Arşiv işlemleri` görünümü, arka plan tarama, dosya izleme ve uzlaştırma koordinatörü."""
+
+    def __init__(self, engine: EngineModel, **watcher_kwargs: Any) -> None:
+        self.engine = engine
+        self.watcher = ArchiveWatcherService(engine, **watcher_kwargs)
+
+    def sync_allowed_roots_to_sources(self) -> list[dict[str, Any]]:
+        return self.watcher.sync_allowed_roots_to_sources(self.engine.catalog)
+
+    def register_source(
+        self,
+        path: str | Path,
+        *,
+        name: Optional[str] = None,
+        source_id: Optional[str] = None,
+        watch_enabled: bool = True,
+        read_only: bool = True,
+    ) -> dict[str, Any]:
+        if not read_only:
+            raise ValueError("Arşiv kaynakları yalnızca salt okunur (read_only=True) olarak eklenebilir.")
+        vs = getattr(self.engine, "vector_store", None)
+        qd_loc = getattr(vs, "location", None) if vs is not None else None
+        if qd_loc in {":memory:", "remote", None}:
+            qd_loc = None
+        validated = validate_archive_root_isolation(
+            [path],
+            db_path=getattr(self.engine.catalog, "db_path", None),
+            qdrant_path=qd_loc,
+        )
+        resolved = validated[0]
+        existing_roots = list(getattr(self.engine.security_policy, "allowed_roots", []) or [])
+        if not any(Path(r).resolve() == resolved for r in existing_roots):
+            existing_roots.append(resolved)
+            self.engine.security_policy.allowed_roots = existing_roots
+        online, err = self.watcher._is_source_online(str(resolved))
+        is_unc = str(path).strip().startswith((r"\\", "//"))
+        src = self.engine.catalog.upsert_archive_source(
+            root_path=resolved,
+            name=name,
+            source_id=source_id,
+            source_type="unc" if is_unc else "local",
+            read_only=True,
+            watch_enabled=watch_enabled,
+            watch_mode="polling" if is_unc else "read_directory_changes",
+            max_detection_interval_sec=(
+                round(self.watcher.unc_poll_interval_sec + self.watcher.stability_window_sec, 2)
+                if is_unc
+                else round(self.watcher.stability_window_sec + 1.0, 2)
+            ),
+            status="online" if online else "offline",
+            last_error=err,
+        )
+        if self.watcher.is_running:
+            self.watcher._attach_watchers()
+        return src
+
+    def start_automation(self, *, run_startup_reconcile: bool = True) -> dict[str, Any]:
+        return self.watcher.start(run_startup_reconcile=run_startup_reconcile)
+
+    def stop(self, timeout: Optional[float] = None) -> dict[str, Any]:
+        return self.watcher.stop(timeout=timeout)
+
+    def start_background_scan(
+        self,
+        directories: Optional[list[str | Path]] = None,
+        *,
+        run_kind: str = "initial_scan",
+        wait_for_discovery: bool = False,
+    ) -> dict[str, Any]:
+        run = self.watcher.start_background_scan(
+            directories=directories,
+            run_kind=run_kind,
+            wait_for_discovery=wait_for_discovery,
+        )
+        return _enrich_run(run) or run
+
+    def reconcile_sources(self, source_id: Optional[str] = None) -> dict[str, Any]:
+        return self.watcher.reconcile_sources(source_id=source_id, create_run=True)
+
+    def retry_queue_item(self, item_id: int) -> dict[str, Any]:
+        cat = self.engine.catalog
+        row = cat._conn.execute(
+            "SELECT * FROM archive_ingestion_queue WHERE id = ?",
+            (int(item_id),),
+        ).fetchone()
+        if not row:
+            raise LookupError(f"Kuyruk öğesi bulunamadı: #{item_id}")
+        updated = cat.retry_ingestion_queue_item(int(item_id))
+        if row["run_id"]:
+            cat.upsert_archive_run_file(
+                run_id=str(row["run_id"]),
+                file_path=str(row["file_path"]),
+                source_id=str(row["source_id"]),
+                outcome="pending",
+                stage="queued",
+                wait_reason="Kullanıcı tarafından yeniden deneme istendi.",
+            )
+            cat.update_archive_run(str(row["run_id"]), status="running", finished_at=None, current_stage="queued")
+            cat.recalculate_archive_run_counters(str(row["run_id"]))
+        if self.watcher.is_running:
+            self.watcher._wake_event.set()
+        return {"retried": updated, "item_id": int(item_id)}
+
+    def retry_failed_items(self) -> dict[str, Any]:
+        cat = self.engine.catalog
+        failed_rows = cat._conn.execute(
+            "SELECT id, run_id, source_id, file_path FROM archive_ingestion_queue WHERE status IN ('failed', 'retry_wait')"
+        ).fetchall()
+        updated = cat.retry_ingestion_queue_item(None)
+        touched_runs: set[str] = set()
+        for r in failed_rows:
+            if r["run_id"]:
+                touched_runs.add(str(r["run_id"]))
+                cat.upsert_archive_run_file(
+                    run_id=str(r["run_id"]),
+                    file_path=str(r["file_path"]),
+                    source_id=str(r["source_id"]),
+                    outcome="pending",
+                    stage="queued",
+                    wait_reason="Toplu yeniden deneme istendi.",
+                )
+        for rid in touched_runs:
+            cat.update_archive_run(rid, status="running", finished_at=None, current_stage="queued")
+            cat.recalculate_archive_run_counters(rid)
+        if self.watcher.is_running:
+            self.watcher._wake_event.set()
+        return {"retried": updated}
+
+    def get_run_detail(self, run_id: str) -> Optional[dict[str, Any]]:
+        run = self.engine.catalog.get_archive_run(run_id, include_files=True)
+        return _enrich_run(run)
+
+    def get_operations_overview(self) -> dict[str, Any]:
+        cat = self.engine.catalog
+        sources = self.watcher.build_readonly_sources_snapshot(cat)
+
+        vs = getattr(self.engine, "vector_store", None)
+        prof = dict(getattr(self.engine, "runtime_profile", {}) or {})
+        expected_model = getattr(self.engine.ollama, "embedding_model", None)
+        expected_digest = getattr(self.engine.ollama, "expected_model_digest", None)
+        expected_dim = prof.get("vector_dim")
+        q_enabled = bool(vs and vs.enabled)
+        vec_summary = cat.get_vector_verification_summary(
+            expected_model=expected_model,
+            expected_dim=expected_dim,
+            expected_digest=expected_digest,
+            qdrant_enabled=q_enabled,
+            qdrant_points=vs.total_points() if q_enabled else 0,
+            qdrant_model=vs.collection_embedding_model() if q_enabled else None,
+            qdrant_dim=vs.collection_dim() if q_enabled else None,
+            qdrant_digest=vs.collection_model_digest() if q_enabled else None,
+        )
+        cat_stats = cat.get_catalog_stats()
+
+        # Derin analiz özeti (yalnız aggregated sayılar)
+        job_rows = cat._conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM processing_jobs GROUP BY status"
+        ).fetchall()
+        job_counts = {str(r["status"]): int(r["cnt"]) for r in job_rows}
+        deep_pending = job_counts.get("pending", 0) + job_counts.get("running", 0)
+        deep_done = job_counts.get("completed", 0)
+        deep_failed = job_counts.get("failed", 0)
+        deep_running = bool(getattr(getattr(self.engine, "worker", None), "is_running", False))
+        deep_total = deep_pending + deep_done + deep_failed
+        if deep_running:
+            deep_label = f"Çalışıyor ({deep_done}/{deep_total})"
+        elif deep_total == 0:
+            deep_label = "İsteğe bağlı · Kuyrukta görev yok"
+        elif deep_pending > 0:
+            deep_label = f"Beklemede ({deep_pending} görev bekliyor)"
+        elif deep_failed > 0:
+            deep_label = f"Kısmen tamamlandı ({deep_failed} hatalı)"
+        else:
+            deep_label = f"Tamamlandı ({deep_done} görev)"
+
+        # Kaynak başına sayılar (queue + documents) — salt-okunur sorgular
+        q_by_source: dict[str, dict[str, int]] = {}
+        in_flight_by_source: dict[str, dict[str, Any]] = {}
+        for qr in cat._conn.execute(
+            "SELECT source_id, status, COUNT(*) AS cnt FROM archive_ingestion_queue GROUP BY source_id, status"
+        ).fetchall():
+            sid = str(qr["source_id"])
+            q_by_source.setdefault(sid, {})[str(qr["status"])] = int(qr["cnt"])
+        for pr in cat._conn.execute(
+            "SELECT source_id, file_name, file_path, stage, chunks_written, chunks_expected FROM archive_ingestion_queue WHERE status = 'processing' ORDER BY updated_at DESC"
+        ).fetchall():
+            sid = str(pr["source_id"])
+            if sid not in in_flight_by_source:
+                in_flight_by_source[sid] = dict(pr)
+
+        docs_by_source: dict[str, dict[str, int]] = {}
+        for dr in cat._conn.execute(
+            """
+            SELECT COALESCE(source_id, '') AS sid, health_status, is_indexed, COUNT(*) AS cnt
+            FROM documents WHERE is_deleted = 0
+            GROUP BY sid, health_status, is_indexed
+            """
+        ).fetchall():
+            sid = str(dr["sid"])
+            b = docs_by_source.setdefault(sid, {"total": 0, "indexed": 0, "failed": 0, "skipped": 0, "healthy": 0})
+            cnt = int(dr["cnt"])
+            b["total"] += cnt
+            if int(dr["is_indexed"] or 0) == 1:
+                b["indexed"] += cnt
+            hs = str(dr["health_status"] or "")
+            if hs in {"healthy", "partial_ocr"}:
+                b["healthy"] += cnt
+            elif hs in {"unsupported", "empty"}:
+                b["skipped"] += cnt
+            elif hs in {"corrupted", "encrypted", "access_denied"}:
+                b["failed"] += cnt
+
+        enriched_sources: list[dict[str, Any]] = []
+        for s in sources:
+            sid = str(s["source_id"])
+            qb = q_by_source.get(sid, {})
+            db = docs_by_source.get(sid, {"total": 0, "indexed": 0, "failed": 0, "skipped": 0, "healthy": 0})
+            infl = in_flight_by_source.get(sid)
+            enriched_sources.append({
+                **s,
+                "read_only": bool(s.get("read_only", 1)),
+                "watch_enabled": bool(s.get("watch_enabled", 1)),
+                "pending_count": qb.get("pending", 0) + qb.get("waiting_stable", 0),
+                "processing_count": qb.get("processing", 0),
+                "retry_queued_count": qb.get("retry_wait", 0),
+                "failed_count": max(qb.get("failed", 0), db["failed"]),
+                "unchanged_count": qb.get("unchanged", 0),
+                "skipped_count": max(qb.get("skipped", 0), db["skipped"]),
+                "succeeded_count": db["indexed"],
+                "catalog_docs_total": db["total"],
+                "in_flight_file": infl["file_name"] if infl else None,
+                "in_flight_stage": infl["stage"] if infl else None,
+                "in_flight_chunks_written": infl["chunks_written"] if infl else 0,
+                "in_flight_chunks_expected": infl["chunks_expected"] if infl else 0,
+            })
+
+        raw_runs = cat.list_archive_runs(limit=15)
+        recent_runs = [_enrich_run(r) for r in raw_runs if r]
+        active_run = next(
+            (r for r in recent_runs if r and r.get("status") in {"discovering", "running"}),
+            None,
+        )
+        focus_run = active_run or (recent_runs[0] if recent_runs else None)
+        run_files: list[dict[str, Any]] = []
+        if focus_run:
+            frows = cat._conn.execute(
+                """
+                SELECT * FROM archive_run_files
+                WHERE run_id = ?
+                ORDER BY CASE outcome
+                    WHEN 'processing' THEN 0
+                    WHEN 'retry_queued' THEN 1
+                    WHEN 'failed' THEN 2
+                    WHEN 'pending' THEN 3
+                    ELSE 4 END, id DESC
+                LIMIT 150
+                """,
+                (focus_run["run_id"],),
+            ).fetchall()
+            run_files = [dict(fr) for fr in frows]
+
+        queue_rows = cat.list_ingestion_queue(limit=100)
+        queue_items = []
+        for qr in queue_rows:
+            q_stat = str(qr.get("status") or "")
+            queue_items.append({
+                **qr,
+                "can_retry": q_stat in {"failed", "retry_wait", "skipped", "waiting_stable"},
+            })
+
+        search_ready_row = cat._conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM documents
+            WHERE is_deleted = 0 AND is_indexed = 1
+              AND (
+                  searchable_version_id IS NOT NULL
+                  OR COALESCE(vector_status, 'unmeasured') != 'activation_pending'
+              )
+            """
+        ).fetchone()
+        search_ready_docs = int(search_ready_row["cnt"]) if search_ready_row else 0
+        act_pending_cnt = int((vec_summary.get("counts") or {}).get("activation_pending") or 0)
+        cat_indexed_docs = int(cat_stats.get("indexed_documents") or 0)
+        if search_ready_docs > 0:
+            cat_ready = True
+            cat_status_label = f"Hazır ({search_ready_docs} belge · {cat_stats.get('total_chunks', 0)} parça)"
+        elif cat_indexed_docs > 0 and act_pending_cnt > 0:
+            cat_ready = False
+            cat_status_label = f"Etkinleştirme bekleniyor ({cat_indexed_docs} belge)"
+        else:
+            cat_ready = False
+            cat_status_label = "Henüz indekslenmiş belge yok"
+
+        telemetry_fn = getattr(cat, "get_write_lock_telemetry", None)
+        write_lock_telemetry = telemetry_fn() if callable(telemetry_fn) else {}
+
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "worker": self.watcher.get_worker_state(),
+            "write_lock_telemetry": write_lock_telemetry,
+            "subsystems": {
+                "catalog_fts": {
+                    "ready": cat_ready,
+                    "total_documents": int(cat_stats.get("total_documents") or 0),
+                    "indexed_documents": cat_indexed_docs,
+                    "search_ready_documents": search_ready_docs,
+                    "total_chunks": int(cat_stats.get("total_chunks") or 0),
+                    "total_cells": int(cat_stats.get("total_cells") or 0),
+                    "status_label": cat_status_label,
+                },
+                "vector_qdrant": vec_summary,
+                "deep_analysis": {
+                    "is_running": deep_running,
+                    "pending_count": deep_pending,
+                    "completed_count": deep_done,
+                    "failed_count": deep_failed,
+                    "deep_model": getattr(self.engine.ollama, "llm_model", None),
+                    "status_label": deep_label,
+                },
+            },
+            "sources": enriched_sources,
+            "active_run": active_run,
+            "focus_run": focus_run,
+            "recent_runs": recent_runs,
+            "run_files": run_files,
+            "queue_items": queue_items,
+            "run_kind_labels": RUN_KIND_LABELS,
+        }

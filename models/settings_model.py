@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DEEP_ANALYSIS_MODEL = "qwen3.5:4b"
 DEFAULT_PROFILE_PATH = PROJECT_ROOT / "embedding-profile.json"
 DEFAULT_MODELS_DIR = Path(r"D:\SourceFiles\models")
 LEGACY_OLLAMA_MODELS_DIR = PROJECT_ROOT / "work" / "phase3" / "ollama-models"
@@ -39,7 +40,7 @@ def resolve_docling_cache_dir() -> Path:
     return resolve_ollama_models_dir() / "docling-cache"
 
 
-def archive_roots() -> list[Path]:
+def archive_roots(validate_isolation: bool = False) -> list[Path]:
     configured = os.getenv("ISTANBULZEMIN_ARCHIVE_ROOTS")
     if configured is not None:
         paths = [p.strip() for p in configured.split(";") if p.strip()]
@@ -48,7 +49,102 @@ def archive_roots() -> list[Path]:
         paths = json.loads(config.read_text(encoding="utf-8")) if config.exists() else ["data"]
     if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
         raise ValueError("archive-roots.json bir klasör yolları listesi olmalıdır.")
-    return [(Path(p) if Path(p).is_absolute() else PROJECT_ROOT / p).resolve() for p in paths]
+    resolved = [(Path(p) if Path(p).is_absolute() else PROJECT_ROOT / p).resolve() for p in paths]
+    if validate_isolation:
+        validate_archive_root_isolation(resolved)
+    return resolved
+
+
+def default_protected_runtime_paths(
+    db_path: Optional[Path | str] = None,
+    qdrant_path: Optional[Path | str] = None,
+    work_dir: Optional[Path | str] = None,
+    exports_dir: Optional[Path | str] = None,
+    models_dir: Optional[Path | str] = None,
+    docling_cache_dir: Optional[Path | str] = None,
+) -> dict[str, Path]:
+    """Çıktı, çalışma, model ve indeks dizinlerini çözer."""
+    protected: dict[str, Path] = {}
+    eff_work = Path(work_dir).expanduser().resolve() if work_dir else (
+        Path(os.getenv("ISTANBULZEMIN_WORK_DIR")).expanduser().resolve()
+        if os.getenv("ISTANBULZEMIN_WORK_DIR", "").strip()
+        else (PROJECT_ROOT / "work").resolve()
+    )
+    eff_exports = Path(exports_dir).expanduser().resolve() if exports_dir else (
+        Path(os.getenv("ISTANBULZEMIN_EXPORTS_DIR")).expanduser().resolve()
+        if os.getenv("ISTANBULZEMIN_EXPORTS_DIR", "").strip()
+        else (PROJECT_ROOT / "exports").resolve()
+    )
+    eff_models = Path(models_dir).expanduser().resolve() if models_dir else resolve_ollama_models_dir().resolve()
+    eff_docling = Path(docling_cache_dir).expanduser().resolve() if docling_cache_dir else resolve_docling_cache_dir().resolve()
+
+    protected["work_dir"] = eff_work
+    protected["exports_dir"] = eff_exports
+    protected["models_dir"] = eff_models
+    protected["docling_cache_dir"] = eff_docling
+
+    raw_db = db_path if db_path is not None else os.getenv("ISTANBULZEMIN_DB_PATH")
+    if raw_db and str(raw_db).strip() and str(raw_db).strip() != ":memory:":
+        p_db = Path(str(raw_db).strip()).expanduser()
+        protected["db_path"] = (p_db if p_db.is_absolute() else PROJECT_ROOT / p_db).resolve()
+
+    raw_qd = qdrant_path if qdrant_path is not None else os.getenv("ISTANBULZEMIN_QDRANT_PATH")
+    if raw_qd and str(raw_qd).strip():
+        p_qd = Path(str(raw_qd).strip()).expanduser()
+        protected["qdrant_path"] = (p_qd if p_qd.is_absolute() else PROJECT_ROOT / p_qd).resolve()
+    elif "db_path" in protected:
+        protected["qdrant_path"] = protected["db_path"].with_suffix(".qdrant")
+
+    return protected
+
+
+def validate_archive_root_isolation(
+    roots: list[Path | str],
+    db_path: Optional[Path | str] = None,
+    qdrant_path: Optional[Path | str] = None,
+    work_dir: Optional[Path | str] = None,
+    exports_dir: Optional[Path | str] = None,
+    models_dir: Optional[Path | str] = None,
+    docling_cache_dir: Optional[Path | str] = None,
+) -> list[Path]:
+    """Arşiv köklerinin içine çıktı, çalışma, model veya indeks yollarının girmesini engeller."""
+    resolved_roots = [Path(r).expanduser().resolve() for r in roots if str(r).strip()]
+    protected = default_protected_runtime_paths(
+        db_path=db_path,
+        qdrant_path=qdrant_path,
+        work_dir=work_dir,
+        exports_dir=exports_dir,
+        models_dir=models_dir,
+        docling_cache_dir=docling_cache_dir,
+    )
+    labels_tr = {
+        "db_path": "SQLite katalog yolu",
+        "qdrant_path": "Qdrant indeks dizini",
+        "work_dir": "çalışma (work) klasörü",
+        "exports_dir": "çıktı (exports) klasörü",
+        "models_dir": "yerel model deposu",
+        "docling_cache_dir": "OCR / Docling önbelleği",
+    }
+    for root in resolved_roots:
+        if len(root.parts) <= 1 and str(root) == str(Path(root.anchor)):
+            raise ValueError(f"Güvenlik ve kararlılık gereği disk kökü ({root}) arşiv kaynağı olarak seçilemez.")
+        for key, target in protected.items():
+            label = labels_tr.get(key, key)
+            if target == root or target.is_relative_to(root):
+                raise ValueError(
+                    f"Yapılandırma hatası: {label} ({target}) arşiv kaynağının ({root}) içine veya üstüne kurulamaz."
+                )
+            if key != "db_path" and root.is_relative_to(target):
+                raise ValueError(
+                    f"Yapılandırma hatası: Arşiv kaynağı ({root}) {label} ({target}) içinde yer alamaz."
+                )
+            if key == "db_path" and root.is_relative_to(target.parent) and target.parent.name.lower() in {
+                "work", "index", "indeks", "qdrant", "models", "exports", "db"
+            }:
+                raise ValueError(
+                    f"Yapılandırma hatası: Arşiv kaynağı ({root}) veritabanı/indeks klasörü ({target.parent}) içinde yer alamaz."
+                )
+    return resolved_roots
 
 
 def _resolve_project_path(raw: Optional[str]) -> Optional[Path]:

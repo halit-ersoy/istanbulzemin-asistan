@@ -554,7 +554,11 @@ class MigrationScaleService:
     def _enqueue_enrichment_jobs_for_docs(self, doc_ids: Sequence[int]) -> int:
         if not doc_ids:
             return 0
-        index_version_id = self.catalog.ensure_default_index_version()
+        index_version_id = (
+            self.catalog.get_current_index_version_id()
+            if hasattr(self.catalog, "get_current_index_version_id")
+            else self.catalog.ensure_default_index_version()
+        )
         enqueued = 0
         for did in doc_ids:
             doc = self.catalog.get_document_by_id(int(did))
@@ -575,7 +579,7 @@ class MigrationScaleService:
                     status=JobStatus.PENDING,
                 )
             )
-            for sec in self.catalog.get_sections_by_doc_id(int(did)):
+            for sec in self.catalog.get_sections_by_doc_id(int(did), version_id=vid):
                 self.catalog.enqueue_processing_job(
                     ProcessingJobRecord(
                         doc_id=int(did),

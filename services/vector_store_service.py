@@ -22,7 +22,7 @@ import os
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 from urllib.parse import urlparse
 
 from qdrant_client import QdrantClient, models
@@ -200,7 +200,9 @@ class VectorStoreService:
             pass
 
     @staticmethod
-    def point_id(level: int, record_id: int) -> str:
+    def point_id(level: int, record_id: int, version_id: Optional[int] = None) -> str:
+        if version_id is not None:
+            return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"istanbulzemin:L{level}:{record_id}:v{int(version_id)}"))
         return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"istanbulzemin:L{level}:{record_id}"))
 
     def collection_exists(self) -> bool:
@@ -406,6 +408,11 @@ class VectorStoreService:
             return self.collection_base
         return f"{self.collection_base}_d{vector_dim}"
 
+    def target_collection_for_dim(self, vector_dim: Optional[int] = None) -> str:
+        if vector_dim is not None and int(vector_dim) > 0:
+            return self._target_collection_name(int(vector_dim))
+        return self.collection_name
+
     def total_points(self) -> int:
         if not self.enabled or self._client is None:
             return 0
@@ -538,6 +545,7 @@ class VectorStoreService:
         items: list[dict[str, Any]],
         recreate_on_dim_mismatch: bool = False,
         batch_size: int = 128,
+        progress_callback: Optional[Any] = None,
     ) -> int:
         """Verilen noktaları (Seviye 1/2/3) Qdrant koleksiyonuna yazar."""
         if not self.enabled or self._client is None or not items:
@@ -590,12 +598,14 @@ class VectorStoreService:
         for item in valid_items:
             level = int(item["level"])
             record_id = int(item["record_id"])
+            raw_vid = item.get("version_id")
+            item_vid = int(raw_vid) if raw_vid is not None else None
             payload = dict(item.get("payload") or {})
             payload.update({
                 "level": level,
                 "record_id": record_id,
                 "doc_id": int(item["doc_id"]),
-                "version_id": int(item.get("version_id") or 1),
+                "version_id": int(item_vid if item_vid is not None else 1),
                 "is_active": bool(item.get("is_active", True)),
                 "embedding_dim": target_dim,
             })
@@ -604,7 +614,7 @@ class VectorStoreService:
                 payload["embedding_model"] = str(item_mdl)
             points.append(
                 models.PointStruct(
-                    id=self.point_id(level, record_id),
+                    id=self.point_id(level, record_id, version_id=item_vid),
                     vector=[float(x) for x in item["vector"]],
                     payload=payload,
                 )
@@ -612,11 +622,133 @@ class VectorStoreService:
 
         written = 0
         safe_batch = max(1, batch_size)
-        for start in range(0, len(points), safe_batch):
+        total_points = len(points)
+        for start in range(0, total_points, safe_batch):
             batch = points[start:start + safe_batch]
             self._client.upsert(collection_name=self.collection_name, points=batch)
             written += len(batch)
+            if progress_callback is not None:
+                try:
+                    progress_callback(written, total_points)
+                except Exception:
+                    pass
         return written
+
+    def count_doc_version_points(
+        self,
+        doc_id: int,
+        version_id: int,
+        *,
+        active_only: Optional[bool] = None,
+        collection_name: Optional[str] = None,
+    ) -> int:
+        col = (str(collection_name or "").strip() or self.collection_name)
+        if not self.enabled or self._client is None:
+            return 0
+        try:
+            if not self._client.collection_exists(col):
+                return 0
+            must: list[models.Condition] = [
+                models.FieldCondition(key="doc_id", match=models.MatchValue(value=int(doc_id))),
+                models.FieldCondition(key="version_id", match=models.MatchValue(value=int(version_id))),
+            ]
+            if active_only is not None:
+                must.append(
+                    models.FieldCondition(key="is_active", match=models.MatchValue(value=bool(active_only)))
+                )
+            return int(
+                self._client.count(
+                    col,
+                    count_filter=models.Filter(must=must),
+                    exact=True,
+                ).count
+            )
+        except Exception:
+            return 0
+
+    def verify_doc_version_points(self, doc_id: int, version_id: int, expected_count: int) -> bool:
+        if expected_count <= 0:
+            return True
+        if not self.enabled or self._client is None or not self.collection_exists():
+            return False
+        return self.count_doc_version_points(doc_id, version_id) == int(expected_count)
+
+    def activate_doc_version(
+        self,
+        doc_id: int,
+        version_id: int,
+        *,
+        expected_count: Optional[int] = None,
+    ) -> None:
+        """Yeni sürüm noktalarını aktif edip doğrular; eski sürümleri SQLite yayını tamamlanana kadar sorgulanabilir bırakır."""
+        if expected_count is not None and int(expected_count) <= 0:
+            return
+        if not self.enabled or self._client is None or not self.collection_exists():
+            raise RuntimeError(
+                getattr(self, "error_detail", None)
+                or "Qdrant vektör deposu erişilemiyor; yeni sürüm etkinleştirilemedi."
+            )
+        self._client.set_payload(
+            collection_name=self.collection_name,
+            payload={"is_active": True},
+            points=models.FilterSelector(
+                filter=models.Filter(
+                    must=[
+                        models.FieldCondition(key="doc_id", match=models.MatchValue(value=int(doc_id))),
+                        models.FieldCondition(key="version_id", match=models.MatchValue(value=int(version_id))),
+                    ]
+                )
+            ),
+        )
+        total_pts = self.count_doc_version_points(doc_id, version_id)
+        active_pts = self.count_doc_version_points(doc_id, version_id, active_only=True)
+        req_count = int(expected_count) if (expected_count is not None and int(expected_count) > 0) else total_pts
+        if (expected_count is not None and int(expected_count) > 0 and active_pts < req_count) or (
+            total_pts > 0 and active_pts < total_pts
+        ):
+            raise RuntimeError(
+                f"Yeni vektör sürümü Qdrant'ta etkinleştirilemedi ({active_pts}/{max(req_count, total_pts)} etkin nokta)."
+            )
+
+    def delete_doc_version(
+        self,
+        doc_id: int,
+        version_id: int,
+        *,
+        collection_name: Optional[str] = None,
+    ) -> bool:
+        if not self.enabled or self._client is None:
+            return False
+        clean_col = str(collection_name or "").strip()
+        target_cols: list[str] = []
+        if clean_col:
+            target_cols.append(clean_col)
+        else:
+            if self.collection_name:
+                target_cols.append(self.collection_name)
+            try:
+                for col_obj in self._client.get_collections().collections:
+                    cname = str(col_obj.name)
+                    if (cname == self.collection_base or cname.startswith(f"{self.collection_base}_d")) and cname not in target_cols:
+                        target_cols.append(cname)
+            except Exception:
+                pass
+        selector = models.FilterSelector(
+            filter=models.Filter(
+                must=[
+                    models.FieldCondition(key="doc_id", match=models.MatchValue(value=int(doc_id))),
+                    models.FieldCondition(key="version_id", match=models.MatchValue(value=int(version_id))),
+                ]
+            )
+        )
+        for col in target_cols:
+            if not self._client.collection_exists(col):
+                continue
+            self._client.delete(
+                collection_name=col,
+                points_selector=selector,
+            )
+        return True
 
     def delete_by_doc(self, doc_id: int) -> None:
         if not self.enabled or self._client is None or not self.collection_exists():
@@ -645,15 +777,31 @@ class VectorStoreService:
             )),
         )
 
-    def delete_level_records(self, level: int, record_ids: list[int]) -> None:
+    def delete_level_records(self, level: int, record_ids: list[int], version_id: Optional[int] = None) -> None:
         if not self.enabled or self._client is None or not record_ids or not self.collection_exists():
             return
         try:
-            ids = [self.point_id(level, int(rid)) for rid in record_ids]
-            self._client.delete(
-                collection_name=self.collection_name,
-                points_selector=models.PointIdsList(points=ids),
-            )
+            if version_id is not None:
+                ids = [self.point_id(level, int(rid), version_id=int(version_id)) for rid in record_ids]
+                self._client.delete(
+                    collection_name=self.collection_name,
+                    points_selector=models.PointIdsList(points=ids),
+                )
+            else:
+                self._client.delete(
+                    collection_name=self.collection_name,
+                    points_selector=models.FilterSelector(
+                        filter=models.Filter(
+                            must=[
+                                models.FieldCondition(key="level", match=models.MatchValue(value=int(level))),
+                                models.FieldCondition(
+                                    key="record_id",
+                                    match=models.MatchAny(any=[int(rid) for rid in record_ids]),
+                                ),
+                            ]
+                        )
+                    ),
+                )
         except Exception:
             pass
 
@@ -664,6 +812,7 @@ class VectorStoreService:
         limit: int = 10,
         doc_ids: Optional[list[int]] = None,
         min_score: float = 0.0,
+        exclude_doc_versions: Optional[Sequence[tuple[int, int]]] = None,
     ) -> list[dict[str, Any]]:
         if not self.enabled or self._client is None or not query_vector or limit <= 0:
             return []
@@ -685,11 +834,29 @@ class VectorStoreService:
                 )
             )
 
+        must_not: list[models.Condition] = []
+        if exclude_doc_versions:
+            seen_ex: set[tuple[int, int]] = set()
+            for ex_doc_id, ex_ver_id in exclude_doc_versions:
+                pair = (int(ex_doc_id), int(ex_ver_id))
+                if pair in seen_ex:
+                    continue
+                seen_ex.add(pair)
+                must_not.append(
+                    models.Filter(
+                        must=[
+                            models.FieldCondition(key="doc_id", match=models.MatchValue(value=pair[0])),
+                            models.FieldCondition(key="version_id", match=models.MatchValue(value=pair[1])),
+                        ]
+                    )
+                )
+
+        q_filter = models.Filter(must=must, must_not=must_not) if must_not else models.Filter(must=must)
         try:
             response = self._client.query_points(
                 collection_name=self.collection_name,
                 query=[float(x) for x in query_vector],
-                query_filter=models.Filter(must=must),
+                query_filter=q_filter,
                 limit=limit,
                 with_payload=True,
                 score_threshold=min_score if min_score > 0.0 else None,

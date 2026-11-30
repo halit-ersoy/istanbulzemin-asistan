@@ -27,6 +27,7 @@ from services.official_document_service import (
     detect_tc_preference,
     validate_tc_kimlik_no,
 )
+from tests._mock_model_helpers import install_offline_mock_provider
 from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
@@ -40,6 +41,7 @@ def _make_test_vm(tmp_path: Path) -> MainViewModel:
     archive = tmp_path / "archive"
     archive.mkdir(exist_ok=True)
     vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "workflow_cards.db")
+    install_offline_mock_provider(vm)
     export_dir = tmp_path / "exports"
     desktop_dir = tmp_path / "desktop"
     export_dir.mkdir(parents=True, exist_ok=True)

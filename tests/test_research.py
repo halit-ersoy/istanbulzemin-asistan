@@ -176,9 +176,10 @@ def research_env():
         embs2 = [ollama.embed_text(c.text) for c in chunks2]
         doc2_id = catalog.upsert_document(record=rec2, chunks=chunks2, cells=[], embeddings=embs2, sections=[sec2])
 
+        doc2_v = int(catalog.get_active_document_version(doc2_id)["id"])
         card2_sec = SectionProfileCard(
             doc_id=doc2_id,
-            version_id=1,
+            version_id=doc2_v,
             index_version_id=1,
             section_db_id=2,
             section_id="SEC-BESIKTAS-1",
@@ -199,7 +200,7 @@ def research_env():
 
         card2_doc = DocumentProfileCard(
             doc_id=doc2_id,
-            version_id=1,
+            version_id=doc2_v,
             index_version_id=1,
             document_type="İksa Sözleşmesi",
             subject="Beşiktaş İksa ve Kazık Sözleşmesi",

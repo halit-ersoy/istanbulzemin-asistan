@@ -8,6 +8,7 @@ from typing import Any, Iterator, Optional
 
 from models.engine_model import EngineModel
 from models.schemas import SecurityPolicy
+from viewmodels.archive_ops_viewmodel import ArchiveOpsViewModel
 from viewmodels.auth_viewmodel import AuthViewModel
 from viewmodels.evaluation_viewmodel import EvaluationViewModel
 from viewmodels.jobs_viewmodel import JobsViewModel
@@ -54,6 +55,12 @@ class MainViewModel:
         self.eval_vm = EvaluationViewModel(self.engine)
         self.auth_vm = AuthViewModel(self.engine)
         self.jobs_vm = JobsViewModel(self.engine)
+        self.archive_ops_vm = ArchiveOpsViewModel(self.engine)
+        if getattr(self.security_policy, "allowed_roots", None):
+            try:
+                self.archive_ops_vm.sync_allowed_roots_to_sources()
+            except Exception:
+                pass
         if str(getattr(self.engine.catalog, "db_path", ":memory:")) != ":memory:":
             try:
                 from services.profile_switch_service import register_profile_switch_listener
@@ -61,12 +68,21 @@ class MainViewModel:
             except Exception:
                 pass
 
+    def start_archive_automation(self, *, run_startup_reconcile: bool = True) -> dict[str, Any]:
+        """Otomatik dosya izleyici ve tek ağır alım işçisini başlatır."""
+        return self.archive_ops_vm.start_automation(run_startup_reconcile=run_startup_reconcile)
+
     def reload_runtime_profile(
         self,
         profile_path: Optional[Path | str] = None,
         profile_name: Optional[str] = None,
     ) -> dict[str, Any]:
         """Aktif profil değiştiğinde EngineModel ve alt ViewModel referanslarını yeniden yükler."""
+        was_watching = bool(getattr(getattr(self, "archive_ops_vm", None), "watcher", None) and self.archive_ops_vm.watcher.is_running)
+        try:
+            self.archive_ops_vm.stop()
+        except Exception:
+            pass
         try:
             self.jobs_vm.close()
         except Exception:
@@ -79,6 +95,14 @@ class MainViewModel:
         self.eval_vm = EvaluationViewModel(self.engine)
         self.auth_vm = AuthViewModel(self.engine)
         self.jobs_vm = JobsViewModel(self.engine)
+        self.archive_ops_vm = ArchiveOpsViewModel(self.engine)
+        if getattr(self.security_policy, "allowed_roots", None):
+            try:
+                self.archive_ops_vm.sync_allowed_roots_to_sources()
+            except Exception:
+                pass
+        if was_watching:
+            self.archive_ops_vm.start_automation(run_startup_reconcile=True)
         return self.get_system_status()
 
     def get_system_status(self) -> dict[str, Any]:
@@ -102,9 +126,33 @@ class MainViewModel:
             vector_backend = f"Qdrant ({mode_label}) + {emb_label}"
         else:
             vector_backend = "SQLite / deterministik hash (Qdrant bağlı değil)"
-        ollama_online = self.engine.ollama.is_available()
-        local_models = self.engine.ollama.list_local_llm_models()
+        if emb_ready.get("service_available") is False:
+            ollama_online = False
+            local_models = (
+                self.engine.ollama.fallback_local_llm_models()
+                if hasattr(self.engine.ollama, "fallback_local_llm_models")
+                else self.engine.ollama.list_local_llm_models()
+            )
+        else:
+            ollama_online = (
+                bool(emb_ready.get("service_available"))
+                if "service_available" in emb_ready
+                else self.engine.ollama.is_available()
+            )
+            local_models = self.engine.ollama.list_local_llm_models()
         think_enabled = self.engine.provider.get_think_enabled()
+        vs = getattr(self.engine, "vector_store", None)
+        q_enabled = bool(vs and vs.enabled)
+        vec_summary = self.engine.catalog.get_vector_verification_summary(
+            expected_model=getattr(self.engine.ollama, "embedding_model", None),
+            expected_dim=runtime_profile.get("vector_dim"),
+            expected_digest=getattr(self.engine.ollama, "expected_model_digest", None),
+            qdrant_enabled=q_enabled,
+            qdrant_points=vs.total_points() if q_enabled else 0,
+            qdrant_model=vs.collection_embedding_model() if q_enabled else None,
+            qdrant_dim=vs.collection_dim() if q_enabled else None,
+            qdrant_digest=vs.collection_model_digest() if q_enabled else None,
+        )
         return {
             "phase": "Kontrollü pilot — Faz 4-5 Qdrant + EmbeddingGemma + Research Agent aktif",
             "profile_name": runtime_profile.get("profile_name", "default"),
@@ -113,6 +161,10 @@ class MainViewModel:
             "collection_name": vec_status.get("collection_name"),
             "vector_backend": vector_backend,
             "vector_store": vec_status,
+            "vector_verification": vec_summary,
+            "vectors_ready": bool(vec_summary.get("vectors_ready")),
+            "vector_status_code": vec_summary.get("status_code"),
+            "vector_status_label": vec_summary.get("status_label"),
             "embedding_ready": bool(emb_ready.get("ready")),
             "embedding_model": self.engine.ollama.embedding_model,
             "embedding_digest": emb_ready.get("model_digest"),
@@ -124,7 +176,11 @@ class MainViewModel:
             "deep_think_enabled": bool(getattr(self.engine.ollama, "deep_think_enabled", False)),
             "think_enabled": think_enabled,
             "local_models": local_models,
-            "cloud_provider": self.engine.provider.cloud_readiness(),
+            "cloud_provider": (
+                self.engine.provider.cloud_readiness()
+                if callable(getattr(self.engine.provider, "cloud_readiness", None))
+                else {"ready": False, "configured": False}
+            ),
             "allow_cloud_for_internal": self.security_policy.allow_cloud_for_internal,
             "allow_cloud_for_confidential": self.security_policy.allow_cloud_for_confidential,
             "architecture": "MVVM",
@@ -157,12 +213,11 @@ class MainViewModel:
             if "cloud" in clean_model.lower():
                 raise ValueError("Yerel çalışma modu için bulut modeli seçilemez.")
             self.engine.provider.ollama_model = clean_model
-            self.engine.ollama.llm_model = clean_model
         if think_enabled is not None:
             self.engine.provider.think_enabled = bool(think_enabled)
         state = self.get_local_models_state()
         state["message"] = (
-            f"Yerel model: {state['active_model']} · "
+            f"Yerel sohbet modeli: {state['active_model']} · "
             f"Düşünme modu: {'Açık' if state['think_enabled'] else 'Kapalı'}"
         )
         return state
@@ -229,5 +284,10 @@ class MainViewModel:
         }
 
     def close(self) -> None:
+        try:
+            if getattr(self, "archive_ops_vm", None) is not None:
+                self.archive_ops_vm.stop()
+        except Exception:
+            pass
         self.jobs_vm.close()
         self.engine.close()

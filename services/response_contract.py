@@ -46,7 +46,12 @@ def enrich_citations(
                 SELECT d.id AS doc_id, d.file_name AS file_name, d.sha256 AS doc_sha256,
                        v.id AS version_id, v.sha256 AS version_sha256
                 FROM documents d
-                LEFT JOIN document_versions v ON v.doc_id = d.id AND v.is_active = 1
+                LEFT JOIN document_versions v
+                  ON v.doc_id = d.id
+                 AND (
+                     (d.searchable_version_id IS NOT NULL AND v.id = d.searchable_version_id)
+                     OR (d.searchable_version_id IS NULL AND COALESCE(d.vector_status, 'unmeasured') != 'activation_pending' AND v.is_active = 1)
+                 )
                 WHERE d.id IN ({placeholders})
                 """,
                 tuple(doc_ids),
@@ -79,13 +84,20 @@ def enrich_citations(
         if chunk_keys:
             unique_dids = sorted({k[0] for k in chunk_keys})
             placeholders = ",".join("?" for _ in unique_dids)
+            searchable_sql = (
+                catalog._searchable_version_sql("d", "c")
+                if hasattr(catalog, "_searchable_version_sql")
+                else "c.version_id IN (SELECT id FROM document_versions WHERE is_active = 1)"
+            )
             c_rows = conn.execute(
                 f"""
                 SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.version_id, c.section_id,
                        c.page_number, c.char_start, c.char_end, c.text
                 FROM chunks c
-                JOIN document_versions v ON v.id = c.version_id AND v.is_active = 1
+                JOIN documents d ON d.id = c.doc_id
                 WHERE c.doc_id IN ({placeholders})
+                  AND d.is_deleted = 0
+                  AND {searchable_sql}
                 """,
                 tuple(unique_dids),
             ).fetchall()

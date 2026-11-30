@@ -309,6 +309,7 @@ def test_assistant_direct_and_fallback_pdf_respect_layout_and_columns(tmp_path: 
                     prefer_cloud=False,
                     allow_web_search=False,
                     allow_archive_search=False,
+                    export_pdf=True,
                     max_steps=1,
                 )
             )

@@ -143,13 +143,43 @@ class QueryViewModel:
             cards = msg.get("interactive_cards")
             if isinstance(cards, list) and cards:
                 msg["interactive_cards"] = self.assistant_service.official_doc_service.hydrate_interactive_cards(cards)
+        try:
+            row = self.engine.catalog._conn.execute(
+                """
+                SELECT task_id, status FROM person_field_table_jobs
+                WHERE session_id = ? AND status IN ('running', 'partial')
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+            if row:
+                session["pending_person_table_task_id"] = str(row["task_id"])
+        except Exception:
+            pass
         return session
 
     def rename_chat_session(self, session_id: str, title: str) -> Optional[dict[str, Any]]:
         return self.engine.catalog.rename_chat_session(session_id, title)
 
+    def _is_session_deleted(self, session_id: Optional[str]) -> bool:
+        sid = (session_id or "").strip()
+        if not sid:
+            return False
+        fn = getattr(self.engine.catalog, "is_chat_session_deleted", None)
+        if callable(fn):
+            try:
+                return bool(fn(sid))
+            except Exception:
+                return False
+        return False
+
     def delete_chat_session(self, session_id: str) -> bool:
-        return self.engine.catalog.delete_chat_session(session_id)
+        from services.task_registry_service import TaskRegistryService
+
+        deleted = self.engine.catalog.delete_chat_session(session_id)
+        if deleted:
+            TaskRegistryService.cancel_session_events(session_id)
+        return deleted
 
     def _prepare_chat_turn(
         self,
@@ -161,7 +191,11 @@ class QueryViewModel:
         sid = (session_id or "").strip() or None
         if not sid:
             return None, [], None
-        self.engine.catalog.create_chat_session(session_id=sid, mode=mode, model_name=model_name)
+        if self._is_session_deleted(sid):
+            return None, [], None
+        created = self.engine.catalog.create_chat_session(session_id=sid, mode=mode, model_name=model_name)
+        if isinstance(created, dict) and created.get("deleted"):
+            return None, [], None
         prior_context_msgs = self.engine.catalog.get_session_context_messages(sid, limit_messages=None)
         prior_history = self.engine.catalog.get_recent_chat_history(sid, limit_messages=8)
         prepared_ctx = self.context_service.prepare(
@@ -169,13 +203,15 @@ class QueryViewModel:
             current_query=question,
             prior_messages=prior_context_msgs,
         )
-        self.engine.catalog.append_chat_message(
+        msg_res = self.engine.catalog.append_chat_message(
             session_id=sid,
             role="user",
             content=question,
             mode=mode,
             model_name=model_name,
         )
+        if isinstance(msg_res, dict) and msg_res.get("ignored_deleted"):
+            return None, [], None
         return sid, prior_history, prepared_ctx
 
     def _finalize_chat_turn(
@@ -186,7 +222,7 @@ class QueryViewModel:
         model_name: Optional[str] = None,
         meta_label: Optional[str] = None,
     ) -> None:
-        if not session_id:
+        if not session_id or self._is_session_deleted(session_id):
             return
         content = str(payload.get("answer_text") or payload.get("final_synthesis") or "")
         provider_used = str(payload.get("provider_used") or payload.get("strategy") or mode or "")
@@ -225,6 +261,8 @@ class QueryViewModel:
             warnings=warnings,
             interactive_cards=interactive_cards,
         )
+        if isinstance(saved_msg, dict) and saved_msg.get("ignored_deleted"):
+            return
         payload["session_id"] = session_id
         if isinstance(saved_msg, dict) and saved_msg.get("id") is not None:
             payload["message_id"] = int(saved_msg["id"])
@@ -238,7 +276,7 @@ class QueryViewModel:
                     except Exception:
                         pass
         # Görev tamamlandığında ve bekleyen soru kartı yoksa oturum başlığını engellemeden (asenkron yerel YZ + okunabilir yedek) yenile
-        if status == "completed" and not interactive_cards:
+        if status == "completed" and not interactive_cards and not self._is_session_deleted(session_id):
             if not payload.get("session_title"):
                 try:
                     sess_msgs = self.engine.catalog.get_session_context_messages(session_id, limit_messages=None)
@@ -261,7 +299,7 @@ class QueryViewModel:
                         payload["session_title"] = new_title
                 except Exception:
                     pass
-        if not payload.get("session_title"):
+        if not payload.get("session_title") and not self._is_session_deleted(session_id):
             try:
                 sess_meta = self.engine.catalog.get_chat_session(session_id, include_messages=False)
                 if sess_meta and sess_meta.get("title"):
@@ -282,6 +320,7 @@ class QueryViewModel:
             "official_document_workflow": "Resmî Belge Asistanı",
             "general_pdf_workflow": "Belge Hazırlama Asistanı",
             "bulk_research_pipeline": "Kanıtlı Toplu Araştırma",
+            "person_field_table_workflow": "Kaynaklı Alan Tablosu",
             "extractive_fallback": "Model yanıtı alınamadı · Kaynak alıntıları",
             "none": "Yeterli kanıt bulunamadı",
         }
@@ -289,7 +328,9 @@ class QueryViewModel:
             return f"Planlı araştırma ({payload.get('strategy') or mode}) · {payload.get('total_steps', 0)} adım"
         p_used = payload.get("provider_used") or ""
         base_provider = provider_names.get(p_used, p_used or "yerel")
-        if mode in {"assistant", "assistant_cloud"}:
+        if p_used == "person_field_table_workflow":
+            base_meta = base_provider
+        elif mode in {"assistant", "assistant_cloud"}:
             base_meta = f"Akıllı Asistan · {meta_model or base_provider}"
         elif p_used == "local_qwen3" and meta_model:
             base_meta = f"Yerel ({meta_model})"
@@ -399,6 +440,8 @@ class QueryViewModel:
         lock = self._get_session_lock(session_id)
         with (lock if lock is not None else nullcontext()):
             sid, _, prepared_ctx = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
+            if session_id and self._is_session_deleted(session_id):
+                return {"question": question, "answer_text": "Sohbet oturumu silindiği için işlem iptal edildi.", "status": "cancelled", "cancelled": True}
             cont_payload = self._resolve_continuity_payload_if_applicable(question, prepared_ctx, prefer_cloud)
             if cont_payload is not None:
                 meta_str = self._format_stream_meta(mode, cont_payload, None if prefer_cloud else used_model, think_mode, None)
@@ -439,13 +482,19 @@ class QueryViewModel:
                 kw["cancel_event"] = cancel_event
             return self.engine.stream_answer_question(**kw)
 
+        from services.task_registry_service import TaskRegistryService
+
         lock = self._get_session_lock(clean_sid)
         eff_cancel = cancel_event or threading.Event()
+        TaskRegistryService.register_session_cancel_event(clean_sid, eff_cancel)
 
         def _tracked_iter() -> Iterator[dict[str, Any]]:
             acquired = False
             raw_iter: Any = None
             try:
+                if self._is_session_deleted(clean_sid):
+                    yield {"type": "cancelled", "message": "Sohbet oturumu silindiği için işlem iptal edildi."}
+                    return
                 for ok, status_ev in self._acquire_session_lock_streaming(lock, eff_cancel):
                     if status_ev is not None:
                         yield status_ev
@@ -455,8 +504,15 @@ class QueryViewModel:
                 else:
                     return
 
+                if self._is_session_deleted(clean_sid) or eff_cancel.is_set():
+                    yield {"type": "cancelled", "message": "Sohbet oturumu silindi veya işlem iptal edildi."}
+                    return
+
                 yield {"type": "status", "stage": "context", "message": "Sohbet bağlamı hazırlanıyor…"}
                 sid, _, prepared_ctx = self._prepare_chat_turn(clean_sid, question, mode=mode, model_name=used_model)
+                if sid is None or self._is_session_deleted(clean_sid):
+                    yield {"type": "cancelled", "message": "Sohbet oturumu silindiği için işlem durduruldu."}
+                    return
                 sess = self.engine.catalog.get_chat_session(sid) if sid else None
                 if sess:
                     yield {"type": "session", "session_id": sid, "title": sess["title"]}
@@ -484,7 +540,8 @@ class QueryViewModel:
                 meta_think: Optional[bool] = None
                 meta_ctx: Optional[int] = None
                 for ev in raw_iter:
-                    if eff_cancel.is_set() and ev.get("type") not in {"cancelled", "done", "status", "sources"}:
+                    if self._is_session_deleted(clean_sid) or (eff_cancel.is_set() and ev.get("type") not in {"cancelled", "done", "status", "sources"}):
+                        eff_cancel.set()
                         yield {"type": "cancelled", "message": "İstek kullanıcı tarafından iptal edildi."}
                         break
                     if ev.get("type") == "meta":
@@ -500,6 +557,7 @@ class QueryViewModel:
                         ev = {"type": "done", "payload": payload}
                     yield ev
             finally:
+                TaskRegistryService.unregister_session_cancel_event(clean_sid, eff_cancel)
                 if raw_iter is not None and hasattr(raw_iter, "close"):
                     try:
                         raw_iter.close()
@@ -528,6 +586,8 @@ class QueryViewModel:
         lock = self._get_session_lock(session_id)
         with (lock if lock is not None else nullcontext()):
             sid, prior, prepared_ctx = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
+            if session_id and self._is_session_deleted(session_id):
+                return {"question": question, "answer_text": "Sohbet oturumu silindiği için işlem iptal edildi.", "status": "cancelled", "cancelled": True}
             run_kw: dict[str, Any] = {
                 "question": question,
                 "prefer_cloud": prefer_cloud,
@@ -583,13 +643,19 @@ class QueryViewModel:
                 stream_kw["cancel_event"] = cancel_event
             return self.assistant_service.stream_run(**stream_kw)
 
+        from services.task_registry_service import TaskRegistryService
+
         lock = self._get_session_lock(clean_sid)
         eff_cancel = cancel_event or threading.Event()
+        TaskRegistryService.register_session_cancel_event(clean_sid, eff_cancel)
 
         def _tracked_iter() -> Iterator[dict[str, Any]]:
             acquired = False
             raw_iter: Any = None
             try:
+                if self._is_session_deleted(clean_sid):
+                    yield {"type": "cancelled", "message": "Sohbet oturumu silindiği için işlem iptal edildi."}
+                    return
                 for ok, status_ev in self._acquire_session_lock_streaming(lock, eff_cancel):
                     if status_ev is not None:
                         yield status_ev
@@ -599,8 +665,15 @@ class QueryViewModel:
                 else:
                     return
 
+                if self._is_session_deleted(clean_sid) or eff_cancel.is_set():
+                    yield {"type": "cancelled", "message": "Sohbet oturumu silindi veya işlem iptal edildi."}
+                    return
+
                 yield {"type": "status", "stage": "context", "message": "Sohbet bağlamı hazırlanıyor…"}
                 sid, prior, prepared_ctx = self._prepare_chat_turn(clean_sid, question, mode=mode, model_name=used_model)
+                if sid is None or self._is_session_deleted(clean_sid):
+                    yield {"type": "cancelled", "message": "Sohbet oturumu silindiği için işlem durduruldu."}
+                    return
                 stream_kw: dict[str, Any] = {
                     "question": question,
                     "prefer_cloud": prefer_cloud,
@@ -627,7 +700,10 @@ class QueryViewModel:
                 meta_think: Optional[bool] = None
                 meta_ctx: Optional[int] = None
                 for ev in raw_iter:
-                    if eff_cancel.is_set() and ev.get("type") not in {"cancelled", "done", "status", "sources"}:
+                    if self._is_session_deleted(clean_sid) or (
+                        eff_cancel.is_set() and ev.get("type") not in {"cancelled", "done", "status", "sources", "heartbeat"}
+                    ):
+                        eff_cancel.set()
                         yield {"type": "cancelled", "message": "İstek kullanıcı tarafından iptal edildi."}
                         break
                     if ev.get("type") == "meta":
@@ -641,8 +717,15 @@ class QueryViewModel:
                         meta_str = self._format_stream_meta(mode, payload, meta_model or used_model, meta_think, meta_ctx)
                         self._finalize_chat_turn(sid, payload, mode=mode, model_name=meta_model or used_model, meta_label=meta_str)
                         ev = {"type": "done", "payload": payload}
+                    elif ev.get("type") == "cancelled" and ev.get("payload") and not self._is_session_deleted(clean_sid):
+                        payload = dict(ev.get("payload") or {})
+                        meta_str = self._format_stream_meta(mode, payload, meta_model or used_model, meta_think, meta_ctx)
+                        self._finalize_chat_turn(sid, payload, mode=mode, model_name=meta_model or used_model, meta_label=meta_str)
+                        ev = dict(ev)
+                        ev["payload"] = payload
                     yield ev
             finally:
+                TaskRegistryService.unregister_session_cancel_event(clean_sid, eff_cancel)
                 if raw_iter is not None and hasattr(raw_iter, "close"):
                     try:
                         raw_iter.close()
@@ -1209,6 +1292,114 @@ class QueryViewModel:
                         ev = {"type": "done", "payload": payload}
                     yield ev
             finally:
+                if raw_iter is not None and hasattr(raw_iter, "close"):
+                    try:
+                        raw_iter.close()
+                    except Exception:
+                        pass
+                if acquired and lock is not None:
+                    lock.release()
+
+        return _tracked()
+
+    def get_person_table_state(self, task_id: str) -> Optional[dict[str, Any]]:
+        job = self.engine.catalog.get_person_field_job(task_id)
+        if job is None:
+            return None
+        rows = self.engine.catalog.get_person_field_rows(task_id)
+        stats = self.assistant_service.person_field_table_service.compute_row_stats(rows)
+        return {
+            "found": True,
+            "task_id": job["task_id"],
+            "session_id": job.get("session_id"),
+            "user_request": job.get("user_request"),
+            "requested_field": job.get("requested_field"),
+            "field_label": job.get("field_label"),
+            "output_format": job.get("output_format"),
+            "status": job.get("status"),
+            "total_rows": int(job.get("total_rows") or 0),
+            "current_row_index": int(job.get("current_row_index") or 0),
+            "checked_count": int(job.get("checked_count") or 0),
+            "verified_count": int(job.get("verified_count") or 0),
+            "row_progress": stats,
+            "rows": rows,
+            "payload": job.get("payload"),
+            "error_message": job.get("error_message"),
+        }
+
+    def stream_resume_person_table(
+        self,
+        task_id: str,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Iterator[dict[str, Any]]:
+        job = self.engine.catalog.get_person_field_job(task_id)
+        if job is None:
+            raise LookupError(f"Kişi listesi tablo görevi bulunamadı: {task_id}")
+        sid = (job.get("session_id") or "").strip() or None
+        lock = self._get_session_lock(sid)
+        eff_cancel = cancel_event or threading.Event()
+
+        from services.task_registry_service import TaskRegistryService
+
+        def _tracked() -> Iterator[dict[str, Any]]:
+            acquired = False
+            raw_iter: Any = None
+            TaskRegistryService.register_session_cancel_event(sid, eff_cancel)
+            try:
+                for ok, status_ev in self._acquire_session_lock_streaming(lock, eff_cancel):
+                    if status_ev is not None:
+                        yield status_ev
+                    if ok:
+                        acquired = lock is not None
+                        break
+                else:
+                    return
+
+                if self._is_session_deleted(sid):
+                    yield {"type": "cancelled", "message": "Sohbet oturumu silindiği için devam işlemi durduruldu."}
+                    return
+
+                raw_iter = self.assistant_service.person_field_table_service.stream_resume(
+                    task_id,
+                    cancel_event=eff_cancel,
+                )
+                for ev in raw_iter:
+                    if self._is_session_deleted(sid):
+                        eff_cancel.set()
+                        yield {"type": "cancelled", "message": "Sohbet oturumu silindiği için işlem durduruldu."}
+                        break
+                    if ev.get("type") == "done":
+                        payload = dict(ev.get("payload") or {})
+                        is_replay = bool(ev.get("idempotent_replay") or payload.get("idempotent_replay"))
+                        if sid and not is_replay:
+                            meta_str = self._format_stream_meta("assistant", payload, None, None, None)
+                            self._finalize_chat_turn(
+                                sid,
+                                payload,
+                                mode="assistant",
+                                model_name="person_field_table_workflow",
+                                meta_label=meta_str,
+                            )
+                        ev = {"type": "done", "payload": payload}
+                        if is_replay:
+                            ev["idempotent_replay"] = True
+                    elif ev.get("type") == "cancelled" and ev.get("payload"):
+                        payload = dict(ev.get("payload") or {})
+                        if sid and not ev.get("idempotent_replay"):
+                            meta_str = self._format_stream_meta("assistant", payload, None, None, None)
+                            self._finalize_chat_turn(
+                                sid,
+                                payload,
+                                mode="assistant",
+                                model_name="person_field_table_workflow",
+                                meta_label=meta_str,
+                            )
+                        ev = dict(ev)
+                        ev["payload"] = payload
+                    yield ev
+            finally:
+                TaskRegistryService.unregister_session_cancel_event(sid, eff_cancel)
                 if raw_iter is not None and hasattr(raw_iter, "close"):
                     try:
                         raw_iter.close()

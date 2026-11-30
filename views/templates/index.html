@@ -7,7 +7,7 @@
 <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 36 36" fill="none"><path d="M6 10h24L6 26h24M6 18h24" stroke="currentColor" stroke-width="2"/><path d="M6 5v26M30 5v26" stroke="currentColor" stroke-width="1" opacity=".35"/></svg></span><span>İSTANBULZEMİN<small>ARAŞTIRMA ASİSTANI</small></span></a>
 <button id="new-chat-btn" class="rail-new" type="button">＋ Yeni sohbet</button>
 <details class="rail-history" open><summary>Sohbet geçmişi</summary><label class="sr-only" for="chat-filter">Sohbetlerde ara</label><input id="chat-filter" class="chat-filter-input" type="search" placeholder="Sohbetlerde ara…"><div id="chat-sessions-list" class="chat-sessions-list" aria-label="Kayıtlı sohbetler"><p class="muted small">Sohbetler yükleniyor…</p></div></details>
-<details class="rail-tools"><summary>Çalışma araçları</summary><nav aria-label="Çalışma araçları"><button type="button" class="nav-item" data-view="overview">Genel bakış</button><button type="button" class="nav-item" data-view="research">Kaynak araştırma</button><button type="button" class="nav-item" data-view="archive">Belge arşivi</button><button type="button" class="nav-item" data-view="jobs">Derin analiz</button><button type="button" class="nav-item" data-view="analytics">Veri analizi</button><button type="button" class="nav-item" data-view="security">Erişim ve gizlilik</button><button type="button" class="nav-item" data-view="quality">Kalite ve yedekleme</button></nav><button type="button" id="install-app" class="button secondary" hidden>Uygulamayı yükle</button></details>
+<details class="rail-tools"><summary>Çalışma araçları</summary><nav aria-label="Çalışma araçları"><button type="button" class="nav-item" data-view="overview">Genel bakış</button><button type="button" class="nav-item" data-view="research">Kaynak araştırma</button><button type="button" class="nav-item" data-view="archive">Belge arşivi</button><button type="button" class="nav-item" data-view="archive-ops">Arşiv işlemleri</button><button type="button" class="nav-item" data-view="jobs">Derin analiz</button><button type="button" class="nav-item" data-view="analytics">Veri analizi</button><button type="button" class="nav-item" data-view="security">Erişim ve gizlilik</button><button type="button" class="nav-item" data-view="quality">Kalite ve yedekleme</button></nav><button type="button" id="install-app" class="button secondary" hidden>Uygulamayı yükle</button></details>
 </aside>
 <div class="workspace">
 <header class="topbar"><div>Kurumsal arşiv <span>/</span> <strong id="breadcrumb">Genel bakış</strong></div><div class="topbar-right"><span id="today-label" class="today-label"></span><span class="status-pill" id="connection">Bağlanıyor</span></div></header>
@@ -23,8 +23,163 @@
 </section>
 <section data-panel="research"><div class="studio-canvas"><article class="composer-card studio-conversation"><div class="chat-bar"><div class="chat-bar-info"><h2 id="active-chat-title">Yeni sohbet</h2><span id="active-chat-meta" class="muted small">Kalıcı kayıt · Sohbet seçin veya yeni soru yazın</span></div><div class="chat-bar-actions"><button type="button" id="rename-chat-btn" class="text-button" hidden>Başlığı düzenle</button></div></div><div id="chat-thread" class="chat-thread"><div id="answer" class="answer" aria-live="polite"><div class="empty-state"><h3>Bugün ne üzerinde çalışalım?</h3><p>Arşivde bir konuyu araştırın, belgeleri karşılaştırın veya bir dosya hazırlatın.</p></div></div></div><form id="query-form" class="chat-composer"><div class="prompt-head"><label for="query">Mesajınız</label><span class="kbd-hint">Ctrl + Enter</span></div><textarea id="query" rows="3" placeholder="Sorunuzu veya hazırlamak istediğiniz belgeyi yazın…" required maxlength="12000"></textarea><div class="studio-controls"><div class="studio-model"><label for="local-model-select">Model</label><div class="studio-model-row"><select id="local-model-select"><option value="">Varsayılan yerel model</option></select><button type="button" id="open-model-manager-btn" class="button secondary small-cta" data-open-model-manager>Modelleri Yönet</button></div></div><div class="composer-submit-group"><button class="button primary-cta" type="submit" id="query-submit-btn">Gönder <span>→</span></button><button class="button secondary danger-ghost" type="button" id="query-cancel-btn" hidden>Durdur</button></div></div></form></article>
 <details id="studio-sources" class="studio-sources" hidden><summary>Başvurulan kaynaklar <span id="source-count">0</span></summary><div id="sources" class="source-list"></div></details></div></section>
-<section data-panel="archive" hidden><article class="card"><div class="card-heading"><h2>Arşiv Durumu</h2><span class="tag">SALT OKUNUR TARAMA</span></div><form id="scan-form"><label for="scan-path">Yerel klasör veya UNC ağ yolu</label><div class="inline-form"><input id="scan-path" placeholder="C:\Arsiv veya \\sunucu\arsiv" required><button class="button" type="submit">Tara ve indeksle</button></div><p class="muted small">Yalnızca yapılandırmada izin verilen kökler taranabilir. Büyük taramalar zaman alabilir.</p></form><div id="scan-result" class="result-text" aria-live="polite"></div></article><article class="card"><div class="card-heading"><h2>Belge kataloğu</h2><div class="filters"><label class="sr-only" for="doc-filter">Belge adı ara</label><input id="doc-filter" type="search" placeholder="Belge adıyla filtrele"><label class="check"><input id="problem-only" type="checkbox"> Sorunlu dosyalar</label></div></div><div class="table-wrap"><table><thead><tr><th>Belge adı</th><th>Tür</th><th>Boyut</th><th>Durum</th><th>Gizlilik</th></tr></thead><tbody id="all-docs"></tbody></table></div><div class="pagination"><span id="doc-count"></span><div><button class="button secondary" id="prev-page">← Önceki</button><button class="button secondary" id="next-page">Sonraki →</button></div></div></article></section>
-<section data-panel="jobs" hidden><article class="card"><div class="card-heading"><div><h2>Derin Analiz</h2><p class="muted">Bölüm ve belge anlam kartlarını seçtiğiniz yerel modelle işleyin.</p></div><span class="tag" id="job-state">—</span></div><div class="jobs-control-deck"><div class="control-group" id="jobs-model-group"><label for="jobs-model-select">Derin analiz modeli</label><div class="studio-model-row"><select id="jobs-model-select"><option value="">Yükleniyor…</option></select><button type="button" id="jobs-manage-models-btn" class="button secondary small-cta" data-open-model-manager>Modelleri Yönet</button></div></div><div class="control-group think-group" id="jobs-think-group"><span class="control-label">Düşünme modu (JSON analiz)</span><label class="think-switch" for="jobs-think-toggle"><input id="jobs-think-toggle" type="checkbox"><span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span><span id="jobs-think-label" class="switch-text">Kapalı · Hızlı JSON</span></label></div></div><progress id="job-progress" value="0" max="100" aria-label="Analiz ilerlemesi"></progress><div class="job-stats" id="job-stats"></div><div class="actions"><button class="button" data-job="start">Analizi başlat</button><button class="button secondary" data-job="stop">Güvenli durdur</button><button class="button secondary" data-job="enqueue">Eksik görevleri ekle</button><button class="button secondary" data-job="retry">Hatalıları yeniden dene</button></div><p class="muted small" id="jobs-model-hint">Durdurma etkin görev bitince uygulanır. Kalan süre ölçülen işlem hızından hesaplanır; model değiştirildiğinde yeni kart sürümü otomatik yönetilir.</p><div id="job-result" class="result-text" aria-live="polite"></div></article></section>
+<section data-panel="archive" hidden><article class="card"><div class="card-heading"><h2>Arşiv Durumu</h2><span class="tag">SALT OKUNUR TARAMA</span></div><form id="scan-form"><label for="scan-path">Yerel klasör veya UNC ağ yolu</label><div class="inline-form"><input id="scan-path" placeholder="C:\Arsiv veya \\sunucu\arsiv" required><button class="button" type="submit">Tara ve indeksle</button></div><p class="muted small">Yalnızca yapılandırmada izin verilen kökler taranabilir. Tarama arka planda sürer ve Arşiv işlemleri ekranından canlı izlenir.</p></form><div id="scan-result" class="result-text" aria-live="polite"></div></article><article class="card"><div class="card-heading"><h2>Belge kataloğu</h2><div class="filters"><label class="sr-only" for="doc-filter">Belge adı ara</label><input id="doc-filter" type="search" placeholder="Belge adıyla filtrele"><label class="check"><input id="problem-only" type="checkbox"> Sorunlu dosyalar</label></div></div><div class="table-wrap"><table><thead><tr><th>Belge adı</th><th>Tür</th><th>Boyut</th><th>Durum</th><th>Gizlilik</th></tr></thead><tbody id="all-docs"></tbody></table></div><div class="pagination"><span id="doc-count"></span><div><button class="button secondary" id="prev-page">← Önceki</button><button class="button secondary" id="next-page">Sonraki →</button></div></div></article></section>
+<section data-panel="archive-ops" hidden>
+  <article class="card">
+    <div class="card-heading">
+      <div><h2>Arşiv İşlemleri ve Otomatik İzleme</h2><p class="muted small">Tarama, dosya güncellemesi, vektör yazımı ve kuyruk durumunu tek yerden izleyin.</p></div>
+      <div class="ops-head-meta"><span class="muted small" id="ops-refresh-meta">Henüz ölçülmedi</span> <span class="tag" id="ops-worker-state">Kontrol ediliyor</span></div>
+    </div>
+    <div class="ops-actions-bar">
+      <button type="button" class="button" id="ops-start-scan-btn">Tüm kaynakları tara</button>
+      <button type="button" class="button secondary" id="ops-reconcile-btn">Kaynakları şimdi eşitle</button>
+      <button type="button" class="button secondary" id="ops-retry-failed-btn">Hatalıları tekrar dene</button>
+      <button type="button" class="button secondary" id="ops-refresh-btn">↻ İşlem durumunu yenile</button>
+    </div>
+    <div class="ops-subsystems" id="ops-subsystems-grid">
+      <article class="ops-subcard" id="ops-sub-catalog"><h3>Katalog / FTS5</h3><p class="ops-sub-status" id="ops-sub-catalog-status">—</p><p class="muted small" id="ops-sub-catalog-detail">—</p></article>
+      <article class="ops-subcard" id="ops-sub-vector"><h3>Qdrant / Embedding Profili</h3><p class="ops-sub-status" id="ops-sub-vector-status">—</p><p class="muted small" id="ops-sub-vector-detail">—</p></article>
+      <article class="ops-subcard" id="ops-sub-deep"><h3>Derin Analiz</h3><p class="ops-sub-status" id="ops-sub-deep-status">—</p><p class="muted small" id="ops-sub-deep-detail">—</p></article>
+    </div>
+  </article>
+  <article class="card" id="ops-run-card">
+    <div class="card-heading">
+      <div><h2 id="ops-run-title">Etkin ve Son Çalışma</h2><p class="muted small" id="ops-run-subtitle">Henüz kayıtlı çalışma yok.</p></div>
+      <span class="tag" id="ops-run-kind-badge">—</span>
+    </div>
+    <div class="ops-progress-block">
+      <div class="ops-progress-head"><span id="ops-run-file-label">Dosya ilerlemesi</span><strong id="ops-run-pct-label">—</strong></div>
+      <progress id="ops-run-progress" max="100" aria-label="Dosya işlem ilerlemesi"></progress>
+    </div>
+    <div class="ops-progress-block" id="ops-vec-progress-wrap" hidden>
+      <div class="ops-progress-head"><span id="ops-vec-progress-label">vektör yazımı 0/0 parça</span><strong id="ops-vec-progress-pct">0%</strong></div>
+      <progress id="ops-vec-progress" value="0" max="100" aria-label="Vektör yazım ilerlemesi"></progress>
+    </div>
+    <div class="job-stats" id="ops-run-counters"></div>
+    <p class="muted small" id="ops-run-inflight">Etkin dosya yok.</p>
+    <details class="ops-history-details"><summary>Son çalışmalar (<span id="ops-recent-runs-count">0</span>)</summary><div id="ops-recent-runs" class="ops-recent-runs"></div></details>
+  </article>
+  <article class="card">
+    <div class="card-heading"><div><h2>İzlenen Kaynaklar</h2><p class="muted small">Salt okunur arşiv kökleri, izleme kipine göre algılama sınırları ve dosya sayıları</p></div></div>
+    <div class="table-wrap"><table><thead><tr><th>Kaynak / Yol</th><th>Bağlantı ve İzleme</th><th>Son Başarılı Tarama</th><th>İşlemdeki / Bekleyen</th><th>Sonuçlar</th><th>İşlem</th></tr></thead><tbody id="ops-sources-body"><tr><td colspan="6">Kaynaklar yükleniyor…</td></tr></tbody></table></div>
+  </article>
+  <article class="card">
+    <div class="card-heading"><div><h2>Dosya İşlem Kuyruğu ve Hata / Bekleme Nedenleri</h2><p class="muted small">Kararlılık bekleyen, vektör yazan veya yeniden deneme sırasındaki dosyalar</p></div></div>
+    <div class="table-wrap"><table><thead><tr><th>Dosya</th><th>Aşama / Vektör</th><th>Neden bekliyor? / Durum</th><th>İşlem</th></tr></thead><tbody id="ops-queue-body"><tr><td colspan="4">Kuyruk yükleniyor…</td></tr></tbody></table></div>
+  </article>
+</section>
+<section data-panel="jobs" hidden>
+  <article class="card">
+    <div class="card-heading">
+      <div>
+        <h2>Derin Analiz</h2>
+        <p class="muted">Bölüm ve belge anlam kartlarını seçtiğiniz yerel modelle belge sırasıyla işleyin.</p>
+      </div>
+      <div class="ops-head-meta">
+        <span class="muted small" id="jobs-refresh-meta">Henüz ölçülmedi</span>
+        <span class="tag" id="job-state">—</span>
+      </div>
+    </div>
+    <div class="jobs-control-deck">
+      <div class="control-group" id="jobs-model-group">
+        <label for="jobs-model-select">Derin analiz modeli</label>
+        <div class="studio-model-row">
+          <select id="jobs-model-select"><option value="">Yükleniyor…</option></select>
+          <button type="button" id="jobs-manage-models-btn" class="button secondary small-cta" data-open-model-manager>Modelleri Yönet</button>
+        </div>
+      </div>
+      <div class="control-group think-group" id="jobs-think-group">
+        <span class="control-label">Düşünme modu (JSON analiz)</span>
+        <label class="think-switch" for="jobs-think-toggle">
+          <input id="jobs-think-toggle" type="checkbox">
+          <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+          <span id="jobs-think-label" class="switch-text">Kapalı · Hızlı JSON</span>
+        </label>
+      </div>
+    </div>
+    <div id="jobs-model-preview" class="jobs-model-preview muted small" hidden></div>
+    <div class="ops-progress-block jobs-main-progress">
+      <div class="ops-progress-head">
+        <span id="job-progress-label">Genel kuyruk ilerlemesi</span>
+        <strong id="job-progress-meta">0% · Hız: — · Kalan süre: —</strong>
+      </div>
+      <progress id="job-progress" value="0" max="100" aria-label="Analiz ilerlemesi"></progress>
+    </div>
+    <div class="job-stats jobs-stats-grid" id="job-stats"></div>
+    <div id="jobs-coverage-summary" class="jobs-coverage-bar" aria-live="polite"></div>
+    <div class="actions jobs-actions-bar">
+      <button type="button" class="button" data-job="start">Analizi başlat</button>
+      <button type="button" class="button secondary" data-job="stop" disabled>Güvenli durdur</button>
+      <button type="button" class="button secondary" data-job="enqueue">Eksik görevleri ekle</button>
+      <button type="button" class="button secondary" data-job="retry">Hatalıları yeniden dene</button>
+    </div>
+    <div id="job-status-banner" class="warning-banner jobs-status-banner" hidden></div>
+    <p class="muted small" id="jobs-model-hint">Durdurma istendiğinde etkin model akışı kesilir ve tamamlanan her parça hemen diske kaydedilir; kaldığınız yerden güvenle devam edebilirsiniz.</p>
+    <div id="job-result" class="result-text jobs-summary-note" aria-live="polite"></div>
+  </article>
+
+  <article class="card" id="jobs-pipeline-card">
+    <div class="card-heading">
+      <div>
+        <h2>Aşamalar ve Etkin İşlem</h2>
+        <p class="muted small" id="jobs-phase-summary">Belgeler sırayla işlenir; her belgenin bölümleri bitince belge anlam kartı oluşturulur.</p>
+      </div>
+      <span class="tag" id="jobs-elapsed-badge">Süre: —</span>
+    </div>
+    <div id="jobs-stages" class="jobs-stepper" aria-label="Derin analiz aşamaları"></div>
+    <div id="jobs-live-box" class="jobs-live-box">
+      <div class="jobs-live-head">
+        <strong id="jobs-live-title">Etkin görev yok</strong>
+        <span class="tag" id="jobs-live-badge">Hazır</span>
+      </div>
+      <p class="muted small" id="jobs-live-subtitle">Analizi başlattığınızda işlenen belge, aktif bölüm ve parça ilerlemesi burada canlı görünür.</p>
+      <div class="ops-progress-block jobs-seg-progress-wrap" id="jobs-seg-progress-wrap" hidden>
+        <div class="ops-progress-head">
+          <span id="jobs-seg-progress-label">Parça ilerlemesi</span>
+          <strong id="jobs-seg-progress-pct">0/0</strong>
+        </div>
+        <progress id="jobs-seg-progress" value="0" max="100" aria-label="Bölüm parça ilerlemesi"></progress>
+      </div>
+    </div>
+    <details class="ops-history-details" id="jobs-events-details" open>
+      <summary>Son tamamlanan adımlar (<span id="jobs-events-count">0</span>)</summary>
+      <div id="jobs-events-list" class="jobs-events-list">
+        <p class="muted small">Henüz bu oturumda kaydedilmiş adım yok.</p>
+      </div>
+    </details>
+  </article>
+
+  <article class="card" id="jobs-doc-queue-card">
+    <div class="card-heading">
+      <div>
+        <h2>Sıralı Belge Analiz Kuyruğu</h2>
+        <p class="muted small" id="jobs-doc-summary-line">Belgeler sırayla analiz edilir; dosya adına tıklayarak içeriğini ve kartlarını inceleyebilirsiniz.</p>
+      </div>
+      <div class="jobs-filter-pills" id="jobs-doc-filters" role="group" aria-label="Belge kuyruğu filtresi">
+        <button type="button" class="button secondary small-cta is-active" data-doc-filter="all">Tümü</button>
+        <button type="button" class="button secondary small-cta" data-doc-filter="active">Etkin ve Bekleyen</button>
+        <button type="button" class="button secondary small-cta" data-doc-filter="completed">Tamamlanan</button>
+        <button type="button" class="button secondary small-cta" data-doc-filter="failed">Hatalı</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Sıra</th>
+            <th>Belge</th>
+            <th>Aşama / Etkin Bölüm</th>
+            <th>İlerleme</th>
+            <th>Durum</th>
+          </tr>
+        </thead>
+        <tbody id="jobs-doc-queue-body">
+          <tr><td colspan="5">Belge kuyruğu yükleniyor…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </article>
+</section>
 <section data-panel="analytics" hidden><article class="card"><div class="card-heading"><div><h2>Veri Analizi</h2><p class="muted">Seçtiğiniz belge ve sütun üzerinden yerel hesaplama yapın.</p></div><span class="tag">HÜCRE KAYNAKLI</span></div><form id="analytics-form"><div class="form-grid"><div><label for="analysis-doc">Kaynak belge</label><select id="analysis-doc" required><option value="">Belge seçin</option></select></div><div><label for="analysis-sheet">Çalışma sayfası</label><input id="analysis-sheet" list="sheet-list" placeholder="Birden fazla sayfa varsa zorunlu"><datalist id="sheet-list"></datalist></div><div><label for="analysis-column">Sütun başlığı</label><input id="analysis-column" list="column-list" required placeholder="Örn. Net Maaş"><datalist id="column-list"></datalist></div><div><label for="analysis-operation">İşlem</label><select id="analysis-operation"><option value="SUM">Toplam</option><option value="AVG">Ortalama</option><option value="MIN">En küçük</option><option value="MAX">En büyük</option><option value="COUNT">Sayısal kayıt sayısı</option></select></div></div><p id="analysis-hint" class="muted small">Excel belgesi seçildiğinde sayfa ve sütun önerileri burada görüntülenir.</p><button class="button" type="submit">Hesapla</button></form><div id="analysis-result" class="answer" aria-live="polite"></div></article></section>
 <section data-panel="security" hidden><div class="two-col"><article class="card"><h2>Erişim ve Gizlilik</h2><p>Bu sürüm yerel, bu bilgisayardan erişilen bir çalışma alanı olarak çalışır. Kurumsal çok kullanıcılı kimlik oturumu henüz devreye alınmamıştır.</p><h3>İzin verilen arşiv kökleri</h3><ul id="allowed-roots" class="paths"></ul><p class="muted small">Arşiv taraması bu klasörlerle sınırlıdır.</p><h3>Bulut politikası</h3><p><span id="cloud-policy-detail">Geçerli bulut izinleri kontrol ediliyor…</span></p></article><article class="card"><h2>Kişisel veri maskeleme</h2><p class="muted small">Bu araç yalnızca girdiğiniz metni işler; arşivdeki dosyayı değiştirmez.</p><form id="pii-form"><label for="pii-text">Kontrol edilecek metin</label><textarea id="pii-text" rows="5" required></textarea><button class="button" type="submit">Maskele</button></form><div id="pii-result" class="result-text" aria-live="polite"></div></article></div><article class="card org-profiles-card"><div class="card-heading"><div><h2>Kurum Profilleri (Resmî Belgeler)</h2><p class="muted small">Resmî yazışma ve atama belgelerinde kullanılacak firma tam ticari unvanı, adres ve imza yetkilisini tanımlayın. Asistan adı hiçbir zaman otomatik işveren yazılmaz.</p></div><span class="tag">DÜZENLENEBİLİR</span></div><div id="org-profiles-list" class="org-profiles-list"><p class="muted small">Kurum profilleri yükleniyor…</p></div><form id="org-profile-form" class="org-profile-form"><input type="hidden" id="org-profile-id"><div class="form-grid"><div><label for="org-legal-name">Tam ticari unvan</label><input id="org-legal-name" required maxlength="250" placeholder="Örn. ABC Zemin Mühendislik İnşaat A.Ş."></div><div><label for="org-address">Kurum adresi</label><input id="org-address" maxlength="500" placeholder="İlçe / İl açık adresi"></div><div><label for="org-signatory-name">İmza yetkilisi adı soyadı</label><input id="org-signatory-name" maxlength="160" placeholder="Örn. Mehmet Demir"></div><div><label for="org-signatory-title">İmza yetkilisi unvanı</label><input id="org-signatory-title" maxlength="160" placeholder="Örn. Genel Müdür"></div></div><div class="org-profile-checks"><label class="check"><input id="org-require-tc" type="checkbox"> Resmî belgelerde T.C. Kimlik No alanı bulunsun</label><label class="check"><input id="org-is-default" type="checkbox"> Varsayılan kurum profili</label></div><div class="actions"><button class="button" type="submit" id="org-profile-save-btn">Profili kaydet</button><button class="button secondary" type="button" id="org-profile-cancel-btn" hidden>Düzenlemeyi iptal et</button></div></form></article></section>
 <section data-panel="quality" hidden><div class="two-col"><article class="card"><h2>Kalite ve doğrulama</h2><p>Testlerin geçmesi, gerçek arşivdeki cevap kalitesinin kanıtı değildir.</p><dl class="status-list"><div><dt>Vektör ve embedding altyapısı</dt><dd id="qdrant-pilot-status">Kontrol ediliyor</dd></div><div><dt>Bilgi grafı ilişkileri</dt><dd id="relations-count">—</dd></div><div><dt>400 GB ölçek testi</dt><dd>Kurumsal tam arşivde planlı</dd></div></dl><p class="muted small">Yanıtları kaynak belgelerle karşılaştırarak ve farklı soru türleriyle deneyerek doğrulayın.</p></article><article class="card"><h2>Yedekleme</h2><p class="muted">SQLite kataloğunun anlık görüntüsünü oluşturun veya manifest bütünlüğünü doğrulayın.</p><form id="backup-form"><label for="backup-path">Yedek klasörü</label><input id="backup-path" required placeholder="İzinli kök altında bir yedek klasörü"><button class="button" type="submit">Yedek oluştur</button></form><form id="backup-verify-form"><label for="backup-manifest-path">Manifest doğrulama yolu (manifest.json)</label><div class="inline-form"><input id="backup-manifest-path" required placeholder="Yedek içindeki manifest.json yolu"><button class="button secondary" type="submit">Yedeği doğrula</button></div></form><div id="backup-result" class="result-text" aria-live="polite"></div></article></div></section>

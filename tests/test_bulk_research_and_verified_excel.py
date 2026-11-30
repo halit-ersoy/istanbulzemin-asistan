@@ -35,6 +35,7 @@ from services.bulk_research_service import (
     classify_bulk_research_plan,
     is_bulk_research_request,
 )
+from tests._mock_model_helpers import build_mock_assistant_response
 from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
@@ -51,7 +52,13 @@ class _DummyProvider:
         return ""
 
     def stream_ollama_api(self, prompt: str, **kwargs: Any):
-        yield {"type": "token", "delta": "Kısa test yanıtı."}
+        mock_out = build_mock_assistant_response(prompt)
+        yield {"type": "token", "delta": mock_out if mock_out is not None else "Kısa test yanıtı."}
+
+    stream_gemini_api = stream_ollama_api
+
+    def _strip_thinking_trace(self, text: str) -> str:
+        return str(text or "")
 
 
 class _DummyOllama:

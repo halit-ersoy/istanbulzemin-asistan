@@ -36,6 +36,7 @@ from services.conversation_context_service import (
     ConversationContextService,
     _split_clean_paragraphs,
 )
+from tests._mock_model_helpers import install_offline_mock_provider
 from viewmodels.main_viewmodel import MainViewModel
 
 
@@ -63,6 +64,7 @@ def test_offline_context_selection_and_draft_version_resolution(tmp_path: Path) 
 
     db_path = tmp_path / "continuity_offline.db"
     vm = MainViewModel(allowed_roots=[src_dir], db_path=db_path)
+    install_offline_mock_provider(vm)
     try:
         vm.engine.scan_and_index([src_dir])
         cat = vm.engine.catalog
@@ -269,6 +271,7 @@ def test_acceptance_15_turns_company_override_paragraph_shorten_pdf_reload_and_i
     session_a = "sess-acceptance-15turns"
 
     vm = MainViewModel(db_path=db_path)
+    install_offline_mock_provider(vm)
     try:
         # 1. İLK MESAJ: Firma ve proje adı vererek iki paragraflık özgün yazı hazırlat
         first_prompt = (
@@ -378,6 +381,7 @@ def test_acceptance_15_turns_company_override_paragraph_shorten_pdf_reload_and_i
 
     # 4. SAYFA YENİLEME / UYGULAMA YENİDEN BAŞLATMA + MODEL DEĞİŞTİRME (Yerel Qwen <-> Gemini) SONRASI DEVAMLILIK
     vm_reloaded = MainViewModel(db_path=db_path)
+    install_offline_mock_provider(vm_reloaded)
     try:
         # Yeniden yüklenen oturum geçmişini kontrol et
         persisted_sess = vm_reloaded.query_vm.get_chat_session(session_a)
@@ -462,6 +466,7 @@ def test_browser_ui_end_to_end_session_continuity_and_isolation(tmp_path: Path) 
     export_dir = tmp_path / "exports"
     export_dir.mkdir(parents=True, exist_ok=True)
     vm = MainViewModel(db_path=db_path)
+    install_offline_mock_provider(vm)
     vm.query_vm.assistant_service.pdf_export.export_dir = export_dir
 
     app = create_app(vm)
@@ -655,6 +660,7 @@ def test_official_letter_followup_tc_addition_preserves_fields_and_layout(tmp_pa
     export_dir = tmp_path / "exports"
     export_dir.mkdir(parents=True, exist_ok=True)
     vm = MainViewModel(allowed_roots=[archive_dir], db_path=tmp_path / "official_followup_tc.db")
+    install_offline_mock_provider(vm)
     vm.query_vm.assistant_service.pdf_export.export_dir = export_dir
     vm.query_vm.assistant_service.pdf_export.desktop_dir = tmp_path / "desktop"
 
@@ -802,6 +808,7 @@ def test_official_letter_followup_tc_addition_preserves_fields_and_layout(tmp_pa
         vm_no_tc_arch = tmp_path / "archive_no_tc"
         vm_no_tc_arch.mkdir(parents=True, exist_ok=True)
         vm2 = MainViewModel(allowed_roots=[vm_no_tc_arch], db_path=tmp_path / "official_followup_missing_tc.db")
+        install_offline_mock_provider(vm2)
         vm2.query_vm.assistant_service.pdf_export.export_dir = tmp_path / "exports_no_tc"
         vm2.query_vm.assistant_service.pdf_export.export_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -859,6 +866,7 @@ def test_followup_prior_reply_to_pdf_conversion_without_verification_failure(tmp
     export_dir = tmp_path / "exports"
     export_dir.mkdir(parents=True, exist_ok=True)
     vm = MainViewModel(allowed_roots=[archive_dir], db_path=tmp_path / "reply_to_pdf.db")
+    install_offline_mock_provider(vm)
     vm.query_vm.assistant_service.pdf_export.export_dir = export_dir
     vm.query_vm.assistant_service.pdf_export.desktop_dir = tmp_path / "desktop"
 

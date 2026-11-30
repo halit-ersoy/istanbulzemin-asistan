@@ -146,59 +146,71 @@ def _check_qdrant_id_parity(
     if not storage_db.exists():
         return {"checked": False, "reason": "storage.sqlite bulunamadı"}
 
-    expected_ids: dict[int, set[str]] = {1: set(), 2: set(), 3: set()}
+    expected_pairs: dict[int, list[tuple[int, Optional[int]]]] = {1: [], 2: [], 3: []}
     for r in conn.execute(
         """
-        SELECT dp.id FROM document_profiles dp
+        SELECT dp.id, dp.version_id FROM document_profiles dp
         JOIN document_versions v ON v.id = dp.version_id
         JOIN documents d ON d.id = dp.doc_id
         WHERE v.is_active = 1 AND d.is_deleted = 0
         """
     ):
-        expected_ids[1].add(VectorStoreService.point_id(1, int(r[0])).lower())
+        expected_pairs[1].append((int(r[0]), int(r[1]) if r[1] is not None else None))
 
     for r in conn.execute(
         """
-        SELECT sp.id FROM section_profiles sp
+        SELECT sp.id, sp.version_id FROM section_profiles sp
         JOIN document_versions v ON v.id = sp.version_id
         JOIN documents d ON d.id = sp.doc_id
         WHERE v.is_active = 1 AND d.is_deleted = 0
         """
     ):
-        expected_ids[2].add(VectorStoreService.point_id(2, int(r[0])).lower())
+        expected_pairs[2].append((int(r[0]), int(r[1]) if r[1] is not None else None))
 
     for r in conn.execute(
         """
-        SELECT c.id FROM chunks c
+        SELECT c.id, c.version_id FROM chunks c
         JOIN document_versions v ON v.id = c.version_id
         JOIN documents d ON d.id = c.doc_id
         WHERE v.is_active = 1 AND d.is_deleted = 0
         """
     ):
-        expected_ids[3].add(VectorStoreService.point_id(3, int(r[0])).lower())
+        expected_pairs[3].append((int(r[0]), int(r[1]) if r[1] is not None else None))
 
-    all_expected = expected_ids[1] | expected_ids[2] | expected_ids[3]
     qconn = _open_readonly_sqlite(storage_db)
     try:
         actual_ids = {_decode_qdrant_row_id(r[0]) for r in qconn.execute("SELECT id FROM points")}
     finally:
         qconn.close()
 
-    missing_in_qdrant = all_expected - actual_ids
-    orphan_in_qdrant = actual_ids - all_expected
+    accepted_ids: set[str] = set()
+    missing_count = 0
+    for lvl, pairs in expected_pairs.items():
+        for rid, vid in pairs:
+            ver_id_str = VectorStoreService.point_id(lvl, rid, version_id=vid).lower() if vid is not None else None
+            leg_id_str = VectorStoreService.point_id(lvl, rid).lower()
+            if ver_id_str and ver_id_str in actual_ids:
+                accepted_ids.add(ver_id_str)
+            elif leg_id_str in actual_ids:
+                accepted_ids.add(leg_id_str)
+            else:
+                missing_count += 1
+
+    orphan_in_qdrant = actual_ids - accepted_ids
+    expected_total = sum(len(pairs) for pairs in expected_pairs.values())
     return {
         "checked": True,
         "collection_name": collection_name,
         "expected_by_level": {
-            "L1_document_profiles": len(expected_ids[1]),
-            "L2_section_profiles": len(expected_ids[2]),
-            "L3_chunks": len(expected_ids[3]),
+            "L1_document_profiles": len(expected_pairs[1]),
+            "L2_section_profiles": len(expected_pairs[2]),
+            "L3_chunks": len(expected_pairs[3]),
         },
-        "expected_total": len(all_expected),
+        "expected_total": expected_total,
         "qdrant_total": len(actual_ids),
-        "missing_in_qdrant_count": len(missing_in_qdrant),
+        "missing_in_qdrant_count": missing_count,
         "orphan_in_qdrant_count": len(orphan_in_qdrant),
-        "parity_ok": len(missing_in_qdrant) == 0 and len(orphan_in_qdrant) == 0,
+        "parity_ok": missing_count == 0 and len(orphan_in_qdrant) == 0,
     }
 
 

@@ -371,6 +371,38 @@ def _extract_role_title(user_request: str) -> str:
     return "şantiye şefi" if "santiye" in norm else "görevli personel"
 
 
+def _is_valid_company_suffix_candidate(cand: str) -> bool:
+    """Ticari unvan eki eşleşmelerinde 'bana as' gibi gündelik küçük harfli parçaları eler."""
+    s = " ".join((cand or "").split()).strip(" .,:;")
+    if not s:
+        return False
+    norm = normalize_turkish(s.lower())
+    noise_tokens = {
+        "istemedim", "senden", "istedigim", "asagidaki", "verdigim", "yukaridaki",
+        "isimlerin", "tablo", "hazirla", "olustur",
+    }
+    if any(tok in norm.split() for tok in noise_tokens):
+        return False
+    # Sonda yer alan 'A.Ş.' / 'A.S.' / 'Ltd. Şti.' ekinin biçimini doğrula:
+    # Küçük harfli ve noktasız 'as' (ör. 'bana as') asla şirket eki sayılmaz!
+    m_end = re.search(
+        r"(A\.?\s*[ŞS]\.?|Ltd\.?\s*[ŞS]ti\.?|Limited\s+[ŞS]irketi|Anonim\s+[ŞS]irketi)\s*$",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if not m_end:
+        return False
+    suffix = m_end.group(1).strip()
+    if "." not in suffix and not suffix.endswith(("Şirketi", "Sirketi", "şirketi", "sirketi")):
+        # Noktasız 'AS' yalnızca büyük harf ve öncesinde TitleCase firma adı varsa kabul edilir
+        if suffix != suffix.upper():
+            return False
+        prefix_words = [w for w in s[:m_end.start()].split() if w]
+        if not prefix_words or not any(w[0].isupper() for w in prefix_words):
+            return False
+    return True
+
+
 def _extract_explicit_company(user_request: str, project_or_site: Optional[str] = None) -> Optional[str]:
     raw = " ".join((user_request or "").strip().split())
     if not raw:
@@ -404,7 +436,7 @@ def _extract_explicit_company(user_request: str, project_or_site: Optional[str] 
             cand,
             flags=re.IGNORECASE,
         ).strip()
-        if cand and not is_forbidden_issuing_company(cand):
+        if cand and _is_valid_company_suffix_candidate(cand) and not is_forbidden_issuing_company(cand):
             if not project_or_site or normalize_turkish(cand.lower()) != normalize_turkish(project_or_site.lower()):
                 return cand
     return None
@@ -852,7 +884,7 @@ def _extract_company_from_text(text: str, project_or_site: Optional[str] = None)
         )
         if m_suf:
             cand = " ".join(m_suf.group(1).split()).strip()
-            if cand and not is_forbidden_issuing_company(cand):
+            if cand and _is_valid_company_suffix_candidate(cand) and not is_forbidden_issuing_company(cand):
                 if not proj_norm or normalize_turkish(cand.lower()) != proj_norm:
                     return cand
     return None
@@ -1522,9 +1554,9 @@ def _extract_pdf_full_text(pdf_path: str | Path) -> tuple[bool, int, str]:
     if not fp.exists() or not fp.is_file() or fp.stat().st_size == 0:
         return False, 0, ""
     try:
-        import fitz
+        import pymupdf
 
-        with fitz.open(str(fp)) as doc:
+        with pymupdf.open(str(fp)) as doc:
             pages = len(doc)
             if pages <= 0:
                 return False, 0, ""
@@ -1874,6 +1906,8 @@ class OfficialDocumentService:
         self._ollama = ollama
         self._chat_title_service = chat_title_service
         self._bulk_research_handler: Optional[Callable[..., dict[str, Any]]] = None
+        self._person_field_table_handler: Optional[Callable[..., dict[str, Any]]] = None
+        self._entity_disambiguation_handler: Optional[Callable[..., dict[str, Any]]] = None
         self._doc_locks_guard = threading.Lock()
         self._doc_locks: dict[str, threading.RLock] = {}
 
@@ -1886,6 +1920,12 @@ class OfficialDocumentService:
 
     def set_bulk_research_handler(self, handler: Optional[Callable[..., dict[str, Any]]]) -> None:
         self._bulk_research_handler = handler
+
+    def set_person_field_table_handler(self, handler: Optional[Callable[..., dict[str, Any]]]) -> None:
+        self._person_field_table_handler = handler
+
+    def set_entity_disambiguation_handler(self, handler: Optional[Callable[..., dict[str, Any]]]) -> None:
+        self._entity_disambiguation_handler = handler
 
     def set_general_pdf_builder(
         self,
@@ -2930,6 +2970,22 @@ class OfficialDocumentService:
             if not has_archive_intent and top_chunk["matched_count"] < max(1, len(raw_tokens)):
                 continue
 
+            # Ayırt edici nitelik (örn. ilçe/yer adı: Bayrampaşa vs Fatih) varsa ve aday belgede hiç geçmiyorsa adaş sızmasını önle
+            try:
+                from services.query_planner_service import QueryPlannerService
+
+                _t_ent, _c_ent, _t_qual = QueryPlannerService._extract_target_entity_and_qualifier(q_raw)
+                if _t_qual:
+                    _qual_tokens = [
+                        qt for qt in re.findall(r"[a-z0-9]{3,}", normalize_turkish(_t_qual.lower()))
+                        if qt
+                    ]
+                    _doc_blob = normalize_turkish(f"{file_name} {top_chunk['content']}".lower())
+                    if _qual_tokens and not all(qt in _doc_blob for qt in _qual_tokens):
+                        continue
+            except Exception:
+                pass
+
             doc_matches.append(
                 {
                     "doc_id": doc_id,
@@ -3817,9 +3873,25 @@ class OfficialDocumentService:
         is_general_pdf = doc_type_val == "general_pdf"
         is_bulk_research = doc_type_val == "bulk_research"
         is_validation_conflict = doc_type_val == "validation_conflict"
+        is_person_field_table = doc_type_val == "person_field_table"
+        is_entity_disambiguation = doc_type_val == "entity_disambiguation"
         fields = draft.get("fields") or {}
         options_ctx = draft.get("options_context") or {}
-        if is_bulk_research:
+        if is_entity_disambiguation:
+            doc_summary = {
+                "topic_title": fields.get("topic_title") or "Varlık / Yer Netleştirme",
+                "document_type": "entity_disambiguation",
+                "core_entity": fields.get("core_entity") or "",
+            }
+        elif is_person_field_table:
+            doc_summary = {
+                "topic_title": fields.get("topic_title") or "Kişi Listesi Alan Doğrulaması",
+                "document_type": "person_field_table",
+                "person_name": options_ctx.get("person_name") or "",
+                "row_index": options_ctx.get("row_index"),
+                "table_task_id": fields.get("table_task_id") or q_row["task_id"],
+            }
+        elif is_bulk_research:
             doc_summary = {
                 "topic_title": fields.get("topic_title") or "Toplu Arşiv Araştırması",
                 "document_type": "bulk_research",
@@ -3881,23 +3953,35 @@ class OfficialDocumentService:
                     hydrated_options.append(safe_opt)
         else:
             hydrated_options = [
-                {k: v for k, v in opt.items() if k != "tc_kimlik_no"}
+                {k: v for k, v in opt.items() if k not in {"tc_kimlik_no", "field_value"}}
                 for opt in raw_options
                 if isinstance(opt, dict)
             ]
 
         selection_title = (
-            "Bu belge için hangi kaynağı kullanalım?"
-            if field_id == "tc_source_conflict"
-            else q_row["field_label"]
+            str(q_row.get("field_label") or "Kişi için kaynak / değer seçimi")
+            if (is_person_field_table or is_entity_disambiguation)
+            else (
+                "Bu belge için hangi kaynağı kullanalım?"
+                if field_id == "tc_source_conflict"
+                else q_row["field_label"]
+            )
         )
         card_type = (
-            "bulk_scope_question"
-            if is_bulk_research
+            "entity_disambiguation_question"
+            if is_entity_disambiguation
             else (
-                "validation_conflict_question"
-                if is_validation_conflict
-                else ("general_pdf_question" if is_general_pdf else "official_document_question")
+                "person_field_conflict_question"
+                if is_person_field_table
+                else (
+                    "bulk_scope_question"
+                    if is_bulk_research
+                    else (
+                        "validation_conflict_question"
+                        if is_validation_conflict
+                        else ("general_pdf_question" if is_general_pdf else "official_document_question")
+                    )
+                )
             )
         )
         return {
@@ -3919,6 +4003,84 @@ class OfficialDocumentService:
             "answered_source": q_row.get("answered_source"),
             "document_summary": doc_summary,
         }
+
+    def create_entity_disambiguation_card(
+        self,
+        *,
+        task_id: str,
+        session_id: Optional[str],
+        question: str,
+        core_entity: str,
+        prompt_text: str,
+        candidates: Sequence[dict[str, Any]],
+        allow_web_search: bool = True,
+        allow_archive_search: bool = True,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Aynı isimli iki veya daha fazla yer/varlık bulunduğunda tek bir ayırt edici seçim kartı açar."""
+        document_id = f"doc_{uuid.uuid4().hex[:12]}"
+        question_id = f"q_{uuid.uuid4().hex[:10]}"
+        clean_candidates: list[dict[str, Any]] = []
+        options: list[dict[str, Any]] = []
+        for idx, cand in enumerate(candidates, start=1):
+            if not isinstance(cand, dict):
+                continue
+            label = str(cand.get("label") or cand.get("entity") or "").strip()
+            if not label:
+                continue
+            oid = str(cand.get("option_id") or f"cand_{idx}").strip()
+            opt_payload = {
+                "option_id": oid,
+                "label": label,
+                "description": str(cand.get("description") or "").strip(),
+                "entity": str(cand.get("entity") or label).strip(),
+                "qualifier": str(cand.get("qualifier") or "").strip(),
+                "doc_id": cand.get("doc_id"),
+                "action": "select",
+            }
+            if idx > 1:
+                opt_payload["variant"] = "secondary"
+            clean_candidates.append(opt_payload)
+            options.append(opt_payload)
+
+        fields = {
+            "topic_title": (core_entity or question or "Yer / Varlık Seçimi")[:120],
+            "core_entity": str(core_entity or "").strip(),
+            "original_question": str(question or "").strip(),
+            "allow_web_search": bool(allow_web_search),
+            "allow_archive_search": bool(allow_archive_search),
+            "provider": provider or "",
+            "model": model or "",
+        }
+        draft = self.catalog.create_official_document_draft(
+            document_id=document_id,
+            task_id=task_id,
+            session_id=session_id,
+            document_type="entity_disambiguation",
+            status="collecting",
+            user_request=question,
+            fields=fields,
+            provenance={"entity_choice": self._build_field_provenance("pending", "system")},
+            options_context={"candidates": clean_candidates},
+            citations=[],
+            require_tc_kimlik=False,
+            save_to_desktop=False,
+        )
+        q_row = self.catalog.create_official_document_question(
+            question_id=question_id,
+            document_id=document_id,
+            task_id=task_id,
+            session_id=session_id,
+            field_id="entity_disambiguation_choice",
+            field_label="Yer / Varlık Netleştirme",
+            prompt_text=prompt_text,
+            options=options,
+            allow_free_text=True,
+            free_text_placeholder="İlçe, şehir veya tam adı yazın…",
+            is_sensitive=False,
+        )
+        return self._question_row_to_card_payload(q_row, draft)
 
     def create_validation_conflict_card(
         self,
@@ -4106,6 +4268,34 @@ class OfficialDocumentService:
                 if draft.get("pdf_export"):
                     cached.setdefault("pdf_export", draft["pdf_export"])
                 return cached
+
+            if draft.get("document_type") == "person_field_table":
+                if self._person_field_table_handler is None:
+                    raise RuntimeError("Kişi listesi alan doğrulama işleyicisi kayıtlı değil.")
+                return self._person_field_table_handler(
+                    document_id=document_id,
+                    question_id=question_id,
+                    draft=draft,
+                    q_row=q_row,
+                    selected_option_id=selected_option_id,
+                    free_text=free_text,
+                    action=action,
+                    idempotency_key=idempotency_key,
+                )
+
+            if draft.get("document_type") == "entity_disambiguation":
+                if self._entity_disambiguation_handler is None:
+                    raise RuntimeError("Varlık netleştirme işleyicisi kayıtlı değil.")
+                return self._entity_disambiguation_handler(
+                    document_id=document_id,
+                    question_id=question_id,
+                    draft=draft,
+                    q_row=q_row,
+                    selected_option_id=selected_option_id,
+                    free_text=free_text,
+                    action=action,
+                    idempotency_key=idempotency_key,
+                )
 
             field_id = q_row["field_id"]
             eff_action = (action or "").strip().lower()

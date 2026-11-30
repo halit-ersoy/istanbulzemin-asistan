@@ -59,6 +59,102 @@ class DocumentProfileService:
             f"{' '.join(card.key_entities)} {' '.join(card.related_project_codes)}"
         ).strip()
 
+    def prepare_hierarchy_payload(
+        self,
+        file_name: str,
+        category: str,
+        sections: list[DocumentSection],
+        use_remote_embeddings: bool = True,
+    ) -> dict[str, Any]:
+        """Faz 009: Bölüm/belge özetleri ile Ollama gömmelerini SQLite kilidi dışında önceden hazırlar."""
+        if not sections:
+            return {
+                "section_cards_meta": [],
+                "sec_embeddings": [],
+                "sec_emb_model": None,
+                "doc_emb": None,
+                "doc_emb_model": None,
+            }
+
+        sec_meta: list[dict[str, Any]] = []
+        sec_texts: list[str] = []
+        sec_titles: list[str] = []
+        for sec in sections:
+            summary = self._generate_section_summary(sec)
+            concepts = self._extract_key_concepts(sec.content)
+            amounts = RE_AMOUNT.findall(sec.content)
+            dates = RE_DATE_DURATION.findall(sec.content)
+            sec_meta.append(
+                {
+                    "summary": summary,
+                    "concepts": concepts,
+                    "amounts": amounts,
+                    "dates": dates,
+                }
+            )
+            sec_texts.append(
+                f"{sec.title} {sec.section_path} {summary} "
+                f"{' '.join(concepts)} {' '.join(amounts)} {' '.join(dates)}".strip()[:1500]
+            )
+            sec_titles.append(f"{file_name} - {sec.title or sec.section_path}".strip(" -"))
+
+        is_eg2 = bool(
+            self.ollama is not None
+            and hasattr(self.ollama, "is_embeddinggemma2_model")
+            and self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", ""))
+        )
+        sec_embeddings: list[Optional[list[float]]] = [None] * len(sections)
+        sec_emb_model: Optional[str] = None
+        if self.ollama is not None and sec_texts:
+            if is_eg2:
+                vecs, sec_emb_model = self.ollama.embed_texts(
+                    sec_texts,
+                    use_remote_if_available=use_remote_embeddings,
+                    input_role="document",
+                    titles=sec_titles,
+                )
+            else:
+                vecs, sec_emb_model = self.ollama.embed_texts(
+                    sec_texts,
+                    use_remote_if_available=use_remote_embeddings,
+                )
+            sec_embeddings = list(vecs)
+
+        doc_card_preview = self._generate_document_profile(
+            doc_id=0,
+            doc={"file_name": file_name, "category": category},
+            version_id=0,
+            index_version_id=0,
+            sections=sections,
+            section_profile_ids=[0] * len(sections),
+            section_map=[],
+        )
+        doc_emb: Optional[list[float]] = None
+        doc_emb_model: Optional[str] = None
+        if self.ollama is not None:
+            doc_card_text = self.format_document_card_text(doc_card_preview)[:2000]
+            if is_eg2:
+                doc_emb = self.ollama.embed_text(
+                    doc_card_text,
+                    use_remote_if_available=use_remote_embeddings,
+                    input_role="document",
+                    title=str(file_name),
+                )
+            else:
+                doc_emb = self.ollama.embed_text(
+                    doc_card_text,
+                    use_remote_if_available=use_remote_embeddings,
+                )
+            doc_emb_model = getattr(self.ollama, "last_embed_model_used", None) or sec_emb_model
+
+        return {
+            "section_cards_meta": sec_meta,
+            "sec_embeddings": sec_embeddings,
+            "sec_emb_model": sec_emb_model,
+            "doc_emb": doc_emb,
+            "doc_emb_model": doc_emb_model,
+        }
+
     def build_and_save_hierarchy(
         self,
         doc_id: int,
@@ -66,17 +162,26 @@ class DocumentProfileService:
         chunks: list[ExtractedChunk],
         cells: list[ExtractedCell],
         use_remote_embeddings: bool = True,
+        version_id: Optional[int] = None,
+        precomputed: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Bir belgenin 3 seviyeli hiyerarşisini (Belge Kartı, Bölüm Kartları, Olgular) kurup kaydeder."""
         doc = self.catalog.get_document_by_id(doc_id)
         if not doc:
             raise ValueError(f"Belge bulunamadı: {doc_id}")
 
-        version_info = self.catalog.get_active_document_version(doc_id)
-        version_id = version_info["id"] if version_info else 1
-        index_version_id = self.catalog.ensure_default_index_version()
+        if version_id is None:
+            version_info = self.catalog.get_active_document_version(doc_id)
+            version_id = int(version_info["id"]) if version_info else 1
+        else:
+            version_id = int(version_id)
+        index_version_id = (
+            self.catalog.get_current_index_version_id()
+            if hasattr(self.catalog, "get_current_index_version_id")
+            else self.catalog.ensure_default_index_version()
+        )
 
-        db_sections = self.catalog.get_sections_by_doc_id(doc_id)
+        db_sections = self.catalog.get_sections_by_doc_id(doc_id, version_id=version_id)
         sec_id_to_db_id = {s["section_id"]: s["id"] for s in db_sections}
 
         db_chunks_by_sec: dict[str, list[dict[str, Any]]] = {}
@@ -95,13 +200,21 @@ class DocumentProfileService:
 
         # 1. Seviye 2: Bölüm Anlam Kartları (SectionProfileCard)
         section_cards_data: list[tuple[DocumentSection, int, list[int], SectionProfileCard]] = []
+        pre_meta = (precomputed or {}).get("section_cards_meta") if isinstance(precomputed, dict) else None
 
-        for sec in sections:
+        for idx, sec in enumerate(sections):
             db_sec_id = sec_id_to_db_id.get(sec.section_id, 0)
-            summary = self._generate_section_summary(sec)
-            concepts = self._extract_key_concepts(sec.content)
-            amounts = RE_AMOUNT.findall(sec.content)
-            dates = RE_DATE_DURATION.findall(sec.content)
+            if isinstance(pre_meta, list) and idx < len(pre_meta):
+                meta_item = pre_meta[idx]
+                summary = meta_item["summary"]
+                concepts = meta_item["concepts"]
+                amounts = meta_item["amounts"]
+                dates = meta_item["dates"]
+            else:
+                summary = self._generate_section_summary(sec)
+                concepts = self._extract_key_concepts(sec.content)
+                amounts = RE_AMOUNT.findall(sec.content)
+                dates = RE_DATE_DURATION.findall(sec.content)
 
             db_chunk_rows = db_chunks_by_sec.get(sec.section_id, [])
             c_ids = [r["id"] for r in db_chunk_rows]
@@ -132,26 +245,32 @@ class DocumentProfileService:
             and hasattr(self.ollama, "is_embeddinggemma2_model")
             and self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", ""))
         )
-        sec_embeddings: list[Optional[list[float]]] = [None] * len(section_cards_data)
-        sec_emb_model: Optional[str] = None
-        if self.ollama is not None and section_cards_data:
-            sec_texts = [self.format_section_card_text(item[3])[:1500] for item in section_cards_data]
-            if is_eg2:
-                sec_titles = [
-                    f"{doc['file_name']} - {item[3].section_title or item[3].section_path}".strip(" -")
-                    for item in section_cards_data
-                ]
-                vecs, sec_emb_model = self.ollama.embed_texts(
-                    sec_texts,
-                    use_remote_if_available=use_remote_embeddings,
-                    input_role="document",
-                    titles=sec_titles,
-                )
-            else:
-                vecs, sec_emb_model = self.ollama.embed_texts(
-                    sec_texts, use_remote_if_available=use_remote_embeddings
-                )
-            sec_embeddings = list(vecs)
+        if isinstance(precomputed, dict) and "sec_embeddings" in precomputed:
+            sec_embeddings = list(precomputed.get("sec_embeddings") or [])
+            if len(sec_embeddings) < len(section_cards_data):
+                sec_embeddings.extend([None] * (len(section_cards_data) - len(sec_embeddings)))
+            sec_emb_model = precomputed.get("sec_emb_model")
+        else:
+            sec_embeddings = [None] * len(section_cards_data)
+            sec_emb_model = None
+            if self.ollama is not None and section_cards_data:
+                sec_texts = [self.format_section_card_text(item[3])[:1500] for item in section_cards_data]
+                if is_eg2:
+                    sec_titles = [
+                        f"{doc['file_name']} - {item[3].section_title or item[3].section_path}".strip(" -")
+                        for item in section_cards_data
+                    ]
+                    vecs, sec_emb_model = self.ollama.embed_texts(
+                        sec_texts,
+                        use_remote_if_available=use_remote_embeddings,
+                        input_role="document",
+                        titles=sec_titles,
+                    )
+                else:
+                    vecs, sec_emb_model = self.ollama.embed_texts(
+                        sec_texts, use_remote_if_available=use_remote_embeddings
+                    )
+                sec_embeddings = list(vecs)
 
         section_profile_ids: list[int] = []
         section_map: list[dict[str, Any]] = []
@@ -199,23 +318,27 @@ class DocumentProfileService:
             section_profile_ids=section_profile_ids,
             section_map=section_map,
         )
-        doc_emb: Optional[list[float]] = None
-        doc_emb_model: Optional[str] = None
-        if self.ollama is not None:
-            doc_card_text = self.format_document_card_text(doc_card)[:2000]
-            if is_eg2:
-                doc_emb = self.ollama.embed_text(
-                    doc_card_text,
-                    use_remote_if_available=use_remote_embeddings,
-                    input_role="document",
-                    title=str(doc["file_name"]),
-                )
-            else:
-                doc_emb = self.ollama.embed_text(
-                    doc_card_text,
-                    use_remote_if_available=use_remote_embeddings,
-                )
-            doc_emb_model = getattr(self.ollama, "last_embed_model_used", None) or sec_emb_model
+        if isinstance(precomputed, dict) and "doc_emb" in precomputed:
+            doc_emb = precomputed.get("doc_emb")
+            doc_emb_model = precomputed.get("doc_emb_model") or sec_emb_model
+        else:
+            doc_emb = None
+            doc_emb_model = None
+            if self.ollama is not None:
+                doc_card_text = self.format_document_card_text(doc_card)[:2000]
+                if is_eg2:
+                    doc_emb = self.ollama.embed_text(
+                        doc_card_text,
+                        use_remote_if_available=use_remote_embeddings,
+                        input_role="document",
+                        title=str(doc["file_name"]),
+                    )
+                else:
+                    doc_emb = self.ollama.embed_text(
+                        doc_card_text,
+                        use_remote_if_available=use_remote_embeddings,
+                    )
+                doc_emb_model = getattr(self.ollama, "last_embed_model_used", None) or sec_emb_model
         doc_profile_id = self.catalog.save_document_profile(
             doc_card,
             embedding=doc_emb,
@@ -272,7 +395,11 @@ class DocumentProfileService:
         source_chunks: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         if source_chunks is None:
-            source_chunks = self.catalog.get_chunks_for_section(doc_id, sec.section_id)
+            source_chunks = self.catalog.get_chunks_for_section(
+                doc_id,
+                sec.section_id,
+                version_id=version_id,
+            )
         for pattern, kind, key in ((RE_PROJECT_CODE, FactType.PROJECT_CODE, 'project_code'),
                                    (RE_AMOUNT, FactType.MONETARY_AMOUNT, 'monetary_amount')):
             for match in pattern.finditer(sec.content):

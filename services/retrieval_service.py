@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from typing import Any, Optional
@@ -70,6 +71,7 @@ class MultiLevelSearchResult:
         chunk_id: Optional[int] = None,
         page_number: Optional[int] = None,
         metadata: Optional[dict[str, Any]] = None,
+        version_id: Optional[int] = None,
     ) -> None:
         self.level = level
         self.doc_id = doc_id
@@ -81,12 +83,17 @@ class MultiLevelSearchResult:
         self.section_id = section_id
         self.chunk_id = chunk_id
         self.page_number = page_number
-        self.metadata = metadata or {}
+        self.metadata = dict(metadata) if metadata else {}
+        eff_vid = version_id if version_id is not None else self.metadata.get("version_id")
+        self.version_id: Optional[int] = int(eff_vid) if eff_vid is not None else None
+        if self.version_id is not None and self.metadata.get("version_id") is None:
+            self.metadata["version_id"] = self.version_id
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "level": self.level,
             "doc_id": self.doc_id,
+            "version_id": self.version_id,
             "score": round(self.score, 6),
             "title": self.title,
             "content": self.content,
@@ -435,6 +442,98 @@ class RetrievalService:
         status["dense_used"] = True
         return True, query_vector, status
 
+    def _vector_search_supports_exclusions(self) -> bool:
+        fn = getattr(self.vector_store, "search", None)
+        if fn is None:
+            return False
+        try:
+            sig = inspect.signature(fn)
+            return (
+                "exclude_doc_versions" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            return False
+
+    def search_qdrant_searchable_hits(
+        self,
+        query_vector: list[float],
+        *,
+        level: int,
+        limit: int,
+        min_score: float = 0.0,
+        doc_ids: Optional[list[int]] = None,
+    ) -> list[dict[str, Any]]:
+        """Yayımlanmamış veya henüz temizlenmemiş sürümlerin Qdrant limitini doldurup eski sürümü itmesini engeller."""
+        if self.vector_store is None or not getattr(self.vector_store, "enabled", False):
+            return []
+        target_limit = max(1, int(limit))
+        supports_excl = self._vector_search_supports_exclusions()
+        excluded: set[tuple[int, int]] = set()
+        if hasattr(self.catalog, "get_qdrant_excluded_doc_versions"):
+            try:
+                excluded.update(self.catalog.get_qdrant_excluded_doc_versions(limit=64))
+            except Exception:
+                pass
+
+        fetch_limit = min(400, target_limit)
+        collected: list[dict[str, Any]] = []
+        seen_keys: set[tuple[int, int, int]] = set()
+
+        for _ in range(4):
+            kwargs: dict[str, Any] = {
+                "level": int(level),
+                "limit": fetch_limit,
+                "min_score": float(min_score),
+            }
+            if doc_ids:
+                kwargs["doc_ids"] = doc_ids
+            if supports_excl and excluded:
+                kwargs["exclude_doc_versions"] = sorted(excluded)[:128]
+            raw_hits = self.vector_store.search(query_vector, **kwargs)
+            if not raw_hits:
+                break
+
+            hit_doc_ids = [int(h.get("doc_id") or 0) for h in raw_hits]
+            if hasattr(self.catalog, "get_searchable_document_version_map"):
+                ver_map = self.catalog.get_searchable_document_version_map(hit_doc_ids)
+
+                def _is_searchable(hit: dict[str, Any]) -> bool:
+                    return ver_map.get(int(hit.get("doc_id") or 0)) == int(hit.get("version_id") or 0)
+            elif hasattr(self.catalog, "get_active_document_version_map"):
+                ver_map = self.catalog.get_active_document_version_map(hit_doc_ids)
+
+                def _is_searchable(hit: dict[str, Any]) -> bool:
+                    return (not ver_map) or ver_map.get(int(hit.get("doc_id") or 0)) == int(hit.get("version_id") or 0)
+            else:
+                def _is_searchable(hit: dict[str, Any]) -> bool:
+                    return True
+
+            newly_rejected: set[tuple[int, int]] = set()
+            for h in raw_hits:
+                did = int(h.get("doc_id") or 0)
+                vid = int(h.get("version_id") or 0)
+                if not _is_searchable(h):
+                    newly_rejected.add((did, vid))
+                    continue
+                key = (did, vid, int(h.get("record_id") or 0))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    collected.append(h)
+
+            if len(collected) >= target_limit:
+                break
+            if len(raw_hits) < fetch_limit:
+                break
+            if not newly_rejected:
+                break
+            excluded.update(newly_rejected)
+            if fetch_limit >= 400:
+                break
+            fetch_limit = min(400, max(fetch_limit * 2, target_limit * 4))
+
+        return collected[:target_limit]
+
     def search_multi_level(
         self,
         query: str,
@@ -589,7 +688,12 @@ class RetrievalService:
             q_blocked_reason = q_stat.get("fallback_reason")
             if q_ok:
                 use_qdrant = True
-                for qh in self.vector_store.search(aligned_q, level=1, limit=min(400, limit * 4)):
+                raw_q_hits = self.search_qdrant_searchable_hits(
+                    aligned_q,
+                    level=1,
+                    limit=min(400, limit * 4),
+                )
+                for qh in raw_q_hits:
                     qdrant_scores[int(qh["record_id"])] = max(0.0, float(qh["score"]))
         rows = self.catalog.get_profile_candidates(1, query, qdrant_scores, limit=limit * 4, small_fallback=not use_qdrant)
         if not rows:
@@ -707,7 +811,12 @@ class RetrievalService:
             q_blocked_reason = q_stat.get("fallback_reason")
             if q_ok:
                 use_qdrant = True
-                for qh in self.vector_store.search(aligned_q, level=2, limit=min(400, limit * 4)):
+                raw_q_hits = self.search_qdrant_searchable_hits(
+                    aligned_q,
+                    level=2,
+                    limit=min(400, limit * 4),
+                )
+                for qh in raw_q_hits:
                     qdrant_scores[int(qh["record_id"])] = max(0.0, float(qh["score"]))
         rows = self.catalog.get_profile_candidates(2, query, qdrant_scores, limit=limit * 4, small_fallback=not use_qdrant)
         if not rows:
@@ -833,6 +942,11 @@ class RetrievalService:
         )
         use_qdrant = False
         q_blocked_reason: Optional[str] = None
+        searchable_sql = (
+            self.catalog._searchable_version_sql("d", "c")
+            if hasattr(self.catalog, "_searchable_version_sql")
+            else "c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)"
+        )
 
         if has_qdrant:
             q_ok, aligned_q, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
@@ -849,34 +963,39 @@ class RetrievalService:
                 )
             if q_ok:
                 use_qdrant = True
-                q_hits = self.vector_store.search(aligned_q, level=3, limit=limit, min_score=0.16)
-                if q_hits:
-                    chunk_ids = [int(h["record_id"]) for h in q_hits]
+                filtered_hits = self.search_qdrant_searchable_hits(
+                    aligned_q,
+                    level=3,
+                    limit=max(limit * 3, limit),
+                    min_score=0.16,
+                )
+                if filtered_hits:
+                    chunk_ids = [int(h["record_id"]) for h in filtered_hits]
                     placeholders = ",".join("?" for _ in chunk_ids)
                     c_rows = self.catalog._conn.execute(
                         f"""
-                        SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.text,
+                        SELECT c.id AS chunk_id, c.doc_id, c.version_id, c.chunk_index, c.text,
                                c.page_number, c.section_title, c.section_id,
                                d.file_path, d.file_name
                         FROM chunks c
                         JOIN documents d ON c.doc_id = d.id
                         WHERE c.id IN ({placeholders}) AND d.is_deleted = 0
-                          AND c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)
+                          AND {searchable_sql}
                         """,
                         tuple(chunk_ids),
                     ).fetchall()
                     by_id = {int(r["chunk_id"]): dict(r) for r in c_rows}
-                    for qh in q_hits:
+                    for qh in filtered_hits:
                         cid = int(qh["record_id"])
                         if cid in by_id:
                             vector_candidates.append((float(qh["score"]), by_id[cid]))
         elif not has_qdrant and not q_blocked_reason:
             # Offline fallback is bounded. For large catalogs FTS remains available;
             # Qdrant is required for archive-wide semantic retrieval.
-            all_chunks = [dict(r) for r in self.catalog._conn.execute("""
+            all_chunks = [dict(r) for r in self.catalog._conn.execute(f"""
                 SELECT c.*, c.id AS chunk_id, d.file_path, d.file_name FROM chunks c
-                JOIN documents d ON d.id=c.doc_id JOIN document_versions v ON v.id=c.version_id
-                WHERE d.is_deleted=0 AND v.is_active=1 LIMIT 513
+                JOIN documents d ON d.id=c.doc_id
+                WHERE d.is_deleted=0 AND {searchable_sql} LIMIT 513
             """).fetchall()]
             if len(all_chunks) > 512:
                 all_chunks = []
@@ -917,6 +1036,7 @@ class RetrievalService:
             combined_scores[cid] = combined_scores.get(cid, 0.0) + (1.0 / (self.rrf_k + rank))
             chunk_info_map[cid] = {
                 "doc_id": hit.doc_id,
+                "version_id": hit.version_id,
                 "file_path": hit.file_path,
                 "file_name": hit.file_name,
                 "chunk_id": hit.chunk_id,
@@ -936,6 +1056,7 @@ class RetrievalService:
             if cid not in chunk_info_map:
                 chunk_info_map[cid] = {
                     "doc_id": int(r["doc_id"]),
+                    "version_id": int(r["version_id"]) if r.get("version_id") is not None else None,
                     "file_path": str(r["file_path"]),
                     "file_name": str(r["file_name"]),
                     "chunk_id": cid,
@@ -951,6 +1072,8 @@ class RetrievalService:
             else:
                 chunk_info_map[cid]["vector_score"] = round(float(sim), 4)
                 chunk_info_map[cid]["text"] = str(r["text"])[:1500]
+                if r.get("version_id") is not None and chunk_info_map[cid].get("version_id") is None:
+                    chunk_info_map[cid]["version_id"] = int(r["version_id"])
                 if r.get("section_id"):
                     chunk_info_map[cid]["section_id"] = r.get("section_id")
                 if r.get("chunk_index") is not None:
@@ -1017,6 +1140,7 @@ class RetrievalService:
                     chunk_id=info["chunk_id"],
                     page_number=info["page_number"],
                     metadata={
+                        "version_id": info.get("version_id"),
                         "section_title": info["section_title"],
                         "chunk_index": info.get("chunk_index"),
                         "vector_score": info["vector_score"],

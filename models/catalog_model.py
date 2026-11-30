@@ -15,12 +15,15 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from models.settings_model import DEFAULT_DEEP_ANALYSIS_MODEL
 from models.schemas import (
     BaselineQualityReport,
     ConfidentialityLevel,
@@ -56,29 +59,60 @@ def normalize_turkish(text: str) -> str:
     return text.translate(TURKISH_CHAR_MAP).replace("\u0307", "").lower()
 
 
+class CatalogBusyError(sqlite3.OperationalError):
+    """SQLite yazma kilidi geçici süre boyunca serbest kalmadığında fırlatılır."""
+
+
+DatabaseBusyError = CatalogBusyError
+
+
+def is_sqlite_lock_error(exc: BaseException) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code in {5, 6, 261, 517}:  # SQLITE_BUSY / SQLITE_LOCKED ve alt kodları
+        return True
+    msg = str(exc).lower()
+    return (
+        "database is locked" in msg
+        or "database schema is locked" in msg
+        or "database table is locked" in msg
+        or "sqlite_busy" in msg
+        or "sqlite_locked" in msg
+    )
+
+
 class CatalogCursor(sqlite3.Cursor):
+    def _ensure_open(self):
+        if getattr(self.connection, "_closed", False):
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+
     def execute(self, *args, **kwargs):
         with self.connection.operation_lock:
+            self._ensure_open()
             return super().execute(*args, **kwargs)
 
     def executemany(self, *args, **kwargs):
         with self.connection.operation_lock:
+            self._ensure_open()
             return super().executemany(*args, **kwargs)
 
     def executescript(self, *args, **kwargs):
         with self.connection.operation_lock:
+            self._ensure_open()
             return super().executescript(*args, **kwargs)
 
     def fetchone(self):
         with self.connection.operation_lock:
+            self._ensure_open()
             return super().fetchone()
 
     def fetchall(self):
         with self.connection.operation_lock:
+            self._ensure_open()
             return super().fetchall()
 
     def __next__(self):
         with self.connection.operation_lock:
+            self._ensure_open()
             return super().__next__()
 
 
@@ -86,6 +120,7 @@ class CatalogConnection(sqlite3.Connection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.atomic_depth = 0
+        self._closed = False
         self.operation_lock = threading.RLock()
 
     def cursor(self, factory=CatalogCursor):
@@ -102,12 +137,19 @@ class CatalogConnection(sqlite3.Connection):
 
     def commit(self):
         with self.operation_lock:
-            if not self.atomic_depth:
+            if not self._closed and not self.atomic_depth:
                 super().commit()
 
     def rollback(self):
         with self.operation_lock:
-            super().rollback()
+            if not self._closed:
+                super().rollback()
+
+    def close(self):
+        with self.operation_lock:
+            if not self._closed:
+                self._closed = True
+                super().close()
 
 
 class CatalogModel:
@@ -122,8 +164,17 @@ class CatalogModel:
         self._close_hooks: list[Any] = []
         self._is_closed = False
         self._reloaded_catalog: Optional["CatalogModel"] = None
+        self._vector_store_ref: Optional[Any] = None
         self._bound_profile_file: Optional[Path] = None
         self._bound_profile_name: Optional[str] = None
+        self._lock_metrics_guard = threading.Lock()
+        self._lock_events: deque[dict[str, Any]] = deque(maxlen=256)
+        self._active_write_tx: Optional[dict[str, Any]] = None
+        self._lock_total_tx = 0
+        self._lock_total_wait_ms = 0.0
+        self._lock_total_hold_ms = 0.0
+        self._lock_max_wait_ms = 0.0
+        self._lock_max_hold_ms = 0.0
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -394,12 +445,32 @@ class CatalogModel:
                 FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
+
+            CREATE TABLE IF NOT EXISTS deleted_chat_sessions (
+                session_id TEXT PRIMARY KEY,
+                deleted_at TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS trg_prevent_deleted_chat_session_insert
+            BEFORE INSERT ON chat_sessions
+            WHEN EXISTS (SELECT 1 FROM deleted_chat_sessions WHERE session_id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'deleted_chat_session_tombstone');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_prevent_deleted_chat_message_insert
+            BEFORE INSERT ON chat_messages
+            WHEN EXISTS (SELECT 1 FROM deleted_chat_sessions WHERE session_id = NEW.session_id)
+            BEGIN
+                SELECT RAISE(ABORT, 'deleted_chat_session_tombstone');
+            END;
             """
         )
         self._conn.commit()
         self._migrate_phase012()
         self.ensure_default_index_version()
         self._ensure_profile_search_indexes()
+        self._ensure_cells_search_index()
 
     def _migrate_phase012(self):
         """Additive migration. Retain all available old content and IDs."""
@@ -420,6 +491,33 @@ class CatalogModel:
             if "analysis_state" not in columns:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN analysis_state TEXT NOT NULL DEFAULT 'draft'")
                 self._conn.execute(f"UPDATE {table} SET analysis_state='legacy_unverified'")
+            added_prod_method = "production_method" not in columns
+            for col_name, col_def in (
+                ("production_method", "TEXT NOT NULL DEFAULT 'draft'"),
+                ("model_name", "TEXT"),
+                ("model_digest", "TEXT"),
+                ("prompt_version", "TEXT"),
+                ("schema_version", "TEXT"),
+                ("deep_think_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("failure_reason", "TEXT"),
+            ):
+                if col_name not in columns:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+            if added_prod_method:
+                self._conn.execute(
+                    f"UPDATE {table} SET production_method='legacy_unknown' WHERE analysis_state='model_generated' AND COALESCE(production_method, 'draft')='draft'"
+                )
+        fact_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(extracted_facts)")}
+        for col_name, col_def in (
+            ("index_version_id", "INTEGER"),
+            ("run_id", "INTEGER"),
+            ("entity_name", "TEXT"),
+            ("event_name", "TEXT"),
+            ("cell_ref", "TEXT"),
+        ):
+            if col_name not in fact_cols:
+                self._conn.execute(f"ALTER TABLE extracted_facts ADD COLUMN {col_name} {col_def}")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_ver_idx ON extracted_facts(version_id, index_version_id)")
         for table in ("chunks", "section_profiles", "document_profiles"):
             tcols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
             if "embedding_model" not in tcols:
@@ -503,7 +601,11 @@ class CatalogModel:
             CREATE INDEX IF NOT EXISTS idx_chunks_section_version ON chunks(doc_id,version_id,section_id,chunk_index);
             CREATE INDEX IF NOT EXISTS idx_cells_doc_version ON cells(doc_id,version_id);
             CREATE INDEX IF NOT EXISTS idx_jobs_identity ON processing_jobs(doc_id,version_id,index_version_id,section_db_id,job_type);
+            CREATE INDEX IF NOT EXISTS idx_jobs_status_doc ON processing_jobs(status,doc_id,job_type,id);
+            CREATE INDEX IF NOT EXISTS idx_jobs_ver_idx ON processing_jobs(version_id,index_version_id);
             CREATE INDEX IF NOT EXISTS idx_section_profiles_version ON section_profiles(doc_id,version_id);
+            CREATE INDEX IF NOT EXISTS idx_section_profiles_ver_idx ON section_profiles(version_id,index_version_id);
+            CREATE INDEX IF NOT EXISTS idx_document_profiles_ver_idx ON document_profiles(version_id,index_version_id);
             CREATE INDEX IF NOT EXISTS idx_facts_version ON extracted_facts(doc_id,version_id);
             CREATE TABLE IF NOT EXISTS vector_reindex_checkpoints (
                 job_key TEXT PRIMARY KEY,
@@ -701,6 +803,51 @@ class CatalogModel:
                 UNIQUE(task_id, evidence_fingerprint)
             );
             CREATE INDEX IF NOT EXISTS idx_bulk_ev_task_cand ON bulk_evidence_records(task_id, candidate_key);
+            CREATE TABLE IF NOT EXISTS person_field_table_jobs (
+                task_id TEXT PRIMARY KEY,
+                session_id TEXT,
+                user_request TEXT NOT NULL,
+                requested_field TEXT NOT NULL DEFAULT 'tc_kimlik_no',
+                field_label TEXT NOT NULL DEFAULT 'T.C. Kimlik No',
+                output_format TEXT NOT NULL DEFAULT 'table',
+                status TEXT NOT NULL DEFAULT 'running',
+                current_row_index INTEGER NOT NULL DEFAULT 0,
+                total_rows INTEGER NOT NULL DEFAULT 0,
+                checked_count INTEGER NOT NULL DEFAULT 0,
+                verified_count INTEGER NOT NULL DEFAULT 0,
+                clarification_document_id TEXT,
+                clarification_question_id TEXT,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS person_field_table_rows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES person_field_table_jobs(task_id) ON DELETE CASCADE,
+                row_index INTEGER NOT NULL,
+                person_name TEXT NOT NULL,
+                assigned_doc_id INTEGER,
+                date_hint TEXT,
+                sgk_hint TEXT,
+                raw_row_text TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'Kontrol edilmedi',
+                field_value TEXT,
+                value_source TEXT,
+                source_doc_id INTEGER,
+                source_version_id INTEGER,
+                source_file_name TEXT,
+                doc_type_label TEXT,
+                read_scope_json TEXT NOT NULL DEFAULT '{}',
+                candidates_json TEXT NOT NULL DEFAULT '[]',
+                conflict_details_json TEXT NOT NULL DEFAULT '{}',
+                clarification_question_id TEXT,
+                error_reason TEXT,
+                updated_at TEXT NOT NULL,
+                UNIQUE(task_id, row_index)
+            );
+            CREATE INDEX IF NOT EXISTS idx_pft_rows_task ON person_field_table_rows(task_id, row_index);
         """)
         cp_cols = {
             r[1]
@@ -712,6 +859,225 @@ class CatalogModel:
         ):
             if col_name not in cp_cols:
                 self._conn.execute(f"ALTER TABLE vector_reindex_checkpoints ADD COLUMN {col_name} {col_def}")
+
+        doc_cols = {
+            r[1]
+            for r in self._conn.execute("PRAGMA table_info(documents)").fetchall()
+        }
+        added_searchable_col = "searchable_version_id" not in doc_cols
+        for col_name, col_def in (
+            ("source_id", "TEXT"),
+            ("vector_status", "TEXT NOT NULL DEFAULT 'unmeasured'"),
+            ("vector_model", "TEXT"),
+            ("vector_dim", "INTEGER"),
+            ("vector_digest", "TEXT"),
+            ("vector_points_expected", "INTEGER NOT NULL DEFAULT 0"),
+            ("vector_points_written", "INTEGER NOT NULL DEFAULT 0"),
+            ("vector_verified_at", "TEXT"),
+            ("vector_error", "TEXT"),
+            ("searchable_version_id", "INTEGER"),
+        ):
+            if col_name not in doc_cols:
+                self._conn.execute(f"ALTER TABLE documents ADD COLUMN {col_name} {col_def}")
+        if added_searchable_col:
+            self._conn.execute(
+                """
+                UPDATE documents
+                SET searchable_version_id = (
+                    SELECT dv.id FROM document_versions dv
+                    WHERE dv.doc_id = documents.id AND dv.is_active = 1
+                    ORDER BY dv.version_number DESC LIMIT 1
+                )
+                WHERE searchable_version_id IS NULL
+                  AND is_deleted = 0
+                  AND is_indexed = 1
+                  AND COALESCE(vector_status, 'unmeasured') NOT IN ('activation_pending', 'pending')
+                """
+            )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_vec_status ON documents(vector_status)"
+        )
+
+        ver_cols = {
+            r[1]
+            for r in self._conn.execute("PRAGMA table_info(document_versions)").fetchall()
+        }
+        for col_name, col_def in (
+            ("vector_status", "TEXT NOT NULL DEFAULT 'unmeasured'"),
+            ("vector_model", "TEXT"),
+            ("vector_dim", "INTEGER"),
+            ("vector_digest", "TEXT"),
+            ("vector_points_expected", "INTEGER NOT NULL DEFAULT 0"),
+            ("vector_points_written", "INTEGER NOT NULL DEFAULT 0"),
+            ("vector_verified_at", "TEXT"),
+            ("vector_error", "TEXT"),
+            ("vector_collection", "TEXT"),
+        ):
+            if col_name not in ver_cols:
+                self._conn.execute(f"ALTER TABLE document_versions ADD COLUMN {col_name} {col_def}")
+
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS archive_sources (
+                source_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL UNIQUE,
+                source_type TEXT NOT NULL DEFAULT 'local',
+                read_only INTEGER NOT NULL DEFAULT 1,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                watch_enabled INTEGER NOT NULL DEFAULT 1,
+                watch_mode TEXT NOT NULL DEFAULT 'polling',
+                max_detection_interval_sec REAL,
+                status TEXT NOT NULL DEFAULT 'online',
+                last_scan_at TEXT,
+                last_success_scan_at TEXT,
+                last_event_at TEXT,
+                last_reconcile_at TEXT,
+                last_error TEXT,
+                stats_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_archive_sources_active ON archive_sources(is_active, source_id);
+
+            CREATE TABLE IF NOT EXISTS archive_runs (
+                run_id TEXT PRIMARY KEY,
+                run_kind TEXT NOT NULL,
+                source_id TEXT,
+                roots_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'discovering',
+                discovery_complete INTEGER NOT NULL DEFAULT 0,
+                discovered_files INTEGER NOT NULL DEFAULT 0,
+                total_files INTEGER NOT NULL DEFAULT 0,
+                processed_files INTEGER NOT NULL DEFAULT 0,
+                succeeded_files INTEGER NOT NULL DEFAULT 0,
+                unchanged_files INTEGER NOT NULL DEFAULT 0,
+                skipped_files INTEGER NOT NULL DEFAULT 0,
+                failed_files INTEGER NOT NULL DEFAULT 0,
+                retry_pending_files INTEGER NOT NULL DEFAULT 0,
+                late_added_files INTEGER NOT NULL DEFAULT 0,
+                chunks_expected INTEGER NOT NULL DEFAULT 0,
+                chunks_written INTEGER NOT NULL DEFAULT 0,
+                current_file TEXT,
+                current_stage TEXT,
+                speed_files_per_sec REAL,
+                eta_seconds REAL,
+                eta_measured INTEGER NOT NULL DEFAULT 0,
+                eta_note TEXT NOT NULL DEFAULT 'Henüz ölçülmedi',
+                vector_profile_name TEXT,
+                vector_model TEXT,
+                vector_dim INTEGER,
+                vector_digest TEXT,
+                qdrant_verified INTEGER NOT NULL DEFAULT 0,
+                deep_analysis_enqueued INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT,
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_archive_runs_status ON archive_runs(status, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS archive_run_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL REFERENCES archive_runs(run_id) ON DELETE CASCADE,
+                source_id TEXT,
+                file_path TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                outcome TEXT NOT NULL DEFAULT 'pending',
+                stage TEXT NOT NULL DEFAULT 'queued',
+                health_status TEXT,
+                vector_status TEXT,
+                chunks_expected INTEGER NOT NULL DEFAULT 0,
+                chunks_written INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT,
+                wait_reason TEXT,
+                doc_id INTEGER,
+                version_id INTEGER,
+                updated_at TEXT NOT NULL,
+                UNIQUE(run_id, file_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_archive_run_files_run ON archive_run_files(run_id, outcome);
+
+            CREATE TABLE IF NOT EXISTS archive_ingestion_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id TEXT NOT NULL,
+                file_path TEXT NOT NULL UNIQUE,
+                file_name TEXT NOT NULL,
+                event_type TEXT NOT NULL DEFAULT 'created',
+                reason TEXT NOT NULL DEFAULT '',
+                wait_reason TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'waiting_stable',
+                stage TEXT NOT NULL DEFAULT 'queued',
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 5,
+                next_retry_at TEXT,
+                stable_since TEXT,
+                observed_size INTEGER NOT NULL DEFAULT -1,
+                observed_mtime_ns INTEGER NOT NULL DEFAULT -1,
+                last_sha256 TEXT,
+                last_error TEXT,
+                run_id TEXT,
+                doc_id INTEGER,
+                version_id INTEGER,
+                chunks_expected INTEGER NOT NULL DEFAULT 0,
+                chunks_written INTEGER NOT NULL DEFAULT 0,
+                first_seen_at TEXT NOT NULL,
+                enqueued_at TEXT,
+                started_at TEXT,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_ingest_queue_status ON archive_ingestion_queue(status, next_retry_at, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_ingest_queue_source ON archive_ingestion_queue(source_id, status);
+            CREATE INDEX IF NOT EXISTS idx_documents_source_id ON documents(source_id, is_deleted);
+
+            CREATE TABLE IF NOT EXISTS vector_cleanup_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id INTEGER NOT NULL,
+                keep_version_id INTEGER NOT NULL,
+                phase TEXT NOT NULL DEFAULT 'activate',
+                desired_vector_status TEXT NOT NULL DEFAULT 'synced',
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_retry_at TEXT,
+                activated_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT,
+                UNIQUE(doc_id, keep_version_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_vector_cleanup_status ON vector_cleanup_jobs(status, updated_at);
+
+            CREATE TABLE IF NOT EXISTS staged_vector_cleanups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id INTEGER NOT NULL,
+                version_id INTEGER NOT NULL,
+                collection_name TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT 'aborted_staging',
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_retry_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT,
+                UNIQUE(doc_id, version_id, collection_name)
+            );
+            CREATE INDEX IF NOT EXISTS idx_staged_vec_cleanup_status ON staged_vector_cleanups(status, next_retry_at, updated_at);
+        """)
+        vc_cols = {
+            r[1]
+            for r in self._conn.execute("PRAGMA table_info(vector_cleanup_jobs)").fetchall()
+        }
+        for col_name, col_def in (
+            ("phase", "TEXT NOT NULL DEFAULT 'activate'"),
+            ("desired_vector_status", "TEXT NOT NULL DEFAULT 'synced'"),
+            ("next_retry_at", "TEXT"),
+            ("activated_at", "TEXT"),
+        ):
+            if col_name not in vc_cols:
+                self._conn.execute(f"ALTER TABLE vector_cleanup_jobs ADD COLUMN {col_name} {col_def}")
         self._conn.commit()
 
     def _resolve_active_catalog(self) -> "CatalogModel":
@@ -774,11 +1140,15 @@ class CatalogModel:
         except ImportError:
             pass
 
+    def _commit_connection(self) -> None:
+        sqlite3.Connection.commit(self._conn)
+
     @contextmanager
-    def atomic(self):
+    def atomic(self, label: str = "tx"):
         """One file's metadata/content/profiles/jobs commit together or not at all."""
         self._check_profile_switch_write_gate()
         self._verify_bound_profile_still_active()
+        wait_start = time.perf_counter()
         with self._write_lock:
             if getattr(self, "_is_closed", False):
                 from services.profile_switch_service import ProfileSwitchInProgressError
@@ -786,22 +1156,82 @@ class CatalogModel:
                     f"Katalog bağlantısı profil değişimi nedeniyle kapatıldı ({self.db_path}); lütfen aktif profil üzerinden yeniden deneyin."
                 )
             outer = self._conn.atomic_depth == 0
+            acquired_t = wait_start
+            wait_ms = 0.0
+            tx_status = "committed"
             if outer:
                 self._check_profile_switch_write_gate()
                 self._verify_bound_profile_still_active()
                 self._conn.execute("BEGIN IMMEDIATE")
+                acquired_t = time.perf_counter()
+                wait_ms = round((acquired_t - wait_start) * 1000.0, 2)
+                with self._lock_metrics_guard:
+                    self._active_write_tx = {
+                        "label": str(label or "tx"),
+                        "thread": threading.current_thread().name,
+                        "started_at": datetime.now(timezone.utc).isoformat(),
+                        "wait_ms": wait_ms,
+                    }
             self._conn.atomic_depth += 1
             try:
                 yield
             except BaseException:
+                tx_status = "rolled_back"
                 if outer:
                     self._conn.rollback()
                 raise
             else:
                 if outer:
-                    sqlite3.Connection.commit(self._conn)
+                    try:
+                        self._commit_connection()
+                    except BaseException:
+                        tx_status = "commit_error"
+                        try:
+                            self._conn.rollback()
+                        except Exception:
+                            pass
+                        raise
             finally:
                 self._conn.atomic_depth -= 1
+                if outer:
+                    hold_ms = round((time.perf_counter() - acquired_t) * 1000.0, 2)
+                    with self._lock_metrics_guard:
+                        self._active_write_tx = None
+                        self._lock_total_tx += 1
+                        self._lock_total_wait_ms += wait_ms
+                        self._lock_total_hold_ms += hold_ms
+                        if wait_ms > self._lock_max_wait_ms:
+                            self._lock_max_wait_ms = wait_ms
+                        if hold_ms > self._lock_max_hold_ms:
+                            self._lock_max_hold_ms = hold_ms
+                        self._lock_events.append(
+                            {
+                                "label": str(label or "tx"),
+                                "wait_ms": wait_ms,
+                                "hold_ms": hold_ms,
+                                "status": tx_status,
+                                "thread": threading.current_thread().name,
+                                "recorded_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
+
+    def get_write_lock_telemetry(self) -> dict[str, Any]:
+        """Bellek içi yazma kilidi bekleme/tutma telemetrisini döndürür (salt okunur)."""
+        with self._lock_metrics_guard:
+            total = int(self._lock_total_tx)
+            recent = list(self._lock_events)[-20:]
+            avg_wait = round(self._lock_total_wait_ms / total, 2) if total else 0.0
+            avg_hold = round(self._lock_total_hold_ms / total, 2) if total else 0.0
+            active = dict(self._active_write_tx) if self._active_write_tx else None
+            return {
+                "total_transactions": total,
+                "avg_wait_ms": avg_wait,
+                "max_wait_ms": round(self._lock_max_wait_ms, 2),
+                "avg_hold_ms": avg_hold,
+                "max_hold_ms": round(self._lock_max_hold_ms, 2),
+                "active_writer": active,
+                "recent_transactions": recent,
+            }
 
     def get_extraction(self, version_id):
         row = self._conn.execute("SELECT * FROM source_extractions WHERE version_id=?", (version_id,)).fetchone()
@@ -897,7 +1327,7 @@ class CatalogModel:
             ).fetchone()
             version = dict(ver_row) if ver_row else None
         else:
-            version = self.get_active_document_version(doc_id)
+            version = self.get_searchable_document_version(doc_id)
 
         if not version:
             return {
@@ -1286,7 +1716,7 @@ class CatalogModel:
     def ensure_default_index_version(
         self,
         version_tag: str = "idx-v2.0-source",
-        llm_model: str = "qwen3:8b",
+        llm_model: str = DEFAULT_DEEP_ANALYSIS_MODEL,
         embedding_model: str = "deterministic-hash-512",
         prompt_template_version: str = "draft-rules-v2",
         chunking_strategy: str = "structural_section_aware",
@@ -1317,8 +1747,17 @@ class CatalogModel:
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
-        self._conn.commit()
+        if getattr(self._conn, "atomic_depth", 0) == 0:
+            self._conn.commit()
         return int(cur.lastrowid)
+
+    def get_current_index_version_id(self) -> int:
+        """Aktif (`is_current = 1`) indeks/model sürümü kimliğini döner; yoksa varsayılanı oluşturur."""
+        default_id = self.ensure_default_index_version()
+        row = self._conn.execute(
+            "SELECT id FROM index_versions WHERE is_current = 1 ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return int(row["id"]) if row else default_id
 
     def _record_document_version(
         self,
@@ -1377,6 +1816,7 @@ class CatalogModel:
         sections: Optional[list[DocumentSection]] = None,
         force_reindex: bool = False,
         embedding_model: Optional[str] = None,
+        source_id: Optional[str] = None,
     ) -> int:
         """Belgeyi, sürümünü (`document_versions`), bölümlerini (`sections`), parçalarını (`chunks`) ve hücrelerini kaydeder.
 
@@ -1389,29 +1829,43 @@ class CatalogModel:
 
         now_iso = datetime.now(timezone.utc).isoformat()
         cur = self._conn.cursor()
+        resolved_source_id = source_id or self.resolve_source_id_for_path(record.path)
+        initial_vec_status = "pending" if (is_indexable and (len(chunks) > 0 or sections)) else "not_applicable"
 
         existing = cur.execute(
-            "SELECT id, sha256, is_indexed, is_deleted FROM documents WHERE file_path = ?",
+            "SELECT id, sha256, is_indexed, is_deleted, source_id, searchable_version_id FROM documents WHERE file_path = ?",
             (record.path,),
         ).fetchone()
 
         if not force_reindex and existing and not existing["is_deleted"] and record.sha256 and existing["sha256"] == record.sha256 and existing["is_indexed"] == int(is_indexable):
-            cur.execute("UPDATE documents SET confidentiality = ?, health_status = ?, status_detail = ? WHERE id = ?",
-                        (record.confidentiality.value, record.health_status.value, record.status_detail, existing["id"]))
+            cur.execute(
+                "UPDATE documents SET confidentiality = ?, health_status = ?, status_detail = ?, source_id = COALESCE(?, source_id) WHERE id = ?",
+                (record.confidentiality.value, record.health_status.value, record.status_detail, resolved_source_id, existing["id"]),
+            )
             self._conn.commit()
             return int(existing["id"])
 
         if existing:
             doc_id = int(existing["id"])
             cur.execute("UPDATE documents SET is_deleted=0 WHERE id=?", (doc_id,))
-            old_chunk_ids = [
-                r["id"] for r in cur.execute("SELECT id FROM chunks WHERE doc_id = ?", (doc_id,)).fetchall()
-            ]
+            keep_fts_vid = existing["searchable_version_id"] if "searchable_version_id" in existing.keys() else None
+            if keep_fts_vid is not None:
+                old_chunk_ids = [
+                    r["id"]
+                    for r in cur.execute(
+                        "SELECT id FROM chunks WHERE doc_id = ? AND version_id != ?",
+                        (doc_id, int(keep_fts_vid)),
+                    ).fetchall()
+                ]
+            else:
+                old_chunk_ids = [
+                    r["id"] for r in cur.execute("SELECT id FROM chunks WHERE doc_id = ?", (doc_id,)).fetchall()
+                ]
             for i in range(0, len(old_chunk_ids), 500):
                 batch_ids = old_chunk_ids[i : i + 500]
                 placeholders = ",".join("?" for _ in batch_ids)
                 cur.execute(f"DELETE FROM chunks_fts WHERE rowid IN ({placeholders})", tuple(batch_ids))
-            # Historical rows stay immutable. Only the active search entries are removed.
+            # Historical rows stay immutable. Only non-searchable stale entries are removed.
             cur.execute("UPDATE processing_jobs SET status='skipped', error_message='Yeni belge sürümü' WHERE doc_id=? AND status IN ('pending','failed')", (doc_id,))
             cur.execute("DELETE FROM document_relations WHERE source_doc_id=? OR target_doc_id=?", (doc_id, doc_id))
             cur.execute(
@@ -1419,7 +1873,11 @@ class CatalogModel:
                 UPDATE documents
                 SET file_name = ?, extension = ?, category = ?, size_bytes = ?,
                     sha256 = ?, modified_at = ?, health_status = ?, confidentiality = ?,
-                    status_detail = ?, page_or_sheet_count = ?, is_indexed = ?, indexed_at = ?
+                    status_detail = ?, page_or_sheet_count = ?, is_indexed = ?, indexed_at = ?,
+                    source_id = COALESCE(?, source_id),
+                    searchable_version_id = CASE WHEN ? THEN searchable_version_id ELSE NULL END,
+                    vector_status = ?, vector_model = NULL, vector_dim = NULL, vector_digest = NULL,
+                    vector_points_expected = ?, vector_points_written = 0, vector_verified_at = NULL, vector_error = NULL
                 WHERE id = ?
                 """,
                 (
@@ -1435,6 +1893,10 @@ class CatalogModel:
                     record.page_or_sheet_count,
                     1 if is_indexable else 0,
                     now_iso if is_indexable else None,
+                    resolved_source_id,
+                    1 if is_indexable else 0,
+                    initial_vec_status,
+                    len(chunks) if is_indexable else 0,
                     doc_id,
                 ),
             )
@@ -1444,8 +1906,9 @@ class CatalogModel:
                 INSERT INTO documents (
                     file_path, file_name, extension, category, size_bytes,
                     sha256, modified_at, health_status, confidentiality,
-                    status_detail, page_or_sheet_count, is_indexed, indexed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status_detail, page_or_sheet_count, is_indexed, indexed_at,
+                    source_id, vector_status, vector_points_expected, vector_points_written
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                 """,
                 (
                     record.path,
@@ -1461,6 +1924,9 @@ class CatalogModel:
                     record.page_or_sheet_count,
                     1 if is_indexable else 0,
                     now_iso if is_indexable else None,
+                    resolved_source_id,
+                    initial_vec_status,
+                    len(chunks) if is_indexable else 0,
                 ),
             )
             doc_id = int(cur.lastrowid)
@@ -1471,6 +1937,10 @@ class CatalogModel:
             size_bytes=record.size_bytes,
             modified_at=record.modified_at,
             force_new=bool(existing),
+        )
+        cur.execute(
+            "UPDATE document_versions SET vector_status = ?, vector_points_expected = ? WHERE id = ?",
+            (initial_vec_status, len(chunks) if is_indexable else 0, version_id),
         )
 
         if is_indexable:
@@ -1581,6 +2051,469 @@ class CatalogModel:
         self._conn.commit()
         return doc_id
 
+    def stage_document_version(
+        self,
+        record: FileInventoryRecord,
+        chunks: list[ExtractedChunk],
+        cells: list[ExtractedCell],
+        embeddings: Optional[list[list[float]]] = None,
+        sections: Optional[list[DocumentSection]] = None,
+        force_reindex: bool = False,
+        embedding_model: Optional[str] = None,
+        source_id: Optional[str] = None,
+        target_collection: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Faz 009: Yeni belge sürümünü eski etkin sürümü bozmadan 'staging' (is_active=0) olarak yazar.
+
+        Arama/FTS5, searchable_version_id, aktif document_versions ve eski processing_jobs bu aşamada
+        kesinlikle değiştirilmez; bu yalnızca kısa Micro-Tx 1 içinde çalışır.
+        """
+        is_indexable = record.health_status in (
+            FileHealthStatus.HEALTHY,
+            FileHealthStatus.PARTIAL_NEEDS_OCR,
+        ) and (len(chunks) > 0 or len(cells) > 0)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_target_col = (str(target_collection or "").strip() or None)
+        cur = self._conn.cursor()
+        resolved_source_id = source_id or self.resolve_source_id_for_path(record.path)
+        existing = cur.execute(
+            "SELECT id, sha256, is_indexed, is_deleted, source_id, searchable_version_id FROM documents WHERE file_path = ?",
+            (record.path,),
+        ).fetchone()
+
+        if (
+            not force_reindex
+            and existing
+            and not existing["is_deleted"]
+            and record.sha256
+            and existing["sha256"] == record.sha256
+            and existing["is_indexed"] == int(is_indexable)
+        ):
+            doc_id = int(existing["id"])
+            cur.execute(
+                "UPDATE documents SET confidentiality = ?, health_status = ?, status_detail = ?, source_id = COALESCE(?, source_id) WHERE id = ?",
+                (record.confidentiality.value, record.health_status.value, record.status_detail, resolved_source_id, doc_id),
+            )
+            act_row = cur.execute(
+                "SELECT id FROM document_versions WHERE doc_id = ? AND is_active = 1 ORDER BY id DESC LIMIT 1",
+                (doc_id,),
+            ).fetchone()
+            return {
+                "doc_id": doc_id,
+                "version_id": int(act_row["id"]) if act_row else None,
+                "is_indexable": is_indexable,
+                "is_new_doc": False,
+                "unchanged": True,
+            }
+
+        is_new_doc = existing is None
+        if existing:
+            doc_id = int(existing["id"])
+            next_ver = int(
+                cur.execute(
+                    "SELECT COALESCE(MAX(version_number), 0) + 1 FROM document_versions WHERE doc_id = ?",
+                    (doc_id,),
+                ).fetchone()[0]
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO documents (
+                    file_path, file_name, extension, category, size_bytes,
+                    sha256, modified_at, health_status, confidentiality,
+                    status_detail, page_or_sheet_count, is_indexed, indexed_at,
+                    source_id, vector_status, vector_points_expected, vector_points_written
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, 'staging', 0, 0)
+                """,
+                (
+                    record.path,
+                    record.name,
+                    record.extension,
+                    record.category.value,
+                    record.size_bytes,
+                    record.sha256,
+                    record.modified_at,
+                    record.health_status.value,
+                    record.confidentiality.value,
+                    record.status_detail,
+                    record.page_or_sheet_count,
+                    resolved_source_id,
+                ),
+            )
+            doc_id = int(cur.lastrowid)
+            next_ver = 1
+
+        cur.execute(
+            """
+            INSERT INTO document_versions (
+                doc_id, version_number, sha256, size_bytes, modified_at, recorded_at,
+                is_active, vector_status, vector_points_expected, vector_collection
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, 'staging', ?, ?)
+            """,
+            (
+                doc_id,
+                next_ver,
+                record.sha256 or "",
+                record.size_bytes,
+                record.modified_at or now_iso,
+                now_iso,
+                len(chunks) if is_indexable else 0,
+                clean_target_col,
+            ),
+        )
+        version_id = int(cur.lastrowid)
+
+        if is_indexable:
+            if sections:
+                cur.executemany(
+                    """
+                    INSERT INTO sections (
+                        doc_id, version_id, section_id, title, level, parent_section_id,
+                        section_path, element_type, page_start, page_end,
+                        char_start, char_end, content
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            doc_id,
+                            version_id,
+                            sec.section_id,
+                            sec.title,
+                            sec.level,
+                            sec.parent_section_id,
+                            sec.section_path,
+                            sec.element_type.value,
+                            sec.page_start,
+                            sec.page_end,
+                            sec.char_start,
+                            sec.char_end,
+                            sec.content,
+                        )
+                        for sec in sections
+                    ],
+                )
+
+            chunk_rows = []
+            for idx, ch in enumerate(chunks):
+                norm_txt = normalize_turkish(ch.text)
+                emb_vec = embeddings[idx] if embeddings and idx < len(embeddings) else None
+                emb_json = json.dumps(emb_vec) if emb_vec is not None else None
+                emb_dim = len(emb_vec) if isinstance(emb_vec, list) and emb_vec else None
+                emb_mdl = str(embedding_model) if (emb_vec is not None and embedding_model) else None
+                chunk_rows.append(
+                    (
+                        doc_id,
+                        version_id,
+                        ch.chunk_index,
+                        ch.text,
+                        norm_txt,
+                        ch.char_start,
+                        ch.char_end,
+                        ch.page_number,
+                        ch.section_title,
+                        ch.section_id,
+                        ch.section_path,
+                        ch.element_type,
+                        1 if ch.is_table else 0,
+                        emb_json,
+                        emb_mdl,
+                        emb_dim,
+                    )
+                )
+            if chunk_rows:
+                cur.executemany(
+                    """
+                    INSERT INTO chunks (
+                        doc_id, version_id, chunk_index, text, normalized_text,
+                        char_start, char_end, page_number, section_title,
+                        section_id, section_path, element_type, is_table,
+                        embedding_json, embedding_model, embedding_dim
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    chunk_rows,
+                )
+
+            if cells:
+                cur.executemany(
+                    """
+                    INSERT INTO cells (
+                        doc_id, version_id, sheet_name, cell_address, row_index, col_index,
+                        raw_value, data_type, column_header, formula, cached_value
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            doc_id,
+                            version_id,
+                            cell.sheet_name,
+                            cell.cell_address,
+                            cell.row_index,
+                            cell.col_index,
+                            cell.raw_value,
+                            cell.data_type,
+                            cell.column_header,
+                            cell.formula,
+                            cell.cached_value,
+                        )
+                        for cell in cells
+                    ],
+                )
+
+        return {
+            "doc_id": doc_id,
+            "version_id": version_id,
+            "is_indexable": is_indexable,
+            "is_new_doc": is_new_doc,
+            "unchanged": False,
+        }
+
+    def commit_staged_document_version(
+        self,
+        doc_id: int,
+        version_id: int,
+        record: FileInventoryRecord,
+        chunks: list[ExtractedChunk],
+        is_indexable: bool,
+        *,
+        has_sections: bool = False,
+        source_id: Optional[str] = None,
+        vec_info: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Faz 009 Micro-Tx 2: Staged sürümü etkin sürüm olarak atomik biçimde katalogda devreye alır."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cur = self._conn.cursor()
+        resolved_source_id = source_id or self.resolve_source_id_for_path(record.path)
+        initial_vec_status = "pending" if (is_indexable and (len(chunks) > 0 or has_sections)) else "not_applicable"
+
+        existing = cur.execute(
+            "SELECT searchable_version_id FROM documents WHERE id = ?",
+            (int(doc_id),),
+        ).fetchone()
+        keep_fts_vid = existing["searchable_version_id"] if (existing and "searchable_version_id" in existing.keys()) else None
+        if keep_fts_vid is not None:
+            old_chunk_ids = [
+                r["id"]
+                for r in cur.execute(
+                    "SELECT id FROM chunks WHERE doc_id = ? AND version_id != ? AND version_id != ?",
+                    (int(doc_id), int(keep_fts_vid), int(version_id)),
+                ).fetchall()
+            ]
+        else:
+            old_chunk_ids = [
+                r["id"]
+                for r in cur.execute(
+                    "SELECT id FROM chunks WHERE doc_id = ? AND version_id != ?",
+                    (int(doc_id), int(version_id)),
+                ).fetchall()
+            ]
+        for i in range(0, len(old_chunk_ids), 500):
+            batch_ids = old_chunk_ids[i : i + 500]
+            placeholders = ",".join("?" for _ in batch_ids)
+            cur.execute(f"DELETE FROM chunks_fts WHERE rowid IN ({placeholders})", tuple(batch_ids))
+
+        cur.execute(
+            "UPDATE processing_jobs SET status='skipped', error_message='Yeni belge sürümü' WHERE doc_id=? AND version_id != ? AND status IN ('pending','failed')",
+            (int(doc_id), int(version_id)),
+        )
+        cur.execute("DELETE FROM document_relations WHERE source_doc_id=? OR target_doc_id=?", (int(doc_id), int(doc_id)))
+
+        cur.execute(
+            """
+            UPDATE documents
+            SET file_name = ?, extension = ?, category = ?, size_bytes = ?,
+                sha256 = ?, modified_at = ?, health_status = ?, confidentiality = ?,
+                status_detail = ?, page_or_sheet_count = ?, is_indexed = ?, indexed_at = ?,
+                is_deleted = 0,
+                source_id = COALESCE(?, source_id),
+                searchable_version_id = CASE WHEN ? THEN searchable_version_id ELSE NULL END,
+                vector_status = ?, vector_model = NULL, vector_dim = NULL, vector_digest = NULL,
+                vector_points_expected = ?, vector_points_written = 0, vector_verified_at = NULL, vector_error = NULL
+            WHERE id = ?
+            """,
+            (
+                record.name,
+                record.extension,
+                record.category.value,
+                record.size_bytes,
+                record.sha256,
+                record.modified_at,
+                record.health_status.value,
+                record.confidentiality.value,
+                record.status_detail,
+                record.page_or_sheet_count,
+                1 if is_indexable else 0,
+                now_iso if is_indexable else None,
+                resolved_source_id,
+                1 if is_indexable else 0,
+                initial_vec_status,
+                len(chunks) if is_indexable else 0,
+                int(doc_id),
+            ),
+        )
+
+        cur.execute("UPDATE document_versions SET is_active = 0 WHERE doc_id = ? AND id != ?", (int(doc_id), int(version_id)))
+        cur.execute(
+            "UPDATE document_versions SET is_active = 1, vector_status = ?, vector_points_expected = ? WHERE id = ? AND doc_id = ?",
+            (initial_vec_status, len(chunks) if is_indexable else 0, int(version_id), int(doc_id)),
+        )
+
+        if is_indexable:
+            ver_chunks = cur.execute(
+                """
+                SELECT id, text, normalized_text, section_path, section_title
+                FROM chunks
+                WHERE doc_id = ? AND version_id = ?
+                ORDER BY chunk_index ASC
+                """,
+                (int(doc_id), int(version_id)),
+            ).fetchall()
+            fts_rows = [
+                (
+                    int(cr["id"]),
+                    cr["text"],
+                    cr["normalized_text"],
+                    record.name,
+                    cr["section_path"] or cr["section_title"] or "",
+                )
+                for cr in ver_chunks
+            ]
+            if fts_rows:
+                cur.executemany(
+                    "INSERT INTO chunks_fts (rowid, text, normalized_text, file_name, section_title) VALUES (?, ?, ?, ?, ?)",
+                    fts_rows,
+                )
+
+        if vec_info and vec_info.get("_defer_enqueue_cleanup"):
+            desired_vstat = str(vec_info.get("desired_vector_status") or vec_info.get("vector_status") or "synced")
+            cur_vstat = str(vec_info.get("vector_status") or desired_vstat)
+            if vec_info.get("enqueue_cleanup_job"):
+                self.enqueue_vector_cleanup_job(
+                    int(doc_id),
+                    int(version_id),
+                    phase=str(vec_info.get("_cleanup_phase") or "activate"),
+                    desired_vector_status=desired_vstat,
+                )
+            self.record_document_vector_status(
+                int(doc_id),
+                int(version_id),
+                vector_status=cur_vstat,
+                vector_model=vec_info.get("vector_model"),
+                vector_dim=vec_info.get("vector_dim"),
+                vector_digest=vec_info.get("vector_digest"),
+                points_expected=int(vec_info.get("points_expected") or 0),
+                points_written=int(vec_info.get("points_written") or 0),
+                vector_error=vec_info.get("vector_error"),
+            )
+
+    def _enqueue_staged_vector_cleanup_tx(
+        self,
+        doc_id: int,
+        version_id: int,
+        *,
+        collection_name: Optional[str] = None,
+        reason: str = "aborted_staging",
+    ) -> None:
+        """Aktif transaction içinde silinecek yarım kalmış Qdrant staging sürümünü kalıcı kaydeder."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_col = str(collection_name or "").strip()
+        self._conn.execute(
+            """
+            INSERT INTO staged_vector_cleanups (
+                doc_id, version_id, collection_name, reason, status,
+                attempt_count, next_retry_at, last_error, created_at, updated_at, completed_at
+            ) VALUES (?, ?, ?, ?, 'pending', 0, NULL, NULL, ?, ?, NULL)
+            ON CONFLICT(doc_id, version_id, collection_name) DO UPDATE SET
+                reason = excluded.reason,
+                status = 'pending',
+                next_retry_at = NULL,
+                last_error = NULL,
+                updated_at = excluded.updated_at,
+                completed_at = NULL
+            """,
+            (int(doc_id), int(version_id), clean_col, str(reason or "aborted_staging"), now_iso, now_iso),
+        )
+
+    def _cleanup_staged_version_rows(
+        self,
+        doc_id: int,
+        version_id: int,
+        *,
+        enqueue_vector_cleanup: bool = True,
+        reason: str = "aborted_staging",
+    ) -> bool:
+        """Aktif transaction içinde yalnızca 'staging' (is_active=0) durumundaki artık sürümü temizler."""
+        cur = self._conn.cursor()
+        vrow = cur.execute(
+            "SELECT id, vector_collection FROM document_versions WHERE id = ? AND doc_id = ? AND is_active = 0 AND vector_status = 'staging'",
+            (int(version_id), int(doc_id)),
+        ).fetchone()
+        if not vrow:
+            return False
+        if enqueue_vector_cleanup:
+            v_col = vrow["vector_collection"] if "vector_collection" in vrow.keys() else None
+            self._enqueue_staged_vector_cleanup_tx(
+                int(doc_id),
+                int(version_id),
+                collection_name=v_col,
+                reason=reason,
+            )
+        c_ids = [
+            int(r["id"])
+            for r in cur.execute(
+                "SELECT id FROM chunks WHERE doc_id = ? AND version_id = ?",
+                (int(doc_id), int(version_id)),
+            ).fetchall()
+        ]
+        for i in range(0, len(c_ids), 500):
+            batch_ids = c_ids[i : i + 500]
+            ph = ",".join("?" for _ in batch_ids)
+            cur.execute(f"DELETE FROM chunks_fts WHERE rowid IN ({ph})", tuple(batch_ids))
+        cur.execute("DELETE FROM extracted_facts WHERE doc_id = ? AND version_id = ?", (int(doc_id), int(version_id)))
+        cur.execute("DELETE FROM document_profiles WHERE doc_id = ? AND version_id = ?", (int(doc_id), int(version_id)))
+        cur.execute("DELETE FROM section_profiles WHERE doc_id = ? AND version_id = ?", (int(doc_id), int(version_id)))
+        cur.execute("DELETE FROM processing_jobs WHERE doc_id = ? AND version_id = ?", (int(doc_id), int(version_id)))
+        cur.execute("DELETE FROM source_extractions WHERE version_id = ?", (int(version_id),))
+        cur.execute("DELETE FROM chunks WHERE doc_id = ? AND version_id = ?", (int(doc_id), int(version_id)))
+        cur.execute("DELETE FROM cells WHERE doc_id = ? AND version_id = ?", (int(doc_id), int(version_id)))
+        cur.execute("DELETE FROM sections WHERE doc_id = ? AND version_id = ?", (int(doc_id), int(version_id)))
+        cur.execute(
+            "DELETE FROM document_versions WHERE id = ? AND doc_id = ? AND is_active = 0 AND vector_status = 'staging'",
+            (int(version_id), int(doc_id)),
+        )
+        rem = cur.execute("SELECT COUNT(*) FROM document_versions WHERE doc_id = ?", (int(doc_id),)).fetchone()[0]
+        if int(rem or 0) == 0:
+            cur.execute(
+                "DELETE FROM documents WHERE id = ? AND vector_status = 'staging' AND is_indexed = 0",
+                (int(doc_id),),
+            )
+        return True
+
+    def cleanup_staged_document_version(
+        self,
+        doc_id: int,
+        version_id: int,
+        *,
+        enqueue_vector_cleanup: bool = True,
+        reason: str = "aborted_staging",
+    ) -> bool:
+        """Yarım kalmış staged belge sürümünü güvenli biçimde temizler (etkin sürümü korur)."""
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.cleanup_staged_document_version(
+                doc_id,
+                version_id,
+                enqueue_vector_cleanup=enqueue_vector_cleanup,
+                reason=reason,
+            )
+        with self.atomic(label="cleanup_staged_version"):
+            return self._cleanup_staged_version_rows(
+                int(doc_id),
+                int(version_id),
+                enqueue_vector_cleanup=enqueue_vector_cleanup,
+                reason=reason,
+            )
+
     def search_fts5(self, query: str, top_k: int = 10) -> list[SearchHit]:
         """SQLite FTS5 üzerinde hem orijinal hem Türkçe normalize edilmiş sorguyla arama yapar."""
         stopwords = {
@@ -1633,11 +2566,13 @@ class CatalogModel:
 
         def _fetch_fts(expr: str, limit_n: int, extra_boost: float = 0.0) -> None:
             try:
+                ver_sql = self._searchable_version_sql("d", "c")
                 rows = cur.execute(
-                    """
+                    f"""
                     SELECT
                         c.id AS chunk_id,
                         c.doc_id,
+                        c.version_id,
                         c.chunk_index,
                         c.text,
                         c.normalized_text,
@@ -1651,7 +2586,7 @@ class CatalogModel:
                     JOIN chunks c ON chunks_fts.rowid = c.id
                     JOIN documents d ON c.doc_id = d.id
                     WHERE chunks_fts MATCH ? AND d.is_indexed = 1 AND d.is_deleted = 0
-                      AND c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)
+                      AND {ver_sql}
                     ORDER BY raw_bm25 ASC
                     LIMIT ?
                     """,
@@ -1698,12 +2633,14 @@ class CatalogModel:
                     matched_doc_ids.append((fn_hits, int(dr["id"])))
 
             matched_doc_ids.sort(key=lambda x: x[0], reverse=True)
+            ver_sql = self._searchable_version_sql("d", "c")
             for fn_hits, did in matched_doc_ids[: min(top_k, 10)]:
                 d_chunks = cur.execute(
-                    """
+                    f"""
                     SELECT
                         c.id AS chunk_id,
                         c.doc_id,
+                        c.version_id,
                         c.chunk_index,
                         c.text,
                         c.normalized_text,
@@ -1716,7 +2653,7 @@ class CatalogModel:
                     FROM chunks c
                     JOIN documents d ON c.doc_id = d.id
                     WHERE c.doc_id = ? AND d.is_deleted = 0
-                      AND c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)
+                      AND {ver_sql}
                     ORDER BY c.chunk_index ASC
                     LIMIT 30
                     """,
@@ -1783,6 +2720,7 @@ class CatalogModel:
                     page_number=row["page_number"],
                     section_title=row["section_title"],
                     section_id=row["section_id"],
+                    version_id=int(row["version_id"]) if row["version_id"] is not None else None,
                 ),
             ))
 
@@ -1816,14 +2754,31 @@ class CatalogModel:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _searchable_version_sql(doc_alias: str = "d", col_prefix: str = "c") -> str:
+        """Arama ve kaynak doğrulamada yalnız yayınlanmış/aranabilir sürümü seçer."""
+        return (
+            f"(({doc_alias}.searchable_version_id IS NOT NULL AND {col_prefix}.version_id = {doc_alias}.searchable_version_id) "
+            f"OR ({doc_alias}.searchable_version_id IS NULL "
+            f"AND COALESCE({doc_alias}.vector_status, 'unmeasured') != 'activation_pending' "
+            f"AND {col_prefix}.version_id IN (SELECT id FROM document_versions WHERE doc_id = {doc_alias}.id AND is_active = 1)))"
+        )
+
     def get_document_by_id(self, doc_id: int) -> Optional[dict[str, Any]]:
         row = self._conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         return dict(row) if row else None
 
-    def get_sections_by_doc_id(self, doc_id: int) -> list[dict[str, Any]]:
+    def get_sections_by_doc_id(self, doc_id: int, version_id: Optional[int] = None) -> list[dict[str, Any]]:
+        if version_id is None:
+            searchable = self.get_searchable_document_version(doc_id)
+            if not searchable:
+                return []
+            eff_vid = int(searchable["id"])
+        else:
+            eff_vid = int(version_id)
         rows = self._conn.execute(
-            "SELECT * FROM sections WHERE doc_id = ? AND version_id IN (SELECT id FROM document_versions WHERE is_active=1) ORDER BY id ASC",
-            (doc_id,),
+            "SELECT * FROM sections WHERE doc_id = ? AND version_id = ? ORDER BY id ASC",
+            (int(doc_id), eff_vid),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -1834,10 +2789,90 @@ class CatalogModel:
         ).fetchone()
         return dict(row) if row else None
 
-    def get_chunks_for_section(self, doc_id: int, section_id: str) -> list[dict[str, Any]]:
+    def get_searchable_document_version(self, doc_id: int) -> Optional[dict[str, Any]]:
+        """Arama ve kaynaklı doğrulamada kullanılacak yayımlanmış sürümü döner."""
+        doc = self.get_document_by_id(doc_id)
+        if not doc or int(doc.get("is_deleted") or 0) == 1:
+            return None
+        svid = doc.get("searchable_version_id")
+        if svid is not None:
+            row = self._conn.execute(
+                "SELECT * FROM document_versions WHERE id = ? AND doc_id = ?",
+                (int(svid), int(doc_id)),
+            ).fetchone()
+            if row:
+                return dict(row)
+        if str(doc.get("vector_status") or "") == "activation_pending":
+            return None
+        return self.get_active_document_version(doc_id)
+
+    def get_searchable_document_version_map(self, doc_ids: Sequence[int]) -> dict[int, int]:
+        clean_ids = sorted({int(d) for d in doc_ids if d is not None})
+        if not clean_ids:
+            return {}
+        ph = ",".join("?" for _ in clean_ids)
         rows = self._conn.execute(
-            "SELECT * FROM chunks WHERE doc_id = ? AND section_id = ? AND version_id IN (SELECT id FROM document_versions WHERE is_active=1) ORDER BY chunk_index ASC",
-            (doc_id, section_id),
+            f"""
+            SELECT d.id AS doc_id,
+                   CASE
+                       WHEN d.searchable_version_id IS NOT NULL THEN d.searchable_version_id
+                       WHEN COALESCE(d.vector_status, 'unmeasured') = 'activation_pending' THEN NULL
+                       ELSE (
+                           SELECT dv.id FROM document_versions dv
+                           WHERE dv.doc_id = d.id AND dv.is_active = 1
+                           ORDER BY dv.version_number DESC LIMIT 1
+                       )
+                   END AS version_id
+            FROM documents d
+            WHERE d.is_deleted = 0 AND d.id IN ({ph})
+            """,
+            tuple(clean_ids),
+        ).fetchall()
+        return {
+            int(r["doc_id"]): int(r["version_id"])
+            for r in rows
+            if r["version_id"] is not None
+        }
+
+    def get_qdrant_excluded_doc_versions(self, limit: int = 64) -> list[tuple[int, int]]:
+        """Yayımlanmamış veya henüz temizlenmemiş ancak Qdrant'ta aktif kalabilen sürümleri döner."""
+        rows = self._conn.execute(
+            """
+            SELECT DISTINCT dv.doc_id, dv.id AS version_id
+            FROM document_versions dv
+            JOIN documents d ON d.id = dv.doc_id
+            WHERE d.is_deleted = 0
+              AND (d.searchable_version_id IS NULL OR dv.id != d.searchable_version_id)
+              AND (
+                  d.vector_status = 'activation_pending'
+                  OR EXISTS (
+                      SELECT 1 FROM vector_cleanup_jobs j
+                      WHERE j.doc_id = d.id AND j.status IN ('pending', 'failed')
+                  )
+              )
+            ORDER BY dv.id DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [(int(r["doc_id"]), int(r["version_id"])) for r in rows]
+
+    def get_chunks_for_section(
+        self,
+        doc_id: int,
+        section_id: str,
+        version_id: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        if version_id is None:
+            searchable = self.get_searchable_document_version(doc_id)
+            if not searchable:
+                return []
+            eff_vid = int(searchable["id"])
+        else:
+            eff_vid = int(version_id)
+        rows = self._conn.execute(
+            "SELECT * FROM chunks WHERE doc_id = ? AND section_id = ? AND version_id = ? ORDER BY chunk_index ASC",
+            (int(doc_id), str(section_id), eff_vid),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -1846,20 +2881,136 @@ class CatalogModel:
         doc_id: int,
         sheet_name: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-        """Belgeye ait hücre kayıtlarını ve koordinatlarını getirir."""
+        """Belgeye ait arama için etkin sürümün hücre kayıtlarını ve koordinatlarını getirir."""
         cur = self._conn.cursor()
+        ver_sql = self._searchable_version_sql("d", "cl")
         if sheet_name:
             rows = cur.execute(
-                "SELECT * FROM cells WHERE doc_id = ? AND sheet_name = ? AND version_id IN (SELECT id FROM document_versions WHERE is_active=1) ORDER BY row_index ASC, col_index ASC",
+                f"""
+                SELECT cl.* FROM cells cl
+                JOIN documents d ON d.id = cl.doc_id
+                WHERE cl.doc_id = ? AND cl.sheet_name = ? AND d.is_deleted = 0 AND {ver_sql}
+                ORDER BY cl.row_index ASC, cl.col_index ASC
+                """,
                 (doc_id, sheet_name),
             ).fetchall()
         else:
             rows = cur.execute(
-                "SELECT * FROM cells WHERE doc_id = ? AND version_id IN (SELECT id FROM document_versions WHERE is_active=1) ORDER BY sheet_name ASC, row_index ASC, col_index ASC",
+                f"""
+                SELECT cl.* FROM cells cl
+                JOIN documents d ON d.id = cl.doc_id
+                WHERE cl.doc_id = ? AND d.is_deleted = 0 AND {ver_sql}
+                ORDER BY cl.sheet_name ASC, cl.row_index ASC, cl.col_index ASC
+                """,
                 (doc_id,),
             ).fetchall()
         return [dict(r) for r in rows]
 
+
+    def _current_index_version_id_fast(self) -> Optional[int]:
+        row = self._conn.execute(
+            "SELECT id FROM index_versions WHERE is_current = 1 ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return int(row["id"]) if row else None
+
+    @staticmethod
+    def _row_effective_production_method(r: Any) -> str:
+        pm = str(r["production_method"] or "").strip() if "production_method" in r.keys() else ""
+        st = str(r["analysis_state"] or "").strip()
+        if st in {"model_generated", "legacy_unverified"} and pm in {"", "draft"}:
+            return "legacy_unknown"
+        return pm or st or "draft"
+
+    def _row_to_section_card(self, r: Any) -> SectionProfileCard:
+        keys = set(r.keys())
+        return SectionProfileCard(
+            id=int(r["id"]),
+            analysis_state=r["analysis_state"],
+            doc_id=int(r["doc_id"]),
+            version_id=int(r["version_id"]),
+            index_version_id=int(r["index_version_id"]),
+            section_db_id=int(r["section_db_id"]),
+            section_id=str(r["section_id"] or ""),
+            section_title=str(r["section_title"] or ""),
+            section_path=str(r["section_path"] or ""),
+            page_start=int(r["page_start"] or 1),
+            page_end=int(r["page_end"] or 1),
+            char_start=int(r["char_start"] or 0),
+            char_end=int(r["char_end"] or 0),
+            summary=str(r["summary"] or ""),
+            key_concepts=json.loads(r["key_concepts_json"] or "[]"),
+            key_amounts=json.loads(r["key_amounts_json"] or "[]"),
+            key_dates=json.loads(r["key_dates_json"] or "[]"),
+            exceptions_and_notes=json.loads(r["exceptions_notes_json"] or "[]"),
+            source_chunk_ids=json.loads(r["source_chunk_ids_json"] or "[]"),
+            production_method=self._row_effective_production_method(r),
+            model_name=str(r["model_name"]) if ("model_name" in keys and r["model_name"]) else None,
+            model_digest=str(r["model_digest"]) if ("model_digest" in keys and r["model_digest"]) else None,
+            prompt_version=str(r["prompt_version"]) if ("prompt_version" in keys and r["prompt_version"]) else None,
+            schema_version=str(r["schema_version"]) if ("schema_version" in keys and r["schema_version"]) else None,
+            deep_think_enabled=bool(r["deep_think_enabled"]) if "deep_think_enabled" in keys else False,
+            failure_reason=str(r["failure_reason"]) if ("failure_reason" in keys and r["failure_reason"]) else None,
+        )
+
+    def _row_to_document_card(self, r: Any) -> DocumentProfileCard:
+        keys = set(r.keys())
+        return DocumentProfileCard(
+            id=int(r["id"]),
+            analysis_state=r["analysis_state"],
+            doc_id=int(r["doc_id"]),
+            version_id=int(r["version_id"]),
+            index_version_id=int(r["index_version_id"]),
+            document_type=str(r["document_type"] or ""),
+            subject=str(r["subject"] or ""),
+            purpose=str(r["purpose"] or ""),
+            scope=str(r["scope"] or ""),
+            overall_summary=str(r["overall_summary"] or ""),
+            key_entities=json.loads(r["key_entities_json"] or "[]"),
+            related_project_codes=json.loads(r["related_project_codes_json"] or "[]"),
+            section_map=json.loads(r["section_map_json"] or "[]"),
+            section_profile_ids=json.loads(r["section_profile_ids_json"] or "[]"),
+            production_method=self._row_effective_production_method(r),
+            model_name=str(r["model_name"]) if ("model_name" in keys and r["model_name"]) else None,
+            model_digest=str(r["model_digest"]) if ("model_digest" in keys and r["model_digest"]) else None,
+            prompt_version=str(r["prompt_version"]) if ("prompt_version" in keys and r["prompt_version"]) else None,
+            schema_version=str(r["schema_version"]) if ("schema_version" in keys and r["schema_version"]) else None,
+            deep_think_enabled=bool(r["deep_think_enabled"]) if "deep_think_enabled" in keys else False,
+            failure_reason=str(r["failure_reason"]) if ("failure_reason" in keys and r["failure_reason"]) else None,
+        )
+
+    @staticmethod
+    def _profile_priority_key(row: Any, cur_idx_id: Optional[int]) -> tuple[int, int, int]:
+        st = str(row["analysis_state"] or "")
+        is_ready = st in {"model_generated", "partial", "empty_verified"}
+        idx_id = int(row["index_version_id"] or 0)
+        is_cur = (cur_idx_id is not None and idx_id == cur_idx_id)
+        if is_cur and is_ready:
+            tier = 0
+        elif is_ready:
+            tier = 1
+        elif is_cur:
+            tier = 2
+        else:
+            tier = 3
+        return (tier, -idx_id, -int(row["id"] or 0))
+
+    def _dedupe_preferred_profile_rows(
+        self,
+        rows: Sequence[Any],
+        partition_keys: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        cur_idx_id = self._current_index_version_id_fast()
+        winners: dict[tuple[Any, ...], tuple[tuple[int, int, int], dict[str, Any]]] = {}
+        for r in rows:
+            d = dict(r)
+            pkey = tuple(d.get(k) for k in partition_keys)
+            score = self._profile_priority_key(d, cur_idx_id)
+            prev = winners.get(pkey)
+            if prev is None or score < prev[0]:
+                winners[pkey] = (score, d)
+        out = [item[1] for item in winners.values()]
+        out.sort(key=lambda item: int(item["id"]))
+        return out
 
     def save_section_profile(
         self,
@@ -1886,8 +3037,10 @@ class CatalogModel:
                     summary, normalized_summary,
                     key_concepts_json, key_amounts_json, key_dates_json,
                     exceptions_notes_json, source_chunk_ids_json,
+                    analysis_state, production_method, model_name, model_digest,
+                    prompt_version, schema_version, deep_think_enabled, failure_reason,
                     embedding_json, embedding_model, embedding_dim, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     card.doc_id,
@@ -1908,6 +3061,14 @@ class CatalogModel:
                     json.dumps(card.key_dates, ensure_ascii=False),
                     json.dumps(card.exceptions_and_notes, ensure_ascii=False),
                     json.dumps(card.source_chunk_ids),
+                    card.analysis_state,
+                    card.production_method,
+                    card.model_name,
+                    card.model_digest,
+                    card.prompt_version,
+                    card.schema_version,
+                    int(bool(card.deep_think_enabled)),
+                    card.failure_reason,
                     emb_json,
                     emb_mdl,
                     emb_dim,
@@ -1943,8 +3104,10 @@ class CatalogModel:
                     overall_summary, normalized_summary,
                     key_entities_json, related_project_codes_json,
                     section_map_json, section_profile_ids_json,
+                    analysis_state, production_method, model_name, model_digest,
+                    prompt_version, schema_version, deep_think_enabled, failure_reason,
                     embedding_json, embedding_model, embedding_dim, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     card.doc_id,
@@ -1960,6 +3123,14 @@ class CatalogModel:
                     json.dumps(card.related_project_codes, ensure_ascii=False),
                     json.dumps(card.section_map, ensure_ascii=False),
                     json.dumps(card.section_profile_ids),
+                    card.analysis_state,
+                    card.production_method,
+                    card.model_name,
+                    card.model_digest,
+                    card.prompt_version,
+                    card.schema_version,
+                    int(bool(card.deep_think_enabled)),
+                    card.failure_reason,
                     emb_json,
                     emb_mdl,
                     emb_dim,
@@ -1968,60 +3139,70 @@ class CatalogModel:
             )
             return int(cur.lastrowid)
 
+    def get_document_profile(
+        self,
+        doc_id: int,
+        version_id: Optional[int] = None,
+    ) -> Optional[DocumentProfileCard]:
+        """Belgenin istenen (veya yayımlanmış/aranabilir) sürümüne ait en güncel geçerli Seviye 1 Belge Anlam Kartını döner."""
+        if version_id is None:
+            searchable = self.get_searchable_document_version(doc_id)
+            if not searchable:
+                return None
+            eff_vid = int(searchable["id"])
+        else:
+            eff_vid = int(version_id)
+        cur_idx_id = int(self._current_index_version_id_fast() or -1)
+        r = self._conn.execute(
+            """
+            SELECT * FROM document_profiles
+            WHERE doc_id = ? AND version_id = ?
+            ORDER BY
+                CASE
+                    WHEN index_version_id = ? AND analysis_state IN ('model_generated', 'partial', 'empty_verified') THEN 0
+                    WHEN analysis_state IN ('model_generated', 'partial', 'empty_verified') THEN 1
+                    WHEN index_version_id = ? THEN 2
+                    ELSE 3
+                END,
+                index_version_id DESC,
+                id DESC
+            LIMIT 1
+            """,
+            (int(doc_id), eff_vid, cur_idx_id, cur_idx_id),
+        ).fetchone()
+        if not r:
+            return None
+        return self._row_to_document_card(r)
+
     def get_all_document_profiles(self) -> list[DocumentProfileCard]:
-        """Tüm kayıtlı Seviye 1 Belge Anlam Kartlarını çeker."""
+        """Tüm kayıtlı Seviye 1 Belge Anlam Kartlarını çeker (yalnız yayımlanmış/aranabilir sürümler; sürüm geçişinde son geçerli kart korunur)."""
         cur = self._conn.cursor()
-        rows = cur.execute("SELECT p.* FROM document_profiles p JOIN document_versions v ON v.id=p.version_id WHERE v.is_active=1 ORDER BY p.id ASC").fetchall()
-        profiles: list[DocumentProfileCard] = []
-        for r in rows:
-            profiles.append(
-                DocumentProfileCard(
-                    id=int(r["id"]), analysis_state=r["analysis_state"],
-                    doc_id=int(r["doc_id"]),
-                    version_id=int(r["version_id"]),
-                    index_version_id=int(r["index_version_id"]),
-                    document_type=str(r["document_type"] or ""),
-                    subject=str(r["subject"] or ""),
-                    purpose=str(r["purpose"] or ""),
-                    scope=str(r["scope"] or ""),
-                    overall_summary=str(r["overall_summary"] or ""),
-                    key_entities=json.loads(r["key_entities_json"] or "[]"),
-                    related_project_codes=json.loads(r["related_project_codes_json"] or "[]"),
-                    section_map=json.loads(r["section_map_json"] or "[]"),
-                    section_profile_ids=json.loads(r["section_profile_ids_json"] or "[]"),
-                )
-            )
-        return profiles
+        ver_sql = self._searchable_version_sql("d", "p")
+        rows = cur.execute(
+            f"""
+            SELECT p.* FROM document_profiles p
+            JOIN documents d ON d.id = p.doc_id
+            WHERE d.is_deleted = 0 AND {ver_sql}
+            ORDER BY p.id ASC
+            """
+        ).fetchall()
+        deduped = self._dedupe_preferred_profile_rows(rows, ("doc_id", "version_id"))
+        return [self._row_to_document_card(r) for r in deduped]
 
     def get_all_section_profiles(self) -> list[SectionProfileCard]:
-        """Tüm kayıtlı Seviye 2 Bölüm Anlam Kartlarını çeker."""
+        """Tüm kayıtlı Seviye 2 Bölüm Anlam Kartlarını çeker (yalnız yayımlanmış/aranabilir sürümler; sürüm geçişinde son geçerli kart korunur)."""
         cur = self._conn.cursor()
-        rows = cur.execute("SELECT p.* FROM section_profiles p JOIN document_versions v ON v.id=p.version_id WHERE v.is_active=1 ORDER BY p.id ASC").fetchall()
-        cards: list[SectionProfileCard] = []
-        for r in rows:
-            cards.append(
-                SectionProfileCard(
-                    id=int(r["id"]), analysis_state=r["analysis_state"],
-                    doc_id=int(r["doc_id"]),
-                    version_id=int(r["version_id"]),
-                    index_version_id=int(r["index_version_id"]),
-                    section_db_id=int(r["section_db_id"]),
-                    section_id=str(r["section_id"] or ""),
-                    section_title=str(r["section_title"] or ""),
-                    section_path=str(r["section_path"] or ""),
-                    page_start=int(r["page_start"] or 1),
-                    page_end=int(r["page_end"] or 1),
-                    char_start=int(r["char_start"] or 0),
-                    char_end=int(r["char_end"] or 0),
-                    summary=str(r["summary"] or ""),
-                    key_concepts=json.loads(r["key_concepts_json"] or "[]"),
-                    key_amounts=json.loads(r["key_amounts_json"] or "[]"),
-                    key_dates=json.loads(r["key_dates_json"] or "[]"),
-                    exceptions_and_notes=json.loads(r["exceptions_notes_json"] or "[]"),
-                    source_chunk_ids=json.loads(r["source_chunk_ids_json"] or "[]"),
-                )
-            )
-        return cards
+        ver_sql = self._searchable_version_sql("d", "p")
+        rows = cur.execute(
+            f"""
+            SELECT p.* FROM section_profiles p
+            JOIN documents d ON d.id = p.doc_id
+            WHERE d.is_deleted = 0 AND {ver_sql}
+            ORDER BY p.id ASC
+            """
+        ).fetchall()
+        deduped = self._dedupe_preferred_profile_rows(rows, ("doc_id", "version_id", "section_db_id"))
+        return [self._row_to_section_card(r) for r in deduped]
 
     def _ensure_profile_search_indexes(self) -> None:
         """Transactional, one-time backfill; triggers keep cards searchable thereafter."""
@@ -2048,31 +3229,119 @@ class CatalogModel:
                 self._conn.execute(f"CREATE TRIGGER IF NOT EXISTS {fts}_ad AFTER DELETE ON {table} BEGIN DELETE FROM {fts} WHERE rowid=old.id; END")
                 self._conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_version ON {table}(version_id)")
 
+    @staticmethod
+    def _sql_normalize_turkish(expr: str) -> str:
+        """normalize_turkish() ile birebir uyumlu SQLite Türkçe katlama ifadesi üretir."""
+        out = f"({expr})"
+        for src, dst in zip("çğıöşüÇĞİÖŞÜâîûÂÎÛI", "cgiosucgiosuaiuaiui"):
+            out = f"replace({out}, '{src}', '{dst}')"
+        out = f"replace({out}, char(775), '')"
+        return f"lower({out})"
+
+    def _ensure_cells_search_index(self) -> None:
+        """Hücreler için Türkçe-normalizasyonlu FTS5 arama indeksini (cells_fts) ve eski katalog geçişini kurar."""
+        val_expr = lambda p: self._sql_normalize_turkish(
+            f"coalesce({p}.raw_value, '') || ' ' || coalesce({p}.cached_value, '')"
+        )
+        hdr_expr = lambda p: self._sql_normalize_turkish(f"coalesce({p}.column_header, '')")
+        with self.atomic("ensure_cells_search_index"):
+            existed = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cells_fts'"
+            ).fetchone()
+            self._conn.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS cells_fts USING fts5(norm_value, norm_header)"
+            )
+            if not existed:
+                self._conn.execute(
+                    f"""
+                    INSERT INTO cells_fts(rowid, norm_value, norm_header)
+                    SELECT cl.id, {val_expr('cl')}, {hdr_expr('cl')}
+                    FROM cells cl
+                    """
+                )
+            else:
+                missing_any = self._conn.execute(
+                    """
+                    SELECT 1 FROM cells cl
+                    WHERE NOT EXISTS (SELECT 1 FROM cells_fts f WHERE f.rowid = cl.id)
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if missing_any:
+                    self._conn.execute(
+                        f"""
+                        INSERT INTO cells_fts(rowid, norm_value, norm_header)
+                        SELECT cl.id, {val_expr('cl')}, {hdr_expr('cl')}
+                        FROM cells cl
+                        WHERE NOT EXISTS (SELECT 1 FROM cells_fts f WHERE f.rowid = cl.id)
+                        """
+                    )
+            self._conn.execute(
+                f"""
+                CREATE TRIGGER IF NOT EXISTS cells_fts_ai AFTER INSERT ON cells
+                BEGIN
+                    INSERT INTO cells_fts(rowid, norm_value, norm_header)
+                    VALUES (new.id, {val_expr('new')}, {hdr_expr('new')});
+                END
+                """
+            )
+            self._conn.execute(
+                f"""
+                CREATE TRIGGER IF NOT EXISTS cells_fts_au AFTER UPDATE ON cells
+                BEGIN
+                    DELETE FROM cells_fts WHERE rowid = old.id;
+                    INSERT INTO cells_fts(rowid, norm_value, norm_header)
+                    VALUES (new.id, {val_expr('new')}, {hdr_expr('new')});
+                END
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS cells_fts_ad AFTER DELETE ON cells
+                BEGIN
+                    DELETE FROM cells_fts WHERE rowid = old.id;
+                END
+                """
+            )
+
     def get_profile_candidates(self, level: int, query: str, vector_ids=(), limit: int = 100, small_fallback: bool = False):
         table = {1: "document_profiles", 2: "section_profiles"}[level]
         fts = table + "_fts"
         limit = max(1, min(int(limit), 400))
         terms = re.findall(r"[a-z0-9]+", normalize_turkish(query))[:32]
         ids = list(dict.fromkeys(int(i) for i in vector_ids))[:limit]
+        ver_sql = self._searchable_version_sql("d", "p")
+        part_keys = ("doc_id", "version_id") if level == 1 else ("doc_id", "version_id", "section_db_id")
         if terms:
             match = " OR ".join('"' + term + '"*' for term in terms)
             rows = self._conn.execute(f"""
                 SELECT p.id FROM {fts} JOIN {table} p ON p.id={fts}.rowid
                 JOIN document_versions v ON v.id=p.version_id JOIN documents d ON d.id=p.doc_id
-                WHERE {fts} MATCH ? AND v.is_active=1 AND d.is_deleted=0
+                WHERE {fts} MATCH ? AND {ver_sql} AND d.is_deleted=0
                 ORDER BY {fts}.rank LIMIT ?
             """, (match, limit)).fetchall()
             ids = list(dict.fromkeys(ids + [int(r[0]) for r in rows]))
-        base = f"SELECT p.*,d.file_path,d.file_name,d.confidentiality FROM {table} p JOIN document_versions v ON v.id=p.version_id JOIN documents d ON d.id=p.doc_id WHERE v.is_active=1 AND d.is_deleted=0"
+        base = f"SELECT p.*,d.file_path,d.file_name,d.confidentiality FROM {table} p JOIN document_versions v ON v.id=p.version_id JOIN documents d ON d.id=p.doc_id WHERE {ver_sql} AND d.is_deleted=0"
         if small_fallback:
             # Compatibility for small/offline pilots; never load a large archive.
             rows = self._conn.execute(base + " ORDER BY p.id LIMIT 513").fetchall()
-            if len(rows) <= 512:
-                return [dict(r) for r in rows]
+            deduped = self._dedupe_preferred_profile_rows(rows, part_keys)
+            if len(deduped) <= 512:
+                return deduped
         if not ids:
             return []
         rows = self._conn.execute(base + " AND p.id IN (" + ','.join('?' for _ in ids) + ")", ids).fetchall()
-        return [dict(r) for r in rows]
+        if not rows:
+            return []
+        # Ensure we never surface a draft card from a newer index_version when a valid prior card exists for the same (doc_id, version_id[, section_db_id]).
+        doc_ids = sorted({int(r["doc_id"]) for r in rows})
+        all_for_docs = self._conn.execute(
+            base + " AND p.doc_id IN (" + ",".join("?" for _ in doc_ids) + ")",
+            doc_ids,
+        ).fetchall()
+        preferred = self._dedupe_preferred_profile_rows(all_for_docs, part_keys)
+        matched_parts = {tuple(r[k] for k in part_keys) for r in rows}
+        return [r for r in preferred if tuple(r.get(k) for k in part_keys) in matched_parts]
 
     def get_active_document_profile_rows(self) -> list[dict[str, Any]]:
         """Aktif belge anlam kartlarını ham satır ve embedding_json bilgisiyle çeker."""
@@ -2086,7 +3355,7 @@ class CatalogModel:
             ORDER BY p.id ASC
             """
         ).fetchall()
-        return [dict(r) for r in rows]
+        return self._dedupe_preferred_profile_rows(rows, ("doc_id", "version_id"))
 
     def get_active_section_profile_rows(self) -> list[dict[str, Any]]:
         """Aktif bölüm anlam kartlarını ham satır ve embedding_json bilgisiyle çeker."""
@@ -2100,7 +3369,7 @@ class CatalogModel:
             ORDER BY p.id ASC
             """
         ).fetchall()
-        return [dict(r) for r in rows]
+        return self._dedupe_preferred_profile_rows(rows, ("doc_id", "version_id", "section_db_id"))
 
     def update_embeddings_batch(
         self,
@@ -2620,16 +3889,22 @@ class CatalogModel:
                 """
                 INSERT INTO extracted_facts (
                     doc_id, version_id, section_db_id, chunk_id,
+                    index_version_id, run_id, entity_name, event_name, cell_ref,
                     fact_type, fact_key, fact_value, unit,
                     page_number, char_start, char_end,
                     evidence_quote, confidence, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     fact.doc_id,
                     fact.version_id,
                     fact.section_db_id,
                     fact.chunk_id,
+                    fact.index_version_id,
+                    fact.run_id,
+                    fact.entity_name,
+                    fact.event_name,
+                    fact.cell_ref,
                     fact.fact_type.value,
                     fact.fact_key,
                     fact.fact_value,
@@ -2727,6 +4002,12 @@ class CatalogModel:
                     (status.value, error_message, status.value, now_iso, job_id),
                 )
 
+    def _current_index_job_scope_sql(self, alias: str = "j") -> str:
+        cur_idx = self._current_index_version_id_fast()
+        if cur_idx is None:
+            return "1=1"
+        return f"{alias}.index_version_id = {int(cur_idx)}"
+
     def get_pending_jobs(
         self,
         limit: int = 50,
@@ -2743,20 +4024,43 @@ class CatalogModel:
             placeholders = ",".join("?" for _ in clean_types)
             type_clause = f" AND job_type IN ({placeholders})"
             params.extend(clean_types)
+        idx_scope = self._current_index_job_scope_sql("j")
         params.append(limit)
         rows = cur.execute(
             f"""
             SELECT * FROM processing_jobs AS j
             WHERE status IN ('pending', 'failed') AND attempt_count < max_retries
+              AND {idx_scope}
               AND version_id IN (SELECT v.id FROM document_versions v JOIN documents d ON d.id=v.doc_id WHERE v.is_active=1 AND d.is_deleted=0)
-              AND (job_type != 'document_profile' OR NOT EXISTS (
-                  SELECT 1 FROM processing_jobs child
-                  WHERE child.doc_id=j.doc_id AND child.version_id=j.version_id
-                    AND child.index_version_id=j.index_version_id
-                    AND child.job_type='section_profile' AND child.status!='completed'
+              AND (job_type != 'document_profile' OR (
+                  NOT EXISTS (
+                      SELECT 1 FROM processing_jobs child
+                      WHERE child.doc_id=j.doc_id AND child.version_id=j.version_id
+                        AND child.index_version_id=j.index_version_id
+                        AND child.job_type='section_profile'
+                        AND NOT (
+                            child.status IN ('completed', 'skipped')
+                            OR (child.status = 'failed' AND child.attempt_count >= child.max_retries)
+                        )
+                  )
+                  AND (
+                      NOT EXISTS (
+                          SELECT 1 FROM processing_jobs c0
+                          WHERE c0.doc_id=j.doc_id AND c0.version_id=j.version_id
+                            AND c0.index_version_id=j.index_version_id
+                            AND c0.job_type='section_profile'
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM processing_jobs c1
+                          WHERE c1.doc_id=j.doc_id AND c1.version_id=j.version_id
+                            AND c1.index_version_id=j.index_version_id
+                            AND c1.job_type='section_profile'
+                            AND c1.status IN ('completed', 'skipped')
+                      )
+                  )
               ))
               {type_clause}
-            ORDER BY CASE job_type WHEN 'section_profile' THEN 0 ELSE 1 END, id ASC
+            ORDER BY doc_id ASC, CASE job_type WHEN 'section_profile' THEN 0 ELSE 1 END, id ASC
             LIMIT ?
             """,
             tuple(params),
@@ -2765,7 +4069,14 @@ class CatalogModel:
 
     def get_job_counts(self, active_only: bool = False) -> dict[str, int]:
         cur = self._conn.cursor()
-        scope = "WHERE version_id IN (SELECT v.id FROM document_versions v JOIN documents d ON d.id=v.doc_id WHERE v.is_active=1 AND d.is_deleted=0)" if active_only else ""
+        idx_scope = self._current_index_job_scope_sql("processing_jobs")
+        if active_only:
+            scope = (
+                f"WHERE {idx_scope} AND version_id IN "
+                "(SELECT v.id FROM document_versions v JOIN documents d ON d.id=v.doc_id WHERE v.is_active=1 AND d.is_deleted=0)"
+            )
+        else:
+            scope = f"WHERE {idx_scope}"
         rows = cur.execute(
             f"SELECT status, COUNT(*) AS cnt FROM processing_jobs {scope} GROUP BY status"
         ).fetchall()
@@ -2776,7 +4087,14 @@ class CatalogModel:
 
     def get_job_counts_by_type(self, active_only: bool = True) -> dict[str, dict[str, int]]:
         cur = self._conn.cursor()
-        scope = "WHERE version_id IN (SELECT v.id FROM document_versions v JOIN documents d ON d.id=v.doc_id WHERE v.is_active=1 AND d.is_deleted=0)" if active_only else ""
+        idx_scope = self._current_index_job_scope_sql("processing_jobs")
+        if active_only:
+            scope = (
+                f"WHERE {idx_scope} AND version_id IN "
+                "(SELECT v.id FROM document_versions v JOIN documents d ON d.id=v.doc_id WHERE v.is_active=1 AND d.is_deleted=0)"
+            )
+        else:
+            scope = f"WHERE {idx_scope}"
         rows = cur.execute(
             f"SELECT job_type, status, COUNT(*) AS cnt FROM processing_jobs {scope} GROUP BY job_type, status"
         ).fetchall()
@@ -2786,6 +4104,354 @@ class CatalogModel:
             bucket = out.setdefault(jt, {"pending": 0, "running": 0, "completed": 0, "failed": 0, "skipped": 0})
             bucket[str(r["status"])] = int(r["cnt"])
         return out
+
+    def get_deep_analysis_document_queue(
+        self,
+        limit: int = 120,
+        status_filter: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Aktif arşiv belgelerinin derin analiz sırasını ve belge bazlı ilerlemesini döndürür."""
+        cur = self._conn.cursor()
+        idx_scope = self._current_index_job_scope_sql("j")
+        rows = cur.execute(
+            f"""
+            SELECT
+                d.id AS doc_id,
+                d.file_name,
+                d.file_path,
+                d.category,
+                COUNT(*) AS total_jobs,
+                SUM(CASE WHEN j.status = 'completed' THEN 1 ELSE 0 END) AS completed_jobs,
+                SUM(CASE WHEN j.status = 'pending' THEN 1 ELSE 0 END) AS pending_jobs,
+                SUM(CASE WHEN j.status = 'running' THEN 1 ELSE 0 END) AS running_jobs,
+                SUM(CASE WHEN j.status = 'failed' THEN 1 ELSE 0 END) AS failed_jobs,
+                SUM(CASE WHEN j.status = 'skipped' THEN 1 ELSE 0 END) AS skipped_jobs,
+                SUM(CASE WHEN j.job_type = 'section_profile' THEN 1 ELSE 0 END) AS total_sections,
+                SUM(CASE WHEN j.job_type = 'section_profile' AND j.status = 'completed' THEN 1 ELSE 0 END) AS completed_sections,
+                MAX(CASE WHEN j.job_type = 'document_profile' THEN j.status ELSE NULL END) AS doc_profile_status,
+                MAX(CASE WHEN j.status = 'running' THEN j.id ELSE 0 END) AS running_job_id,
+                MAX(CASE WHEN j.status = 'failed' THEN j.error_message ELSE NULL END) AS last_error,
+                MAX(COALESCE(j.completed_at, j.started_at)) AS last_activity_at
+            FROM processing_jobs j
+            JOIN document_versions v ON v.id = j.version_id
+            JOIN documents d ON d.id = j.doc_id
+            WHERE v.is_active = 1 AND d.is_deleted = 0 AND {idx_scope}
+            GROUP BY d.id, d.file_name, d.file_path, d.category
+            ORDER BY d.id ASC
+            """
+        ).fetchall()
+
+        active_sections: dict[int, str] = {}
+        for sr in cur.execute(
+            f"""
+            SELECT j.doc_id, j.job_type, s.title AS section_title
+            FROM processing_jobs j
+            LEFT JOIN sections s ON s.id = j.section_db_id
+            WHERE j.status = 'running' AND {idx_scope}
+            ORDER BY j.id DESC
+            """
+        ).fetchall():
+            did = int(sr["doc_id"])
+            if did not in active_sections:
+                if sr["job_type"] == "document_profile":
+                    active_sections[did] = "Belge anlam kartı sentezleniyor"
+                elif sr["section_title"]:
+                    active_sections[did] = str(sr["section_title"])
+
+        summary = {
+            "total_docs": len(rows),
+            "completed_docs": 0,
+            "in_progress_docs": 0,
+            "pending_docs": 0,
+            "failed_docs": 0,
+        }
+        items: list[dict[str, Any]] = []
+        for idx, r in enumerate(rows, 1):
+            total_jobs = int(r["total_jobs"] or 0)
+            completed_jobs = int(r["completed_jobs"] or 0)
+            pending_jobs = int(r["pending_jobs"] or 0)
+            running_jobs = int(r["running_jobs"] or 0)
+            failed_jobs = int(r["failed_jobs"] or 0)
+            skipped_jobs = int(r["skipped_jobs"] or 0)
+            done_equiv = completed_jobs + skipped_jobs
+            pct = round((done_equiv / total_jobs) * 100.0, 1) if total_jobs > 0 else 0.0
+            doc_prof_st = str(r["doc_profile_status"] or "pending")
+
+            if running_jobs > 0:
+                doc_status = "running"
+                summary["in_progress_docs"] += 1
+            elif pending_jobs == 0 and failed_jobs == 0 and total_jobs > 0:
+                doc_status = "completed"
+                summary["completed_docs"] += 1
+            elif pending_jobs == 0 and failed_jobs > 0:
+                doc_status = "failed"
+                summary["failed_docs"] += 1
+            elif completed_jobs > 0 or failed_jobs > 0:
+                doc_status = "in_progress"
+                summary["in_progress_docs"] += 1
+                if failed_jobs > 0:
+                    summary["failed_docs"] += 1
+            else:
+                doc_status = "pending"
+                summary["pending_docs"] += 1
+
+            if doc_status == "running":
+                stage = "document_profile" if doc_prof_st == "running" else "section_profile"
+            elif doc_status == "completed":
+                stage = "completed"
+            elif doc_status == "failed":
+                stage = "failed"
+            elif pending_jobs > 0 and completed_jobs > 0:
+                stage = "document_profile" if (int(r["total_sections"] or 0) <= int(r["completed_sections"] or 0) and doc_prof_st == "pending") else "section_profile"
+            else:
+                stage = "queued"
+
+            if status_filter and status_filter != "all":
+                if status_filter == "active" and doc_status not in {"running", "in_progress", "pending"}:
+                    continue
+                elif status_filter == "completed" and doc_status != "completed":
+                    continue
+                elif status_filter == "failed" and failed_jobs == 0:
+                    continue
+                elif status_filter == "running" and doc_status not in {"running", "in_progress"}:
+                    continue
+
+            items.append({
+                "order_index": idx,
+                "doc_id": int(r["doc_id"]),
+                "file_name": str(r["file_name"]),
+                "category": str(r["category"]),
+                "total_jobs": total_jobs,
+                "completed_jobs": completed_jobs,
+                "pending_jobs": pending_jobs,
+                "running_jobs": running_jobs,
+                "failed_jobs": failed_jobs,
+                "skipped_jobs": skipped_jobs,
+                "total_sections": int(r["total_sections"] or 0),
+                "completed_sections": int(r["completed_sections"] or 0),
+                "progress_percent": pct,
+                "doc_profile_status": doc_prof_st,
+                "doc_status": doc_status,
+                "current_stage": stage,
+                "active_section_title": active_sections.get(int(r["doc_id"])),
+                "last_error": r["last_error"],
+                "last_activity_at": r["last_activity_at"],
+            })
+
+        # Sort so active/running docs appear clearly in sequence, preserving natural order
+        if limit and limit > 0:
+            items = items[:limit]
+        return {"summary": summary, "documents": items}
+
+    def get_deep_analysis_coverage(self) -> dict[str, Any]:
+        """Kaynak kapsama, üretim yöntemi dağılımı ve kanıtlı olgu metriklerini salt-okunur döndürür."""
+        cur = self._conn.cursor()
+        doc_health = {
+            str(r["health_status"]): int(r["cnt"])
+            for r in cur.execute(
+                "SELECT COALESCE(health_status, 'unknown') AS health_status, COUNT(*) AS cnt FROM documents WHERE is_deleted = 0 GROUP BY health_status"
+            ).fetchall()
+        }
+        cur_idx = self._current_index_version_id_fast()
+        sec_rows = cur.execute(
+            """
+            SELECT p.doc_id, p.version_id, p.index_version_id, p.section_db_id, p.id,
+                   p.analysis_state, p.production_method
+            FROM section_profiles p
+            JOIN document_versions v ON v.id = p.version_id
+            JOIN documents d ON d.id = p.doc_id
+            WHERE v.is_active = 1 AND d.is_deleted = 0
+            ORDER BY p.id ASC
+            """
+        ).fetchall()
+        sec_active = (
+            [dict(r) for r in sec_rows if int(r["index_version_id"]) == cur_idx]
+            if cur_idx is not None and any(int(r["index_version_id"]) == cur_idx for r in sec_rows)
+            else self._dedupe_preferred_profile_rows(sec_rows, ("doc_id", "version_id", "section_db_id"))
+        )
+        doc_rows = cur.execute(
+            """
+            SELECT p.doc_id, p.version_id, p.index_version_id, p.id,
+                   p.analysis_state, p.production_method
+            FROM document_profiles p
+            JOIN document_versions v ON v.id = p.version_id
+            JOIN documents d ON d.id = p.doc_id
+            WHERE v.is_active = 1 AND d.is_deleted = 0
+            ORDER BY p.id ASC
+            """
+        ).fetchall()
+        doc_active = (
+            [dict(r) for r in doc_rows if int(r["index_version_id"]) == cur_idx]
+            if cur_idx is not None and any(int(r["index_version_id"]) == cur_idx for r in doc_rows)
+            else self._dedupe_preferred_profile_rows(doc_rows, ("doc_id", "version_id"))
+        )
+
+        sec_states: dict[str, int] = {}
+        prod_methods: dict[str, int] = {}
+        for r in sec_active:
+            st = str(r.get("analysis_state") or "draft")
+            sec_states[st] = sec_states.get(st, 0) + 1
+            pm = self._row_effective_production_method(r)
+            prod_methods[pm] = prod_methods.get(pm, 0) + 1
+        doc_states: dict[str, int] = {}
+        for r in doc_active:
+            st = str(r.get("analysis_state") or "draft")
+            doc_states[st] = doc_states.get(st, 0) + 1
+
+        ev_accepted = 0
+        ev_rejected = 0
+        try:
+            for er in cur.execute("SELECT accepted, COUNT(*) AS cnt FROM analysis_evidence GROUP BY accepted").fetchall():
+                if int(er["accepted"] or 0) == 1:
+                    ev_accepted = int(er["cnt"])
+                else:
+                    ev_rejected = int(er["cnt"])
+        except Exception:
+            pass
+
+        empty_verified = int(sec_states.get("empty_verified", 0))
+        llm_sections = int(prod_methods.get("llm_single", 0)) + int(prod_methods.get("llm_grouped", 0))
+        partial_sections = int(sec_states.get("partial", 0))
+        failed_sections = int(sec_states.get("failed", 0))
+        ocr_pending_docs = int(doc_health.get("ocr_required", 0)) + int(doc_health.get("needs_ocr", 0))
+        unreadable_docs = int(doc_health.get("corrupt", 0)) + int(doc_health.get("failed", 0)) + int(doc_health.get("unsupported", 0))
+        true_empty_docs = int(doc_health.get("empty", 0))
+        healthy_docs = int(doc_health.get("healthy", 0))
+        total_docs = sum(doc_health.values())
+        extraction_gaps = ocr_pending_docs + unreadable_docs
+
+        return {
+            "current_index_version_id": cur_idx,
+            "total_documents": total_docs,
+            "documents_by_health": doc_health,
+            "healthy_documents": healthy_docs,
+            "empty_documents": true_empty_docs,
+            "ocr_pending_documents": ocr_pending_docs,
+            "unreadable_or_failed_documents": unreadable_docs,
+            "total_sections": len(sec_active),
+            "llm_processed_sections": llm_sections,
+            "empty_verified_sections": empty_verified,
+            "partial_sections": partial_sections,
+            "failed_sections": failed_sections,
+            "section_states": sec_states,
+            "document_states": doc_states,
+            "production_methods": prod_methods,
+            "grounded_facts_accepted": ev_accepted,
+            "grounded_facts_rejected": ev_rejected,
+            "full_coverage_achieved": (
+                extraction_gaps == 0
+                and failed_sections == 0
+                and partial_sections == 0
+                and int(sec_states.get("draft", 0)) == 0
+                and int(doc_states.get("draft", 0)) == 0
+            ),
+        }
+
+    def preview_model_transition(
+        self,
+        target_model: str,
+        model_digest: Optional[str] = None,
+        prompt_version: str = "phase3-v6",
+        schema_version: str = "schema-v2",
+        deep_think_enabled: bool = False,
+    ) -> dict[str, Any]:
+        """Yazma yapmadan yeni model/istem/şema geçişinden etkilenecek kayıt sayısını önizler."""
+        cur_idx_id = self._current_index_version_id_fast()
+        cur_idx_row = (
+            dict(
+                self._conn.execute("SELECT * FROM index_versions WHERE id = ?", (cur_idx_id,)).fetchone() or {}
+            )
+            if cur_idx_id is not None
+            else {}
+        )
+        digest_part = (model_digest or "").strip()
+        target_identity = f"{target_model.strip()}@{digest_part}|{prompt_version}|{schema_version}|think={int(bool(deep_think_enabled))}"
+        target_tag = "phase3-" + hashlib.sha256(target_identity.encode()).hexdigest()[:24]
+        existing_target = self._conn.execute(
+            "SELECT id, version_tag FROM index_versions WHERE version_tag = ?",
+            (target_tag,),
+        ).fetchone()
+        target_idx_id = int(existing_target["id"]) if existing_target else None
+
+        active_sec_total = int(
+            self._conn.execute(
+                """
+                SELECT COUNT(DISTINCT s.id)
+                FROM sections s
+                JOIN document_versions v ON v.id = s.version_id
+                JOIN documents d ON d.id = s.doc_id
+                WHERE v.is_active = 1 AND d.is_deleted = 0
+                """
+            ).fetchone()[0]
+        )
+        active_doc_total = int(
+            self._conn.execute(
+                """
+                SELECT COUNT(DISTINCT d.id)
+                FROM documents d
+                JOIN document_versions v ON v.doc_id = d.id
+                WHERE v.is_active = 1 AND d.is_deleted = 0 AND d.is_indexed = 1
+                """
+            ).fetchone()[0]
+        )
+        already_ready_sec = 0
+        already_ready_doc = 0
+        if target_idx_id is not None:
+            already_ready_sec = int(
+                self._conn.execute(
+                    """
+                    SELECT COUNT(*) FROM section_profiles p
+                    JOIN document_versions v ON v.id = p.version_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE p.index_version_id = ? AND v.is_active = 1 AND d.is_deleted = 0
+                      AND p.analysis_state IN ('model_generated', 'empty_verified')
+                    """,
+                    (target_idx_id,),
+                ).fetchone()[0]
+            )
+            already_ready_doc = int(
+                self._conn.execute(
+                    """
+                    SELECT COUNT(*) FROM document_profiles p
+                    JOIN document_versions v ON v.id = p.version_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE p.index_version_id = ? AND v.is_active = 1 AND d.is_deleted = 0
+                      AND p.analysis_state IN ('model_generated', 'empty_verified')
+                    """,
+                    (target_idx_id,),
+                ).fetchone()[0]
+            )
+        cur_valid_docs = int(
+            self._conn.execute(
+                """
+                SELECT COUNT(DISTINCT p.doc_id) FROM document_profiles p
+                JOIN document_versions v ON v.id = p.version_id
+                JOIN documents d ON d.id = p.doc_id
+                WHERE v.is_active = 1 AND d.is_deleted = 0
+                  AND p.analysis_state IN ('model_generated', 'partial', 'empty_verified')
+                """
+            ).fetchone()[0]
+        )
+        return {
+            "write_performed": False,
+            "current_index_version_id": cur_idx_id,
+            "current_version_tag": cur_idx_row.get("version_tag"),
+            "current_llm_model": cur_idx_row.get("llm_model"),
+            "target_model": target_model.strip(),
+            "target_digest": digest_part or None,
+            "target_prompt_version": prompt_version,
+            "target_schema_version": schema_version,
+            "target_deep_think": bool(deep_think_enabled),
+            "target_version_tag": target_tag,
+            "target_index_exists": target_idx_id is not None,
+            "target_index_version_id": target_idx_id,
+            "needs_migration": (cur_idx_row.get("version_tag") != target_tag),
+            "affected_sections_count": max(0, active_sec_total - already_ready_sec),
+            "affected_documents_count": max(0, active_doc_total - already_ready_doc),
+            "total_active_sections": active_sec_total,
+            "total_active_documents": active_doc_total,
+            "preserved_valid_documents_during_transition": cur_valid_docs,
+        }
 
     def record_migration_ledger(
         self,
@@ -3211,17 +4877,52 @@ class CatalogModel:
     # =========================================================================
 
     def get_all_documents(self) -> list[dict[str, Any]]:
-        """Katalogdaki tüm belgeleri temel alanlarıyla döndürür."""
+        """Katalogdaki tüm belgeleri temel ve vektör etkinleştirme alanlarıyla döndürür."""
         cur = self._conn.cursor()
         rows = cur.execute(
             """
-            SELECT id, file_path, file_name, extension, category, size_bytes,
-                   sha256, modified_at, health_status, confidentiality, is_indexed, indexed_at
-            FROM documents WHERE is_deleted=0
-            ORDER BY id ASC
+            SELECT d.id, d.file_path, d.file_name, d.extension, d.category, d.size_bytes,
+                   d.sha256, d.modified_at, d.health_status, d.confidentiality, d.is_indexed, d.indexed_at,
+                   d.source_id, d.searchable_version_id, d.vector_status, d.vector_model, d.vector_dim, d.vector_digest,
+                   d.vector_points_expected, d.vector_points_written, d.vector_error,
+                   (
+                       SELECT dv.id FROM document_versions dv
+                       WHERE dv.doc_id = d.id AND dv.is_active = 1
+                       ORDER BY dv.version_number DESC LIMIT 1
+                   ) AS active_version_id,
+                   (
+                       SELECT dv.version_number FROM document_versions dv
+                       WHERE dv.doc_id = d.id AND dv.is_active = 1
+                       ORDER BY dv.version_number DESC LIMIT 1
+                   ) AS active_version_number
+            FROM documents d
+            WHERE d.is_deleted = 0
+            ORDER BY d.id ASC
             """
         ).fetchall()
-        return [dict(r) for r in rows]
+        status_labels = {
+            "activation_pending": "Etkinleştirme bekleniyor",
+            "synced": "Vektörler hazır",
+            "pending": "Vektör yazımı bekleniyor",
+            "failed": "Vektör hatası",
+            "partial": "Kısmi vektör yazımı",
+            "hash_fallback": "Yedek hash vektör",
+            "stale": "Profil güncel değil",
+            "not_applicable": "Vektör gerekmiyor",
+            "unmeasured": "Ölçülmedi",
+        }
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            vstat = str(d.get("vector_status") or "unmeasured")
+            d["vector_status_label"] = status_labels.get(vstat, vstat)
+            d["activation_pending"] = vstat == "activation_pending"
+            d["search_ready"] = bool(
+                int(d.get("is_indexed") or 0) == 1
+                and (d.get("searchable_version_id") is not None or vstat != "activation_pending")
+            )
+            out.append(d)
+        return out
 
     def remove_document(self, doc_id: int) -> bool:
         """Hide a removed source from active search without destroying evidence history."""
@@ -3231,7 +4932,7 @@ class CatalogModel:
                 return False
             for row in cur.execute("SELECT id FROM chunks WHERE doc_id=?", (doc_id,)).fetchall():
                 cur.execute("DELETE FROM chunks_fts WHERE rowid=?", (row['id'],))
-            cur.execute("UPDATE documents SET is_deleted=1,is_indexed=0 WHERE id=?", (doc_id,))
+            cur.execute("UPDATE documents SET is_deleted=1,is_indexed=0,searchable_version_id=NULL WHERE id=?", (doc_id,))
             cur.execute("UPDATE document_versions SET is_active=0 WHERE doc_id=?", (doc_id,))
             cur.execute("UPDATE processing_jobs SET status='skipped' WHERE doc_id=? AND status IN ('pending','failed')", (doc_id,))
             cur.execute("DELETE FROM document_relations WHERE source_doc_id=? OR target_doc_id=?", (doc_id,doc_id))
@@ -3333,6 +5034,7 @@ class CatalogModel:
                 model_name=model_name,
             )
         sid = (session_id or "").strip() or uuid.uuid4().hex
+        explicit_sid = bool((session_id or "").strip())
         now = datetime.now(timezone.utc).isoformat()
         raw_explicit = " ".join((title or "").strip().split())
         is_explicit_user_title = bool(raw_explicit and raw_explicit.lower() != "yeni sohbet")
@@ -3345,30 +5047,58 @@ class CatalogModel:
             title_source = "provisional"
             title_locked = 0
         clean_mode = (mode or "assistant").strip() or "assistant"
-        with self._write_lock:
-            self._check_profile_switch_write_gate()
-            retarget = self._resolve_active_catalog()
-            if retarget is not self:
-                return retarget.create_chat_session(
-                    session_id=session_id,
-                    title=title,
-                    mode=mode,
-                    model_name=model_name,
-                )
-            existing = self._conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
-            if existing:
-                row_dict = dict(existing)
-                row_dict.setdefault("message_count", 0)
-                row_dict.setdefault("preview", "")
-                return row_dict
-            self._conn.execute(
-                """
-                INSERT INTO chat_sessions (id, title, title_source, title_locked, mode, model_name, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (sid, clean_title, title_source, title_locked, clean_mode, model_name, now, now),
+        deleted_payload = {
+            "id": sid,
+            "title": "Silinmiş sohbet",
+            "title_source": "deleted",
+            "title_locked": True,
+            "mode": clean_mode,
+            "model_name": model_name,
+            "created_at": now,
+            "updated_at": now,
+            "message_count": 0,
+            "preview": "",
+            "deleted": True,
+            "ignored_deleted": True,
+        }
+        try:
+            with self.atomic(label="create_chat_session"):
+                retarget = self._resolve_active_catalog()
+                if retarget is not self:
+                    retarget_target = retarget
+                else:
+                    retarget_target = None
+                    if explicit_sid:
+                        tomb = self._conn.execute(
+                            "SELECT deleted_at FROM deleted_chat_sessions WHERE session_id = ?",
+                            (sid,),
+                        ).fetchone()
+                        if tomb:
+                            return deleted_payload
+                    existing = self._conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
+                    if existing:
+                        row_dict = dict(existing)
+                        row_dict.setdefault("message_count", 0)
+                        row_dict.setdefault("preview", "")
+                        return row_dict
+                    self._conn.execute(
+                        """
+                        INSERT INTO chat_sessions (id, title, title_source, title_locked, mode, model_name, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (sid, clean_title, title_source, title_locked, clean_mode, model_name, now, now),
+                    )
+        except sqlite3.IntegrityError as exc:
+            if "deleted_chat_session_tombstone" in str(exc):
+                return deleted_payload
+            raise
+        if retarget_target is not None:
+            return retarget_target.create_chat_session(
+                session_id=session_id,
+                title=title,
+                mode=mode,
+                model_name=model_name,
             )
-            self._conn.commit()
         return {
             "id": sid,
             "title": clean_title,
@@ -3458,18 +5188,20 @@ class CatalogModel:
             raise ValueError("Sohbet başlığı boş olamaz.")
         clean_title = clean_title[:120]
         now = datetime.now(timezone.utc).isoformat()
-        with self._write_lock:
-            self._check_profile_switch_write_gate()
+        with self.atomic(label="rename_chat_session"):
             retarget = self._resolve_active_catalog()
             if retarget is not self:
-                return retarget.rename_chat_session(session_id=session_id, title=title)
-            cur = self._conn.execute(
-                "UPDATE chat_sessions SET title = ?, title_source = 'user', title_locked = 1, updated_at = ? WHERE id = ?",
-                (clean_title, now, sid),
-            )
-            self._conn.commit()
-            if cur.rowcount == 0:
-                return None
+                retarget_target = retarget
+            else:
+                retarget_target = None
+                cur = self._conn.execute(
+                    "UPDATE chat_sessions SET title = ?, title_source = 'user', title_locked = 1, updated_at = ? WHERE id = ?",
+                    (clean_title, now, sid),
+                )
+                if cur.rowcount == 0:
+                    return None
+        if retarget_target is not None:
+            return retarget_target.rename_chat_session(session_id=session_id, title=title)
         return self.get_chat_session(sid)
 
     def update_auto_chat_title(
@@ -3500,43 +5232,108 @@ class CatalogModel:
         clean_title = clean_title[:120]
         clean_src = str(title_source or "auto_fallback").strip() or "auto_fallback"
         now = datetime.now(timezone.utc).isoformat()
-        with self._write_lock:
-            self._check_profile_switch_write_gate()
+        already_locked = False
+        with self.atomic(label="update_auto_chat_title"):
             retarget = self._resolve_active_catalog()
             if retarget is not self:
-                return retarget.update_auto_chat_title(
-                    session_id=session_id,
-                    title=title,
-                    title_source=title_source,
-                )
-            row = self._conn.execute(
-                "SELECT id, title, title_source, title_locked FROM chat_sessions WHERE id = ?",
-                (sid,),
-            ).fetchone()
-            if not row:
-                return None
-            if bool(row["title_locked"]) or str(row["title_source"] or "") == "user":
-                return self.get_chat_session(sid)
-            self._conn.execute(
-                "UPDATE chat_sessions SET title = ?, title_source = ?, updated_at = ? WHERE id = ?",
-                (clean_title, clean_src, now, sid),
+                retarget_target = retarget
+            else:
+                retarget_target = None
+                row = self._conn.execute(
+                    "SELECT id, title, title_source, title_locked FROM chat_sessions WHERE id = ?",
+                    (sid,),
+                ).fetchone()
+                if not row:
+                    return None
+                if bool(row["title_locked"]) or str(row["title_source"] or "") == "user":
+                    already_locked = True
+                else:
+                    self._conn.execute(
+                        "UPDATE chat_sessions SET title = ?, title_source = ?, updated_at = ? WHERE id = ?",
+                        (clean_title, clean_src, now, sid),
+                    )
+        if retarget_target is not None:
+            return retarget_target.update_auto_chat_title(
+                session_id=session_id,
+                title=title,
+                title_source=title_source,
             )
-            self._conn.commit()
+        _ = already_locked
         return self.get_chat_session(sid)
 
-    def delete_chat_session(self, session_id: str) -> bool:
+    def is_chat_session_deleted(self, session_id: str) -> bool:
+        sid = (session_id or "").strip()
+        if not sid:
+            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM deleted_chat_sessions WHERE session_id = ?",
+            (sid,),
+        ).fetchone()
+        return row is not None
+
+    def delete_chat_session(self, session_id: str, *, retry_budget_sec: float = 0.8) -> bool:
         target = self._prepare_write_target()
         if target is not self:
-            return target.delete_chat_session(session_id=session_id)
+            return target.delete_chat_session(session_id=session_id, retry_budget_sec=retry_budget_sec)
         sid = (session_id or "").strip()
-        with self._write_lock:
-            self._check_profile_switch_write_gate()
-            retarget = self._resolve_active_catalog()
-            if retarget is not self:
-                return retarget.delete_chat_session(session_id=session_id)
-            cur = self._conn.execute("DELETE FROM chat_sessions WHERE id = ?", (sid,))
-            self._conn.commit()
-            return cur.rowcount > 0
+        if not sid:
+            return False
+        deadline = time.monotonic() + max(0.05, float(retry_budget_sec))
+        attempt_busy_ms = max(40, min(120, int(max(0.05, float(retry_budget_sec)) * 250)))
+        sleep_sec = 0.015
+        while True:
+            try:
+                with self._write_lock:
+                    self._check_profile_switch_write_gate()
+                    retarget = self._resolve_active_catalog()
+                    if retarget is not self:
+                        return retarget.delete_chat_session(session_id=session_id, retry_budget_sec=retry_budget_sec)
+                    prev_timeout_row = self._conn.execute("PRAGMA busy_timeout").fetchone()
+                    prev_timeout_ms = int(prev_timeout_row[0]) if prev_timeout_row else 30000
+                    self._conn.execute(f"PRAGMA busy_timeout = {attempt_busy_ms};")
+                    try:
+                        with self.atomic(label="delete_chat_session"):
+                            cur = self._conn.execute("DELETE FROM chat_sessions WHERE id = ?", (sid,))
+                            deleted = cur.rowcount > 0
+                            if deleted:
+                                now = datetime.now(timezone.utc).isoformat()
+                                self._conn.execute(
+                                    """
+                                    INSERT INTO deleted_chat_sessions (session_id, deleted_at)
+                                    VALUES (?, ?)
+                                    ON CONFLICT(session_id) DO UPDATE SET deleted_at = excluded.deleted_at
+                                    """,
+                                    (sid, now),
+                                )
+                                self._conn.execute(
+                                    """
+                                    UPDATE task_runs
+                                    SET status = CASE WHEN status IN ('pending', 'running') THEN 'cancelled' ELSE status END,
+                                        cancel_requested = 1,
+                                        error_message = COALESCE(error_message, 'Sohbet kullanıcı tarafından silindi.'),
+                                        updated_at = ?,
+                                        finished_at = COALESCE(finished_at, ?)
+                                    WHERE session_id = ? AND status IN ('pending', 'running')
+                                    """,
+                                    (now, now, sid),
+                                )
+                            return deleted
+                    finally:
+                        try:
+                            if not getattr(self._conn, "_closed", False):
+                                self._conn.execute(f"PRAGMA busy_timeout = {prev_timeout_ms};")
+                        except Exception:
+                            pass
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_lock_error(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise CatalogBusyError(
+                        f"Veritabanı yazma kilidi geçici olarak meşgul olduğu için sohbet silinemedi ({sid}): {exc}"
+                    ) from exc
+                time.sleep(min(sleep_sec, max(0.005, remaining)))
+                sleep_sec = min(0.05, sleep_sec * 1.5)
 
     def append_chat_message(
         self,
@@ -3584,82 +5381,118 @@ class CatalogModel:
         clean_role = "user" if role == "user" else "assistant"
         clean_status = str(status or "completed").strip() or "completed"
         clean_cards = list(interactive_cards or [])
-        with self._write_lock:
-            self._check_profile_switch_write_gate()
-            retarget = self._resolve_active_catalog()
-            if retarget is not self:
-                return retarget.append_chat_message(
-                    session_id=session_id,
-                    role=role,
-                    content=content,
-                    mode=mode,
-                    meta=meta,
-                    provider_used=provider_used,
-                    thinking=thinking,
-                    citations=citations,
-                    notes=notes,
-                    executed_scripts=executed_scripts,
-                    file_exports=file_exports,
-                    model_name=model_name,
-                    status=status,
-                    coverage=coverage,
-                    calculations=calculations,
-                    warnings=warnings,
-                    interactive_cards=interactive_cards,
-                )
-            sess = self._conn.execute(
-                "SELECT id, title, title_source, title_locked, mode, model_name FROM chat_sessions WHERE id = ?",
-                (sid,),
-            ).fetchone()
-            if not sess:
-                init_title = self._derive_chat_title(content) if clean_role == "user" else "Yeni sohbet"
-                self._conn.execute(
-                    "INSERT INTO chat_sessions (id, title, title_source, title_locked, mode, model_name, created_at, updated_at) VALUES (?, ?, 'provisional', 0, ?, ?, ?, ?)",
-                    (sid, init_title, (mode or "assistant"), model_name, now, now),
-                )
-            else:
-                new_title = sess["title"]
-                is_locked = bool(sess["title_locked"]) or str(sess["title_source"] or "") == "user"
-                if (
-                    clean_role == "user"
-                    and not is_locked
-                    and (not new_title or new_title == "Yeni sohbet")
-                ):
-                    new_title = self._derive_chat_title(content)
-                self._conn.execute(
-                    "UPDATE chat_sessions SET title = ?, mode = COALESCE(?, mode), model_name = COALESCE(?, model_name), updated_at = ? WHERE id = ?",
-                    (new_title, mode, model_name, now, sid),
-                )
-            cur = self._conn.execute(
-                """
-                INSERT INTO chat_messages (
-                    session_id, role, content, mode, meta, provider_used, thinking,
-                    citations_json, notes_json, executed_scripts_json, file_exports_json,
-                    status, coverage_json, calculations_json, warnings_json, interactive_cards_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    sid,
-                    clean_role,
-                    content or "",
-                    mode,
-                    meta,
-                    provider_used,
-                    thinking or "",
-                    json.dumps(citations or [], ensure_ascii=False),
-                    json.dumps(notes or [], ensure_ascii=False),
-                    json.dumps(executed_scripts or [], ensure_ascii=False),
-                    json.dumps(file_exports or [], ensure_ascii=False),
-                    clean_status,
-                    json.dumps(coverage or {}, ensure_ascii=False),
-                    json.dumps(calculations or [], ensure_ascii=False),
-                    json.dumps(warnings or [], ensure_ascii=False),
-                    json.dumps(clean_cards, ensure_ascii=False),
-                    now,
-                ),
+        deleted_msg_payload = {
+            "id": None,
+            "session_id": sid,
+            "role": clean_role,
+            "content": "",
+            "mode": mode,
+            "meta": meta,
+            "provider_used": provider_used,
+            "thinking": "",
+            "citations": [],
+            "notes": [],
+            "executed_scripts": [],
+            "file_exports": [],
+            "status": "cancelled",
+            "coverage": {},
+            "calculations": [],
+            "warnings": [],
+            "interactive_cards": [],
+            "created_at": now,
+            "deleted": True,
+            "ignored_deleted": True,
+        }
+        try:
+            with self.atomic(label="append_chat_message"):
+                retarget = self._resolve_active_catalog()
+                if retarget is not self:
+                    retarget_target = retarget
+                    msg_id = 0
+                else:
+                    retarget_target = None
+                    tomb = self._conn.execute(
+                        "SELECT deleted_at FROM deleted_chat_sessions WHERE session_id = ?",
+                        (sid,),
+                    ).fetchone()
+                    if tomb:
+                        return deleted_msg_payload
+                    sess = self._conn.execute(
+                        "SELECT id, title, title_source, title_locked, mode, model_name FROM chat_sessions WHERE id = ?",
+                        (sid,),
+                    ).fetchone()
+                    if not sess:
+                        init_title = self._derive_chat_title(content) if clean_role == "user" else "Yeni sohbet"
+                        self._conn.execute(
+                            "INSERT INTO chat_sessions (id, title, title_source, title_locked, mode, model_name, created_at, updated_at) VALUES (?, ?, 'provisional', 0, ?, ?, ?, ?)",
+                            (sid, init_title, (mode or "assistant"), model_name, now, now),
+                        )
+                    else:
+                        new_title = sess["title"]
+                        is_locked = bool(sess["title_locked"]) or str(sess["title_source"] or "") == "user"
+                        if (
+                            clean_role == "user"
+                            and not is_locked
+                            and (not new_title or new_title == "Yeni sohbet")
+                        ):
+                            new_title = self._derive_chat_title(content)
+                        self._conn.execute(
+                            "UPDATE chat_sessions SET title = ?, mode = COALESCE(?, mode), model_name = COALESCE(?, model_name), updated_at = ? WHERE id = ?",
+                            (new_title, mode, model_name, now, sid),
+                        )
+                    cur = self._conn.execute(
+                        """
+                        INSERT INTO chat_messages (
+                            session_id, role, content, mode, meta, provider_used, thinking,
+                            citations_json, notes_json, executed_scripts_json, file_exports_json,
+                            status, coverage_json, calculations_json, warnings_json, interactive_cards_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            sid,
+                            clean_role,
+                            content or "",
+                            mode,
+                            meta,
+                            provider_used,
+                            thinking or "",
+                            json.dumps(citations or [], ensure_ascii=False),
+                            json.dumps(notes or [], ensure_ascii=False),
+                            json.dumps(executed_scripts or [], ensure_ascii=False),
+                            json.dumps(file_exports or [], ensure_ascii=False),
+                            clean_status,
+                            json.dumps(coverage or {}, ensure_ascii=False),
+                            json.dumps(calculations or [], ensure_ascii=False),
+                            json.dumps(warnings or [], ensure_ascii=False),
+                            json.dumps(clean_cards, ensure_ascii=False),
+                            now,
+                        ),
+                    )
+                    msg_id = int(cur.lastrowid)
+        except sqlite3.IntegrityError as exc:
+            if "deleted_chat_session_tombstone" in str(exc):
+                return deleted_msg_payload
+            raise
+        if retarget_target is not None:
+            return retarget_target.append_chat_message(
+                session_id=session_id,
+                role=role,
+                content=content,
+                mode=mode,
+                meta=meta,
+                provider_used=provider_used,
+                thinking=thinking,
+                citations=citations,
+                notes=notes,
+                executed_scripts=executed_scripts,
+                file_exports=file_exports,
+                model_name=model_name,
+                status=status,
+                coverage=coverage,
+                calculations=calculations,
+                warnings=warnings,
+                interactive_cards=interactive_cards,
             )
-            self._conn.commit()
-            msg_id = int(cur.lastrowid)
         return {
             "id": msg_id,
             "session_id": sid,
@@ -3690,23 +5523,27 @@ class CatalogModel:
         target = self._prepare_write_target()
         if target is not self:
             return target.update_chat_message_cards(message_id, interactive_cards, status=status)
-        with self._write_lock:
-            self._check_profile_switch_write_gate()
+        with self.atomic(label="update_chat_message_cards"):
             retarget = self._resolve_active_catalog()
             if retarget is not self:
-                return retarget.update_chat_message_cards(message_id, interactive_cards, status=status)
-            if status is not None:
-                cur = self._conn.execute(
-                    "UPDATE chat_messages SET interactive_cards_json = ?, status = ? WHERE id = ?",
-                    (json.dumps(interactive_cards or [], ensure_ascii=False), str(status), int(message_id)),
-                )
+                retarget_target = retarget
+                updated = False
             else:
-                cur = self._conn.execute(
-                    "UPDATE chat_messages SET interactive_cards_json = ? WHERE id = ?",
-                    (json.dumps(interactive_cards or [], ensure_ascii=False), int(message_id)),
-                )
-            self._conn.commit()
-            return cur.rowcount > 0
+                retarget_target = None
+                if status is not None:
+                    cur = self._conn.execute(
+                        "UPDATE chat_messages SET interactive_cards_json = ?, status = ? WHERE id = ?",
+                        (json.dumps(interactive_cards or [], ensure_ascii=False), str(status), int(message_id)),
+                    )
+                else:
+                    cur = self._conn.execute(
+                        "UPDATE chat_messages SET interactive_cards_json = ? WHERE id = ?",
+                        (json.dumps(interactive_cards or [], ensure_ascii=False), int(message_id)),
+                    )
+                updated = cur.rowcount > 0
+        if retarget_target is not None:
+            return retarget_target.update_chat_message_cards(message_id, interactive_cards, status=status)
+        return updated
 
     def get_recent_chat_history(self, session_id: str, limit_messages: int = 8) -> list[dict[str, str]]:
         sid = (session_id or "").strip()
@@ -4396,18 +6233,20 @@ class CatalogModel:
                 (int(doc_id), int(version_id), int(after_chunk_index), safe_limit),
             ).fetchall()
         else:
+            ver_sql = self._searchable_version_sql("d", "c")
             rows = self._conn.execute(
-                """
-                SELECT * FROM chunks
-                WHERE doc_id = ? AND chunk_index > ?
+                f"""
+                SELECT c.* FROM chunks c
+                JOIN documents d ON d.id = c.doc_id
+                WHERE c.doc_id = ? AND c.chunk_index > ? AND d.is_deleted = 0
                   AND (
-                    version_id IS NULL
-                    OR version_id IN (SELECT id FROM document_versions WHERE doc_id = ? AND is_active = 1)
+                    (c.version_id IS NULL AND COALESCE(d.vector_status, 'unmeasured') != 'activation_pending')
+                    OR {ver_sql}
                   )
-                ORDER BY chunk_index ASC, id ASC
+                ORDER BY c.chunk_index ASC, c.id ASC
                 LIMIT ?
                 """,
-                (int(doc_id), int(after_chunk_index), int(doc_id), safe_limit),
+                (int(doc_id), int(after_chunk_index), safe_limit),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -4431,19 +6270,197 @@ class CatalogModel:
                 (int(doc_id), int(version_id), int(after_id), safe_limit),
             ).fetchall()
         else:
+            ver_sql = self._searchable_version_sql("d", "cl")
             rows = self._conn.execute(
-                """
-                SELECT * FROM cells
-                WHERE doc_id = ? AND id > ?
+                f"""
+                SELECT cl.* FROM cells cl
+                JOIN documents d ON d.id = cl.doc_id
+                WHERE cl.doc_id = ? AND cl.id > ? AND d.is_deleted = 0
                   AND (
-                    version_id IS NULL
-                    OR version_id IN (SELECT id FROM document_versions WHERE doc_id = ? AND is_active = 1)
+                    (cl.version_id IS NULL AND COALESCE(d.vector_status, 'unmeasured') != 'activation_pending')
+                    OR {ver_sql}
                   )
-                ORDER BY id ASC
+                ORDER BY cl.id ASC
                 LIMIT ?
                 """,
-                (int(doc_id), int(after_id), int(doc_id), safe_limit),
+                (int(doc_id), int(after_id), safe_limit),
             ).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_cells_for_doc_version(self, doc_id: int, version_id: Optional[int] = None) -> bool:
+        if version_id is not None:
+            row = self._conn.execute(
+                "SELECT 1 FROM cells WHERE doc_id = ? AND (version_id = ? OR version_id IS NULL) LIMIT 1",
+                (int(doc_id), int(version_id)),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT 1 FROM cells WHERE doc_id = ? LIMIT 1",
+                (int(doc_id),),
+            ).fetchone()
+        return row is not None
+
+    def get_sheet_coord_offsets(
+        self,
+        doc_id: int,
+        version_id: Optional[int],
+        *,
+        sheet_name: str,
+    ) -> tuple[int, int]:
+        """Sayfadaki hücrelerin 0-tabanlı mı (1, 1) yoksa 1-tabanlı mı (0, 0) koordinatlandığını döner."""
+        if not sheet_name:
+            return (1, 1)
+        ver_clause = "(version_id = ? OR version_id IS NULL)" if version_id is not None else "1=1"
+        params: list[Any] = [int(doc_id)]
+        if version_id is not None:
+            params.append(int(version_id))
+        params.append(str(sheet_name))
+        row = self._conn.execute(
+            f"""
+            SELECT MIN(row_index) AS min_r, MIN(col_index) AS min_c
+            FROM cells
+            WHERE doc_id = ? AND {ver_clause} AND sheet_name = ?
+            """,
+            params,
+        ).fetchone()
+        if not row or row["min_r"] is None or row["min_c"] is None:
+            return (1, 1)
+        min_r = int(row["min_r"])
+        min_c = int(row["min_c"])
+        is_zero = (min_r == 0 or min_c == 0)
+        return (1, 1) if is_zero else (0, 0)
+
+    def get_cells_for_claim_verification(
+        self,
+        doc_id: int,
+        version_id: Optional[int],
+        *,
+        sheet_name: str,
+        cell_addresses: Sequence[str] = (),
+        cell_ids: Sequence[int] = (),
+        raw_row_index: Optional[int] = None,
+        row_num: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """Belirli belge sürümü, sayfa adı ve gerçek hücre kimliği/koordinatına ait tek satırın tüm hücrelerini döner."""
+        if not sheet_name:
+            return []
+        ver_clause = "(version_id = ? OR version_id IS NULL)" if version_id is not None else "1=1"
+        base_params: list[Any] = [int(doc_id)]
+        if version_id is not None:
+            base_params.append(int(version_id))
+        base_params.append(str(sheet_name))
+
+        valid_ids = [int(cid) for cid in cell_ids if cid is not None and int(cid) > 0]
+        a1_addrs = [
+            str(a).strip().upper()
+            for a in cell_addresses
+            if re.fullmatch(r"[A-Za-z]{1,3}\d+", str(a or "").strip())
+        ]
+        matched_rows: list[int] = []
+        if valid_ids:
+            uniq_ids = list(dict.fromkeys(valid_ids))
+            ph = ",".join("?" for _ in uniq_ids)
+            rows_r = self._conn.execute(
+                f"""
+                SELECT id, row_index FROM cells
+                WHERE doc_id = ? AND {ver_clause} AND sheet_name = ? AND id IN ({ph})
+                """,
+                (*base_params, *uniq_ids),
+            ).fetchall()
+            found_ids = {int(r["id"]) for r in rows_r if r["id"] is not None}
+            found_rows = sorted({int(r["row_index"]) for r in rows_r if r["row_index"] is not None})
+            if len(found_ids) != len(uniq_ids) or len(found_rows) != 1:
+                return []
+            matched_rows = found_rows
+        elif a1_addrs:
+            ph = ",".join("?" for _ in a1_addrs)
+            rows_r = self._conn.execute(
+                f"""
+                SELECT DISTINCT row_index FROM cells
+                WHERE doc_id = ? AND {ver_clause} AND sheet_name = ? AND UPPER(cell_address) IN ({ph})
+                """,
+                (*base_params, *a1_addrs),
+            ).fetchall()
+            matched_rows = [int(r["row_index"]) for r in rows_r if r["row_index"] is not None]
+        elif raw_row_index is not None:
+            rows_r = self._conn.execute(
+                f"""
+                SELECT DISTINCT row_index FROM cells
+                WHERE doc_id = ? AND {ver_clause} AND sheet_name = ? AND row_index = ?
+                """,
+                (*base_params, int(raw_row_index)),
+            ).fetchall()
+            matched_rows = [int(r["row_index"]) for r in rows_r if r["row_index"] is not None]
+        else:
+            rc_rows: list[int] = []
+            for a in cell_addresses:
+                m_rc = re.fullmatch(r"R(\d+)C(\d+)", str(a or "").strip(), re.IGNORECASE)
+                if m_rc:
+                    rc_rows.append(int(m_rc.group(1)))
+            target_disp_row = rc_rows[0] if rc_rows else row_num
+            if target_disp_row is not None:
+                row_off, _ = self.get_sheet_coord_offsets(
+                    int(doc_id),
+                    version_id,
+                    sheet_name=sheet_name,
+                )
+                target_row_idx = int(target_disp_row) - row_off
+                rows_r = self._conn.execute(
+                    f"""
+                    SELECT DISTINCT row_index FROM cells
+                    WHERE doc_id = ? AND {ver_clause} AND sheet_name = ? AND row_index = ?
+                    """,
+                    (*base_params, target_row_idx),
+                ).fetchall()
+                matched_rows = [int(r["row_index"]) for r in rows_r if r["row_index"] is not None]
+
+        if not matched_rows:
+            return []
+        r_ph = ",".join("?" for _ in matched_rows)
+        cell_rows = self._conn.execute(
+            f"""
+            SELECT * FROM cells
+            WHERE doc_id = ? AND {ver_clause} AND sheet_name = ? AND row_index IN ({r_ph})
+            ORDER BY row_index ASC, col_index ASC
+            """,
+            (*base_params, *matched_rows),
+        ).fetchall()
+        return [dict(r) for r in cell_rows]
+
+    def get_sheet_header_row_cells(
+        self,
+        doc_id: int,
+        version_id: Optional[int],
+        *,
+        sheet_name: str,
+    ) -> list[dict[str, Any]]:
+        """Belirli belge sürümü ve sayfadaki ilk satırın (olası başlık satırı) hücrelerini döner."""
+        if not sheet_name:
+            return []
+        ver_clause = "(version_id = ? OR version_id IS NULL)" if version_id is not None else "1=1"
+        base_params: list[Any] = [int(doc_id)]
+        if version_id is not None:
+            base_params.append(int(version_id))
+        base_params.append(str(sheet_name))
+        min_r_row = self._conn.execute(
+            f"""
+            SELECT MIN(row_index) AS min_r
+            FROM cells
+            WHERE doc_id = ? AND {ver_clause} AND sheet_name = ?
+            """,
+            tuple(base_params),
+        ).fetchone()
+        if not min_r_row or min_r_row["min_r"] is None:
+            return []
+        min_r = int(min_r_row["min_r"])
+        rows = self._conn.execute(
+            f"""
+            SELECT * FROM cells
+            WHERE doc_id = ? AND {ver_clause} AND sheet_name = ? AND row_index = ?
+            ORDER BY col_index ASC
+            """,
+            (*base_params, min_r),
+        ).fetchall()
         return [dict(r) for r in rows]
 
     def search_fts5_doc_ids(
@@ -4451,11 +6468,13 @@ class CatalogModel:
         queries: Sequence[str],
         *,
         limit: int = 2000,
+        require_all_tokens: bool = False,
     ) -> dict[int, float]:
         """Toplu aday keşfi için FTS5 üzerinden belge ID ve skor haritası döner (50 sınırı yok)."""
         safe_limit = max(1, min(10000, int(limit)))
         scores: dict[int, float] = {}
         cur = self._conn.cursor()
+        ver_sql = self._searchable_version_sql("d", "c")
         for raw_q in queries:
             q_str = str(raw_q or "").strip()
             if not q_str:
@@ -4468,29 +6487,45 @@ class CatalogModel:
             tokens = [t for t in tokens if len(t) >= 2]
             if not tokens:
                 continue
+            token_groups: list[str] = []
             fts_parts: list[str] = []
             for tok in tokens[:12]:
                 norm_t = normalize_turkish(tok)
                 if tok.isdigit() and len(tok) >= 3:
-                    fts_parts.append(f'"{tok}"')
+                    alts = [f'"{tok}"']
                 else:
-                    fts_parts.append(f'"{tok}"*')
+                    alts = [f'"{tok}"*']
                     if norm_t and norm_t != tok:
-                        fts_parts.append(f'"{norm_t}"*')
+                        alts.append(f'"{norm_t}"*')
+                fts_parts.extend(alts)
+                unique_alts = list(dict.fromkeys(alts))
+                if len(unique_alts) == 1:
+                    token_groups.append(unique_alts[0])
+                else:
+                    token_groups.append("(" + " OR ".join(unique_alts) + ")")
             if not fts_parts:
                 continue
-            expr = " OR ".join(dict.fromkeys(fts_parts))
+            expr = (
+                " AND ".join(token_groups)
+                if (require_all_tokens and token_groups)
+                else " OR ".join(dict.fromkeys(fts_parts))
+            )
             try:
                 rows = cur.execute(
-                    """
-                    SELECT c.doc_id, MIN(bm25(chunks_fts)) AS best_bm25
-                    FROM chunks_fts
-                    JOIN chunks c ON chunks_fts.rowid = c.id
+                    f"""
+                    WITH fts_hits AS MATERIALIZED (
+                        SELECT rowid AS cid, bm25(chunks_fts) AS row_bm25
+                        FROM chunks_fts
+                        WHERE chunks_fts MATCH ?
+                    )
+                    SELECT c.doc_id, MIN(fts_hits.row_bm25) AS best_bm25
+                    FROM fts_hits
+                    JOIN chunks c ON fts_hits.cid = c.id
                     JOIN documents d ON c.doc_id = d.id
-                    WHERE chunks_fts MATCH ? AND d.is_deleted = 0
+                    WHERE d.is_deleted = 0
                       AND (
-                        c.version_id IS NULL
-                        OR c.version_id IN (SELECT id FROM document_versions WHERE is_active = 1)
+                        (c.version_id IS NULL AND COALESCE(d.vector_status, 'unmeasured') != 'activation_pending')
+                        OR {ver_sql}
                       )
                     GROUP BY c.doc_id
                     ORDER BY best_bm25 ASC
@@ -4508,52 +6543,166 @@ class CatalogModel:
                     scores[did] = sc
         return scores
 
+    def _build_cells_search_query(
+        self,
+        tokens: Sequence[str],
+        *,
+        limit: int = 2000,
+        require_all_tokens: bool = False,
+    ) -> Optional[tuple[str, tuple[Any, ...]]]:
+        """cells_fts Türkçe-normalizasyonlu indeks sorgusunu ve parametrelerini oluşturur."""
+        norm_tokens: list[str] = []
+        for t in tokens:
+            nt = normalize_turkish(str(t or "").strip())
+            if not nt:
+                continue
+            parts = [p for p in re.findall(r"[a-z0-9]+", nt) if len(p) >= 2]
+            if parts:
+                norm_tokens.extend(parts)
+            else:
+                compact = re.sub(r"[^a-z0-9]", "", nt)
+                if len(compact) >= 2:
+                    norm_tokens.append(compact)
+        clean_tokens = list(dict.fromkeys(norm_tokens))[:24]
+        if not clean_tokens:
+            return None
+        safe_limit = max(1, min(10000, int(limit)))
+        ver_sql = self._searchable_version_sql("d", "cl")
+
+        if require_all_tokens:
+            req_tokens = clean_tokens[:12]
+            fts_match = " OR ".join(f'"{tok}"*' for tok in req_tokens)
+            having_clauses = [
+                "SUM(CASE WHEN hits.norm_value LIKE ? THEN 1 ELSE 0 END) > 0"
+                for _ in req_tokens
+            ]
+            having_sql = " AND ".join(having_clauses)
+            params: list[Any] = [fts_match, *[f"%{tok}%" for tok in req_tokens], safe_limit]
+            sql = f"""
+                WITH hits AS MATERIALIZED (
+                    SELECT rowid AS cid, norm_value
+                    FROM cells_fts
+                    WHERE norm_value MATCH ?
+                )
+                SELECT cl.doc_id, COUNT(*) AS hit_cnt
+                FROM hits
+                JOIN cells cl ON cl.id = hits.cid
+                JOIN documents d ON d.id = cl.doc_id
+                WHERE d.is_deleted = 0
+                  AND (
+                    (cl.version_id IS NULL AND COALESCE(d.vector_status, 'unmeasured') != 'activation_pending')
+                    OR {ver_sql}
+                  )
+                GROUP BY cl.doc_id
+                HAVING {having_sql}
+                ORDER BY hit_cnt DESC
+                LIMIT ?
+            """
+            return sql, tuple(params)
+
+        fts_match = " OR ".join(f'"{tok}"*' for tok in clean_tokens)
+        sql = f"""
+            WITH hits AS MATERIALIZED (
+                SELECT rowid AS cid
+                FROM cells_fts
+                WHERE cells_fts MATCH ?
+            )
+            SELECT cl.doc_id, COUNT(*) AS hit_cnt
+            FROM hits
+            JOIN cells cl ON cl.id = hits.cid
+            JOIN documents d ON d.id = cl.doc_id
+            WHERE d.is_deleted = 0
+              AND (
+                (cl.version_id IS NULL AND COALESCE(d.vector_status, 'unmeasured') != 'activation_pending')
+                OR {ver_sql}
+              )
+            GROUP BY cl.doc_id
+            ORDER BY hit_cnt DESC
+            LIMIT ?
+        """
+        return sql, (fts_match, safe_limit)
+
+    def explain_cells_search_plan(
+        self,
+        tokens: Sequence[str],
+        *,
+        limit: int = 2000,
+        require_all_tokens: bool = False,
+    ) -> list[dict[str, Any]]:
+        """search_cells_doc_ids sorgusunun SQLite EXPLAIN QUERY PLAN çıktısını döner."""
+        built = self._build_cells_search_query(
+            tokens,
+            limit=limit,
+            require_all_tokens=require_all_tokens,
+        )
+        if not built:
+            return []
+        sql, params = built
+        rows = self._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+        return [dict(r) for r in rows]
+
     def search_cells_doc_ids(
         self,
         tokens: Sequence[str],
         *,
         limit: int = 2000,
+        require_all_tokens: bool = False,
     ) -> dict[int, float]:
-        """Excel hücreleri ve sütun başlıklarında token araması yaparak belge ID'lerini döner."""
-        clean_tokens: list[str] = []
+        """Excel hücreleri ve sütun başlıklarında Türkçe-normalizasyonlu indeksli aramayla belge ID'lerini döner."""
+        built = self._build_cells_search_query(
+            tokens,
+            limit=limit,
+            require_all_tokens=require_all_tokens,
+        )
+        if not built:
+            return {}
+        sql, params = built
+        try:
+            rows = self._conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        return {int(r["doc_id"]): round(1.0 + min(5.0, float(r["hit_cnt"]) * 0.1), 4) for r in rows}
+
+    def search_filename_doc_ids(
+        self,
+        tokens: Sequence[str],
+        *,
+        limit: int = 50,
+    ) -> dict[int, float]:
+        """Belge gövdesini veya hücrelerini okumadan yalnızca dosya adından aday belge ID'lerini döner."""
+        token_pairs: list[tuple[str, ...]] = []
         for t in tokens:
             s = str(t or "").strip().lower()
-            if len(s) >= 2:
-                clean_tokens.append(s)
-                nt = normalize_turkish(s)
-                if nt and nt != s:
-                    clean_tokens.append(nt)
-        clean_tokens = list(dict.fromkeys(clean_tokens))[:24]
-        if not clean_tokens:
+            if len(s) < 2:
+                continue
+            alts = [s]
+            nt = normalize_turkish(s)
+            if nt and nt != s:
+                alts.append(nt)
+            token_pairs.append(tuple(dict.fromkeys(alts)))
+        if not token_pairs:
             return {}
-        safe_limit = max(1, min(10000, int(limit)))
-        likes = " OR ".join(
-            ["(LOWER(COALESCE(cl.raw_value, '')) LIKE ? OR LOWER(COALESCE(cl.column_header, '')) LIKE ?)"]
-            * len(clean_tokens)
-        )
+        safe_limit = max(1, min(1000, int(limit)))
+        conds: list[str] = []
         params: list[Any] = []
-        for tok in clean_tokens:
-            pat = f"%{tok}%"
-            params.extend([pat, pat])
+        for alts in token_pairs[:12]:
+            sub = " OR ".join(["LOWER(COALESCE(d.file_name, '')) LIKE ?"] * len(alts))
+            conds.append(f"({sub})")
+            for a in alts:
+                params.append(f"%{a}%")
         params.append(safe_limit)
         rows = self._conn.execute(
             f"""
-            SELECT cl.doc_id, COUNT(*) AS hit_cnt
-            FROM cells cl
-            JOIN documents d ON d.id = cl.doc_id
+            SELECT d.id
+            FROM documents d
             WHERE d.is_deleted = 0
-              AND (
-                cl.version_id IS NULL
-                OR cl.version_id IN (SELECT id FROM document_versions WHERE is_active = 1)
-              )
-              AND ({likes})
-            GROUP BY cl.doc_id
-            ORDER BY hit_cnt DESC
+              AND {' AND '.join(conds)}
+            ORDER BY d.id ASC
             LIMIT ?
             """,
             tuple(params),
         ).fetchall()
-        return {int(r["doc_id"]): round(1.0 + min(5.0, float(r["hit_cnt"]) * 0.1), 4) for r in rows}
+        return {int(r["id"]): 1.0 for r in rows}
 
     @staticmethod
     def _bulk_plan_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -5073,12 +7222,1499 @@ class CatalogModel:
                 (str(task_id),),
             )
 
+    # ------------------------------------------------------------------------
+    # Arşiv İşlemleri, Kalıcı Kaynaklar, Çalışma İlerlemesi ve Kuyruk Katmanı
+    # ------------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_source_root(root_path: Path | str) -> str:
+        raw = str(root_path or "").strip()
+        if raw.startswith(r"\\") or raw.startswith("//"):
+            return os.path.normpath(raw).rstrip("\\/") or raw
+        try:
+            return str(Path(raw).expanduser().resolve())
+        except Exception:
+            return os.path.normpath(raw)
+
+    def resolve_source_id_for_path(self, file_path: Path | str) -> Optional[str]:
+        try:
+            norm_file = Path(str(file_path)).resolve()
+        except Exception:
+            norm_file = Path(str(file_path))
+        rows = self._conn.execute(
+            "SELECT source_id, root_path FROM archive_sources WHERE is_active = 1 ORDER BY LENGTH(root_path) DESC"
+        ).fetchall()
+        for r in rows:
+            try:
+                root_p = Path(str(r["root_path"])).resolve()
+                if norm_file == root_p or norm_file.is_relative_to(root_p):
+                    return str(r["source_id"])
+            except Exception:
+                rp = str(r["root_path"]).rstrip("\\/").lower()
+                if rp and str(norm_file).lower().startswith(rp):
+                    return str(r["source_id"])
+        return None
+
+    def upsert_archive_source(
+        self,
+        *,
+        root_path: Path | str,
+        name: Optional[str] = None,
+        source_id: Optional[str] = None,
+        source_type: Optional[str] = None,
+        read_only: bool = True,
+        is_active: bool = True,
+        watch_enabled: bool = True,
+        watch_mode: str = "polling",
+        max_detection_interval_sec: Optional[float] = None,
+        status: str = "online",
+        last_error: Optional[str] = None,
+    ) -> dict[str, Any]:
+        if not read_only:
+            raise ValueError("Arşiv kaynakları salt okunur (read_only=True) olmalıdır.")
+        norm_root = self._normalize_source_root(root_path)
+        now = datetime.now(timezone.utc).isoformat()
+        inferred_type = source_type or ("unc" if (norm_root.startswith(r"\\") or norm_root.startswith("//")) else "local")
+        inferred_name = (name or Path(norm_root).name or norm_root).strip()
+        existing = self._conn.execute(
+            "SELECT * FROM archive_sources WHERE LOWER(root_path) = LOWER(?)",
+            (norm_root,),
+        ).fetchone()
+        if existing:
+            sid = str(existing["source_id"])
+            self._conn.execute(
+                """
+                UPDATE archive_sources
+                SET name = ?, source_type = ?, read_only = 1, is_active = ?,
+                    watch_enabled = ?, watch_mode = ?, max_detection_interval_sec = COALESCE(?, max_detection_interval_sec),
+                    status = ?, last_error = ?, updated_at = ?
+                WHERE source_id = ?
+                """,
+                (
+                    inferred_name,
+                    inferred_type,
+                    1 if is_active else 0,
+                    1 if watch_enabled else 0,
+                    watch_mode,
+                    max_detection_interval_sec,
+                    status,
+                    last_error,
+                    now,
+                    sid,
+                ),
+            )
+            self._conn.commit()
+        else:
+            digest = hashlib.sha1(norm_root.lower().encode("utf-8")).hexdigest()[:10]
+            sid = source_id or f"src_{digest}"
+            self._conn.execute(
+                """
+                INSERT INTO archive_sources (
+                    source_id, name, root_path, source_type, read_only, is_active,
+                    watch_enabled, watch_mode, max_detection_interval_sec, status,
+                    last_error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sid,
+                    inferred_name,
+                    norm_root,
+                    inferred_type,
+                    1 if is_active else 0,
+                    1 if watch_enabled else 0,
+                    watch_mode,
+                    max_detection_interval_sec,
+                    status,
+                    last_error,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        row = self._conn.execute("SELECT * FROM archive_sources WHERE source_id = ?", (sid,)).fetchone()
+        return dict(row) if row else {"source_id": sid, "root_path": norm_root}
+
+    def update_archive_source_state(
+        self,
+        source_id: str,
+        *,
+        status: Optional[str] = None,
+        watch_mode: Optional[str] = None,
+        max_detection_interval_sec: Optional[float] = None,
+        last_scan_at: Optional[str] = None,
+        last_success_scan_at: Optional[str] = None,
+        last_event_at: Optional[str] = None,
+        last_reconcile_at: Optional[str] = None,
+        last_error: Optional[str] = "__KEEP__",
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        updates = ["updated_at = ?"]
+        params: list[Any] = [now]
+        for col, val in (
+            ("status", status),
+            ("watch_mode", watch_mode),
+            ("max_detection_interval_sec", max_detection_interval_sec),
+            ("last_scan_at", last_scan_at),
+            ("last_success_scan_at", last_success_scan_at),
+            ("last_event_at", last_event_at),
+            ("last_reconcile_at", last_reconcile_at),
+        ):
+            if val is not None:
+                updates.append(f"{col} = ?")
+                params.append(val)
+        if last_error != "__KEEP__":
+            updates.append("last_error = ?")
+            params.append(last_error)
+        params.append(source_id)
+        self._conn.execute(
+            f"UPDATE archive_sources SET {', '.join(updates)} WHERE source_id = ?",
+            tuple(params),
+        )
+        self._conn.commit()
+
+    def list_archive_sources(self, active_only: bool = True) -> list[dict[str, Any]]:
+        where = "WHERE is_active = 1" if active_only else ""
+        rows = self._conn.execute(f"SELECT * FROM archive_sources {where} ORDER BY created_at ASC, source_id ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def record_document_vector_status(
+        self,
+        doc_id: int,
+        version_id: Optional[int],
+        *,
+        vector_status: str,
+        vector_model: Optional[str] = None,
+        vector_dim: Optional[int] = None,
+        vector_digest: Optional[str] = None,
+        points_expected: int = 0,
+        points_written: int = 0,
+        vector_error: Optional[str] = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat() if vector_status == "synced" else None
+        self._conn.execute(
+            """
+            UPDATE documents
+            SET vector_status = ?,
+                vector_model = COALESCE(?, vector_model),
+                vector_dim = COALESCE(?, vector_dim),
+                vector_digest = COALESCE(?, vector_digest),
+                vector_points_expected = ?,
+                vector_points_written = ?,
+                vector_verified_at = COALESCE(?, vector_verified_at),
+                vector_error = ?
+            WHERE id = ?
+            """,
+            (
+                vector_status,
+                vector_model,
+                vector_dim,
+                vector_digest,
+                int(points_expected),
+                int(points_written),
+                now,
+                vector_error,
+                int(doc_id),
+            ),
+        )
+        if version_id is not None:
+            self._conn.execute(
+                """
+                UPDATE document_versions
+                SET vector_status = ?,
+                    vector_model = COALESCE(?, vector_model),
+                    vector_dim = COALESCE(?, vector_dim),
+                    vector_digest = COALESCE(?, vector_digest),
+                    vector_points_expected = ?,
+                    vector_points_written = ?,
+                    vector_verified_at = COALESCE(?, vector_verified_at),
+                    vector_error = ?
+                WHERE id = ?
+                """,
+                (
+                    vector_status,
+                    vector_model,
+                    vector_dim,
+                    vector_digest,
+                    int(points_expected),
+                    int(points_written),
+                    now,
+                    vector_error,
+                    int(version_id),
+                ),
+            )
+        self._conn.commit()
+
+    def mark_document_vector_activated(
+        self,
+        doc_id: int,
+        version_id: int,
+        *,
+        vector_status: str = "synced",
+        vector_error: Optional[str] = None,
+    ) -> None:
+        """Qdrant'ta yeni sürüm etkinleştirilince searchable_version_id'yi ve FTS5 önbelleğini günceller."""
+        now = datetime.now(timezone.utc).isoformat() if vector_status == "synced" else None
+        with self.atomic():
+            self._conn.execute(
+                """
+                UPDATE documents
+                SET searchable_version_id = ?,
+                    vector_status = ?,
+                    vector_verified_at = COALESCE(?, vector_verified_at),
+                    vector_error = ?
+                WHERE id = ?
+                """,
+                (int(version_id), str(vector_status), now, vector_error, int(doc_id)),
+            )
+            self._conn.execute(
+                """
+                UPDATE document_versions
+                SET vector_status = ?,
+                    vector_verified_at = COALESCE(?, vector_verified_at),
+                    vector_error = ?
+                WHERE id = ? AND doc_id = ?
+                """,
+                (str(vector_status), now, vector_error, int(version_id), int(doc_id)),
+            )
+            stale_chunk_ids = [
+                int(r["id"])
+                for r in self._conn.execute(
+                    "SELECT id FROM chunks WHERE doc_id = ? AND version_id != ?",
+                    (int(doc_id), int(version_id)),
+                ).fetchall()
+            ]
+            for i in range(0, len(stale_chunk_ids), 500):
+                batch_ids = stale_chunk_ids[i : i + 500]
+                ph = ",".join("?" for _ in batch_ids)
+                self._conn.execute(f"DELETE FROM chunks_fts WHERE rowid IN ({ph})", tuple(batch_ids))
+            doc_row = self._conn.execute("SELECT file_name FROM documents WHERE id = ?", (int(doc_id),)).fetchone()
+            fname = str(doc_row["file_name"]) if doc_row else ""
+            ver_chunks = self._conn.execute(
+                """
+                SELECT id, text, normalized_text, section_path, section_title
+                FROM chunks
+                WHERE doc_id = ? AND version_id = ?
+                """,
+                (int(doc_id), int(version_id)),
+            ).fetchall()
+            for mr in ver_chunks:
+                cid = int(mr["id"])
+                has_fts = self._conn.execute("SELECT 1 FROM chunks_fts WHERE rowid = ?", (cid,)).fetchone()
+                if not has_fts:
+                    self._conn.execute(
+                        "INSERT INTO chunks_fts (rowid, text, normalized_text, file_name, section_title) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            cid,
+                            mr["text"],
+                            mr["normalized_text"],
+                            fname,
+                            mr["section_path"] or mr["section_title"] or "",
+                        ),
+                    )
+            act_now = datetime.now(timezone.utc).isoformat()
+            self._conn.execute(
+                """
+                UPDATE vector_cleanup_jobs
+                SET phase = 'cleanup',
+                    activated_at = COALESCE(activated_at, ?),
+                    next_retry_at = NULL,
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE doc_id = ? AND keep_version_id = ?
+                """,
+                (act_now, act_now, int(doc_id), int(version_id)),
+            )
+
+    def mark_document_vector_activation_pending(
+        self,
+        doc_id: int,
+        version_id: Optional[int] = None,
+        *,
+        error: Optional[str] = None,
+    ) -> None:
+        """Yeni sürüm Qdrant'ta etkinleştirilemediğinde son aranabilir sürümü koruyarak durumu günceller."""
+        with self.atomic():
+            self._conn.execute(
+                """
+                UPDATE documents
+                SET vector_status = 'activation_pending',
+                    vector_error = ?
+                WHERE id = ?
+                """,
+                (error, int(doc_id)),
+            )
+            if version_id is not None:
+                self._conn.execute(
+                    """
+                    UPDATE document_versions
+                    SET vector_status = 'activation_pending',
+                        vector_error = ?
+                    WHERE id = ? AND doc_id = ?
+                    """,
+                    (error, int(version_id), int(doc_id)),
+                )
+
+    def get_vector_verification_summary(
+        self,
+        *,
+        expected_model: Optional[str] = None,
+        expected_dim: Optional[int] = None,
+        expected_digest: Optional[str] = None,
+        qdrant_enabled: bool = False,
+        qdrant_points: int = 0,
+        qdrant_model: Optional[str] = None,
+        qdrant_dim: Optional[int] = None,
+        qdrant_digest: Optional[str] = None,
+    ) -> dict[str, Any]:
+        rows = self._conn.execute(
+            """
+            SELECT vector_status, vector_model, vector_dim, vector_digest, is_indexed, health_status, COUNT(*) AS cnt
+            FROM documents
+            WHERE is_deleted = 0
+            GROUP BY vector_status, vector_model, vector_dim, vector_digest, is_indexed, health_status
+            """
+        ).fetchall()
+        counts = {
+            "synced": 0,
+            "activation_pending": 0,
+            "unmeasured": 0,
+            "pending": 0,
+            "partial": 0,
+            "failed": 0,
+            "hash_fallback": 0,
+            "stale": 0,
+            "not_applicable": 0,
+        }
+        total_active_docs = 0
+        indexable_docs = 0
+        profile_mismatch_docs = 0
+        from models.ollama_model import OllamaModel
+
+        for r in rows:
+            cnt = int(r["cnt"])
+            total_active_docs += cnt
+            vstat = str(r["vector_status"] or "unmeasured")
+            is_idx = int(r["is_indexed"] or 0) == 1
+            if not is_idx:
+                counts["not_applicable"] += cnt
+                continue
+            indexable_docs += cnt
+            if vstat == "synced":
+                mismatch = False
+                if expected_model and r["vector_model"] and not OllamaModel.embedding_models_match(expected_model, str(r["vector_model"])):
+                    mismatch = True
+                if expected_dim and r["vector_dim"] and int(r["vector_dim"]) != int(expected_dim):
+                    mismatch = True
+                if expected_digest and r["vector_digest"] and str(r["vector_digest"]).strip() != str(expected_digest).strip():
+                    mismatch = True
+                if mismatch:
+                    counts["stale"] += cnt
+                    profile_mismatch_docs += cnt
+                else:
+                    counts["synced"] += cnt
+            elif vstat in counts:
+                counts[vstat] += cnt
+            else:
+                counts["unmeasured"] += cnt
+
+        model_matches = True
+        if expected_model and qdrant_model and qdrant_model != "stored":
+            model_matches = OllamaModel.embedding_models_match(expected_model, qdrant_model)
+        dim_matches = True
+        if expected_dim and qdrant_dim:
+            dim_matches = int(expected_dim) == int(qdrant_dim)
+        digest_matches = True
+        if expected_digest and qdrant_digest:
+            digest_matches = str(expected_digest).strip() == str(qdrant_digest).strip()
+
+        qdrant_profile_ok = bool(qdrant_enabled and model_matches and dim_matches and digest_matches)
+        vectors_ready = bool(
+            qdrant_profile_ok
+            and indexable_docs > 0
+            and counts["synced"] == indexable_docs
+            and counts["activation_pending"] == 0
+            and counts["unmeasured"] == 0
+            and counts["pending"] == 0
+            and counts["partial"] == 0
+            and counts["failed"] == 0
+            and counts["hash_fallback"] == 0
+            and counts["stale"] == 0
+            and qdrant_points > 0
+        )
+
+        if not qdrant_enabled:
+            status_code = "qdrant_offline"
+            status_label = "Qdrant erişilemiyor / kapalı"
+        elif not (model_matches and dim_matches and digest_matches):
+            status_code = "profile_mismatch"
+            status_label = "Seçili embedding profiliyle uyumsuz (yeniden vektörleme gerekli)"
+        elif indexable_docs == 0:
+            status_code = "no_indexable_docs"
+            status_label = "Henüz indekslenmiş belge yok"
+        elif counts["activation_pending"] > 0:
+            status_code = "activation_pending"
+            status_label = f"Etkinleştirme bekleniyor ({counts['activation_pending']} belge)"
+        elif counts["failed"] > 0 or counts["partial"] > 0:
+            status_code = "partial_or_failed"
+            status_label = f"Eksik veya hatalı vektör yazımı ({counts['failed'] + counts['partial']} belge)"
+        elif counts["hash_fallback"] > 0:
+            status_code = "hash_fallback"
+            status_label = f"Yalnız yedek hash vektör ({counts['hash_fallback']} belge); yoğun model hazır değil"
+        elif counts["stale"] > 0 or profile_mismatch_docs > 0:
+            status_code = "stale_profile"
+            status_label = f"Profil değişmiş ({counts['stale']} belge güncel değil)"
+        elif counts["pending"] > 0:
+            status_code = "pending"
+            status_label = f"Vektör yazımı sürüyor/bekliyor ({counts['synced']}/{indexable_docs} belge)"
+        elif counts["unmeasured"] > 0:
+            status_code = "unmeasured"
+            status_label = f"Henüz ölçülmedi ({counts['unmeasured']} eski belge doğrulanmamış)"
+        elif vectors_ready:
+            status_code = "ready"
+            status_label = "Vektörler hazır"
+        else:
+            status_code = "unmeasured"
+            status_label = "Henüz ölçülmedi"
+
+        return {
+            "vectors_ready": vectors_ready,
+            "status_code": status_code,
+            "status_label": status_label,
+            "qdrant_enabled": bool(qdrant_enabled),
+            "qdrant_profile_ok": qdrant_profile_ok,
+            "qdrant_points": int(qdrant_points),
+            "qdrant_model": qdrant_model,
+            "qdrant_dim": qdrant_dim,
+            "qdrant_digest": qdrant_digest,
+            "expected_model": expected_model,
+            "expected_dim": expected_dim,
+            "expected_digest": expected_digest,
+            "total_active_docs": total_active_docs,
+            "indexable_docs": indexable_docs,
+            "counts": counts,
+        }
+
+    def create_archive_run(
+        self,
+        *,
+        run_kind: str,
+        roots: Optional[list[str]] = None,
+        source_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        vector_profile_name: Optional[str] = None,
+        vector_model: Optional[str] = None,
+        vector_dim: Optional[int] = None,
+        vector_digest: Optional[str] = None,
+        status: str = "discovering",
+    ) -> dict[str, Any]:
+        rid = run_id or f"run_{uuid.uuid4().hex[:12]}"
+        now = datetime.now(timezone.utc).isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO archive_runs (
+                run_id, run_kind, source_id, roots_json, status,
+                vector_profile_name, vector_model, vector_dim, vector_digest,
+                started_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rid,
+                run_kind,
+                source_id,
+                json.dumps(list(roots or []), ensure_ascii=False),
+                status,
+                vector_profile_name,
+                vector_model,
+                vector_dim,
+                vector_digest,
+                now,
+                now,
+            ),
+        )
+        self._conn.commit()
+        return self.get_archive_run(rid) or {"run_id": rid}
+
+    def update_archive_run(self, run_id: str, **fields: Any) -> Optional[dict[str, Any]]:
+        if not fields:
+            return self.get_archive_run(run_id)
+        now = datetime.now(timezone.utc).isoformat()
+        allowed = {
+            "status", "discovery_complete", "discovered_files", "total_files",
+            "processed_files", "succeeded_files", "unchanged_files", "skipped_files",
+            "failed_files", "retry_pending_files", "late_added_files",
+            "chunks_expected", "chunks_written", "current_file", "current_stage",
+            "speed_files_per_sec", "eta_seconds", "eta_measured", "eta_note",
+            "vector_profile_name", "vector_model", "vector_dim", "vector_digest",
+            "qdrant_verified", "deep_analysis_enqueued", "error_message",
+            "summary_json", "finished_at",
+        }
+        updates = ["updated_at = ?"]
+        params: list[Any] = [now]
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "summary_json" and not isinstance(v, str):
+                v = json.dumps(v, ensure_ascii=False)
+            elif k in {"discovery_complete", "eta_measured", "qdrant_verified"}:
+                v = 1 if v else 0
+            updates.append(f"{k} = ?")
+            params.append(v)
+        params.append(run_id)
+        self._conn.execute(f"UPDATE archive_runs SET {', '.join(updates)} WHERE run_id = ?", tuple(params))
+        self._conn.commit()
+        return self.get_archive_run(run_id)
+
+    def upsert_archive_run_file(
+        self,
+        *,
+        run_id: str,
+        file_path: str,
+        source_id: Optional[str] = None,
+        outcome: str = "pending",
+        stage: str = "queued",
+        health_status: Optional[str] = None,
+        vector_status: Optional[str] = None,
+        chunks_expected: int = 0,
+        chunks_written: int = 0,
+        error_message: Optional[str] = None,
+        wait_reason: Optional[str] = None,
+        doc_id: Optional[int] = None,
+        version_id: Optional[int] = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        fname = Path(file_path).name or file_path
+        self._conn.execute(
+            """
+            INSERT INTO archive_run_files (
+                run_id, source_id, file_path, file_name, outcome, stage,
+                health_status, vector_status, chunks_expected, chunks_written,
+                error_message, wait_reason, doc_id, version_id, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, file_path) DO UPDATE SET
+                source_id = COALESCE(excluded.source_id, archive_run_files.source_id),
+                outcome = excluded.outcome,
+                stage = excluded.stage,
+                health_status = COALESCE(excluded.health_status, archive_run_files.health_status),
+                vector_status = COALESCE(excluded.vector_status, archive_run_files.vector_status),
+                chunks_expected = MAX(archive_run_files.chunks_expected, excluded.chunks_expected),
+                chunks_written = excluded.chunks_written,
+                error_message = excluded.error_message,
+                wait_reason = excluded.wait_reason,
+                doc_id = COALESCE(excluded.doc_id, archive_run_files.doc_id),
+                version_id = COALESCE(excluded.version_id, archive_run_files.version_id),
+                updated_at = excluded.updated_at
+            """,
+            (
+                run_id,
+                source_id,
+                file_path,
+                fname,
+                outcome,
+                stage,
+                health_status,
+                vector_status,
+                int(chunks_expected),
+                int(chunks_written),
+                error_message,
+                wait_reason,
+                doc_id,
+                version_id,
+                now,
+            ),
+        )
+        self._conn.commit()
+
+    def recalculate_archive_run_counters(self, run_id: str) -> Optional[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT outcome, COUNT(*) AS cnt,
+                   COALESCE(SUM(chunks_expected), 0) AS ce,
+                   COALESCE(SUM(chunks_written), 0) AS cw
+            FROM archive_run_files
+            WHERE run_id = ?
+            GROUP BY outcome
+            """,
+            (run_id,),
+        ).fetchall()
+        by_out = {str(r["outcome"]): int(r["cnt"]) for r in rows}
+        total = sum(by_out.values())
+        ce = sum(int(r["ce"]) for r in rows)
+        cw = sum(int(r["cw"]) for r in rows)
+        succeeded = by_out.get("succeeded", 0)
+        unchanged = by_out.get("unchanged", 0)
+        skipped = by_out.get("skipped", 0)
+        failed = by_out.get("failed", 0)
+        retry_pending = by_out.get("retry_queued", 0)
+        processed = succeeded + unchanged + skipped + failed
+        return self.update_archive_run(
+            run_id,
+            total_files=total,
+            discovered_files=total,
+            processed_files=processed,
+            succeeded_files=succeeded,
+            unchanged_files=unchanged,
+            skipped_files=skipped,
+            failed_files=failed,
+            retry_pending_files=retry_pending,
+            chunks_expected=ce,
+            chunks_written=cw,
+        )
+
+    def get_archive_run(self, run_id: str, include_files: bool = False) -> Optional[dict[str, Any]]:
+        row = self._conn.execute("SELECT * FROM archive_runs WHERE run_id = ?", (run_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["discovery_complete"] = bool(d.get("discovery_complete"))
+        d["eta_measured"] = bool(d.get("eta_measured"))
+        d["qdrant_verified"] = bool(d.get("qdrant_verified"))
+        try:
+            d["roots"] = json.loads(d.get("roots_json") or "[]")
+        except Exception:
+            d["roots"] = []
+        try:
+            d["summary"] = json.loads(d.get("summary_json") or "{}")
+        except Exception:
+            d["summary"] = {}
+        total = int(d.get("total_files") or 0)
+        processed = int(d.get("processed_files") or 0)
+        ready = int(d.get("succeeded_files") or 0) + int(d.get("unchanged_files") or 0)
+        d["completion_percent"] = round((processed / total) * 100, 1) if total > 0 else (100.0 if d["discovery_complete"] and d.get("status") in {"completed", "completed_with_errors"} else 0.0)
+        d["success_percent"] = round((ready / total) * 100, 1) if total > 0 else 0.0
+        if include_files:
+            frows = self._conn.execute(
+                "SELECT * FROM archive_run_files WHERE run_id = ? ORDER BY id ASC",
+                (run_id,),
+            ).fetchall()
+            d["files"] = [dict(fr) for fr in frows]
+        return d
+
+    def list_archive_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT run_id FROM archive_runs ORDER BY started_at DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            run_obj = self.get_archive_run(str(r["run_id"]))
+            if run_obj:
+                out.append(run_obj)
+        return out
+
+    def attach_vector_store(self, vector_store: Any) -> None:
+        self._vector_store_ref = vector_store
+
+    def has_pending_staged_vector_cleanups(self, *, due_only: bool = False) -> bool:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if due_only:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM staged_vector_cleanups
+                WHERE status IN ('pending', 'failed')
+                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                LIMIT 1
+                """,
+                (now_iso,),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT 1 FROM staged_vector_cleanups WHERE status IN ('pending', 'failed') LIMIT 1"
+            ).fetchone()
+        return row is not None
+
+    def list_pending_staged_vector_cleanups(
+        self,
+        *,
+        doc_id: Optional[int] = None,
+        limit: int = 200,
+        due_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        due_sql = " AND (next_retry_at IS NULL OR next_retry_at <= ?)" if due_only else ""
+        if doc_id is not None:
+            params: tuple[Any, ...] = (int(doc_id), now_iso, int(limit)) if due_only else (int(doc_id), int(limit))
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM staged_vector_cleanups
+                WHERE status IN ('pending', 'failed') AND doc_id = ?{due_sql}
+                ORDER BY id ASC LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        else:
+            params = (now_iso, int(limit)) if due_only else (int(limit),)
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM staged_vector_cleanups
+                WHERE status IN ('pending', 'failed'){due_sql}
+                ORDER BY id ASC LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_staged_vector_cleanup_done(self, cleanup_id: int) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.atomic(label="mark_staged_vector_cleanup_done"):
+            self._conn.execute(
+                """
+                UPDATE staged_vector_cleanups
+                SET status = 'completed',
+                    next_retry_at = NULL,
+                    last_error = NULL,
+                    completed_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, now, int(cleanup_id)),
+            )
+
+    def mark_staged_vector_cleanup_error(
+        self,
+        cleanup_id: int,
+        error: str,
+        *,
+        retry_delay_sec: Optional[float] = None,
+    ) -> None:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        next_retry = (
+            (now_dt + timedelta(seconds=max(0.0, float(retry_delay_sec)))).isoformat()
+            if retry_delay_sec is not None
+            else None
+        )
+        with self.atomic(label="mark_staged_vector_cleanup_error"):
+            self._conn.execute(
+                """
+                UPDATE staged_vector_cleanups
+                SET status = 'failed',
+                    attempt_count = attempt_count + 1,
+                    next_retry_at = ?,
+                    last_error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (next_retry, str(error), now, int(cleanup_id)),
+            )
+
+    def run_pending_staged_vector_cleanups(
+        self,
+        vector_store: Optional[Any] = None,
+        *,
+        doc_id: Optional[int] = None,
+        limit: int = 200,
+        due_only: bool = False,
+    ) -> dict[str, Any]:
+        """Yarım kalmış staged sürümlere ait Qdrant noktalarını yalnızca sürüm+koleksiyon bazında temizler (etkin sürümü korur)."""
+        jobs = self.list_pending_staged_vector_cleanups(doc_id=doc_id, limit=limit, due_only=due_only)
+        vs = vector_store if vector_store is not None else getattr(self, "_vector_store_ref", None)
+        if not jobs:
+            return {"cleaned": 0, "failed": 0, "pending": 0, "errors": []}
+        if not vs or not getattr(vs, "enabled", False):
+            return {"cleaned": 0, "failed": 0, "pending": len(jobs), "errors": []}
+
+        import inspect as _inspect
+
+        cleaned = 0
+        failed = 0
+        errors: list[str] = []
+        del_fn = getattr(vs, "delete_doc_version", None)
+        supports_col = False
+        if callable(del_fn):
+            try:
+                supports_col = "collection_name" in _inspect.signature(del_fn).parameters
+            except (TypeError, ValueError):
+                supports_col = False
+
+        for job in jobs:
+            cid = int(job["id"])
+            jd_id = int(job["doc_id"])
+            jvid = int(job["version_id"])
+            col_name = str(job.get("collection_name") or "").strip() or None
+            try:
+                active_ver = self._conn.execute(
+                    "SELECT id FROM document_versions WHERE id = ? AND doc_id = ? AND is_active = 1",
+                    (jvid, jd_id),
+                ).fetchone()
+                searchable_doc = self._conn.execute(
+                    "SELECT id FROM documents WHERE id = ? AND searchable_version_id = ?",
+                    (jd_id, jvid),
+                ).fetchone()
+                if active_ver or searchable_doc:
+                    self.mark_staged_vector_cleanup_done(cid)
+                    continue
+                if not callable(del_fn):
+                    raise RuntimeError("Vektör deposu delete_doc_version desteklemiyor.")
+                if supports_col:
+                    res = del_fn(jd_id, jvid, collection_name=col_name)
+                else:
+                    res = del_fn(jd_id, jvid)
+                if res is False:
+                    raise RuntimeError("Qdrant vektör deposu erişilemiyor; staging temizliği ertelendi.")
+                self.mark_staged_vector_cleanup_done(cid)
+                cleaned += 1
+            except Exception as exc:
+                failed += 1
+                err_txt = str(exc)
+                errors.append(err_txt)
+                try:
+                    self.mark_staged_vector_cleanup_error(cid, err_txt, retry_delay_sec=0.5)
+                except Exception:
+                    pass
+
+        remaining = len(self.list_pending_staged_vector_cleanups(doc_id=doc_id, limit=limit))
+        return {"cleaned": cleaned, "failed": failed, "pending": remaining, "errors": errors}
+
+    def recover_interrupted_archive_runs_and_queue(self, *, vector_store: Optional[Any] = None) -> dict[str, Any]:
+        """Sunucu yeniden başladığında yarım kalan çalışmaları ve kuyruğu son doğrulanmış aşamadan uzlaştırır."""
+        now = datetime.now(timezone.utc).isoformat()
+        cleaned_staging = 0
+        with self.atomic(label="recover_interrupted_runs"):
+            staging_rows = self._conn.execute(
+                "SELECT id, doc_id FROM document_versions WHERE is_active = 0 AND vector_status = 'staging'"
+            ).fetchall()
+            for sr in staging_rows:
+                if self._cleanup_staged_version_rows(
+                    int(sr["doc_id"]),
+                    int(sr["id"]),
+                    enqueue_vector_cleanup=True,
+                    reason="crash_recovery",
+                ):
+                    cleaned_staging += 1
+
+            q_reset = self._conn.execute(
+                """
+                UPDATE archive_ingestion_queue
+                SET status = 'pending',
+                    stage = 'queued',
+                    wait_reason = 'Sunucu yeniden başlatıldı; son doğrulanmış aşamadan devam ediliyor.',
+                    updated_at = ?
+                WHERE status = 'processing'
+                """,
+                (now,),
+            ).rowcount
+
+            rf_reset = self._conn.execute(
+                """
+                UPDATE archive_run_files
+                SET outcome = 'pending',
+                    stage = 'queued',
+                    wait_reason = 'Yeniden başlatma sonrası sıraya alındı.',
+                    updated_at = ?
+                WHERE outcome = 'processing'
+                """,
+                (now,),
+            ).rowcount
+
+            active_runs = self._conn.execute(
+                "SELECT run_id, discovery_complete FROM archive_runs WHERE status IN ('discovering', 'running')"
+            ).fetchall()
+            interrupted_discovery_runs: list[str] = []
+            resumable_run_ids: list[str] = []
+            for rr in active_runs:
+                rid = str(rr["run_id"])
+                if not int(rr["discovery_complete"] or 0):
+                    interrupted_discovery_runs.append(rid)
+                    self._conn.execute(
+                        """
+                        UPDATE archive_runs
+                        SET status = 'interrupted',
+                            current_stage = 'interrupted',
+                            error_message = 'Keşif aşaması tamamlanmadan sunucu durdu; uzlaştırma gerekli.',
+                            finished_at = ?,
+                            updated_at = ?
+                        WHERE run_id = ?
+                        """,
+                        (now, now, rid),
+                    )
+                else:
+                    resumable_run_ids.append(rid)
+                    # Enqueue any unresolved archive_run_files back into archive_ingestion_queue
+                    pending_files = self._conn.execute(
+                        """
+                        SELECT source_id, file_path, file_name
+                        FROM archive_run_files
+                        WHERE run_id = ? AND outcome IN ('pending', 'retry_queued')
+                        """,
+                        (rid,),
+                    ).fetchall()
+                    for pf in pending_files:
+                        sid = str(pf["source_id"] or self.resolve_source_id_for_path(pf["file_path"]) or "default")
+                        self._conn.execute(
+                            """
+                            INSERT INTO archive_ingestion_queue (
+                                source_id, file_path, file_name, event_type, reason, wait_reason,
+                                status, stage, run_id, first_seen_at, enqueued_at, updated_at
+                            ) VALUES (?, ?, ?, 'reconcile', 'run_resume', 'Sunucu yeniden başlatıldı; yarım çalışma devam ediyor.',
+                                      'pending', 'queued', ?, ?, ?, ?)
+                            ON CONFLICT(file_path) DO UPDATE SET
+                                status = CASE WHEN archive_ingestion_queue.status IN ('completed', 'unchanged', 'skipped')
+                                              THEN 'pending' ELSE archive_ingestion_queue.status END,
+                                run_id = excluded.run_id,
+                                wait_reason = 'Sunucu yeniden başlatıldı; yarım çalışma devam ediyor.',
+                                updated_at = excluded.updated_at
+                            """,
+                            (sid, str(pf["file_path"]), str(pf["file_name"]), rid, now, now, now),
+                        )
+                    self._conn.execute(
+                        """
+                        UPDATE archive_runs
+                        SET current_stage = 'recovered',
+                            error_message = 'Sunucu yeniden başlatıldı; kalan dosyalar sürdürülüyor.',
+                            updated_at = ?
+                        WHERE run_id = ?
+                        """,
+                        (now, rid),
+                    )
+        vec_cleanup_res = self.run_pending_staged_vector_cleanups(vector_store=vector_store, due_only=False)
+        return {
+            "reset_queue_items": int(q_reset),
+            "reset_run_files": int(rf_reset),
+            "interrupted_discovery_runs": interrupted_discovery_runs,
+            "resumable_run_ids": resumable_run_ids,
+            "cleaned_staging_versions": int(cleaned_staging),
+            "cleaned_staged_vectors": int(vec_cleanup_res.get("cleaned") or 0),
+            "pending_staged_vector_cleanups": int(vec_cleanup_res.get("pending") or 0),
+            "staged_vector_cleanup_errors": list(vec_cleanup_res.get("errors") or []),
+        }
+
+    def enqueue_ingestion_item(
+        self,
+        *,
+        source_id: str,
+        file_path: str,
+        event_type: str = "created",
+        reason: str = "",
+        wait_reason: str = "Dosya yazım kararlılığı bekleniyor.",
+        status: str = "waiting_stable",
+        stage: str = "stability_wait",
+        observed_size: int = -1,
+        observed_mtime_ns: int = -1,
+        run_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        fname = Path(file_path).name or file_path
+        enqueued_at = now if status == "pending" else None
+        with self.atomic():
+            existing = self._conn.execute(
+                "SELECT * FROM archive_ingestion_queue WHERE file_path = ?",
+                (file_path,),
+            ).fetchone()
+            if existing:
+                # Coalesce multiple bursts onto the same file; keep pending/waiting_stable cleanly.
+                new_status = status
+                if existing["status"] == "processing":
+                    # File mutated while being processed -> mark waiting_stable again so it re-verifies after current pass finishes.
+                    new_status = "waiting_stable"
+                self._conn.execute(
+                    """
+                    UPDATE archive_ingestion_queue
+                    SET source_id = ?,
+                        event_type = ?,
+                        reason = ?,
+                        wait_reason = ?,
+                        status = ?,
+                        stage = ?,
+                        observed_size = ?,
+                        observed_mtime_ns = ?,
+                        stable_since = ?,
+                        next_retry_at = NULL,
+                        last_error = NULL,
+                        run_id = COALESCE(?, run_id),
+                        enqueued_at = COALESCE(?, enqueued_at),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        source_id,
+                        event_type,
+                        reason,
+                        wait_reason,
+                        new_status,
+                        stage,
+                        int(observed_size),
+                        int(observed_mtime_ns),
+                        now,
+                        run_id,
+                        enqueued_at,
+                        now,
+                        int(existing["id"]),
+                    ),
+                )
+                qid = int(existing["id"])
+            else:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO archive_ingestion_queue (
+                        source_id, file_path, file_name, event_type, reason, wait_reason,
+                        status, stage, observed_size, observed_mtime_ns, stable_since,
+                        run_id, first_seen_at, enqueued_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        source_id,
+                        file_path,
+                        fname,
+                        event_type,
+                        reason,
+                        wait_reason,
+                        status,
+                        stage,
+                        int(observed_size),
+                        int(observed_mtime_ns),
+                        now,
+                        run_id,
+                        now,
+                        enqueued_at,
+                        now,
+                    ),
+                )
+                qid = int(cur.lastrowid)
+        row = self._conn.execute("SELECT * FROM archive_ingestion_queue WHERE id = ?", (qid,)).fetchone()
+        return dict(row) if row else {"id": qid, "file_path": file_path}
+
+    def list_ingestion_queue(self, limit: int = 100, statuses: Optional[list[str]] = None) -> list[dict[str, Any]]:
+        if statuses:
+            ph = ",".join("?" for _ in statuses)
+            rows = self._conn.execute(
+                f"SELECT * FROM archive_ingestion_queue WHERE status IN ({ph}) ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (*statuses, int(limit)),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM archive_ingestion_queue
+                ORDER BY CASE status
+                    WHEN 'processing' THEN 0
+                    WHEN 'pending' THEN 1
+                    WHEN 'waiting_stable' THEN 2
+                    WHEN 'retry_wait' THEN 3
+                    WHEN 'failed' THEN 4
+                    ELSE 5 END,
+                    updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def retry_ingestion_queue_item(self, item_id: Optional[int] = None) -> int:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.atomic():
+            if item_id is not None:
+                cur = self._conn.execute(
+                    """
+                    UPDATE archive_ingestion_queue
+                    SET status = 'pending',
+                        stage = 'queued',
+                        attempt_count = 0,
+                        next_retry_at = NULL,
+                        last_error = NULL,
+                        wait_reason = 'Kullanıcı tarafından manuel yeniden deneme istendi.',
+                        enqueued_at = COALESCE(enqueued_at, ?),
+                        updated_at = ?
+                    WHERE id = ? AND status IN ('failed', 'retry_wait', 'skipped', 'waiting_stable')
+                    """,
+                    (now, now, int(item_id)),
+                )
+                return int(cur.rowcount)
+            cur = self._conn.execute(
+                """
+                UPDATE archive_ingestion_queue
+                SET status = 'pending',
+                    stage = 'queued',
+                    attempt_count = 0,
+                    next_retry_at = NULL,
+                    last_error = NULL,
+                    wait_reason = 'Toplu manuel yeniden deneme istendi.',
+                    enqueued_at = COALESCE(enqueued_at, ?),
+                    updated_at = ?
+                WHERE status IN ('failed', 'retry_wait')
+                """,
+                (now, now),
+            )
+            return int(cur.rowcount)
+
+    def enqueue_vector_cleanup_job(
+        self,
+        doc_id: int,
+        keep_version_id: int,
+        *,
+        phase: str = "activate",
+        desired_vector_status: str = "synced",
+    ) -> int:
+        """Yeni sürüm etkinleştirme ve eski Qdrant noktalarını temizleme işini kaydeder."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self.atomic():
+            self._conn.execute(
+                """
+                INSERT INTO vector_cleanup_jobs (
+                    doc_id, keep_version_id, phase, desired_vector_status, status,
+                    attempt_count, next_retry_at, activated_at, last_error, created_at, updated_at, completed_at
+                ) VALUES (?, ?, ?, ?, 'pending', 0, NULL, NULL, NULL, ?, ?, NULL)
+                ON CONFLICT(doc_id, keep_version_id) DO UPDATE SET
+                    phase = excluded.phase,
+                    desired_vector_status = excluded.desired_vector_status,
+                    status = 'pending',
+                    next_retry_at = NULL,
+                    activated_at = CASE
+                        WHEN excluded.phase = 'cleanup' THEN COALESCE(vector_cleanup_jobs.activated_at, excluded.updated_at)
+                        ELSE NULL
+                    END,
+                    last_error = NULL,
+                    updated_at = excluded.updated_at,
+                    completed_at = NULL
+                """,
+                (int(doc_id), int(keep_version_id), str(phase), str(desired_vector_status), now, now),
+            )
+            row = self._conn.execute(
+                "SELECT id FROM vector_cleanup_jobs WHERE doc_id = ? AND keep_version_id = ?",
+                (int(doc_id), int(keep_version_id)),
+            ).fetchone()
+            return int(row["id"]) if row else 0
+
+    def list_pending_vector_cleanup_jobs(
+        self,
+        *,
+        doc_id: Optional[int] = None,
+        limit: int = 200,
+        due_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        due_sql = " AND (next_retry_at IS NULL OR next_retry_at <= ?)" if due_only else ""
+        if doc_id is not None:
+            params: tuple[Any, ...] = (int(doc_id), now_iso, int(limit)) if due_only else (int(doc_id), int(limit))
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM vector_cleanup_jobs
+                WHERE status IN ('pending', 'failed') AND doc_id = ?{due_sql}
+                ORDER BY id ASC LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        else:
+            params = (now_iso, int(limit)) if due_only else (int(limit),)
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM vector_cleanup_jobs
+                WHERE status IN ('pending', 'failed'){due_sql}
+                ORDER BY id ASC LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_vector_cleanup_job_activated(self, doc_id: int, keep_version_id: int) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.atomic():
+            self._conn.execute(
+                """
+                UPDATE vector_cleanup_jobs
+                SET phase = 'cleanup',
+                    activated_at = COALESCE(activated_at, ?),
+                    next_retry_at = NULL,
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE doc_id = ? AND keep_version_id = ?
+                """,
+                (now, now, int(doc_id), int(keep_version_id)),
+            )
+
+    def mark_vector_cleanup_job_done(self, job_id: int) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.atomic():
+            self._conn.execute(
+                """
+                UPDATE vector_cleanup_jobs
+                SET status = 'completed',
+                    phase = 'done',
+                    activated_at = COALESCE(activated_at, ?),
+                    next_retry_at = NULL,
+                    last_error = NULL,
+                    completed_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, now, now, int(job_id)),
+            )
+
+    def mark_vector_cleanup_job_error(
+        self,
+        job_id: int,
+        error: str,
+        *,
+        retry_delay_sec: Optional[float] = None,
+    ) -> None:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        next_retry = (
+            (now_dt + timedelta(seconds=max(0.0, float(retry_delay_sec)))).isoformat()
+            if retry_delay_sec is not None
+            else None
+        )
+        with self.atomic():
+            self._conn.execute(
+                """
+                UPDATE vector_cleanup_jobs
+                SET status = 'failed',
+                    attempt_count = attempt_count + 1,
+                    next_retry_at = ?,
+                    last_error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (next_retry, str(error), now, int(job_id)),
+            )
+
+    def get_active_document_version_map(self, doc_ids: Sequence[int]) -> dict[int, int]:
+        clean_ids = sorted({int(d) for d in doc_ids if d is not None})
+        if not clean_ids:
+            return {}
+        ph = ",".join("?" for _ in clean_ids)
+        rows = self._conn.execute(
+            f"""
+            SELECT dv.doc_id, dv.id AS version_id
+            FROM document_versions dv
+            JOIN documents d ON d.id = dv.doc_id
+            WHERE dv.is_active = 1 AND d.is_deleted = 0 AND dv.doc_id IN ({ph})
+            """,
+            tuple(clean_ids),
+        ).fetchall()
+        return {int(r["doc_id"]): int(r["version_id"]) for r in rows}
+
+    # ------------------------------------------------------------------
+    # Kişi Listesi Alan Tablosu Kalıcı Görev ve Satır Deposu (008)
+    # ------------------------------------------------------------------
+
+    def create_person_field_job(
+        self,
+        *,
+        task_id: str,
+        session_id: Optional[str],
+        user_request: str,
+        requested_field: str = "tc_kimlik_no",
+        field_label: str = "T.C. Kimlik No",
+        output_format: str = "table",
+        total_rows: int = 0,
+        status: str = "running",
+        payload: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        payload_s = json.dumps(payload or {}, ensure_ascii=False)
+        with self.atomic():
+            self._conn.execute(
+                """
+                INSERT INTO person_field_table_jobs (
+                    task_id, session_id, user_request, requested_field, field_label,
+                    output_format, status, current_row_index, total_rows,
+                    checked_count, verified_count, payload_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    session_id = COALESCE(excluded.session_id, person_field_table_jobs.session_id),
+                    status = excluded.status,
+                    total_rows = excluded.total_rows,
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    task_id,
+                    session_id,
+                    user_request,
+                    requested_field,
+                    field_label,
+                    output_format,
+                    status,
+                    int(total_rows),
+                    payload_s,
+                    now,
+                    now,
+                ),
+            )
+        return self.get_person_field_job(task_id) or {}
+
+    def get_person_field_job(self, task_id: str) -> Optional[dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM person_field_table_jobs WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["payload"] = json.loads(d.get("payload_json") or "{}")
+        except Exception:
+            d["payload"] = {}
+        return d
+
+    def update_person_field_job(self, task_id: str, **fields: Any) -> Optional[dict[str, Any]]:
+        allowed = {
+            "session_id",
+            "status",
+            "current_row_index",
+            "total_rows",
+            "checked_count",
+            "verified_count",
+            "clarification_document_id",
+            "clarification_question_id",
+            "payload_json",
+            "payload",
+            "error_message",
+            "finished_at",
+        }
+        now = datetime.now(timezone.utc).isoformat()
+        updates = ["updated_at = ?"]
+        params: list[Any] = [now]
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "payload":
+                updates.append("payload_json = ?")
+                params.append(json.dumps(v or {}, ensure_ascii=False))
+            elif k == "payload_json" and not isinstance(v, str):
+                updates.append("payload_json = ?")
+                params.append(json.dumps(v or {}, ensure_ascii=False))
+            else:
+                updates.append(f"{k} = ?")
+                params.append(v)
+        params.append(task_id)
+        with self.atomic():
+            self._conn.execute(
+                f"UPDATE person_field_table_jobs SET {', '.join(updates)} WHERE task_id = ?",
+                tuple(params),
+            )
+        return self.get_person_field_job(task_id)
+
+    def upsert_person_field_rows(self, task_id: str, rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.atomic():
+            for item in rows:
+                self._conn.execute(
+                    """
+                    INSERT INTO person_field_table_rows (
+                        task_id, row_index, person_name, assigned_doc_id, date_hint, sgk_hint,
+                        raw_row_text, status, field_value, value_source,
+                        source_doc_id, source_version_id, source_file_name, doc_type_label,
+                        read_scope_json, candidates_json, conflict_details_json,
+                        clarification_question_id, error_reason, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(task_id, row_index) DO UPDATE SET
+                        person_name = excluded.person_name,
+                        assigned_doc_id = excluded.assigned_doc_id,
+                        date_hint = excluded.date_hint,
+                        sgk_hint = excluded.sgk_hint,
+                        raw_row_text = excluded.raw_row_text,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        task_id,
+                        int(item["row_index"]),
+                        str(item.get("person_name") or ""),
+                        int(item["assigned_doc_id"]) if item.get("assigned_doc_id") is not None else None,
+                        item.get("date_hint"),
+                        item.get("sgk_hint"),
+                        str(item.get("raw_row_text") or ""),
+                        str(item.get("status") or "Kontrol edilmedi"),
+                        item.get("field_value"),
+                        item.get("value_source"),
+                        int(item["source_doc_id"]) if item.get("source_doc_id") is not None else None,
+                        int(item["source_version_id"]) if item.get("source_version_id") is not None else None,
+                        item.get("source_file_name"),
+                        item.get("doc_type_label"),
+                        json.dumps(item.get("read_scope") or {}, ensure_ascii=False),
+                        json.dumps(item.get("candidates") or [], ensure_ascii=False),
+                        json.dumps(item.get("conflict_details") or {}, ensure_ascii=False),
+                        item.get("clarification_question_id"),
+                        item.get("error_reason"),
+                        now,
+                    ),
+                )
+        return self.get_person_field_rows(task_id)
+
+    def get_person_field_rows(self, task_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM person_field_table_rows WHERE task_id = ? ORDER BY row_index ASC",
+            (task_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            for jcol, key in (
+                ("read_scope_json", "read_scope"),
+                ("candidates_json", "candidates"),
+                ("conflict_details_json", "conflict_details"),
+            ):
+                try:
+                    d[key] = json.loads(d.get(jcol) or ("[]" if key == "candidates" else "{}"))
+                except Exception:
+                    d[key] = [] if key == "candidates" else {}
+            out.append(d)
+        return out
+
+    def update_person_field_row(self, task_id: str, row_index: int, **fields: Any) -> Optional[dict[str, Any]]:
+        allowed = {
+            "person_name",
+            "status",
+            "field_value",
+            "value_source",
+            "source_doc_id",
+            "source_version_id",
+            "source_file_name",
+            "doc_type_label",
+            "read_scope",
+            "read_scope_json",
+            "candidates",
+            "candidates_json",
+            "conflict_details",
+            "conflict_details_json",
+            "clarification_question_id",
+            "error_reason",
+        }
+        now = datetime.now(timezone.utc).isoformat()
+        updates = ["updated_at = ?"]
+        params: list[Any] = [now]
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k in {"read_scope", "candidates", "conflict_details"}:
+                updates.append(f"{k}_json = ?")
+                params.append(json.dumps(v if v is not None else ([] if k == "candidates" else {}), ensure_ascii=False))
+            elif k in {"read_scope_json", "candidates_json", "conflict_details_json"} and not isinstance(v, str):
+                updates.append(f"{k} = ?")
+                params.append(json.dumps(v or {}, ensure_ascii=False))
+            else:
+                updates.append(f"{k} = ?")
+                params.append(v)
+        params.extend([task_id, int(row_index)])
+        with self.atomic():
+            self._conn.execute(
+                f"UPDATE person_field_table_rows SET {', '.join(updates)} WHERE task_id = ? AND row_index = ?",
+                tuple(params),
+            )
+        row = self._conn.execute(
+            "SELECT * FROM person_field_table_rows WHERE task_id = ? AND row_index = ?",
+            (task_id, int(row_index)),
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        for jcol, key in (
+            ("read_scope_json", "read_scope"),
+            ("candidates_json", "candidates"),
+            ("conflict_details_json", "conflict_details"),
+        ):
+            try:
+                d[key] = json.loads(d.get(jcol) or ("[]" if key == "candidates" else "{}"))
+            except Exception:
+                d[key] = [] if key == "candidates" else {}
+        return d
+
     def register_close_hook(self, fn: Any) -> None:
         if fn not in self._close_hooks:
             self._close_hooks.append(fn)
 
     def close(self) -> None:
         self._is_closed = True
+        self._vector_store_ref = None
         for fn in list(self._close_hooks):
             try:
                 fn()

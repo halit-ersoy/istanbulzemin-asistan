@@ -46,7 +46,7 @@ def faz3_env(tmp_path: Path):
     )
     engine.scan_and_index([root_dir])
     def model_result(prompt, json_schema, fallback_data=None):
-        return {key: ([] if spec['type'] == 'array' else 'Test modelinin kaynak özeti')
+        return {key: ([] if spec['type'] == 'array' else (False if spec['type'] == 'boolean' else 'Test modelinin kaynak özeti'))
                 for key, spec in json_schema['properties'].items()}
     engine.ollama.generate_structured_json = MagicMock(side_effect=model_result)
     # Complete real queued jobs with an explicit model double before testing resumption.

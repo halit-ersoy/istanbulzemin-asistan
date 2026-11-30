@@ -734,3 +734,39 @@ def test_faz9_13_configurable_source_limit_across_assistant_and_query(tmp_path: 
         assert len({c["doc_id"] for c in automatic.json()["citations"]}) >= 12
     finally:
         main_vm.close()
+
+
+def test_faz9_14_model_preview_and_legacy_unknown_production_methods(tmp_path: Path):
+    """GET /api/jobs/model/preview yazma yapmamalı ve bilinmeyen eski üretim yöntemi 'eski yöntem belirsiz' dönmelidir."""
+    arch = tmp_path / "arch_prev"
+    arch.mkdir()
+    (arch / "not.md").write_text("# Baslik\nDeneme bedel 500 TL.\n", encoding="utf-8")
+    main_vm = MainViewModel(allowed_roots=[arch], db_path=tmp_path / "preview_test.db")
+    try:
+        main_vm.scan_vm.run_archive_scan([arch])
+        c = main_vm.engine.catalog._conn
+        c.execute("UPDATE section_profiles SET analysis_state='legacy_unverified', production_method=''")
+        c.commit()
+        idx_before = c.execute("SELECT COUNT(*) FROM index_versions").fetchone()[0]
+
+        app = create_app(main_vm)
+        client = TestClient(app)
+
+        prev_res = client.get("/api/jobs/model/preview?model=qwen3.5:9b")
+        assert prev_res.status_code == 200
+        prev = prev_res.json()
+        assert prev["write_performed"] is False
+        assert prev["target_model"] == "qwen3.5:9b"
+        assert prev["affected_sections_count"] >= 1
+        assert c.execute("SELECT COUNT(*) FROM index_versions").fetchone()[0] == idx_before
+
+        ov_res = client.get("/api/jobs/overview")
+        assert ov_res.status_code == 200
+        ov = ov_res.json()
+        assert ov["production_methods"].get("legacy_unknown", 0) >= 1
+        labels = {item["method"]: item["label"] for item in ov["production_method_details"]}
+        assert labels.get("legacy_unknown") == "eski yöntem belirsiz"
+        assert "coverage" in ov
+    finally:
+        main_vm.close()
+

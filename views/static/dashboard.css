@@ -611,6 +611,16 @@ textarea { resize: vertical; min-height: 112px; line-height: 1.75; }
   padding: 10px 14px;
   margin-bottom: 14px;
 }
+.stream-heartbeat {
+  font-size: 10.5px;
+  font-weight: 650;
+  color: #175c43;
+  background: #dff1e6;
+  border: 1px solid #b5d8c4;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-variant-numeric: tabular-nums;
+}
 .draft-badge {
   margin-left: auto;
   font-size: 10.5px;
@@ -1096,6 +1106,19 @@ form + form { margin-top: 22px; padding-top: 20px; border-top: 1px solid var(--l
   border-radius: 7px;
   padding: 8px 12px;
 }
+.inline-source-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.inline-source-link:hover { color: #103730; }
 
 /* Kurum Profilleri Paneli */
 .org-profiles-card { margin-top: 22px; }
@@ -1376,3 +1399,249 @@ body[data-screen="research"] main { width: 100%; padding: 22px clamp(16px,4vw,64
   .model-delete-btn { width: 100%; }
 }
 
+.ops-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.ops-subsystems {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.ops-subcard {
+  border: 1px solid #dce5de;
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: #fafcfa;
+}
+.ops-subcard h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: var(--ink);
+}
+.ops-sub-status {
+  margin: 0 0 4px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.ops-progress-block {
+  margin: 12px 0;
+}
+.ops-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+.ops-progress-block progress {
+  width: 100%;
+  height: 11px;
+}
+.ops-history-details {
+  margin-top: 14px;
+  border-top: 1px solid #e6ece7;
+  padding-top: 10px;
+}
+.ops-history-details summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.ops-recent-runs {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+.ops-recent-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid #e3eae4;
+  border-radius: 8px;
+  background: #fafcfa;
+  font-size: 12.5px;
+}
+.tag.ok {
+  background: #e6f4ea;
+  color: #1d643d;
+  border-color: #c2dfc9;
+}
+.tag.warn {
+  background: #fdecec;
+  color: #8f2424;
+  border-color: #f3c4c4;
+}
+@media (max-width: 900px) {
+  .ops-subsystems {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Derin Analiz Canlı İlerleme, Aşama Akışı ve Sıralı Kuyruk */
+.jobs-model-preview { margin: 8px 0 0; padding: 8px 12px; border: 1px dashed #c8d7cc; border-radius: 8px; background: #f8fbf9; color: #365047; }
+.jobs-main-progress { margin: 16px 0 6px; }
+.jobs-stats-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin: 12px 0 12px; }
+.jobs-coverage-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; }
+.jobs-actions-bar { margin-bottom: 12px; }
+.jobs-status-banner { margin: 12px 0 10px; }
+.jobs-status-banner.is-paused { border-color: #e4cc8e; background: #fdf8e7; color: #754a05; }
+.jobs-summary-note { margin-top: 8px; }
+
+.tag.is-active { background: #e2f2eb; color: #164f41; border-color: #b5d8c8; }
+.tag.is-paused { background: #fdf5df; color: #825200; border-color: #e6cb88; }
+
+.jobs-stepper {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.jobs-step {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 12px;
+  border: 1px solid #dce5de;
+  border-radius: 10px;
+  background: #fafcfa;
+}
+.jobs-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.jobs-step-num {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #e9efea;
+  color: #425952;
+  flex-shrink: 0;
+}
+.jobs-step-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #edf2ee;
+  color: #4f645d;
+  border: 1px solid #d7e1da;
+}
+.jobs-step-title { font-size: 12.5px; font-weight: 700; color: var(--ink); }
+.jobs-step-detail { font-size: 11.5px; color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
+
+.jobs-step.is-completed { background: #f2f8f4; border-color: #c4decb; }
+.jobs-step.is-completed .jobs-step-num { background: #1f6458; color: #ffffff; }
+.jobs-step.is-completed .jobs-step-pill { background: #e3f2e8; color: #195b38; border-color: #b7d9c1; }
+
+.jobs-step.is-active { background: #eaf5ef; border-color: #7ca895; box-shadow: 0 0 0 2px rgba(31, 100, 88, 0.1); }
+.jobs-step.is-active .jobs-step-num { background: #164940; color: #ffffff; }
+.jobs-step.is-active .jobs-step-pill { background: #1f6458; color: #ffffff; border-color: #1f6458; }
+
+.jobs-step.is-paused { background: #fdf8ea; border-color: #e2c683; }
+.jobs-step.is-paused .jobs-step-num { background: #b47812; color: #ffffff; }
+.jobs-step.is-paused .jobs-step-pill { background: #fbeec9; color: #7a4e00; border-color: #dfc075; }
+
+.jobs-step.is-blocked { background: #fdf1ef; border-color: #e6b4ae; }
+.jobs-step.is-blocked .jobs-step-num { background: #a33b35; color: #ffffff; }
+.jobs-step.is-blocked .jobs-step-pill { background: #fbe4e1; color: #8f2424; border-color: #e8b3ad; }
+
+.jobs-live-box {
+  padding: 13px 15px;
+  border: 1px solid #d5e2da;
+  border-radius: 10px;
+  background: #f7faf8;
+}
+.jobs-live-box.is-running { border-color: #88b3a0; background: #eef6f1; }
+.jobs-live-box.is-paused { border-color: #e0c37f; background: #fdf8ea; }
+.jobs-live-box.is-blocked { border-color: #e4b4ae; background: #fdf1ef; }
+.jobs-live-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 5px;
+}
+.jobs-live-title-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #164940;
+  font-weight: 700;
+  font-size: 13.5px;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.jobs-live-title-btn:hover { color: #0f362f; }
+.jobs-seg-progress-wrap { margin: 10px 0 2px; }
+
+.jobs-events-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.jobs-event-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border: 1px solid #e3ebe5;
+  border-radius: 8px;
+  background: #fafcfa;
+  font-size: 12px;
+}
+.jobs-event-main { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.jobs-event-meta { display: inline-flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+
+.jobs-filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.jobs-filter-pills .button.is-active {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}
+.jobs-doc-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 150px;
+}
+.jobs-doc-progress progress { width: 100%; height: 8px; }
+.jobs-doc-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.badge.is-active { background: #e1f1e9; color: #165445; border: 1px solid #afd4c2; }
+
+@media (max-width: 1160px) {
+  .jobs-stats-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .jobs-stepper { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+  .jobs-stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .jobs-stepper { grid-template-columns: 1fr; }
+}

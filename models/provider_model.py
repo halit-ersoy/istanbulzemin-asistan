@@ -1318,6 +1318,7 @@ class ProviderModel:
                     "section_id": hit.section_id,
                     "chunk_index": hit.chunk_index,
                     "source_id": src_id,
+                    "version_id": getattr(hit, "version_id", None),
                     "level": lvl,
                     "source_kind": "chunk" if (lvl == 3 and src_id is not None) else ("section_profile" if lvl == 2 else "document_profile"),
                     "sheet_name": getattr(hit, "sheet_name", None),

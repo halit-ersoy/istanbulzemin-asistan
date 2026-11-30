@@ -10,6 +10,7 @@ import pymupdf
 
 import services.pdf_export_service as pdf_mod
 from services.pdf_export_service import PdfExportService, resolve_pdf_document_date
+from tests._mock_model_helpers import install_offline_mock_provider
 from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
@@ -27,6 +28,7 @@ def _make_app_vm(tmp_path: Path, db_name: str = "date_policy.db") -> tuple[MainV
     archive = tmp_path / "archive"
     archive.mkdir(exist_ok=True)
     vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / db_name)
+    install_offline_mock_provider(vm)
     export_dir = tmp_path / "exports"
     desktop_dir = tmp_path / "desktop"
     vm.query_vm.assistant_service.pdf_export.export_dir = export_dir

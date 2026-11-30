@@ -645,20 +645,104 @@ class ResearchService:
         scored.sort(key=lambda item: item[0], reverse=True)
         return [d for _, d in scored]
 
-    def _get_document_overview_content(self, doc_id: int, max_chunks: int = 4) -> str:
+    def _resolve_hit_version_id(
+        self,
+        hit: Optional[MultiLevelSearchResult] = None,
+        *,
+        doc_id: Optional[int] = None,
+        fallback_version_id: Optional[int] = None,
+    ) -> Optional[int]:
+        """Arama sonucundaki version_id'yi korur; eksikse yayımlanmış sürümü bir kez çözümler."""
+        if hit is not None:
+            raw_vid = getattr(hit, "version_id", None)
+            if raw_vid is None and isinstance(getattr(hit, "metadata", None), dict):
+                raw_vid = hit.metadata.get("version_id")
+            if raw_vid is not None:
+                try:
+                    vid = int(raw_vid)
+                    if getattr(hit, "version_id", None) is None:
+                        hit.version_id = vid
+                    if isinstance(getattr(hit, "metadata", None), dict) and hit.metadata.get("version_id") is None:
+                        hit.metadata["version_id"] = vid
+                    return vid
+                except (TypeError, ValueError):
+                    pass
+
+        if fallback_version_id is not None:
+            try:
+                vid = int(fallback_version_id)
+                if hit is not None:
+                    hit.version_id = vid
+                    if isinstance(getattr(hit, "metadata", None), dict):
+                        hit.metadata["version_id"] = vid
+                return vid
+            except (TypeError, ValueError):
+                pass
+
+        eff_doc_id = hit.doc_id if hit is not None else doc_id
+        if eff_doc_id is None:
+            return None
+        ver = (
+            self.catalog.get_searchable_document_version(int(eff_doc_id))
+            if hasattr(self.catalog, "get_searchable_document_version")
+            else self.catalog.get_active_document_version(int(eff_doc_id))
+        )
+        if not ver or ver.get("id") is None:
+            return None
+        vid = int(ver["id"])
+        if hit is not None:
+            hit.version_id = vid
+            if isinstance(getattr(hit, "metadata", None), dict):
+                hit.metadata["version_id"] = vid
+        return vid
+
+    def _get_document_overview_content(
+        self,
+        doc_id: int,
+        max_chunks: int = 4,
+        *,
+        version_id: Optional[int] = None,
+    ) -> str:
         """Kısa/parçalı belgeler için tüm parçaları, uzun belgeler için kart + önde gelen parçaları birleştirir."""
         fetch_limit = max(max_chunks, 60)
-        rows = self.catalog._conn.execute(
-            """
-            SELECT page_number, section_title, text
-            FROM chunks
-            WHERE doc_id = ?
-              AND version_id IN (SELECT id FROM document_versions WHERE is_active = 1)
-            ORDER BY chunk_index ASC
-            LIMIT ?
-            """,
-            (doc_id, fetch_limit),
-        ).fetchall()
+        eff_vid = version_id
+        if eff_vid is None and hasattr(self.catalog, "get_searchable_document_version"):
+            searchable = self.catalog.get_searchable_document_version(doc_id)
+            if not searchable:
+                return ""
+            eff_vid = int(searchable["id"])
+
+        if eff_vid is not None:
+            rows = self.catalog._conn.execute(
+                """
+                SELECT c.page_number, c.section_title, c.text
+                FROM chunks c
+                JOIN documents d ON d.id = c.doc_id
+                WHERE c.doc_id = ? AND d.is_deleted = 0
+                  AND c.version_id = ?
+                ORDER BY c.chunk_index ASC
+                LIMIT ?
+                """,
+                (int(doc_id), int(eff_vid), fetch_limit),
+            ).fetchall()
+        else:
+            searchable_sql = (
+                self.catalog._searchable_version_sql("d", "c")
+                if hasattr(self.catalog, "_searchable_version_sql")
+                else "c.version_id IN (SELECT id FROM document_versions WHERE is_active = 1)"
+            )
+            rows = self.catalog._conn.execute(
+                f"""
+                SELECT c.page_number, c.section_title, c.text
+                FROM chunks c
+                JOIN documents d ON d.id = c.doc_id
+                WHERE c.doc_id = ? AND d.is_deleted = 0
+                  AND {searchable_sql}
+                ORDER BY c.chunk_index ASC
+                LIMIT ?
+                """,
+                (int(doc_id), fetch_limit),
+            ).fetchall()
         all_parts = [str(r["text"]).strip() for r in rows if str(r["text"]).strip()]
         joined_all = "\n\n".join(all_parts)
         if len(rows) <= 60 and len(joined_all) <= 5500:
@@ -785,8 +869,11 @@ class ResearchService:
         file_path = doc_meta["file_path"] if doc_meta else top_hit.file_path
         file_name = doc_meta["file_name"] if doc_meta else top_hit.file_name
         hit_level = top_hit.level if top_hit else 1
-        active_ver = self.catalog.get_active_document_version(doc_id)
-        ver_id = getattr(plan, "version_id", None) or (int(active_ver["id"]) if active_ver else None)
+        ver_id = self._resolve_hit_version_id(
+            top_hit,
+            doc_id=doc_id,
+            fallback_version_id=getattr(plan, "version_id", None),
+        )
 
         steps.append(
             ResearchStepResult(
@@ -799,8 +886,8 @@ class ResearchService:
         )
 
         # Adım 2: Belgenin bölümlerini ve tam parça içeriğini çek
-        sections = self.catalog.get_sections_by_doc_id(doc_id)
-        doc_content = self._get_document_overview_content(doc_id, max_chunks=4)
+        sections = self.catalog.get_sections_by_doc_id(doc_id, version_id=ver_id)
+        doc_content = self._get_document_overview_content(doc_id, max_chunks=4, version_id=ver_id)
         if not doc_content and top_hit:
             doc_content = top_hit.content
 
@@ -827,6 +914,7 @@ class ResearchService:
             "doc_id": doc_id,
             "file_name": file_name,
             "file_path": file_path,
+            "version_id": ver_id,
             "page_number": top_hit.page_number if top_hit else None,
             "section_id": (top_hit.section_id if top_hit else None) or "",
             "title": top_hit.title if top_hit else file_name,
@@ -864,6 +952,7 @@ class ResearchService:
         query_code = plan.target_documents[0] if plan.target_documents else plan.query
 
         doc_id: Optional[int] = None
+        summary_hit: Optional[MultiLevelSearchResult] = None
         target_doc_ids = list(getattr(plan, "target_doc_ids", None) or [])
         if target_doc_ids:
             doc_id = int(target_doc_ids[0])
@@ -877,11 +966,17 @@ class ResearchService:
             if not hits:
                 unresolved.append(f"Özetlenecek '{query_code}' belgesi bulunamadı.")
                 return "Özetlenecek belge arşivde bulunamadı."
-            doc_id = hits[0].doc_id
+            summary_hit = hits[0]
+            doc_id = summary_hit.doc_id
 
         doc_meta = self.catalog.get_document_by_id(doc_id)
         file_name = doc_meta["file_name"] if doc_meta else f"Belge {doc_id}"
         file_path = doc_meta["file_path"] if doc_meta else str(doc_id)
+        requested_vid = self._resolve_hit_version_id(
+            summary_hit,
+            doc_id=doc_id,
+            fallback_version_id=getattr(plan, "version_id", None),
+        )
 
         steps.append(
             ResearchStepResult(
@@ -895,7 +990,7 @@ class ResearchService:
 
         canonical_info = self.catalog.get_document_canonical_text(
             doc_id=doc_id,
-            version_id=getattr(plan, "version_id", None),
+            version_id=requested_vid,
         )
         canonical = str(canonical_info.get("full_text") or "")
         used_version_id = canonical_info.get("version_id")
@@ -1219,7 +1314,8 @@ class ResearchService:
             for tid in target_doc_ids[:4]:
                 doc = self.catalog.get_document_by_id(int(tid))
                 if doc:
-                    overview = self._get_document_overview_content(int(tid), max_chunks=4)
+                    vid = self._resolve_hit_version_id(doc_id=int(tid), fallback_version_id=getattr(plan, "version_id", None))
+                    overview = self._get_document_overview_content(int(tid), max_chunks=4, version_id=vid)
                     found_docs.append({
                         "code": str(tid),
                         "hit": MultiLevelSearchResult(
@@ -1231,6 +1327,7 @@ class ResearchService:
                             file_path=str(doc["file_path"]),
                             file_name=str(doc["file_name"]),
                             page_number=None,
+                            version_id=vid,
                         ),
                     })
         elif target_codes:
@@ -1244,7 +1341,8 @@ class ResearchService:
                 if named_ent_docs:
                     doc = named_ent_docs[0]
                     did = int(doc["id"])
-                    overview = self._get_document_overview_content(did, max_chunks=4)
+                    vid = self._resolve_hit_version_id(doc_id=did)
+                    overview = self._get_document_overview_content(did, max_chunks=4, version_id=vid)
                     synthetic_hit = MultiLevelSearchResult(
                         level=1,
                         doc_id=did,
@@ -1254,13 +1352,15 @@ class ResearchService:
                         file_path=str(doc["file_path"]),
                         file_name=str(doc["file_name"]),
                         page_number=None,
+                        version_id=vid,
                     )
                     found_docs.append({"code": ent, "hit": synthetic_hit})
                 else:
                     ent_hits = self.retrieval.search_multi_level(query=ent, top_k=2, max_per_document=1)
                     if ent_hits:
                         h0 = ent_hits[0]
-                        overview = self._get_document_overview_content(h0.doc_id, max_chunks=4)
+                        h0_vid = self._resolve_hit_version_id(h0, doc_id=h0.doc_id)
+                        overview = self._get_document_overview_content(h0.doc_id, max_chunks=4, version_id=h0_vid)
                         if overview:
                             h0.content = overview
                         found_docs.append({"code": ent, "hit": h0})
@@ -1269,7 +1369,8 @@ class ResearchService:
             if len(named_docs) >= 2:
                 for doc in named_docs[:4]:
                     did = int(doc["id"])
-                    overview = self._get_document_overview_content(did, max_chunks=4)
+                    vid = self._resolve_hit_version_id(doc_id=did)
+                    overview = self._get_document_overview_content(did, max_chunks=4, version_id=vid)
                     synthetic_hit = MultiLevelSearchResult(
                         level=1,
                         doc_id=did,
@@ -1279,12 +1380,14 @@ class ResearchService:
                         file_path=str(doc["file_path"]),
                         file_name=str(doc["file_name"]),
                         page_number=None,
+                        version_id=vid,
                     )
                     found_docs.append({"code": str(did), "hit": synthetic_hit})
             else:
                 hits = self.retrieval.search_multi_level(query=plan.query, top_k=3, max_per_document=1)
                 for h in hits[:3]:
-                    overview = self._get_document_overview_content(h.doc_id, max_chunks=4)
+                    h_vid = self._resolve_hit_version_id(h, doc_id=h.doc_id)
+                    overview = self._get_document_overview_content(h.doc_id, max_chunks=4, version_id=h_vid)
                     if overview:
                         h.content = overview
                     found_docs.append({"code": str(h.doc_id), "hit": h})
@@ -1309,9 +1412,10 @@ class ResearchService:
         doc_records: list[dict[str, Any]] = []
         for d in found_docs:
             hit = d["hit"]
-            canon = self.catalog.get_document_canonical_text(doc_id=hit.doc_id)
+            hit_vid = self._resolve_hit_version_id(hit, doc_id=hit.doc_id)
+            canon = self.catalog.get_document_canonical_text(doc_id=hit.doc_id, version_id=hit_vid)
             full_text = str((canon or {}).get("full_text") or hit.content or "")
-            ver_id = (canon or {}).get("version_id")
+            ver_id = (canon or {}).get("version_id") if canon and canon.get("version_id") is not None else hit_vid
             sha256 = (canon or {}).get("sha256")
             doc_records.append(
                 {
@@ -1447,6 +1551,7 @@ class ResearchService:
         evidence_blocks = [
             {
                 "doc_id": r["hit"].doc_id,
+                "version_id": r["version_id"],
                 "file_name": r["hit"].file_name,
                 "file_path": r["hit"].file_path,
                 "page_number": r["hit"].page_number,
@@ -1474,8 +1579,19 @@ class ResearchService:
 
         return "\n".join(lines) + self._security_badge(plan, provider_used, sec_notes)
 
-    def _expand_section_context(self, top_hit: MultiLevelSearchResult, query: str = "") -> str:
+    def _expand_section_context(
+        self,
+        top_hit: MultiLevelSearchResult,
+        query: str = "",
+        *,
+        version_id: Optional[int] = None,
+    ) -> str:
         """En yüksek skorlu hit etrafındaki komşu bölüm parçalarını ve derin belge içi sorgu eşleşmelerini birleştirir."""
+        resolved_vid = self._resolve_hit_version_id(
+            top_hit,
+            doc_id=top_hit.doc_id,
+            fallback_version_id=version_id,
+        )
         section_id = top_hit.section_id
         if not section_id and top_hit.chunk_id:
             row = self.catalog._conn.execute(
@@ -1487,7 +1603,11 @@ class ResearchService:
 
         parts: list[str] = [top_hit.content] if top_hit.level == 3 else []
         if section_id:
-            sec_chunks = self.catalog.get_chunks_for_section(top_hit.doc_id, section_id)
+            sec_chunks = self.catalog.get_chunks_for_section(
+                top_hit.doc_id,
+                section_id,
+                version_id=resolved_vid,
+            )
             if sec_chunks:
                 center_idx: Optional[int] = None
                 if top_hit.chunk_id is not None:
@@ -1525,6 +1645,7 @@ class ResearchService:
         if query and query.strip():
             range_res = self.catalog.read_document_range(
                 doc_id=top_hit.doc_id,
+                version_id=resolved_vid,
                 query=query,
                 limit=3600,
             )
@@ -1540,11 +1661,20 @@ class ResearchService:
             return combined[:4800]
 
         if len(combined) < 700:
-            overview = self._get_document_overview_content(top_hit.doc_id, max_chunks=8)
+            overview = self._get_document_overview_content(
+                top_hit.doc_id,
+                max_chunks=8,
+                version_id=resolved_vid,
+            )
             if len(overview) > len(combined):
                 return overview[:4200]
         if not parts:
-            parts.append(self._get_document_overview_content(top_hit.doc_id))
+            parts.append(
+                self._get_document_overview_content(
+                    top_hit.doc_id,
+                    version_id=resolved_vid,
+                )
+            )
 
         return "\n\n".join(parts)[:4200]
 
@@ -1598,6 +1728,7 @@ class ResearchService:
                                 file_name=str(doc["file_name"]),
                                 page_number=rng.get("page_start"),
                                 metadata={"lexical_score": 1.0},
+                                version_id=rng.get("version_id"),
                             )
                         )
                 if synthetic_targeted:
@@ -1608,7 +1739,12 @@ class ResearchService:
             named_docs = self._resolve_named_documents(plan.query)
             if named_docs:
                 tid = int(named_docs[0]["id"])
-                rng = self.catalog.read_document_range(doc_id=tid, query=plan.query, limit=4200)
+                rng = self.catalog.read_document_range(
+                    doc_id=tid,
+                    version_id=getattr(plan, "version_id", None),
+                    query=plan.query,
+                    limit=4200,
+                )
                 if rng.get("found") and rng.get("matched_ranges"):
                     hits = [
                         MultiLevelSearchResult(
@@ -1621,6 +1757,7 @@ class ResearchService:
                             file_name=str(named_docs[0]["file_name"]),
                             page_number=rng.get("page_start"),
                             metadata={"lexical_score": 1.0},
+                            version_id=rng.get("version_id"),
                         )
                     ]
 
@@ -1638,6 +1775,11 @@ class ResearchService:
             return "Arşivde bu konuya ilişkin doğrulanabilir ayrıntılı bölüm bulunamadı."
 
         top_hit = hits[0]
+        top_vid = self._resolve_hit_version_id(
+            top_hit,
+            doc_id=top_hit.doc_id,
+            fallback_version_id=getattr(plan, "version_id", None),
+        )
         steps.append(
             ResearchStepResult(
                 step_index=1,
@@ -1648,10 +1790,10 @@ class ResearchService:
             )
         )
 
-        expanded_content = self._expand_section_context(top_hit, query=plan.query)
+        expanded_content = self._expand_section_context(top_hit, query=plan.query, version_id=top_vid)
         range_info = self.catalog.read_document_range(
             doc_id=top_hit.doc_id,
-            version_id=getattr(plan, "version_id", None),
+            version_id=top_vid,
             query=plan.query,
             limit=4200,
         )
@@ -1659,7 +1801,7 @@ class ResearchService:
             extra_coverage["document_coverage"] = [{
                 "doc_id": top_hit.doc_id,
                 "file_name": top_hit.file_name,
-                "version_id": range_info.get("version_id"),
+                "version_id": range_info.get("version_id") if range_info.get("version_id") is not None else top_vid,
                 "total_chars": range_info.get("total_chars", 0),
                 "covered_chars": range_info.get("covered_chars", range_info.get("char_end", 0) - range_info.get("char_start", 0)),
                 "coverage_ratio": range_info.get("coverage_ratio", 0.0),
@@ -1682,11 +1824,16 @@ class ResearchService:
         seen_keys: set[tuple[int, Optional[int], Optional[str]]] = set()
         block_cap = 8 if multi_ent else 4
         for idx, h in enumerate(hits[:block_cap]):
+            h_vid = top_vid if (idx == 0 or h is top_hit) else self._resolve_hit_version_id(
+                h,
+                doc_id=h.doc_id,
+                fallback_version_id=getattr(plan, "version_id", None),
+            )
             sources.append({
                 "doc_id": h.doc_id,
                 "file_name": h.file_name,
                 "file_path": h.file_path,
-                "version_id": range_info.get("version_id") if h.doc_id == top_hit.doc_id else None,
+                "version_id": h_vid,
                 "section_id": h.section_id,
                 "page_number": h.page_number,
                 "level": h.level,
@@ -1697,12 +1844,17 @@ class ResearchService:
             seen_keys.add(key)
             evidence_blocks.append({
                 "doc_id": h.doc_id,
+                "version_id": h_vid,
                 "file_name": h.file_name,
                 "file_path": h.file_path,
                 "page_number": h.page_number,
                 "section_id": h.section_id or "",
                 "title": h.title,
-                "content": expanded_content if idx == 0 else self._expand_section_context(h, query=plan.query),
+                "content": expanded_content if idx == 0 else self._expand_section_context(
+                    h,
+                    query=plan.query,
+                    version_id=h_vid,
+                ),
             })
 
         ai_text, provider_used, sec_notes = self._run_provider_synthesis(
@@ -1843,8 +1995,13 @@ class ResearchService:
             unresolved.append("Excel belgeleri bulundu ancak hesaplanabilir veri satırı içeren sayfa oluşturulamadı.")
             return "Excel belgelerinde hesaplama yapılabilecek yapısal veri satırı tespit edilemedi."
 
+        best_vid = self._resolve_hit_version_id(
+            doc_id=int(best_doc["id"]),
+            fallback_version_id=getattr(plan, "version_id", None),
+        )
         sources.append({
             "doc_id": int(best_doc["id"]),
+            "version_id": best_vid,
             "file_name": best_doc["file_name"],
             "file_path": best_doc["file_path"],
             "page_number": None,
@@ -2119,8 +2276,14 @@ class ResearchService:
         expand_ref = plan.query if len(entities) >= 2 else target_entity
         for h in hits:
             seen_source_ids.add(h.doc_id)
+            h_vid = self._resolve_hit_version_id(
+                h,
+                doc_id=h.doc_id,
+                fallback_version_id=getattr(plan, "version_id", None),
+            )
             sources.append({
                 "doc_id": h.doc_id,
+                "version_id": h_vid,
                 "file_name": h.file_name,
                 "file_path": h.file_path,
                 "page_number": h.page_number,
@@ -2128,12 +2291,13 @@ class ResearchService:
             })
             evidence_blocks.append({
                 "doc_id": h.doc_id,
+                "version_id": h_vid,
                 "file_name": h.file_name,
                 "file_path": h.file_path,
                 "page_number": h.page_number,
                 "section_id": h.section_id or "",
                 "title": h.title,
-                "content": self._expand_section_context(h, query=expand_ref),
+                "content": self._expand_section_context(h, query=expand_ref, version_id=h_vid),
             })
 
         for g in graph_matches:
@@ -2141,23 +2305,36 @@ class ResearchService:
             if did in seen_source_ids:
                 continue
             seen_source_ids.add(did)
+            g_vid = self._resolve_hit_version_id(
+                doc_id=did,
+                fallback_version_id=getattr(plan, "version_id", None),
+            )
             sources.append({
                 "doc_id": did,
+                "version_id": g_vid,
                 "file_name": g["file_name"],
                 "file_path": g["file_path"],
                 "page_number": None,
                 "level": 1,
             })
-            profs = self.catalog.get_all_document_profiles()
-            prof = next((p for p in profs if p.doc_id == did), None)
+            if hasattr(self.catalog, "get_document_profile"):
+                prof = self.catalog.get_document_profile(did, version_id=g_vid)
+            else:
+                profs = self.catalog.get_all_document_profiles()
+                prof = next((p for p in profs if p.doc_id == did), None)
             evidence_blocks.append({
                 "doc_id": did,
+                "version_id": g_vid,
                 "file_name": g["file_name"],
                 "file_path": g["file_path"],
                 "page_number": None,
                 "section_id": "",
                 "title": prof.subject if prof else g["file_name"],
-                "content": prof.overall_summary if prof else self._get_document_overview_content(did, max_chunks=2),
+                "content": prof.overall_summary if prof else self._get_document_overview_content(
+                    did,
+                    max_chunks=2,
+                    version_id=g_vid,
+                ),
             })
 
         task_prompt = (
@@ -2243,6 +2420,7 @@ class ResearchService:
                                 file_name=str(doc["file_name"]),
                                 page_number=rng.get("page_start"),
                                 metadata={"lexical_score": 1.0},
+                                version_id=rng.get("version_id"),
                             )
                         )
                 if synthetic_targeted:
@@ -2273,12 +2451,23 @@ class ResearchService:
         )
 
         expand_q = queries[0] if queries else plan.query
-        expanded_first = self._expand_section_context(hits[0], query=expand_q)
+        top_vid = self._resolve_hit_version_id(
+            hits[0],
+            doc_id=hits[0].doc_id,
+            fallback_version_id=getattr(plan, "version_id", None),
+        )
+        expanded_first = self._expand_section_context(hits[0], query=expand_q, version_id=top_vid)
         evidence_blocks: list[dict[str, Any]] = []
         block_cap = 8 if multi_ent else 5
         for idx, h in enumerate(hits[:block_cap]):
+            h_vid = top_vid if (idx == 0 or h is hits[0]) else self._resolve_hit_version_id(
+                h,
+                doc_id=h.doc_id,
+                fallback_version_id=getattr(plan, "version_id", None),
+            )
             sources.append({
                 "doc_id": h.doc_id,
+                "version_id": h_vid,
                 "file_name": h.file_name,
                 "file_path": h.file_path,
                 "page_number": h.page_number,
@@ -2287,12 +2476,17 @@ class ResearchService:
             })
             evidence_blocks.append({
                 "doc_id": h.doc_id,
+                "version_id": h_vid,
                 "file_name": h.file_name,
                 "file_path": h.file_path,
                 "page_number": h.page_number,
                 "section_id": h.section_id or "",
                 "title": h.title,
-                "content": expanded_first if idx == 0 else self._expand_section_context(h, query=plan.query),
+                "content": expanded_first if idx == 0 else self._expand_section_context(
+                    h,
+                    query=plan.query,
+                    version_id=h_vid,
+                ),
             })
 
         ai_text, provider_used, sec_notes = self._run_provider_synthesis(

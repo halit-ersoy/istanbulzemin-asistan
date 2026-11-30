@@ -27,22 +27,70 @@ from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
 from models.catalog_model import CatalogModel, normalize_turkish
+from services.clock_service import infer_requested_timezone
 from services.official_document_service import (
     _extract_company_from_text,
     _extract_explicit_company,
     _extract_person_name,
     _extract_project_from_text,
     _extract_project_or_site,
+    _is_valid_company_suffix_candidate,
     detect_tc_preference,
     is_forbidden_issuing_company,
     redact_tc_numbers_in_text,
 )
+from services.person_field_table_service import (
+    _format_display_person_name,
+    _looks_like_explicit_person_entry,
+    parse_explicit_person_field_request,
+    parse_multi_person_profile_request,
+    parse_person_profile_request,
+)
+from services.query_planner_service import QueryPlannerService
 
+_SHARED_PLANNER = QueryPlannerService()
 
 _YEAR_RE = re.compile(r"(?<![\w-])((?:19|20)\d{2})(?![\w-])")
 _CODE_RE = re.compile(r"\b[A-ZÇĞİÖŞÜ0-9]{1,8}-[A-ZÇĞİÖŞÜ0-9]{2,6}(?:-[A-ZÇĞİÖŞÜ0-9]{2,6})*\b", re.IGNORECASE)
 _RESTRICTIVE_FILTER_RE = re.compile(
     r"\b(?:sadece|yalnizca|yalniz)\s+([a-z0-9çğıöşü]+(?:\s+[a-z0-9çğıöşü]+){0,2})",
+    re.IGNORECASE,
+)
+_ROLE_FILTER_NON_ROLE_WORDS = {
+    "icin", "olan", "ait", "gore", "nedir", "nelerdir", "kac", "toplam",
+    "ortalama", "belge", "belgeden", "belgeler", "belgelerden", "dosya",
+    "dosyadan", "tarihi", "tarih", "kaldir", "sil", "cikar", "ikinci",
+    "birinci", "ucuncu", "paragraf", "paragrafi", "tablo",
+    "saat", "saati", "saatini", "saatleri", "dakika", "saniye", "zaman",
+    "simdi", "su", "an", "bugun", "istanbul", "utc", "gmt",
+    "arsiv", "arsivden", "arsivde", "arsive", "arsivi",
+    "web", "webden", "webde", "internet", "internetten", "internette",
+    "kurum", "kayit", "kayitlari", "kayitlarindan", "kayitlarimizdan",
+    "yaz", "yazin", "soyle", "goster", "bildir", "ver", "bak", "ara", "arastir", "getir",
+    "cevap", "yanit", "metin", "metni", "ozet", "kisa", "net",
+}
+_TOPIC_SHIFT_PREFIX_RE = re.compile(
+    r"^\s*(?:yeni\s+konu|baska\s+konu|farkli\s+konu|konuyu\s+degistirelim)\s*[:\-]?",
+    re.IGNORECASE,
+)
+_PLACE_ANAPHORA_RE = re.compile(
+    r"\b(?:oraya|orada|orasi|oranin|oradaki|buraya|burada|burasi|buranin|buradaki|ilgili\s+eski)\b",
+    re.IGNORECASE,
+)
+_PERSON_GROUP_ANAPHORA_RE = re.compile(
+    r"\b(?:(?:bu|su|yukaridaki|onceki|bahsedilen|soz\s+konusu)\s+(?:(?:\d+|iki|uc|dort|bes|alti|yedi|sekiz|dokuz|on)\s+)?(?:kisi\w*|personel\w*|calisan\w*|aday\w*|isim\w*)|bunlar\w*)\b",
+    re.IGNORECASE,
+)
+_ORDINAL_PERSON_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"\b(?:birinci(?:si(?:ni|ne|nde)?)?|1\.\s*(?:kisi|isim)?|ilki(?:ni|ne)?|ilk\s+kisi\w*)\b", re.IGNORECASE), 0),
+    (re.compile(r"\b(?:ikinci(?:si(?:ni|ne|nde)?)?|2\.\s*(?:kisi|isim)?)\b", re.IGNORECASE), 1),
+    (re.compile(r"\b(?:ucuncu(?:su(?:nu|ne|nde)?)?|3\.\s*(?:kisi|isim)?)\b", re.IGNORECASE), 2),
+    (re.compile(r"\b(?:dorduncu(?:su(?:nu|ne|nde)?)?|4\.\s*(?:kisi|isim)?)\b", re.IGNORECASE), 3),
+    (re.compile(r"\b(?:besinci(?:si(?:ni|ne|nde)?)?|5\.\s*(?:kisi|isim)?)\b", re.IGNORECASE), 4),
+    (re.compile(r"\b(?:sonuncu(?:su(?:nu|ne|nde)?)?|en\s+son\s+kisi\w*)\b", re.IGNORECASE), -1),
+)
+_NON_PERSON_ORDINAL_NOUN_RE = re.compile(
+    r"\b(?:birinci|1\.|ikinci|2\.|ucuncu|3\.|ilk|son)\s+(?:mesaj\w*|soru\w*|istek\w*|isteg\w*|taslak\w*|taslag\w*|yazi\w*|metin\w*|cevap\w*|yanit\w*|paragraf\w*|belge\w*|dosya\w*|sozlesme\w*|rapor\w*|satir\w*|sayfa\w*|adim\w*)\b",
     re.IGNORECASE,
 )
 
@@ -464,18 +512,13 @@ class ConversationContextService:
     @staticmethod
     def _extract_role_filter(text: str) -> Optional[str]:
         norm = normalize_turkish((text or "").lower())
+        if _SHARED_PLANNER._detect_output_constraints(text or "", norm).get("is_current_time_query"):
+            return None
         m = _RESTRICTIVE_FILTER_RE.search(norm)
         if not m:
             return None
         phrase = m.group(1).strip()
-        parts = [
-            p for p in phrase.split()
-            if p not in {
-                "icin", "olan", "ait", "gore", "nedir", "nelerdir", "kac", "toplam",
-                "ortalama", "belge", "dosya", "tarihi", "tarih", "kaldir", "sil",
-                "cikar", "ikinci", "birinci", "paragraf", "paragrafi", "tablo",
-            }
-        ]
+        parts = [p for p in phrase.split() if p not in _ROLE_FILTER_NON_ROLE_WORDS]
         if not parts:
             return None
         return " ".join(parts)
@@ -499,7 +542,7 @@ class ConversationContextService:
             r"([A-ZÇĞİÖŞÜ0-9][A-Za-z0-9ÇĞİÖŞÜçğıöşü&\-.]*(?:\s+[A-Za-z0-9ÇĞİÖŞÜçğıöşü&\-.]+){1,7}\s+"
             r"(?:A\.?\s*Ş\.?|A\.?\s*S\.?|Ltd\.?\s*Şti\.?|Ltd\.?\s*Sti\.?|Limited\s+Şirketi|Anonim\s+Şirketi))",
         )
-        for pat in corr_patterns:
+        for pat_idx, pat in enumerate(corr_patterns):
             m = re.search(pat, raw, flags=re.IGNORECASE)
             if m:
                 cand = " ".join(m.group(1).split()).strip(" ,;\"'“”")
@@ -509,6 +552,8 @@ class ConversationContextService:
                     cand,
                     flags=re.IGNORECASE,
                 ).strip()
+                if pat_idx >= 1 and not _is_valid_company_suffix_candidate(cand):
+                    continue
                 if cand and not is_forbidden_issuing_company(cand):
                     if not project_or_site or normalize_turkish(cand.lower()) != normalize_turkish(project_or_site.lower()):
                         return cand
@@ -863,6 +908,8 @@ class ConversationContextService:
         prior_codes: list[str] = []
         prior_roles: list[str] = []
         prior_user_topics: list[str] = []
+        active_person_list: list[str] = []
+        active_place: Optional[str] = None
 
         user_messages: list[dict[str, Any]] = []
         assistant_messages: list[dict[str, Any]] = []
@@ -893,36 +940,66 @@ class ConversationContextService:
                 user_messages.append(user_entry)
                 last_user_msg = user_entry
 
-                for y in self._extract_years(safe_content):
-                    if y not in prior_years:
-                        prior_years.append(y)
-                for c in self._extract_codes(safe_content):
-                    if c not in prior_codes:
-                        prior_codes.append(c)
-                rf = self._extract_role_filter(safe_content)
-                if rf and rf not in prior_roles:
-                    prior_roles.append(rf)
+                u_norm = normalize_turkish(safe_content.lower().replace("’", "'"))
+                u_time_flags = _SHARED_PLANNER._detect_output_constraints(safe_content, u_norm)
+                u_is_clock = bool(u_time_flags.get("is_current_time_query") and not u_time_flags.get("is_document_date_query"))
 
-                proj_cand = self._extract_project_mention(safe_content)
-                if proj_cand:
-                    if not project_history or normalize_turkish(project_history[-1]["value"].lower()) != normalize_turkish(proj_cand.lower()):
-                        project_history.append({"message_id": msg_id, "value": proj_cand})
+                if not u_is_clock:
+                    for y in self._extract_years(safe_content):
+                        if y not in prior_years:
+                            prior_years.append(y)
+                    for c in self._extract_codes(safe_content):
+                        if c not in prior_codes:
+                            prior_codes.append(c)
+                    rf = self._extract_role_filter(safe_content)
+                    if rf and rf not in prior_roles:
+                        prior_roles.append(rf)
 
-                comp_cand = self._extract_company_mention(
-                    safe_content,
-                    project_or_site=proj_cand or (project_history[-1]["value"] if project_history else None),
-                )
-                if comp_cand:
-                    if not company_history or normalize_turkish(company_history[-1]["value"].lower()) != normalize_turkish(comp_cand.lower()):
-                        company_history.append({"message_id": msg_id, "value": comp_cand})
+                    proj_cand = self._extract_project_mention(safe_content)
+                    if proj_cand:
+                        if not project_history or normalize_turkish(project_history[-1]["value"].lower()) != normalize_turkish(proj_cand.lower()):
+                            project_history.append({"message_id": msg_id, "value": proj_cand})
 
-                pers_cand = _extract_person_name(safe_content)
-                if pers_cand:
-                    if not person_history or normalize_turkish(person_history[-1]["value"].lower()) != normalize_turkish(pers_cand.lower()):
-                        person_history.append({"message_id": msg_id, "value": pers_cand})
+                    comp_cand = self._extract_company_mention(
+                        safe_content,
+                        project_or_site=proj_cand or (project_history[-1]["value"] if project_history else None),
+                    )
+                    if comp_cand:
+                        if not company_history or normalize_turkish(company_history[-1]["value"].lower()) != normalize_turkish(comp_cand.lower()):
+                            company_history.append({"message_id": msg_id, "value": comp_cand})
+
+                    pers_cand = _extract_person_name(safe_content)
+                    if pers_cand:
+                        if not person_history or normalize_turkish(person_history[-1]["value"].lower()) != normalize_turkish(pers_cand.lower()):
+                            person_history.append({"message_id": msg_id, "value": pers_cand})
+
+                    # Kişi listesi ve yer/konu takibi + geçmişte konu değişimi sıfırlaması
+                    u_pft = parse_explicit_person_field_request(raw_content) or parse_person_profile_request(
+                        raw_content,
+                        prior_messages=None,
+                        resolved_persons=active_person_list or None,
+                        allow_single=True,
+                    )
+                    if u_pft and u_pft.get("rows"):
+                        new_plist = [
+                            _format_display_person_name(str(r["person_name"]))
+                            for r in u_pft["rows"]
+                            if str(r.get("person_name") or "").strip()
+                        ]
+                        if new_plist:
+                            active_person_list = new_plist
+                    elif not _PLACE_ANAPHORA_RE.search(u_norm):
+                        t_ent, _, _ = _SHARED_PLANNER._extract_target_entity_and_qualifier(raw_content)
+                        if t_ent and not _looks_like_explicit_person_entry(t_ent):
+                            if _TOPIC_SHIFT_PREFIX_RE.match(u_norm) or (
+                                active_place
+                                and normalize_turkish(t_ent.lower()) != normalize_turkish(active_place.lower())
+                            ):
+                                last_turn_files = []
+                                prior_roles = []
+                            active_place = t_ent
 
                 # Tercih güncellemeleri (son kullanıcı düzeltmesi eski tercihin önüne geçer)
-                u_norm = normalize_turkish(safe_content.lower())
                 if re.search(r"\b(?:tarihsiz|tarih\s+ekleme\w*|tarih\s+satiri\s+olmasin|tarihi\s+kaldir\w*)\b", u_norm):
                     preferences_state["date_pref"] = {"value": "none", "message_id": msg_id}
                 elif re.search(r"\b(?:bugunun\s+tarihi|bugun\s+tarihli)\b", u_norm):
@@ -941,7 +1018,7 @@ class ConversationContextService:
                     self._merge_file_entry(session_files, d)
                 if named_in_u:
                     last_turn_files = list(named_in_u)
-                if safe_content:
+                if safe_content and not u_is_clock:
                     prior_user_topics.append(safe_content)
             else:
                 file_exports = [
@@ -1029,12 +1106,36 @@ class ConversationContextService:
                     self._merge_file_entry(turn_cited, entry)
                 if turn_cited:
                     last_turn_files = turn_cited
-                cov_ctx = ((msg.get("coverage") or {}).get("context_used") or {})
+                msg_cov_full = msg.get("coverage") if isinstance(msg.get("coverage"), dict) else {}
+                cov_ctx = msg_cov_full.get("context_used") or {}
                 prev_filters = cov_ctx.get("active_filters") or {}
                 if prev_filters.get("year") and str(prev_filters["year"]) not in prior_years:
                     prior_years.append(str(prev_filters["year"]))
                 if prev_filters.get("role") and str(prev_filters["role"]) not in prior_roles:
                     prior_roles.append(str(prev_filters["role"]))
+                if cov_ctx.get("topic_shifted"):
+                    active_place = str(cov_ctx.get("active_place") or "").strip() or None
+                elif cov_ctx.get("active_place"):
+                    active_place = str(cov_ctx["active_place"]).strip() or active_place
+                elif str(msg.get("meta") or "").startswith("Varlık Netleştirme · "):
+                    meta_place = str(msg.get("meta") or "").split("·", 1)[-1].strip()
+                    if meta_place:
+                        active_place = meta_place
+                # Asistan yanıtından sıradaki kişi listesini güncelle (coverage veya ### 1. Kişi Adı başlıkları)
+                cov_persons = [
+                    str(item.get("person_name") or "").strip()
+                    for item in (msg_cov_full.get("person_coverage") or msg_cov_full.get("rows") or [])
+                    if isinstance(item, dict) and str(item.get("person_name") or "").strip()
+                ]
+                if not cov_persons and safe_content:
+                    h_cands = re.findall(r"^\s*#{2,4}\s*(?:\d+\.\s*)?([^\n]+)$", safe_content, flags=re.MULTILINE)
+                    cov_persons = [
+                        _format_display_person_name(hc.strip())
+                        for hc in h_cands
+                        if _looks_like_explicit_person_entry(hc.strip())
+                    ]
+                if cov_persons:
+                    active_person_list = cov_persons
 
         # Soru kartlarına verilen yanıtları ve resmî belge taslaklarını aynı oturum bağlamına işle
         for q_row in session_db_questions:
@@ -1175,9 +1276,48 @@ class ConversationContextService:
                 if not matched_dv.get("citations") and d_row.get("citations"):
                     matched_dv["citations"] = list(d_row.get("citations") or [])
 
-        # Mevcut sorguda yeni bir firma düzeltmesi varsa kaydet (ancak "ilk mesajda hangi firmayı söylemiştim" gibi soru değilse)
+        # Mevcut sorgu için kişi grubu/sıra zamiri ("Bu üç kişi", "birincisini") ve konu değişimi çözümü
+        resolved_persons: list[str] = []
+        ordinal_person_index: Optional[int] = None
+        if active_person_list and not _NON_PERSON_ORDINAL_NOUN_RE.search(norm_q):
+            for ord_pat, ord_idx in _ORDINAL_PERSON_PATTERNS:
+                if ord_pat.search(norm_q):
+                    if -len(active_person_list) <= ord_idx < len(active_person_list):
+                        resolved_persons = [active_person_list[ord_idx]]
+                        ordinal_person_index = ord_idx if ord_idx >= 0 else (len(active_person_list) - 1)
+                    break
+            if not resolved_persons and _PERSON_GROUP_ANAPHORA_RE.search(norm_q):
+                resolved_persons = list(active_person_list)
+
+        curr_time_flags = _SHARED_PLANNER._detect_output_constraints(raw_q, norm_q)
+        is_curr_clock_turn = bool(
+            curr_time_flags.get("is_current_time_query")
+            and not curr_time_flags.get("is_document_date_query")
+        )
+        parsed_pft = (
+            None
+            if is_curr_clock_turn
+            else (
+                parse_explicit_person_field_request(raw_q)
+                or parse_multi_person_profile_request(raw_q, prior_messages=history)
+                or parse_person_profile_request(
+                    raw_q,
+                    prior_messages=history,
+                    resolved_persons=resolved_persons or None,
+                    allow_single=True,
+                )
+            )
+        )
+        if parsed_pft is not None and not resolved_persons:
+            resolved_persons = [
+                str(r.get("person_name") or "").strip()
+                for r in (parsed_pft.get("rows") or [])
+                if str(r.get("person_name") or "").strip()
+            ]
+
+        # Mevcut sorguda yeni bir firma düzeltmesi varsa kaydet (ancak "ilk mesajda hangi firmayı söylemiştim" veya açık kişi listesi değilse)
         is_meta_company_q = any(m in norm_q for m in _FIRST_USER_MSG_MARKERS + _CURRENT_COMPANY_QUESTION_MARKERS)
-        if not is_meta_company_q:
+        if not is_meta_company_q and not is_curr_clock_turn and parsed_pft is None:
             curr_proj_mention = self._extract_project_mention(raw_q)
             if curr_proj_mention:
                 if not project_history or normalize_turkish(project_history[-1]["value"].lower()) != normalize_turkish(curr_proj_mention.lower()):
@@ -1249,6 +1389,9 @@ class ConversationContextService:
                 "current_project": current_project,
                 "project_history": project_history,
                 "person_history": person_history,
+                "active_person_list": active_person_list,
+                "resolved_persons": resolved_persons,
+                "current_place": active_place,
             },
             "preferences": preferences_state,
             "corrections": corrections_list,
@@ -1271,6 +1414,100 @@ class ConversationContextService:
             ],
             "open_questions": open_questions_summary,
         }
+
+        if parsed_pft is not None:
+            explicit_doc_ids = list(dict.fromkeys(int(x) for x in (parsed_pft.get("explicit_doc_ids") or []) if x is not None))
+            explicit_target_docs: list[dict[str, Any]] = []
+            seen_exp_ids: set[int] = set()
+            for did in explicit_doc_ids:
+                if self.catalog is not None:
+                    d_row = self.catalog.get_document_by_id(did)
+                    if d_row and not d_row.get("is_deleted"):
+                        seen_exp_ids.add(did)
+                        explicit_target_docs.append({
+                            "doc_id": did,
+                            "file_name": str(d_row.get("file_name") or f"Belge #{did}"),
+                            "version_id": None,
+                        })
+            for nd in self._find_named_docs_in_text(raw_q, indexed_docs=indexed_docs):
+                if nd["doc_id"] not in seen_exp_ids:
+                    seen_exp_ids.add(nd["doc_id"])
+                    explicit_target_docs.append(nd)
+
+            overridden_filters_pft: dict[str, Any] = {}
+            if session_files:
+                overridden_filters_pft["documents"] = {
+                    "from": [sf["file_name"] for sf in session_files],
+                    "to": [td["file_name"] for td in explicit_target_docs] or [f"doc_id={x}" for x in explicit_doc_ids],
+                }
+            if current_company:
+                overridden_filters_pft["company_name"] = {"from": current_company, "to": None}
+            if current_project:
+                overridden_filters_pft["project_name"] = {"from": current_project, "to": None}
+            if prior_years:
+                overridden_filters_pft["year"] = {"from": prior_years[-1], "to": "row_local_dates"}
+            if prior_roles:
+                overridden_filters_pft["role"] = {"from": prior_roles[-1], "to": None}
+
+            pft_row_names = [
+                str(r.get("person_name") or "").strip()
+                for r in (parsed_pft.get("rows") or [])
+                if str(r.get("person_name") or "").strip()
+            ]
+            resolved_q_pft = raw_q
+            if pft_row_names and not any(normalize_turkish(pn.lower()) in norm_q for pn in pft_row_names):
+                resolved_q_pft = f"{', '.join(pft_row_names)} — {raw_q}"
+
+            sanitized_hist_pft = self._build_sanitized_history(history, is_verification_query=False)
+            active_filters_pft: dict[str, Any] = dict(explicit_filters or {})
+            context_used_pft = {
+                "session_id": session_id,
+                "applied": True,
+                "explicit_scope": True,
+                "explicit_person_count": len(parsed_pft.get("rows") or []),
+                "explicit_doc_ids": explicit_doc_ids,
+                "requested_field": parsed_pft.get("requested_field"),
+                "output_format": parsed_pft.get("output_format"),
+                "inherited_profile_style": bool(parsed_pft.get("inherited_from_followup")),
+                "resolved_persons": pft_row_names,
+                "ordinal_person_index": ordinal_person_index,
+                "active_place": active_place,
+                "used_sources": ["explicit_person_field_list"] + ([f"resolved_persons={len(pft_row_names)}"] if pft_row_names else []),
+                "resolved_query": resolved_q_pft,
+                "target_doc_ids": [d["doc_id"] for d in explicit_target_docs],
+                "target_file_names": [d["file_name"] for d in explicit_target_docs],
+                "active_filters": active_filters_pft,
+                "overridden_filters": overridden_filters_pft,
+                "used_prior_turns": len(history),
+                "needs_clarification": False,
+                "requires_archive_reverification": False,
+                "referenced_message_ids": [],
+                "target_draft_version": None,
+                "target_draft_message_id": None,
+                "edit_instructions": None,
+                "session_summary": session_summary,
+            }
+            return PreparedConversationContext(
+                session_id=session_id,
+                original_query=raw_q,
+                resolved_query=resolved_q_pft,
+                prior_doc_ids=[d["doc_id"] for d in session_files],
+                prior_files=session_files,
+                target_doc_ids=[d["doc_id"] for d in explicit_target_docs],
+                target_file_names=[d["file_name"] for d in explicit_target_docs],
+                excluded_doc_ids=[],
+                resolved_entities=pft_row_names,
+                resolved_years=[],
+                active_filters=active_filters_pft,
+                context_used=context_used_pft,
+                needs_clarification=False,
+                clarification_question=None,
+                sanitized_history=sanitized_hist_pft,
+                session_summary=session_summary,
+                referenced_messages=[],
+                draft_versions=draft_versions,
+                target_draft=None,
+            )
 
         # ------------------------------------------------------------------
         # 3. Özgün Mesaj ve Taslak Sürümü Doğrudan Geri Çağırma (`referenced_messages` & `target_draft`)
@@ -1673,280 +1910,354 @@ class ConversationContextService:
         )
 
         # ------------------------------------------------------------------
-        # 4. Mevcut B07 Belge / Yıl / Rol Filtresi Çözümlemesi
+        # 4. Mevcut B07 Belge / Yıl / Rol / Yer / Saat Filtresi Çözümlemesi
         # ------------------------------------------------------------------
-        curr_years = self._extract_years(raw_q)
-        curr_codes = self._extract_codes(raw_q)
-        curr_role = self._extract_role_filter(raw_q)
-        curr_named_docs = self._find_named_docs_in_text(raw_q, indexed_docs=indexed_docs)
+        curr_target_ent, _, _ = _SHARED_PLANNER._extract_target_entity_and_qualifier(raw_q)
+        if curr_target_ent and (
+            _looks_like_explicit_person_entry(curr_target_ent)
+            or any(ext in curr_target_ent.lower() for ext in (".pdf", ".docx", ".xlsx", ".txt", ".md", ".csv"))
+        ):
+            curr_target_ent = None
 
-        active_filters: dict[str, Any] = dict(explicit_filters or {})
-        overridden_filters: dict[str, Any] = {}
-        used_sources: list[str] = []
-
-        if len(company_history) >= 2:
-            overridden_filters["company_name"] = {
-                "from": initial_company,
-                "to": current_company,
-            }
-        if current_company:
-            active_filters["company_name"] = current_company
-        if current_project:
-            active_filters["project_name"] = current_project
-
-        # Year resolution (User override NEVER gets clobbered by prior year)
-        resolved_years: list[str] = []
-        wants_same_year = any(m in norm_q for m in _SAME_YEAR_MARKERS)
-        if curr_years:
-            resolved_years = list(curr_years)
-            active_filters["year"] = curr_years[-1]
-            if prior_years and prior_years[-1] not in curr_years:
-                overridden_filters["year"] = {"from": prior_years[-1], "to": curr_years[-1]}
-        elif wants_same_year:
-            if len(prior_years) == 1 or (len(prior_years) > 1 and history):
-                chosen_y = prior_years[-1]
-                resolved_years = [chosen_y]
-                active_filters["year"] = chosen_y
-                used_sources.append(f"year={chosen_y}")
-            else:
-                return PreparedConversationContext(
-                    session_id=session_id,
-                    original_query=raw_q,
-                    resolved_query=raw_q,
-                    prior_doc_ids=[d["doc_id"] for d in session_files],
-                    prior_files=session_files,
-                    needs_clarification=True,
-                    clarification_question="Önceki sohbette hangi yılı kastettiğiniz net bulunamadı; lütfen yılı (ör. 2024) belirtin.",
-                    context_used={
-                        "session_id": session_id,
-                        "applied": False,
-                        "needs_clarification": True,
-                        "reason": "missing_prior_year",
-                        "session_summary": session_summary,
-                    },
-                    sanitized_history=sanitized_hist,
-                    session_summary=session_summary,
-                    referenced_messages=referenced_messages,
-                    draft_versions=draft_versions,
-                    target_draft=target_draft,
-                )
-
-        # Role / restrictive filter resolution (User override ALWAYS wins)
-        if curr_role:
-            active_filters["role"] = curr_role
-            if prior_roles and prior_roles[-1] != curr_role:
-                overridden_filters["role"] = {"from": prior_roles[-1], "to": curr_role}
-        elif prior_roles and (wants_same_year or any(m in norm_q for m in _OTHER_DOC_MARKERS + _SAME_DOC_MARKERS)):
-            if not any(w in norm_q for w in ("tum personel", "herkes", "butun", "tumu", "genel")):
-                active_filters["role"] = prior_roles[-1]
-                used_sources.append(f"role={prior_roles[-1]}")
-
-        # Document reference resolution
-        wants_other_doc = any(m in norm_q for m in _OTHER_DOC_MARKERS)
-        wants_same_doc = (not wants_other_doc) and (
-            any(m in norm_q for m in _SAME_DOC_MARKERS)
-            or (is_verification_query and bool(last_turn_files or session_files))
+        wants_place_followup = bool(
+            _PLACE_ANAPHORA_RE.search(norm_q)
+            and active_place
+            and not _TOPIC_SHIFT_PREFIX_RE.match(norm_q)
+            and not is_curr_clock_turn
         )
+        curr_is_topic_shift = bool(_TOPIC_SHIFT_PREFIX_RE.match(norm_q))
+        if (
+            curr_target_ent
+            and active_place
+            and not wants_place_followup
+            and normalize_turkish(curr_target_ent.lower()) != normalize_turkish(active_place.lower())
+        ):
+            curr_is_topic_shift = True
 
-        target_docs: list[dict[str, Any]] = []
-        excluded_doc_ids: list[int] = []
-
-        if curr_named_docs and not wants_other_doc:
-            target_docs = curr_named_docs
-            if session_files and {d["doc_id"] for d in session_files} != {d["doc_id"] for d in curr_named_docs}:
-                overridden_filters["documents"] = [d["file_name"] for d in curr_named_docs]
-        elif wants_other_doc:
-            last_ids = {d["doc_id"] for d in last_turn_files}
-            remaining = [d for d in session_files if d["doc_id"] not in last_ids]
-            if len(session_files) >= 2 and len(remaining) == 1:
-                target_docs = [remaining[0]]
-                excluded_doc_ids = sorted(last_ids)
-                used_sources.append(f"other_doc={remaining[0]['file_name']}")
+        if is_curr_clock_turn:
+            curr_active_place = None
+            active_filters: dict[str, Any] = dict(explicit_filters or {})
+            overridden_filters: dict[str, Any] = {}
+            used_sources: list[str] = ["clock_isolation"]
+            target_docs: list[dict[str, Any]] = []
+            excluded_doc_ids: list[int] = []
+            resolved_years: list[str] = []
+            curr_codes: list[str] = []
+            resolved_query = raw_q
+            if session_files or prior_roles or active_place:
+                overridden_filters["clock_turn_reset"] = True
+        else:
+            if curr_target_ent and not wants_place_followup:
+                curr_active_place = curr_target_ent
+            elif wants_place_followup:
+                curr_active_place = active_place
+            elif curr_is_topic_shift:
+                curr_active_place = None
             else:
-                candidate_names = [d["file_name"] for d in (remaining if remaining else session_files)]
-                if not candidate_names and indexed_docs:
-                    candidate_names = [str(d["file_name"]) for d in indexed_docs][:4]
-                opts = candidate_names[:4]
-                opts_txt = f" ({', '.join(opts)})" if opts else ""
-                return PreparedConversationContext(
-                    session_id=session_id,
-                    original_query=raw_q,
-                    resolved_query=raw_q,
-                    prior_doc_ids=[d["doc_id"] for d in session_files],
-                    prior_files=session_files,
-                    needs_clarification=True,
-                    clarification_question=f"'Diğer belge' ifadesi birden fazla aday nedeniyle belirsiz. Hangi belgeyi kastediyorsunuz{opts_txt}?",
-                    clarification_options=opts,
-                    context_used={
-                        "session_id": session_id,
-                        "applied": False,
-                        "needs_clarification": True,
-                        "reason": "ambiguous_other_document",
-                        "candidates": opts,
-                        "session_summary": session_summary,
-                    },
-                    sanitized_history=sanitized_hist,
-                    session_summary=session_summary,
-                    referenced_messages=referenced_messages,
-                    draft_versions=draft_versions,
-                    target_draft=target_draft,
-                )
-        elif wants_same_doc:
-            # Eğer kullanıcı "bu belgeyi PDF yap" gibi kendi yazdığımız taslağı kastediyorsa ve arşiv belgesi yoksa taslak yoluna devam et
-            if target_draft is not None and not last_turn_files and not session_files:
-                pass
-            elif len(last_turn_files) == 1:
-                target_docs = [last_turn_files[0]]
-                used_sources.append(f"same_doc={last_turn_files[0]['file_name']}")
-            elif len(last_turn_files) > 1:
-                opts = [d["file_name"] for d in last_turn_files[:4]]
-                return PreparedConversationContext(
-                    session_id=session_id,
-                    original_query=raw_q,
-                    resolved_query=raw_q,
-                    prior_doc_ids=[d["doc_id"] for d in session_files],
-                    prior_files=session_files,
-                    needs_clarification=True,
-                    clarification_question=f"Önceki adımda birden fazla belge kullanıldı ({', '.join(opts)}). Hangisini inceleyeyim?",
-                    clarification_options=opts,
-                    context_used={
-                        "session_id": session_id,
-                        "applied": False,
-                        "needs_clarification": True,
-                        "reason": "ambiguous_this_document",
-                        "candidates": opts,
-                        "session_summary": session_summary,
-                    },
-                    sanitized_history=sanitized_hist,
-                    session_summary=session_summary,
-                    referenced_messages=referenced_messages,
-                    draft_versions=draft_versions,
-                    target_draft=target_draft,
-                )
-            elif len(session_files) == 1:
-                target_docs = [session_files[0]]
-                used_sources.append(f"same_doc={session_files[0]['file_name']}")
-            else:
-                return PreparedConversationContext(
-                    session_id=session_id,
-                    original_query=raw_q,
-                    resolved_query=raw_q,
-                    prior_doc_ids=[],
-                    prior_files=[],
-                    needs_clarification=True,
-                    clarification_question="Bu sohbette henüz referans verilecek bir belge seçilmedi. Lütfen belge adını veya kodunu belirtin.",
-                    context_used={
-                        "session_id": session_id,
-                        "applied": False,
-                        "needs_clarification": True,
-                        "reason": "missing_prior_document",
-                        "session_summary": session_summary,
-                    },
-                    sanitized_history=sanitized_hist,
-                    session_summary=session_summary,
-                    referenced_messages=referenced_messages,
-                    draft_versions=draft_versions,
-                    target_draft=target_draft,
-                )
+                curr_active_place = active_place
 
-        # Elliptical short follow-up resolution
-        meaningful_words = [
-            w for w in re.findall(r"[a-z0-9]+", norm_q)
-            if w not in _STOP_ONLY and not _YEAR_RE.fullmatch(w)
-        ]
-        is_short_followup = bool(
-            history
-            and not (
-                wants_first_user_msg
-                or wants_first_draft
-                or wants_prior_assistant_recall
-                or wants_current_company_q
-                or target_draft is not None
+            if curr_is_topic_shift:
+                last_turn_files = []
+                prior_roles = []
+                prior_years = []
+                prior_codes = []
+                prior_user_topics = []
+
+            session_summary["entities"]["current_place"] = curr_active_place
+
+            curr_years = self._extract_years(raw_q)
+            curr_codes = self._extract_codes(raw_q)
+            curr_role = self._extract_role_filter(raw_q)
+            curr_named_docs = self._find_named_docs_in_text(raw_q, indexed_docs=indexed_docs)
+
+            active_filters = dict(explicit_filters or {})
+            overridden_filters = {}
+            used_sources = []
+
+            if not curr_is_topic_shift:
+                if len(company_history) >= 2:
+                    overridden_filters["company_name"] = {
+                        "from": initial_company,
+                        "to": current_company,
+                    }
+                if current_company:
+                    active_filters["company_name"] = current_company
+                if current_project:
+                    active_filters["project_name"] = current_project
+
+            # Year resolution (User override NEVER gets clobbered by prior year)
+            resolved_years = []
+            wants_same_year = any(m in norm_q for m in _SAME_YEAR_MARKERS)
+            if curr_years:
+                resolved_years = list(curr_years)
+                active_filters["year"] = curr_years[-1]
+                if prior_years and prior_years[-1] not in curr_years:
+                    overridden_filters["year"] = {"from": prior_years[-1], "to": curr_years[-1]}
+            elif wants_same_year:
+                if len(prior_years) == 1 or (len(prior_years) > 1 and history):
+                    chosen_y = prior_years[-1]
+                    resolved_years = [chosen_y]
+                    active_filters["year"] = chosen_y
+                    used_sources.append(f"year={chosen_y}")
+                else:
+                    return PreparedConversationContext(
+                        session_id=session_id,
+                        original_query=raw_q,
+                        resolved_query=raw_q,
+                        prior_doc_ids=[d["doc_id"] for d in session_files],
+                        prior_files=session_files,
+                        needs_clarification=True,
+                        clarification_question="Önceki sohbette hangi yılı kastettiğiniz net bulunamadı; lütfen yılı (ör. 2024) belirtin.",
+                        context_used={
+                            "session_id": session_id,
+                            "applied": False,
+                            "needs_clarification": True,
+                            "reason": "missing_prior_year",
+                            "target_doc_ids": [],
+                            "target_file_names": [],
+                            "active_filters": active_filters,
+                            "session_summary": session_summary,
+                        },
+                        sanitized_history=sanitized_hist,
+                        session_summary=session_summary,
+                        referenced_messages=referenced_messages,
+                        draft_versions=draft_versions,
+                        target_draft=target_draft,
+                    )
+
+            # Role / restrictive filter resolution (User override ALWAYS wins)
+            if curr_role:
+                active_filters["role"] = curr_role
+                if prior_roles and prior_roles[-1] != curr_role:
+                    overridden_filters["role"] = {"from": prior_roles[-1], "to": curr_role}
+            elif prior_roles and (wants_same_year or any(m in norm_q for m in _OTHER_DOC_MARKERS + _SAME_DOC_MARKERS)):
+                if not any(w in norm_q for w in ("tum personel", "herkes", "butun", "tumu", "genel")):
+                    active_filters["role"] = prior_roles[-1]
+                    used_sources.append(f"role={prior_roles[-1]}")
+
+            # Document reference resolution
+            wants_other_doc = any(m in norm_q for m in _OTHER_DOC_MARKERS)
+            wants_same_doc = (not wants_other_doc) and (
+                any(m in norm_q for m in _SAME_DOC_MARKERS)
+                or (is_verification_query and bool(last_turn_files or session_files))
             )
-            and (
-                curr_role is not None
-                or wants_same_year
-                or wants_other_doc
-                or wants_same_doc
-                or (bool(curr_years) and len(meaningful_words) <= 2)
-                or any(norm_q.startswith(pfx) for pfx in _ELLIPTICAL_PREFIXES)
-            )
-            and len(meaningful_words) <= 4
-        )
-        carried_topic = ""
-        if is_short_followup and prior_user_topics:
-            for prev_u in reversed(prior_user_topics):
-                if len(prev_u.split()) >= 2:
-                    carried_topic = prev_u
-                    break
-            if not target_docs and not curr_named_docs:
-                if len(last_turn_files) == 1:
+
+            target_docs = []
+            excluded_doc_ids = []
+
+            if curr_named_docs and not wants_other_doc:
+                target_docs = curr_named_docs
+                if session_files and {d["doc_id"] for d in session_files} != {d["doc_id"] for d in curr_named_docs}:
+                    overridden_filters["documents"] = [d["file_name"] for d in curr_named_docs]
+            elif wants_other_doc:
+                last_ids = {d["doc_id"] for d in last_turn_files}
+                remaining = [d for d in session_files if d["doc_id"] not in last_ids]
+                if len(session_files) >= 2 and len(remaining) == 1:
+                    target_docs = [remaining[0]]
+                    excluded_doc_ids = sorted(last_ids)
+                    used_sources.append(f"other_doc={remaining[0]['file_name']}")
+                else:
+                    candidate_names = [d["file_name"] for d in (remaining if remaining else session_files)]
+                    if not candidate_names and indexed_docs:
+                        candidate_names = [str(d["file_name"]) for d in indexed_docs][:4]
+                    opts = candidate_names[:4]
+                    opts_txt = f" ({', '.join(opts)})" if opts else ""
+                    return PreparedConversationContext(
+                        session_id=session_id,
+                        original_query=raw_q,
+                        resolved_query=raw_q,
+                        prior_doc_ids=[d["doc_id"] for d in session_files],
+                        prior_files=session_files,
+                        needs_clarification=True,
+                        clarification_question=f"'Diğer belge' ifadesi birden fazla aday nedeniyle belirsiz. Hangi belgeyi kastediyorsunuz{opts_txt}?",
+                        clarification_options=opts,
+                        context_used={
+                            "session_id": session_id,
+                            "applied": False,
+                            "needs_clarification": True,
+                            "reason": "ambiguous_other_document",
+                            "candidates": opts,
+                            "target_doc_ids": [],
+                            "target_file_names": [],
+                            "active_filters": active_filters,
+                            "session_summary": session_summary,
+                        },
+                        sanitized_history=sanitized_hist,
+                        session_summary=session_summary,
+                        referenced_messages=referenced_messages,
+                        draft_versions=draft_versions,
+                        target_draft=target_draft,
+                    )
+            elif wants_same_doc:
+                # Eğer kullanıcı "bu belgeyi PDF yap" gibi kendi yazdığımız taslağı kastediyorsa ve arşiv belgesi yoksa taslak yoluna devam et
+                if target_draft is not None and not last_turn_files and not session_files:
+                    pass
+                elif len(last_turn_files) == 1:
                     target_docs = [last_turn_files[0]]
-                    used_sources.append(f"carried_doc={last_turn_files[0]['file_name']}")
+                    used_sources.append(f"same_doc={last_turn_files[0]['file_name']}")
+                elif len(last_turn_files) > 1:
+                    opts = [d["file_name"] for d in last_turn_files[:4]]
+                    return PreparedConversationContext(
+                        session_id=session_id,
+                        original_query=raw_q,
+                        resolved_query=raw_q,
+                        prior_doc_ids=[d["doc_id"] for d in session_files],
+                        prior_files=session_files,
+                        needs_clarification=True,
+                        clarification_question=f"Önceki adımda birden fazla belge kullanıldı ({', '.join(opts)}). Hangisini inceleyeyim?",
+                        clarification_options=opts,
+                        context_used={
+                            "session_id": session_id,
+                            "applied": False,
+                            "needs_clarification": True,
+                            "reason": "ambiguous_this_document",
+                            "candidates": opts,
+                            "target_doc_ids": [],
+                            "target_file_names": [],
+                            "active_filters": active_filters,
+                            "session_summary": session_summary,
+                        },
+                        sanitized_history=sanitized_hist,
+                        session_summary=session_summary,
+                        referenced_messages=referenced_messages,
+                        draft_versions=draft_versions,
+                        target_draft=target_draft,
+                    )
                 elif len(session_files) == 1:
                     target_docs = [session_files[0]]
-                    used_sources.append(f"carried_doc={session_files[0]['file_name']}")
-            if not resolved_years and prior_years and not curr_years:
-                resolved_years = [prior_years[-1]]
-                active_filters["year"] = prior_years[-1]
-                used_sources.append(f"carried_year={prior_years[-1]}")
+                    used_sources.append(f"same_doc={session_files[0]['file_name']}")
+                else:
+                    return PreparedConversationContext(
+                        session_id=session_id,
+                        original_query=raw_q,
+                        resolved_query=raw_q,
+                        prior_doc_ids=[],
+                        prior_files=[],
+                        needs_clarification=True,
+                        clarification_question="Bu sohbette henüz referans verilecek bir belge seçilmedi. Lütfen belge adını veya kodunu belirtin.",
+                        context_used={
+                            "session_id": session_id,
+                            "applied": False,
+                            "needs_clarification": True,
+                            "reason": "missing_prior_document",
+                            "target_doc_ids": [],
+                            "target_file_names": [],
+                            "active_filters": active_filters,
+                            "session_summary": session_summary,
+                        },
+                        sanitized_history=sanitized_hist,
+                        session_summary=session_summary,
+                        referenced_messages=referenced_messages,
+                        draft_versions=draft_versions,
+                        target_draft=target_draft,
+                    )
 
-        # Build explicit, unambiguous resolved_query
-        resolved_parts: list[str] = []
-        if target_docs:
-            doc_names_str = ", ".join(d["file_name"] for d in target_docs)
-            active_filters["documents"] = [d["file_name"] for d in target_docs]
-            resolved_parts.append(f"{doc_names_str}")
-        elif curr_codes:
-            resolved_parts.append(" ".join(curr_codes))
-        elif is_short_followup and prior_codes:
-            resolved_parts.append(" ".join(prior_codes))
-
-        if resolved_years and not any(y in raw_q for y in resolved_years):
-            resolved_parts.append(f"{resolved_years[-1]}")
-
-        if active_filters.get("role") and str(active_filters["role"]) not in norm_q:
-            resolved_parts.append(f"sadece {active_filters['role']}")
-
-        explicit_base = raw_q
-        if target_docs and (wants_other_doc or wants_same_doc):
-            doc_names_str = ", ".join(d["file_name"] for d in target_docs)
-            explicit_base = re.sub(
-                r"\b(?:diğer|diger|öteki|oteki|ikinci)\s+(?:belge(?:yi|de|nin|si|ler)?|dosya(?:yı|yi|da|nın|nin|sı|si)?|sözleşme(?:yi|de|nin)?|sozlesme(?:yi|de|nin)?|rapor(?:u|da|un)?|belge|dosya)\b|\b(?:diğeri|digeri|öteki|oteki)\b",
-                doc_names_str,
-                explicit_base,
-                flags=re.IGNORECASE,
-            )
-            explicit_base = re.sub(
-                r"\b(?:bu|aynı|ayni|o|yukarıdaki|yukaridaki)\s+(?:belge(?:yi|de|nin|si)?|dosya(?:yı|yi|da|nın|nin|sı|si)?|sözleşme(?:yi|de|nin)?|sozlesme(?:yi|de|nin)?|rapor(?:u|da|un)?)\b|\bbunun\b",
-                doc_names_str,
-                explicit_base,
-                flags=re.IGNORECASE,
-            )
-        if resolved_years and wants_same_year:
-            explicit_base = re.sub(
-                r"\b(?:aynı|ayni|o)\s+(?:yıl(?:da|ın|ı|a)?|yil(?:da|in|i|a)?|dönem(?:de|in|i)?|donem(?:de|in|i)?|sene(?:de|nin|yi)?)\b",
-                f"{resolved_years[-1]} yılı",
-                explicit_base,
-                flags=re.IGNORECASE,
-            )
-
-        if carried_topic and not any(w in norm_q for w in ("ozet", "karsilastir", "nedir", "toplam", "ortalama", "hesapla")):
-            cleaned_topic = _YEAR_RE.sub("", carried_topic)
-            cleaned_topic = _RESTRICTIVE_FILTER_RE.sub("", cleaned_topic)
-            cleaned_topic = " ".join(cleaned_topic.split()).strip(" ,.-")
-            if cleaned_topic:
-                explicit_base = f"{cleaned_topic} ({explicit_base})"
-                used_sources.append("carried_topic")
-
-        if resolved_parts:
-            extra_tokens = [
-                p for p in resolved_parts
-                if p.lower() not in explicit_base.lower()
+            # Elliptical short follow-up resolution
+            meaningful_words = [
+                w for w in re.findall(r"[a-z0-9]+", norm_q)
+                if w not in _STOP_ONLY and not _YEAR_RE.fullmatch(w)
             ]
-            resolved_query = (f"{' · '.join(extra_tokens)} — {explicit_base}" if extra_tokens else explicit_base)
-        else:
-            resolved_query = explicit_base
+            is_short_followup = bool(
+                history
+                and not curr_is_topic_shift
+                and not wants_place_followup
+                and not (
+                    wants_first_user_msg
+                    or wants_first_draft
+                    or wants_prior_assistant_recall
+                    or wants_current_company_q
+                    or target_draft is not None
+                )
+                and (
+                    curr_role is not None
+                    or wants_same_year
+                    or wants_other_doc
+                    or wants_same_doc
+                    or (bool(curr_years) and len(meaningful_words) <= 2)
+                    or any(norm_q.startswith(pfx) for pfx in _ELLIPTICAL_PREFIXES)
+                )
+                and len(meaningful_words) <= 4
+            )
+            carried_topic = ""
+            if is_short_followup and prior_user_topics:
+                for prev_u in reversed(prior_user_topics):
+                    if len(prev_u.split()) >= 2:
+                        carried_topic = prev_u
+                        break
+                if not target_docs and not curr_named_docs:
+                    if len(last_turn_files) == 1:
+                        target_docs = [last_turn_files[0]]
+                        used_sources.append(f"carried_doc={last_turn_files[0]['file_name']}")
+                    elif len(session_files) == 1:
+                        target_docs = [session_files[0]]
+                        used_sources.append(f"carried_doc={session_files[0]['file_name']}")
+                if not resolved_years and prior_years and not curr_years:
+                    resolved_years = [prior_years[-1]]
+                    active_filters["year"] = prior_years[-1]
+                    used_sources.append(f"carried_year={prior_years[-1]}")
+
+            # Build explicit, unambiguous resolved_query
+            resolved_parts: list[str] = []
+            if wants_place_followup and curr_active_place:
+                if normalize_turkish(curr_active_place.lower()) not in norm_q:
+                    resolved_parts.append(curr_active_place)
+                used_sources.append(f"active_place={curr_active_place}")
+                active_filters["place"] = curr_active_place
+
+            if target_docs:
+                doc_names_str = ", ".join(d["file_name"] for d in target_docs)
+                active_filters["documents"] = [d["file_name"] for d in target_docs]
+                resolved_parts.append(f"{doc_names_str}")
+            elif curr_codes:
+                resolved_parts.append(" ".join(curr_codes))
+            elif is_short_followup and prior_codes:
+                resolved_parts.append(" ".join(prior_codes))
+
+            if resolved_years and not any(y in raw_q for y in resolved_years):
+                resolved_parts.append(f"{resolved_years[-1]}")
+
+            if active_filters.get("role") and str(active_filters["role"]) not in norm_q:
+                resolved_parts.append(f"sadece {active_filters['role']}")
+
+            explicit_base = raw_q
+            if target_docs and (wants_other_doc or wants_same_doc):
+                doc_names_str = ", ".join(d["file_name"] for d in target_docs)
+                explicit_base = re.sub(
+                    r"\b(?:diğer|diger|öteki|oteki|ikinci)\s+(?:belge(?:yi|de|nin|si|ler)?|dosya(?:yı|yi|da|nın|nin|sı|si)?|sözleşme(?:yi|de|nin)?|sozlesme(?:yi|de|nin)?|rapor(?:u|da|un)?|belge|dosya)\b|\b(?:diğeri|digeri|öteki|oteki)\b",
+                    doc_names_str,
+                    explicit_base,
+                    flags=re.IGNORECASE,
+                )
+                explicit_base = re.sub(
+                    r"\b(?:bu|aynı|ayni|o|yukarıdaki|yukaridaki)\s+(?:belge(?:yi|de|nin|si)?|dosya(?:yı|yi|da|nın|nin|sı|si)?|sözleşme(?:yi|de|nin)?|sozlesme(?:yi|de|nin)?|rapor(?:u|da|un)?)\b|\bbunun\b",
+                    doc_names_str,
+                    explicit_base,
+                    flags=re.IGNORECASE,
+                )
+            if resolved_years and wants_same_year:
+                explicit_base = re.sub(
+                    r"\b(?:aynı|ayni|o)\s+(?:yıl(?:da|ın|ı|a)?|yil(?:da|in|i|a)?|dönem(?:de|in|i)?|donem(?:de|in|i)?|sene(?:de|nin|yi)?)\b",
+                    f"{resolved_years[-1]} yılı",
+                    explicit_base,
+                    flags=re.IGNORECASE,
+                )
+
+            if carried_topic and not any(w in norm_q for w in ("ozet", "karsilastir", "nedir", "toplam", "ortalama", "hesapla")):
+                cleaned_topic = _YEAR_RE.sub("", carried_topic)
+                cleaned_topic = _RESTRICTIVE_FILTER_RE.sub("", cleaned_topic)
+                cleaned_topic = " ".join(cleaned_topic.split()).strip(" ,.-")
+                if cleaned_topic:
+                    explicit_base = f"{cleaned_topic} ({explicit_base})"
+                    used_sources.append("carried_topic")
+
+            if resolved_parts:
+                extra_tokens = [
+                    p for p in resolved_parts
+                    if p.lower() not in explicit_base.lower()
+                ]
+                resolved_query = (f"{' · '.join(extra_tokens)} — {explicit_base}" if extra_tokens else explicit_base)
+            else:
+                resolved_query = explicit_base
 
         if referenced_messages:
             used_sources.append(f"referenced_messages={[m['message_id'] for m in referenced_messages]}")
@@ -1954,6 +2265,8 @@ class ConversationContextService:
             used_sources.append(
                 f"target_draft={target_draft['version_tag']}@msg_{target_draft['message_id']}"
             )
+        if curr_is_topic_shift:
+            used_sources.append("topic_shift_reset")
 
         applied = bool(
             used_sources
@@ -1972,6 +2285,11 @@ class ConversationContextService:
             "target_file_names": [d["file_name"] for d in target_docs],
             "active_filters": active_filters,
             "overridden_filters": overridden_filters,
+            "active_place": curr_active_place,
+            "resolved_persons": resolved_persons,
+            "ordinal_person_index": ordinal_person_index,
+            "topic_shifted": curr_is_topic_shift,
+            "is_clock_turn": is_curr_clock_turn,
             "used_prior_turns": len(history),
             "needs_clarification": False,
             "requires_archive_reverification": is_verification_query,
@@ -1991,7 +2309,7 @@ class ConversationContextService:
             target_doc_ids=[d["doc_id"] for d in target_docs],
             target_file_names=[d["file_name"] for d in target_docs],
             excluded_doc_ids=excluded_doc_ids,
-            resolved_entities=list(dict.fromkeys(curr_codes or prior_codes)),
+            resolved_entities=list(dict.fromkeys(curr_codes or ([] if curr_is_topic_shift or is_curr_clock_turn else prior_codes))),
             resolved_years=resolved_years,
             active_filters=active_filters,
             context_used=context_used,

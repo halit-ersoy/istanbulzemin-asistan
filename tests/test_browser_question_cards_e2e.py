@@ -40,6 +40,7 @@ from models.schemas import (
     FileHealthStatus,
     FileInventoryRecord,
 )
+from tests._mock_model_helpers import install_offline_mock_provider
 from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
@@ -378,6 +379,7 @@ def test_browser_question_card_e2e_full_flows(tmp_path: Path):
     desktop_dir.mkdir(exist_ok=True)
 
     vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "browser_e2e.db")
+    install_offline_mock_provider(vm)
     vm.query_vm.assistant_service.pdf_export.export_dir = export_dir
     vm.query_vm.assistant_service.pdf_export.desktop_dir = desktop_dir
     vm.query_vm.assistant_service.python_executor.export_dir = export_dir

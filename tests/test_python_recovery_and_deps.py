@@ -308,6 +308,12 @@ class _FailedPackagePythonProvider:
         prompt: str,
         **kwargs: Any,
     ) -> Iterator[dict[str, Any]]:
+        from tests._mock_model_helpers import build_mock_assistant_response
+
+        mock_out = build_mock_assistant_response(prompt)
+        if mock_out is not None:
+            yield {"type": "token", "delta": mock_out}
+            return
         if "[ARAÇ SONUCU (run_python)]" not in prompt and "ARAÇ SONUCU" not in prompt:
             code = (
                 "import nonexistent_external_pkg_xyz987\n"

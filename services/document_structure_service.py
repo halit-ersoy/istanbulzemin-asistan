@@ -66,6 +66,22 @@ RE_FOOTNOTE = re.compile(
 )
 # Tablo başlığı (caption): Tablo 1:, Tablo 2.1 -
 RE_TABLE_CAPTION = re.compile(r"^(Tablo\s+\d+(?:\.\d+)*\s*[-–:—.]?\s*.*)$", re.IGNORECASE)
+# İçindekiler nokta satırı: 4.2. Kuruluşlar .............. 13
+RE_TOC_DOT_LEADER = re.compile(r"(?:\.{4,}|…{2,}|\.\s\.\s\.)")
+# 4 basamaklı yıl başlangıcı: 2024. YILINDA, 2019. MALİ REHBER
+RE_YEAR_PREFIX = re.compile(r"^(?:19|20)\d{2}\.\s+")
+_COMMON_SINGLE_HEADINGS = frozenset({
+    "GİRİŞ",
+    "ÖZET",
+    "SONUÇ",
+    "AMAÇ",
+    "KAPSAM",
+    "EKLER",
+    "KAYNAKÇA",
+    "İÇİNDEKİLER",
+    "TANIMLAR",
+    "KISALTMALAR",
+})
 
 
 @dataclass
@@ -203,8 +219,11 @@ class DocumentStructureService:
                     return StructuralElementType.CLAUSE, 2, head_part.strip()
             return StructuralElementType.CLAUSE, 2, stripped
 
+        if RE_TOC_DOT_LEADER.search(stripped):
+            return StructuralElementType.LIST_ITEM, 0, stripped
+
         num_match = RE_NUMBERED_HEADING.match(stripped)
-        if num_match and not stripped.endswith("."):
+        if num_match and not stripped.endswith(".") and not RE_YEAR_PREFIX.match(stripped):
             num_str, rest = num_match.groups()
             depth = num_str.count(".") + 1
             lvl = min(4, depth + 1)
@@ -216,10 +235,13 @@ class DocumentStructureService:
         if RE_LIST_ITEM.match(stripped):
             return StructuralElementType.LIST_ITEM, 0, stripped
 
+        upper_words = stripped.split()
         if (
             RE_UPPER_HEADING.match(stripped)
             and any(c.isalpha() for c in stripped)
-            and len(stripped.split()) <= 10
+            and 1 <= len(upper_words) <= 10
+            and not RE_YEAR_PREFIX.match(stripped)
+            and (len(upper_words) >= 2 or stripped in _COMMON_SINGLE_HEADINGS)
         ):
             return StructuralElementType.HEADING, 2, stripped
 
@@ -228,6 +250,7 @@ class DocumentStructureService:
     def _parse_text_or_markdown_structured(
         self, base_res: ExtractionResult, page_number: int = 1,
         page_blocks: Optional[list[tuple[int, str]]] = None,
+        coalesce_micro_sections: bool = False,
     ) -> ExtractionResult:
         """Build canonical extracted text and exact offsets with page provenance.
 
@@ -308,6 +331,73 @@ class DocumentStructureService:
                     if kind == StructuralElementType.FOOTNOTE:
                         footnotes.append(line)
                     append_body(line, page, kind.value)
+        if coalesce_micro_sections and len(sections) > 1:
+            table_sec_ids = {t.section_id for t in tables}
+            merged_sections: list[DocumentSection] = []
+            id_remap: dict[str, str] = {}
+            for sec in sections:
+                sec_body = sec.content.strip()
+                is_micro = (
+                    sec.section_id not in table_sec_ids
+                    and sec.element_type != StructuralElementType.CLAUSE
+                    and len(sec_body) < 160
+                    and len(sec.title) < 120
+                )
+                prev = merged_sections[-1] if merged_sections else None
+                can_merge = (
+                    prev is not None
+                    and is_micro
+                    and prev.section_id not in table_sec_ids
+                    and (
+                        not prev.content.strip()
+                        or len(prev.content.strip()) < 160
+                        or not sec_body
+                    )
+                    and (len(prev.content) + len(sec.title) + len(sec.content) + 4) <= 2200
+                )
+                if can_merge and prev is not None:
+                    if prev.content and not prev.content.endswith("\n"):
+                        prev.content += "\n"
+                    title_offset = len(prev.content)
+                    prev.content += sec.title + "\n"
+                    prev.page_spans.append({
+                        "start": title_offset,
+                        "end": len(prev.content),
+                        "page": sec.page_start,
+                    })
+                    elements.append({
+                        "type": sec.element_type.value,
+                        "section_id": prev.section_id,
+                        "page_number": sec.page_start or None,
+                        "char_start": title_offset,
+                        "char_end": title_offset + len(sec.title),
+                        "text": sec.title,
+                    })
+                    if sec.content:
+                        body_offset = len(prev.content)
+                        prev.content += sec.content
+                        for sp in sec.page_spans:
+                            prev.page_spans.append({
+                                "start": body_offset + int(sp["start"]),
+                                "end": body_offset + int(sp["end"]),
+                                "page": sp["page"],
+                            })
+                        for el in elements:
+                            if el["section_id"] == sec.section_id:
+                                el["section_id"] = prev.section_id
+                                el["char_start"] += body_offset
+                                el["char_end"] += body_offset
+                    if sec.page_end:
+                        prev.page_end = max(prev.page_end, sec.page_end) if prev.page_end else sec.page_end
+                    id_remap[sec.section_id] = prev.section_id
+                else:
+                    parent_id = sec.parent_section_id
+                    while parent_id in id_remap:
+                        parent_id = id_remap[parent_id]
+                    sec.parent_section_id = parent_id
+                    merged_sections.append(sec)
+            sections = merged_sections
+
         tables_by_sec: dict[str, list[ExtractedTable]] = {}
         for table in tables:
             tables_by_sec.setdefault(table.section_id, []).append(table)
@@ -571,8 +661,11 @@ class DocumentStructureService:
                     result['pages']=[(page,text if text.strip() else recovered.get(page,'')) for page,text in native_pages]
                 else:
                     result=adapter.convert(file_path,needs_ocr=bool(missing_pages))
-                parsed = self._parse_text_or_markdown_structured(base_res,
-                    page_blocks=[(int(p), text) for p, text in result['pages']])
+                parsed = self._parse_text_or_markdown_structured(
+                    base_res,
+                    page_blocks=[(int(p), text) for p, text in result['pages']],
+                    coalesce_micro_sections=True,
+                )
                 parsed.extraction_strategy = "docling_local"
                 parsed.layout_provenance = result['document']
                 parsed.quality_warnings.extend(result.get('errors', []))
@@ -587,7 +680,11 @@ class DocumentStructureService:
             except Exception as exc:
                 base_res.quality_warnings.append(str(exc))
                 base_res.status_detail += ' Docling pilotu başarısız; yerel metin katmanı kullanıldı.'
-                fallback = self._parse_text_or_markdown_structured(base_res, page_blocks=native_pages)
+                fallback = self._parse_text_or_markdown_structured(
+                    base_res,
+                    page_blocks=native_pages,
+                    coalesce_micro_sections=True,
+                )
                 fallback.quality_warnings = base_res.quality_warnings
                 fallback.extraction_strategy = 'docling_failed_native_fallback'
                 return fallback
@@ -595,7 +692,11 @@ class DocumentStructureService:
         if base_res.health_status == FileHealthStatus.PARTIAL_NEEDS_OCR and not any(t.strip() for _, t in native_pages):
             return base_res
 
-        return self._parse_text_or_markdown_structured(base_res, page_blocks=native_pages)
+        return self._parse_text_or_markdown_structured(
+            base_res,
+            page_blocks=native_pages,
+            coalesce_micro_sections=True,
+        )
 
     def _native_pdf_pages(self, file_path):
         if _pymupdf is not None and PdfReader is _ORIG_PDF_READER:

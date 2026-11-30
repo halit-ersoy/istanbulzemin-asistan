@@ -164,11 +164,20 @@ class RelationService:
                         )
                     )
 
-        # 2. Aktif Parçalardan Geçerli Proje/Sözleşme Kodlarını Çek
-        chunks = self.catalog._conn.execute(
-            "SELECT text FROM chunks WHERE doc_id = ? AND version_id IN (SELECT id FROM document_versions WHERE is_active=1)",
-            (doc_id,),
-        ).fetchall()
+        # 2. Yayımlanmış parçalar üzerinden geçerli Proje/Sözleşme Kodlarını Çek
+        searchable_ver = (
+            self.catalog.get_searchable_document_version(doc_id)
+            if hasattr(self.catalog, "get_searchable_document_version")
+            else self.catalog.get_active_document_version(doc_id)
+        )
+        chunks = (
+            self.catalog._conn.execute(
+                "SELECT text FROM chunks WHERE doc_id = ? AND version_id = ?",
+                (doc_id, int(searchable_ver["id"])),
+            ).fetchall()
+            if searchable_ver
+            else []
+        )
         for ch in chunks:
             for code in self.extract_project_codes(ch["text"]):
                 _add_code(code)

@@ -538,6 +538,9 @@ def test_b07_user_override_clarification_untrusted_prose_and_isolation(tmp_path:
         clar_res = vm.query_vm.research("diğer belge tutarı nedir?", prefer_cloud=False, session_id=s_ambig)
         assert clar_res["status"] == "needs_clarification"
 
+        from tests._mock_model_helpers import install_offline_mock_provider
+
+        install_offline_mock_provider(vm)
         clar_asst = vm.query_vm.ask_assistant("diğer belge tutarı nedir?", prefer_cloud=False, session_id=s_ambig)
         assert clar_asst["status"] == "needs_clarification"
         assert clar_asst["abstained"] is True

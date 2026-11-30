@@ -50,14 +50,14 @@ class SecurityPolicy:
     )
     max_file_size_mb: int = 500
 
-    def is_path_allowed(self, target_path: Path) -> bool:
+    def is_path_allowed(self, target_path: Path | str) -> bool:
         """Hedef yolun yalnızca izin verilen kök dizinler altında olduğunu doğrular."""
         if not self.allowed_roots:
             return False
         try:
-            resolved_target = target_path.resolve()
+            resolved_target = Path(target_path).resolve()
             for root in self.allowed_roots:
-                resolved_root = root.resolve()
+                resolved_root = Path(root).resolve()
                 if resolved_target == resolved_root or resolved_root in resolved_target.parents:
                     return True
         except OSError:
@@ -124,6 +124,7 @@ class ArchiveInventoryReport:
     by_health_status: dict[str, int] = field(default_factory=dict)
     problematic_files: list[FileInventoryRecord] = field(default_factory=list)
     records: list[FileInventoryRecord] = field(default_factory=list)
+    walk_errors: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def supported_accessible_ratio(self) -> float:
@@ -260,6 +261,7 @@ class SearchHit:
     page_number: Optional[int] = None
     section_title: Optional[str] = None
     section_id: Optional[str] = None
+    version_id: Optional[int] = None
 
 
 @dataclass
@@ -387,6 +389,13 @@ class SectionProfileCard:
     source_chunk_ids: list[int] = field(default_factory=list)
     id: Optional[int] = None
     analysis_state: str = "draft"
+    production_method: str = "draft"
+    model_name: Optional[str] = None
+    model_digest: Optional[str] = None
+    prompt_version: Optional[str] = None
+    schema_version: Optional[str] = None
+    deep_think_enabled: bool = False
+    failure_reason: Optional[str] = None
 
 
 @dataclass
@@ -410,6 +419,13 @@ class DocumentProfileCard:
     section_profile_ids: list[int] = field(default_factory=list)
     id: Optional[int] = None
     analysis_state: str = "draft"
+    production_method: str = "draft"
+    model_name: Optional[str] = None
+    model_digest: Optional[str] = None
+    prompt_version: Optional[str] = None
+    schema_version: Optional[str] = None
+    deep_think_enabled: bool = False
+    failure_reason: Optional[str] = None
 
 
 @dataclass
@@ -428,6 +444,11 @@ class ExtractedFactRecord:
     char_end: int
     evidence_quote: str
     confidence: float = 1.0
+    index_version_id: Optional[int] = None
+    run_id: Optional[int] = None
+    entity_name: Optional[str] = None
+    event_name: Optional[str] = None
+    cell_ref: Optional[str] = None
 
 
 @dataclass
@@ -498,6 +519,9 @@ class ResearchPlan:
     cursor: Optional[str] = None
     active_filters: dict[str, Any] = field(default_factory=dict)
     context_used: dict[str, Any] = field(default_factory=dict)
+    source_constraint: str = "auto"
+    output_constraints: dict[str, Any] = field(default_factory=dict)
+    sub_questions: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

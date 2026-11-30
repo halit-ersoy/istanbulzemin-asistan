@@ -178,8 +178,14 @@ class FilesystemModel:
         )
 
         seen_paths = set()
-        def raise_walk_error(error):
-            raise error
+        def _record_walk_error(error: OSError) -> None:
+            err_path = getattr(error, "filename", None) or ""
+            report.walk_errors.append({
+                "path": str(err_path),
+                "error": str(error),
+                "stage": "walk",
+            })
+
         for root in root_paths:
             resolved_root = root.resolve()
             if not self.security_policy.is_path_allowed(resolved_root):
@@ -189,13 +195,18 @@ class FilesystemModel:
             if not resolved_root.is_dir():
                 raise ValueError(f"Arşiv klasörü bulunamadı veya dizin değil: {resolved_root}")
 
-            for dirpath, dirnames, filenames in os.walk(resolved_root, onerror=raise_walk_error):
+            for dirpath, dirnames, filenames in os.walk(resolved_root, onerror=_record_walk_error):
                 dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
                 for fname in sorted(filenames):
                     fpath = Path(dirpath) / fname
-                    if fpath.resolve() in seen_paths:
+                    try:
+                        resolved_fpath = fpath.resolve()
+                    except OSError as res_exc:
+                        report.walk_errors.append({"path": str(fpath), "error": str(res_exc), "stage": "stat"})
                         continue
-                    seen_paths.add(fpath.resolve())
+                    if resolved_fpath in seen_paths:
+                        continue
+                    seen_paths.add(resolved_fpath)
                     record = self.inspect_file(fpath, deep_check=deep_check)
                     self._accumulate_record(report, record)
 

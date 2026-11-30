@@ -102,10 +102,43 @@ class TaskRegistryService:
 
     _GLOBAL_LOCK = threading.RLock()
     _CANCEL_EVENTS: dict[str, threading.Event] = {}
+    _SESSION_CANCEL_EVENTS: dict[str, set[threading.Event]] = {}
 
     def __init__(self, catalog: CatalogModel) -> None:
         self.catalog = catalog
         self._lock = threading.RLock()
+
+    @classmethod
+    def register_session_cancel_event(cls, session_id: Optional[str], event: threading.Event) -> None:
+        sid = (session_id or "").strip()
+        if not sid or event is None:
+            return
+        with cls._GLOBAL_LOCK:
+            cls._SESSION_CANCEL_EVENTS.setdefault(sid, set()).add(event)
+
+    @classmethod
+    def unregister_session_cancel_event(cls, session_id: Optional[str], event: threading.Event) -> None:
+        sid = (session_id or "").strip()
+        if not sid or event is None:
+            return
+        with cls._GLOBAL_LOCK:
+            bucket = cls._SESSION_CANCEL_EVENTS.get(sid)
+            if not bucket:
+                return
+            bucket.discard(event)
+            if not bucket:
+                cls._SESSION_CANCEL_EVENTS.pop(sid, None)
+
+    @classmethod
+    def cancel_session_events(cls, session_id: Optional[str]) -> int:
+        sid = (session_id or "").strip()
+        if not sid:
+            return 0
+        with cls._GLOBAL_LOCK:
+            events = list(cls._SESSION_CANCEL_EVENTS.get(sid) or ())
+        for ev in events:
+            ev.set()
+        return len(events)
 
     @classmethod
     def get_cancel_event(cls, task_id: str) -> threading.Event:
@@ -146,7 +179,9 @@ class TaskRegistryService:
         step_list = list(steps or STANDARD_TASK_STEPS)
         clean_status = initial_status if initial_status in TASK_STATUSES else "running"
         src_versions = _merge_source_versions([], source_versions)
-        self.clear_cancel_event(tid)
+        ev = self.clear_cancel_event(tid)
+        if session_id:
+            self.register_session_cancel_event(session_id, ev)
 
         with self.catalog.atomic():
             self.catalog._conn.execute(

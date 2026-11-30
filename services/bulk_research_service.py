@@ -222,6 +222,10 @@ def is_bulk_research_request(question: str) -> bool:
     raw = str(question or "").strip()
     if not raw:
         return False
+    from services.person_field_table_service import parse_explicit_person_field_request
+
+    if parse_explicit_person_field_request(raw) is not None:
+        return False
     norm = normalize_turkish(raw.lower().replace("’", "'"))
 
     # Resmî atama yazısı, sohbet devam soruları, kod/grafik veya tekil belge okuma/bulmayı koru
@@ -1259,8 +1263,14 @@ class BulkResearchService:
             )
             return {"status": "skipped", "extracted": 0}
 
-        ver_info = self.catalog.get_active_document_version(doc_id)
-        version_id = int(ver_info["id"]) if ver_info else q_item.get("version_id")
+        ver_info = (
+            self.catalog.get_searchable_document_version(doc_id)
+            if hasattr(self.catalog, "get_searchable_document_version")
+            else self.catalog.get_active_document_version(doc_id)
+        )
+        version_id = int(ver_info["id"]) if ver_info else None
+        if version_id is None and str(doc.get("vector_status") or "") != "activation_pending":
+            version_id = q_item.get("version_id")
         hs = str(doc.get("health_status") or "healthy").strip().lower()
 
         # Sürüm uyumu kontrolü (belge tarama sırasında değiştiyse sessizce karıştırma!)
@@ -1554,7 +1564,13 @@ class BulkResearchService:
                 if did not in existing_q:
                     doc = self.catalog.get_document_by_id(did)
                     if doc and int(doc.get("is_deleted") or 0) == 0:
-                        ver = self.catalog.get_active_document_version(did)
+                        ver = (
+                            self.catalog.get_searchable_document_version(did)
+                            if hasattr(self.catalog, "get_searchable_document_version")
+                            else self.catalog.get_active_document_version(did)
+                        )
+                        if ver is None:
+                            continue
                         new_q_items.append(
                             {
                                 "doc_id": did,

@@ -147,13 +147,39 @@ def unsupported_numbers(
             f"{d}.{m}.{y}", f"{int(d)}.{int(m)}.{y}", f"{d}/{m}/{y}", f"{y}.{m}.{d}",
             y, m, str(int(m)), d, str(int(d)),
         })
+    for y, m in re.findall(r"(?<![A-Za-z0-9])((?:19|20)\d{2})[-_./](0[1-9]|1[0-2])(?![0-9])", source):
+        allowed.update({y, m, str(int(m)), f"{y}-{m}", f"{m}.{y}", f"{m}/{y}"})
     for d, m, y in re.findall(r"\b(\d{1,2})[./](\d{1,2})[./](\d{4})\b", source):
         allowed.update({
             f"{int(d):02d}.{int(m):02d}.{y}", f"{int(d)}.{int(m)}.{y}",
             f"{int(d):02d}/{int(m):02d}/{y}", f"{y}-{int(m):02d}-{int(d):02d}",
             y, m, str(int(m)), d, str(int(d)),
         })
-    return sorted({n for n in _NUMBER.findall(answer) if not _num_variants(n) & allowed})
+    # Türkçe '85 bin', '2,5 milyon' gibi ölçekli sayı ifadeleri, tam karşılığı (85000, 2500000) kaynakta varsa desteklenmiş sayılır.
+    scaled_grounded_spans: list[tuple[int, int]] = []
+    scale_factors = {"bin": Decimal("1000"), "milyon": Decimal("1000000"), "milyar": Decimal("1000000000")}
+    for sm in re.finditer(r"(?<!\w)(\d+(?:[.,]\d+)?)\s+(bin|milyon|milyar)\b", answer, re.IGNORECASE):
+        base_canon = _canonical_num(sm.group(1))
+        factor = scale_factors.get(sm.group(2).lower())
+        if base_canon and factor is not None:
+            try:
+                scaled_val = (Decimal(base_canon) * factor).normalize()
+                scaled_txt = format(scaled_val, "f")
+                if "." in scaled_txt:
+                    scaled_txt = scaled_txt.rstrip("0").rstrip(".")
+                if _num_variants(scaled_txt) & allowed:
+                    scaled_grounded_spans.append((sm.start(1), sm.end(1)))
+            except InvalidOperation:
+                pass
+
+    bad_numbers: set[str] = set()
+    for nm in _NUMBER.finditer(answer):
+        if any(nm.start() >= s and nm.end() <= e for s, e in scaled_grounded_spans):
+            continue
+        tok = nm.group(0)
+        if not (_num_variants(tok) & allowed):
+            bad_numbers.add(tok)
+    return sorted(bad_numbers)
 
 
 def require_numeric_grounding(
@@ -181,7 +207,8 @@ _ENTITY_STOPWORDS = {
     "harcamalariniz", "faiz", "ucret", "ucretler", "kesinti", "kesintiler", "odeme",
     "odemeler", "odemeleriniz", "donem", "borc", "borcu", "asgari", "hesap", "ekstre",
     "iban", "sube", "islem", "islemin", "islemler", "onceki", "aydan", "kdv", "matrah",
-    "tevkifat",
+    "tevkifat", "personel", "amir", "kefil", "net", "brut", "aylik", "para", "birimi",
+    "doviz",
 }
 
 _PROPER_PHRASE_RE = re.compile(
@@ -268,6 +295,16 @@ def _extract_significant_numbers(seg: str) -> list[str]:
     return out
 
 
+_WRITTEN_TR_DATE_RE = re.compile(
+    r"\b\d{1,2}\s+(?:ocak|şubat|subat|mart|nisan|mayıs|mayis|haziran|temmuz|ağustos|agustos|eylül|eylul|ekim|kasım|kasim|aralık|aralik)\s+\d{4}\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_written_dates(seg: str) -> str:
+    return _WRITTEN_TR_DATE_RE.sub(" ", seg)
+
+
 def detect_entity_amount_mismatches(
     answer: str,
     evidence_entries: Sequence[dict[str, Any]],
@@ -283,11 +320,15 @@ def detect_entity_amount_mismatches(
     doc_level_keys: set[str] = set()
     content_entity_keys: set[str] = set()
     entity_docs: dict[str, set[str]] = {}
+    all_web_entries = all(str(e.get("source_type") or "") == "web" for e in evidence_entries)
 
     for entry_idx, entry in enumerate(evidence_entries):
+        if entry.get("is_delegated_summary"):
+            continue
         text = str(entry.get("text") or entry.get("content") or entry.get("snippet") or "")
         explicit_entity = str(entry.get("entity") or "").strip()
         file_name = str(entry.get("file_name") or "").strip()
+        is_web_entry = str(entry.get("source_type") or "") == "web"
         doc_scope_id = str(entry.get("doc_id") or file_name or f"__entry_{entry_idx}")
 
         doc_entity_key = ""
@@ -295,7 +336,7 @@ def detect_entity_amount_mismatches(
         if explicit_entity:
             doc_entity_key = _norm_entity_key(explicit_entity)
             doc_entity_label = explicit_entity
-        elif file_name:
+        elif file_name and not is_web_entry:
             stem = re.sub(r"\.[A-Za-z0-9]{1,6}$", "", file_name)
             stem_clean = re.sub(r"[_\-]+", " ", stem)
             cand_key = _norm_entity_key(stem_clean)
@@ -316,13 +357,13 @@ def detect_entity_amount_mismatches(
             if not s_clean:
                 continue
             ents = _extract_entities_from_segment(s_clean)
-            nums = _extract_significant_numbers(s_clean)
+            nums = _extract_significant_numbers(_strip_written_dates(s_clean))
             for ek, el in ents:
                 content_entity_keys.add(ek)
                 entity_labels.setdefault(ek, el)
                 entity_docs.setdefault(ek, set()).add(doc_scope_id)
 
-            if doc_entity_key and nums:
+            if doc_entity_key and nums and (len(ents) <= 1 or all(ek == doc_entity_key for ek, _ in ents)):
                 entity_labels.setdefault(doc_entity_key, doc_entity_label)
                 for n in nums:
                     entity_numbers.setdefault(doc_entity_key, set()).add(n)
@@ -337,22 +378,39 @@ def detect_entity_amount_mismatches(
                         number_owners.setdefault(n, set()).add(ek)
                 else:
                     folded_seg = _fold_tr(s_clean)
+                    cleaned_for_spans = _fold_tr(_strip_structural_ordinals_and_dates(s_clean))
                     ent_positions: list[tuple[int, str, str]] = []
                     for ek, el in ents:
                         idx = folded_seg.find(ek)
                         if idx != -1:
                             ent_positions.append((idx, ek, el))
                     ent_positions.sort()
-                    for n in nums:
-                        pos = folded_seg.find(n)
+                    paired_any = False
+                    for nm in _UNIT_NUMBER_RE.finditer(cleaned_for_spans):
+                        cn = _canonical_num(nm.group(1))
+                        if not cn or cn not in nums:
+                            continue
+                        pos = nm.start()
                         chosen = None
                         for ep, ek, el in ent_positions:
                             if ep <= pos:
                                 chosen = (ek, el)
                         if chosen:
                             ek, el = chosen
-                            entity_numbers.setdefault(ek, set()).add(n)
-                            number_owners.setdefault(n, set()).add(ek)
+                            entity_numbers.setdefault(ek, set()).add(cn)
+                            number_owners.setdefault(cn, set()).add(ek)
+                            paired_any = True
+                    if not paired_any:
+                        for n in nums:
+                            pos = folded_seg.find(n)
+                            chosen = None
+                            for ep, ek, el in ent_positions:
+                                if ep <= pos:
+                                    chosen = (ek, el)
+                            if chosen:
+                                ek, el = chosen
+                                entity_numbers.setdefault(ek, set()).add(n)
+                                number_owners.setdefault(n, set()).add(ek)
                 pending_heading_entities = []
             elif ents and not nums and not re.search(r"[.!?]\s*$", s_clean):
                 # Yalnızca gerçek başlık/etiket satırındaki konu varlığını hemen sonraki sayısal satıra devret
@@ -395,7 +453,19 @@ def detect_entity_amount_mismatches(
         # Skip table separator rows
         if re.fullmatch(r"[\s|:-]+", stripped):
             continue
-        raw_units = [stripped] if stripped.startswith("|") else [u.strip() for u in re.split(r"(?<=[.!?])\s+|;", stripped) if u.strip()]
+        raw_units = (
+            [stripped]
+            if stripped.startswith("|")
+            else [
+                u.strip()
+                for u in re.split(
+                    r"(?<!\bT\.C\.)(?<!\bNo\.)(?<!\bDr\.)(?<!\bAv\.)(?<!\bvb\.)(?<!\bvs\.)(?<!\bProf\.)(?<=[.!?])\s+|;",
+                    stripped,
+                    flags=re.IGNORECASE,
+                )
+                if u.strip()
+            ]
+        )
         units: list[str] = []
         for ru in raw_units:
             comma_parts = [p.strip() for p in re.split(r",\s+", ru) if p.strip()]
@@ -428,7 +498,7 @@ def detect_entity_amount_mismatches(
             ent_spans.sort(key=lambda x: x[0])
 
             # Locate all significant numbers in this unit with positions
-            unit_for_nums = _strip_structural_ordinals_and_dates(unit)
+            unit_for_nums = _strip_structural_ordinals_and_dates(_strip_written_dates(unit))
             for nm in _UNIT_NUMBER_RE.finditer(unit_for_nums):
                 raw_n = nm.group(1)
                 canon_n = _canonical_num(raw_n)
@@ -442,6 +512,8 @@ def detect_entity_amount_mismatches(
                     continue
                 if not has_unit and "." not in canon_n and 0 <= n_val <= 20:
                     continue
+                if all_web_entries and not has_unit and "." not in canon_n and 1000 <= n_val <= 2100:
+                    continue
 
                 owners = number_owners.get(canon_n, set())
                 if not owners:
@@ -453,10 +525,11 @@ def detect_entity_amount_mismatches(
                 if is_aggregate_clause and len(set(preceding)) >= 2:
                     continue
 
-                if preceding:
-                    paired_ek = preceding[-1]
-                else:
-                    paired_ek = ent_spans[0][1]
+                if not preceding:
+                    # Sayıdan önce tanınan bir varlık yoksa sayının kime ait olduğu belirsizdir.
+                    # Sonraki bir varlığa zorla bağlamak yanlış uyuşmazlık üretir.
+                    continue
+                paired_ek = preceding[-1]
 
                 if canon_n in active_entities[paired_ek]:
                     continue
@@ -643,11 +716,2423 @@ class ValidationReport:
     warnings: list[str] = field(default_factory=list)
 
 
+def _split_evidence_name_tokens(person_name: str) -> list[str]:
+    return [t for t in re.findall(r"[a-z]+", _fold_tr(person_name)) if len(t) >= 2]
+
+
+def _text_mentions_person(person_name: str, text: str) -> bool:
+    ptoks = _split_evidence_name_tokens(person_name)
+    if len(ptoks) < 2:
+        return False
+    tf = _fold_tr(text)
+    if re.search(r"\b" + r"\s+".join(re.escape(t) for t in ptoks) + r"\b", tf):
+        return True
+    words = re.findall(r"[a-z]+", tf)
+    pos: list[int] = []
+    used: set[int] = set()
+    for t in ptoks:
+        idx = next((i for i, w in enumerate(words) if w == t and i not in used), None)
+        if idx is None:
+            return False
+        used.add(idx)
+        pos.append(idx)
+    return bool(pos) and (max(pos) - min(pos)) <= (len(ptoks) + 1)
+
+
+def detect_person_profile_attribution_errors(
+    answer: str,
+    evidence_entries: Sequence[dict[str, Any]],
+) -> list[str]:
+    """Kişi profili iddialarında kişi + rol + alan + konum eşleşmesini doğrular; sızıntı ve SGK/TCKN dönüşümünü yakalar."""
+    if not answer or not answer.strip():
+        return []
+    errors: list[str] = []
+    seen_errors: set[str] = set()
+
+    def _add_err(msg: str) -> None:
+        if msg not in seen_errors:
+            seen_errors.add(msg)
+            errors.append(msg)
+
+    source_blob = "\n".join(
+        f"{e.get('text') or e.get('content') or e.get('snippet') or ''} | {e.get('source_value') or ''}"
+        for e in evidence_entries
+    )
+    source_fold = _fold_tr(source_blob)
+
+    # 1. Doğrudan yanıt satırlarında !=11 haneli değerin veya SGK/Sicil numarasının TCKN olarak sunulması (red/uyarı satırları hariç)
+    def _entry_text(e: dict[str, Any]) -> str:
+        parts = [
+            str(e.get("text") or e.get("content") or e.get("snippet") or ""),
+            str(e.get("excerpt") or ""),
+        ]
+        if isinstance(e.get("cells"), list) and e["cells"]:
+            cell_s = " | ".join(
+                f"{c.get('column_header') or ''}: {c.get('cached_value') or c.get('raw_value') or ''}"
+                for c in e["cells"]
+                if str(c.get("cached_value") or c.get("raw_value") or "").strip()
+            )
+            if cell_s:
+                parts.append(cell_s)
+        return "\n".join(p for p in parts if p)
+
+    for ln in answer.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        s_fold = _fold_tr(s)
+        if any(skip in s_fold for skip in ("dogrulama reddi", "tamamlama yapilmadi", "eksik veya gecersiz hane", "***", "esdegerlik olmadan")):
+            continue
+        m_tc = re.search(
+            r"(?:t\.?\s*c\.?\s*kimlik(?:\s*numaras[ıi]\w*|\s*no\w*)?|tc\s*kimlik(?:\s*numaras[ıi]\w*|\s*no\w*)?|tckn\w*)\s*(?:[:\-]|\s+(?:ise|dir|dır|dur|dür|olan)?)\s*(?:\*{0,2})\s*([0-9][0-9\s\-]{4,})",
+            s,
+            flags=re.IGNORECASE,
+        )
+        if m_tc:
+            digits = re.sub(r"\D+", "", m_tc.group(1))
+            if digits and (len(digits) != 11 or digits[0] == "0"):
+                _add_err(
+                    f"Geçersiz uzunlukta veya biçimde T.C. Kimlik Numarası ({digits}, {len(digits)} hane) doğrulamadan geçirilemez."
+                )
+            elif digits and evidence_entries:
+                found_auth = False
+                found_sgk_only = False
+                for ent in evidence_entries:
+                    et = _entry_text(ent)
+                    if digits not in re.sub(r"[\s\-]+", "", et):
+                        continue
+                    for eln in et.splitlines():
+                        if digits not in re.sub(r"[\s\-]+", "", eln):
+                            continue
+                        eln_f = _fold_tr(eln)
+                        has_tc_lbl = any(k in eln_f for k in ("tckn", "kimlik no", "kimlik numara", "tc kimlik", "t.c"))
+                        has_sgk_lbl = any(k in eln_f for k in ("sgk", "sosyal guvenlik", "sicil"))
+                        if has_tc_lbl and not any(neg in eln_f for neg in ("degil", "farkli", "ayri")):
+                            found_auth = True
+                        elif has_sgk_lbl and not has_tc_lbl:
+                            found_sgk_only = True
+                if found_sgk_only and not found_auth:
+                    _add_err(
+                        f"'{digits}' değeri kaynakta yalnızca SGK/Sicil alanı olarak geçiyor; "
+                        "açık eşdeğerlik olmadan T.C. Kimlik No olarak atanamaz."
+                    )
+
+    _SECONDARY_ROLE_KW = (
+        "amir", "yonetici", "mudur", "ekip basi", "sef", "ustabasi", "kefil",
+        "veli", "vasi", "ebeveyn", "tanik", "sahit", "imza", "onaylayan",
+        "egitmen", "egitici", "egitimi veren", "isveren", "refakatci",
+    )
+
+    # 2. Kişi başlıkları (### 1. Ad Soyad / ### Ad Soyad) bazında alan + kişi + konum doğrulaması
+    heading_matches = list(re.finditer(r"(?m)^#{2,4}\s*(?:\d+\.\s*)?([^\n]+)$", answer))
+    for idx_h, hm in enumerate(heading_matches):
+        h_raw = hm.group(1).strip()
+        h_name = _fold_tr(h_raw)
+        name_tokens = [t for t in re.findall(r"[a-z]+", h_name) if len(t) >= 2]
+        sec_start = hm.end()
+        sec_end = heading_matches[idx_h + 1].start() if idx_h + 1 < len(heading_matches) else len(answer)
+        sec_body = answer[sec_start:sec_end]
+
+        if len(name_tokens) >= 3:
+            middle_toks = set(name_tokens[1:-1])
+            m_baba = re.search(r"(?:baba\s*ad[ıi])\s*[:\-]\s*(?:\*{0,2})\s*([^\n—|]+)", sec_body, flags=re.IGNORECASE)
+            if m_baba:
+                baba_fold = _fold_tr(m_baba.group(1))
+                baba_words = set(re.findall(r"[a-z]+", baba_fold))
+                if baba_words & middle_toks:
+                    has_explicit_baba_in_src = bool(
+                        re.search(
+                            rf"baba\s*ad[i]?\s*[:\-]\s*{re.escape(baba_fold)}",
+                            source_fold,
+                        )
+                    )
+                    if not has_explicit_baba_in_src:
+                        _add_err(
+                            f"'{h_raw}' için orta ad açık Baba Adı kanıtı olmadan baba adı olarak atanamaz."
+                        )
+
+        # Kişi bölümündeki alan satırlarını denetle
+        for bln in sec_body.splitlines():
+            bs = bln.strip()
+            if not bs:
+                continue
+            bs_clean = re.sub(r"^[-*•]\s*", "", bs)
+            bs_fold = _fold_tr(bs_clean)
+            if any(
+                bs_fold.startswith(skip)
+                for skip in (
+                    "durum:", "dogrulama reddi:", "butce notu:", "aidiyet uyarisi:",
+                    "bilgi:", "hata:", "kapsam:", "arastirma izi:", "verilen ipucu",
+                )
+            ):
+                continue
+            m_kv = re.match(r"^\*{0,2}([^:*]+?)\*{0,2}\s*:\s*\*{0,2}(.+)$", bs_clean)
+            if not m_kv:
+                continue
+            flabel = m_kv.group(1).strip()
+            fval_full = m_kv.group(2).strip()
+            flabel_f = _fold_tr(flabel)
+            claim_segments = [sg.strip() for sg in re.split(r"\s*\|\s*", fval_full) if sg.strip()]
+            for seg_full in claim_segments:
+                # Kaynak markdown bağlantısını ayırıp asıl değeri al
+                fval_core = re.split(r"\s+—\s+|\[[^\]]+\]\(#source:", seg_full, maxsplit=1)[0].strip()
+                scope_info = _parse_claim_scope_from_text(seg_full, is_bordro=flabel_f.startswith("bordro"))
+                fval_core = re.sub(r"\([^)]*\)$", "", fval_core).strip() if flabel_f.startswith("bordro") else fval_core
+                if not fval_core or "belirsiz" in _fold_tr(seg_full) or "kullanici beyani" in _fold_tr(seg_full):
+                    continue
+
+                rel_entries, scope_mismatch_reason = _filter_entries_by_claim_scope(
+                    evidence_entries,
+                    scope_info,
+                    person_name=h_raw,
+                    strict_bordro=flabel_f.startswith("bordro"),
+                )
+                if scope_mismatch_reason:
+                    _add_err(f"'{h_raw}' profiline yazılan '{flabel}: {fval_core}' {scope_mismatch_reason}")
+                    continue
+
+                # A. TCKN satırı: SGK'dan eşdeğerliksiz çevrim + harici belge dışı uydurma kontrolü
+                if "kimlik" in flabel_f or flabel_f == "tckn":
+                    tc_digits = re.sub(r"\D+", "", fval_core)
+                    if len(tc_digits) != 11 or tc_digits.startswith("0"):
+                        _add_err(f"'{h_raw}' için T.C. Kimlik No ({tc_digits}) geçerli 11 hane değil.")
+                        continue
+                    if rel_entries:
+                        found_authorized = False
+                        found_only_sgk = False
+                        for ent in rel_entries:
+                            et = _entry_text(ent)
+                            if tc_digits not in re.sub(r"[\s\-]+", "", et):
+                                continue
+                            for eln in et.splitlines():
+                                eln_compact = re.sub(r"[\s\-]+", "", eln)
+                                if tc_digits not in eln_compact:
+                                    continue
+                                eln_f = _fold_tr(eln)
+                                has_tc_lbl = any(k in eln_f for k in ("tckn", "kimlik no", "kimlik numara", "tc kimlik", "t.c"))
+                                has_sgk_lbl = any(k in eln_f for k in ("sgk", "sosyal guvenlik", "sicil"))
+                                if has_tc_lbl and not any(neg in eln_f for neg in ("degil", "farkli", "ayri")):
+                                    found_authorized = True
+                                elif has_sgk_lbl and not has_tc_lbl:
+                                    found_only_sgk = True
+                                elif _text_mentions_person(h_raw, eln):
+                                    found_authorized = True
+                        if found_only_sgk and not found_authorized:
+                            _add_err(
+                                f"'{h_raw}' için '{tc_digits}' değeri kaynakta yalnızca SGK/Sicil alanı olarak geçiyor; "
+                                "açık eşdeğerlik olmadan T.C. Kimlik No olarak atanamaz."
+                            )
+
+                # B. Değerin kanıt içinde yalnızca başka kişi veya ikincil rol (Amir/Kefil vb.) altında geçip geçmediğini denetle
+                val_fold = _fold_tr(fval_core)
+                val_key = re.sub(r"\s+", " ", val_fold).strip()
+                val_cmp = re.sub(r"\s*(?:tl|try|usd|eur)\b|[₺$€]", "", val_key).strip() if flabel_f.startswith("bordro") else val_key
+                is_bordro_field = flabel_f.startswith("bordro")
+                claimed_amts = _extract_signed_amount_parts(fval_core) if is_bordro_field else []
+                claimed_main = claimed_amts[0] if claimed_amts else None
+                claimed_curr_norm = ""
+                if is_bordro_field:
+                    if claimed_main and claimed_main[2]:
+                        claimed_curr_norm = claimed_main[2]
+                    elif re.search(r"\b(?:tl|try)\b|₺", val_key):
+                        claimed_curr_norm = "TL"
+                    elif re.search(r"\beur(?:o)?\b|€", val_key):
+                        claimed_curr_norm = "EUR"
+                    elif re.search(r"\b(?:usd|dolar)\b|\$", val_key):
+                        claimed_curr_norm = "USD"
+                nums_v = re.findall(r"\d{3,}", re.sub(r"(?<=\d)[.,](?=\d{3}\b)", "", val_cmp))
+                if len(val_key) >= 3 and rel_entries:
+                    any_matching_support = False
+                    any_foreign_only = False
+                    sign_conflict = False
+                    curr_conflict = False
+                    for ent in rel_entries:
+                        et = _entry_text(ent)
+                        et_f = _fold_tr(et)
+                        et_compact_nums = re.sub(r"(?<=\d)[.,](?=\d{3}\b)", "", et_f)
+                        if val_cmp not in et_f and not (nums_v and all(n in et_compact_nums for n in nums_v)) and not (
+                            claimed_main and any(a[1] == claimed_main[1] for a in _extract_signed_amount_parts(et))
+                        ):
+                            continue
+                        # Bu kanıt parçası hedef kişiye mi yoksa başka role/kişiye mi ait?
+                        for eln in et.splitlines():
+                            eln_f = _fold_tr(eln)
+                            eln_compact_nums = re.sub(r"(?<=\d)[.,](?=\d{3}\b)", "", eln_f)
+                            if val_cmp not in eln_f and not (nums_v and all(n in eln_compact_nums for n in nums_v)) and not (
+                                claimed_main and any(a[1] == claimed_main[1] for a in _extract_signed_amount_parts(eln))
+                            ):
+                                continue
+                            if "|" in eln and ":" in eln:
+                                # 'Personel: Deniz Kaya | Amir: Can Demir | Amir Doğum Yeri: TESTKENT' biçimli satır
+                                segs = [sg.strip() for sg in eln.split("|") if ":" in sg]
+                                held_sec_roles: set[str] = set()
+                                holds_subject = False
+                                for psg in segs:
+                                    pk, pv = psg.split(":", 1)
+                                    pk_f = _fold_tr(pk)
+                                    if _text_mentions_person(h_raw, pv):
+                                        matched_sec = [rk for rk in _SECONDARY_ROLE_KW if rk in pk_f]
+                                        if matched_sec:
+                                            held_sec_roles.update(matched_sec)
+                                        else:
+                                            holds_subject = True
+                                role_curr_conflict = False
+                                if claimed_curr_norm:
+                                    for csg in segs:
+                                        ck, cv = csg.split(":", 1)
+                                        ck_f, cv_f = _fold_tr(ck), _fold_tr(cv)
+                                        if not re.search(r"\b(?:para\s*birim\w*|doviz\w*|kur\s*birim\w*|birim|currency)\b", ck_f):
+                                            continue
+                                        seg_curr = ""
+                                        if re.search(r"\b(?:tl|try)\b|₺", cv_f):
+                                            seg_curr = "TL"
+                                        elif re.search(r"\beur(?:o)?\b|€", cv_f):
+                                            seg_curr = "EUR"
+                                        elif re.search(r"\b(?:usd|dolar)\b|\$", cv_f):
+                                            seg_curr = "USD"
+                                        if not seg_curr:
+                                            continue
+                                        seg_sec = [rk for rk in _SECONDARY_ROLE_KW if rk in ck_f]
+                                        if seg_sec:
+                                            if any(rk in held_sec_roles for rk in seg_sec) and seg_curr != claimed_curr_norm:
+                                                role_curr_conflict = True
+                                        elif holds_subject and not held_sec_roles and seg_curr != claimed_curr_norm:
+                                            role_curr_conflict = True
+                                for sg in segs:
+                                    sk, sv = sg.split(":", 1)
+                                    sk_f, sv_f = _fold_tr(sk), _fold_tr(sv)
+                                    sv_compact_nums = re.sub(r"(?<=\d)[.,](?=\d{3}\b)", "", sv_f)
+                                    seg_matched = False
+                                    if is_bordro_field and claimed_main is not None:
+                                        sv_amts = _extract_signed_amount_parts(sv)
+                                        canon_hits = [a for a in sv_amts if a[1] == claimed_main[1]]
+                                        if not canon_hits:
+                                            continue
+                                        same_sign_hits = [a for a in canon_hits if a[0] == claimed_main[0]]
+                                        if not same_sign_hits:
+                                            sign_conflict = True
+                                            continue
+                                        lbl_curr = _canon_currency_code(sk)
+                                        if not lbl_curr:
+                                            if re.search(r"\beur(?:o)?\b", sk_f) or "€" in sk:
+                                                lbl_curr = "EUR"
+                                            elif re.search(r"\b(?:usd|dolar)\b", sk_f) or "$" in sk:
+                                                lbl_curr = "USD"
+                                            elif re.search(r"\b(?:tl|try)\b", sk_f) or "₺" in sk:
+                                                lbl_curr = "TL"
+                                        explicit_currs = [a[2] for a in same_sign_hits if a[2]]
+                                        if claimed_curr_norm:
+                                            if (explicit_currs and claimed_curr_norm not in explicit_currs) or (
+                                                lbl_curr and lbl_curr != claimed_curr_norm
+                                            ):
+                                                curr_conflict = True
+                                                continue
+                                        seg_matched = True
+                                    elif val_cmp in sv_f or (nums_v and all(n in sv_compact_nums for n in nums_v)):
+                                        seg_matched = True
+
+                                    if seg_matched:
+                                        if any(rk in sk_f for rk in _SECONDARY_ROLE_KW):
+                                            # Bu sütun ikincil role ait! Hedef kişi o rolde değilse sızıntıdır.
+                                            role_word = next(rk for rk in _SECONDARY_ROLE_KW if rk in sk_f)
+                                            person_holds_role = role_word in held_sec_roles
+                                            if person_holds_role and not role_curr_conflict:
+                                                any_matching_support = True
+                                            elif person_holds_role and role_curr_conflict:
+                                                curr_conflict = True
+                                            else:
+                                                any_foreign_only = True
+                                        elif _text_mentions_person(h_raw, eln):
+                                            if role_curr_conflict:
+                                                curr_conflict = True
+                                            else:
+                                                any_matching_support = True
+                            else:
+                                # Tek blok/satır: etikette ikincil rol veya başka kişi adı var mı?
+                                if is_bordro_field and claimed_main is not None:
+                                    eln_amts = _extract_signed_amount_parts(eln)
+                                    canon_hits = [a for a in eln_amts if a[1] == claimed_main[1]]
+                                    if not canon_hits:
+                                        continue
+                                    same_sign_hits = [a for a in canon_hits if a[0] == claimed_main[0]]
+                                    if not same_sign_hits:
+                                        sign_conflict = True
+                                        continue
+                                    explicit_currs = [a[2] for a in same_sign_hits if a[2]]
+                                    if claimed_curr_norm and explicit_currs and claimed_curr_norm not in explicit_currs:
+                                        curr_conflict = True
+                                        continue
+                                lbl_seg = eln_f.split(":", 1)[0] if ":" in eln_f else ""
+                                if lbl_seg and any(rk in lbl_seg for rk in _SECONDARY_ROLE_KW):
+                                    role_word = next(rk for rk in _SECONDARY_ROLE_KW if rk in lbl_seg)
+                                    person_holds_role_block = any(
+                                        (
+                                            ":" in pl
+                                            and role_word in _fold_tr(pl.split(":", 1)[0])
+                                            and not any(
+                                                ak in _fold_tr(pl.split(":", 1)[0])
+                                                for ak in ("dogum", "ucret", "maas", "tutar", "tc", "kimlik", "sgk", "sicil", "tarih", "gorev", "unvan", "santiye", "proje", "baba", "anne")
+                                            )
+                                            and _text_mentions_person(h_raw, pl.split(":", 1)[1])
+                                        )
+                                        for pl in et.splitlines()
+                                    )
+                                    if person_holds_role_block:
+                                        any_matching_support = True
+                                    else:
+                                        any_foreign_only = True
+                                elif _text_mentions_person(h_raw, et):
+                                    any_matching_support = True
+                    if sign_conflict and not any_matching_support:
+                        _add_err(
+                            f"'{h_raw}' profiline yazılan '{flabel}: {fval_core}' tutarının işareti kaynak kanıtıyla çelişiyor (eksi işareti korunmamış)."
+                        )
+                    elif curr_conflict and not any_matching_support:
+                        _add_err(
+                            f"'{h_raw}' profiline yazılan '{flabel}: {fval_core}' tutarının para birimi kaynak kanıtıyla çelişiyor."
+                        )
+                    elif any_foreign_only and not any_matching_support:
+                        _add_err(
+                            f"'{h_raw}' profiline yazılan '{flabel}: {fval_core}' kaynakta başka bir role/kişiye ait."
+                        )
+                    elif not any_matching_support and any(_text_mentions_person(h_raw, _entry_text(e)) for e in rel_entries):
+                        if any(k in flabel_f for k in ("kimlik", "sgk", "dogum", "baba", "anne", "bordro", "ucret", "maas", "egitim", "giris", "ayrilis")):
+                            _add_err(
+                                f"'{h_raw}' profiline yazılan '{flabel}: {fval_core}' bu kişiye ait kaynak kanıtında bulunamadı."
+                            )
+
+    return errors
+
+
+_SAFE_ABBREV_SENT_SPLIT_RE = re.compile(
+    r"(?<!\bT\.C\.)(?<!\bNo\.)(?<!\bDr\.)(?<!\bAv\.)(?<!\bvb\.)(?<!\bvs\.)(?<!\bProf\.)(?<=[.!?])\s+|;",
+    flags=re.IGNORECASE,
+)
+
+_ROW_META_LABELS = {
+    "ad soyad", "adi soyadi", "personel", "kisi", "durum", "belge turu", "belge",
+    "sayfa", "dosya", "satir", "kapsam", "arastirma izi", "kaynak", "dayanak",
+}
+
+_ROW_GENERIC_TEXT_VALUES = {
+    "kaynakla dogrulandi", "incelenen kaynaklarda bulunamadi", "kullanici beyani",
+    "belirsiz", "bilinmiyor", "mevcut degil", "bulunamadi", "yoktur",
+    "personel ozluk kaydi", "ozluk kaydi", "personel kaydi", "tc kimlik no",
+    "turkiye cumhuriyeti", "europe/istanbul", "utc",
+}
+
+
+_PERSON_FIELD_LABELS: dict[str, str] = {
+    "tc_kimlik_no": "T.C. Kimlik No",
+    "sgk_sicil_no": "SGK Sicil No",
+    "gorev_unvan": "Görev / Ünvan",
+    "santiye_proje": "Şantiye / Proje",
+    "dogum_tarihi": "Doğum Tarihi",
+    "dogum_yeri": "Doğum Yeri",
+    "baba_adi": "Baba Adı",
+    "anne_adi": "Anne Adı",
+    "egitim_tarihi": "Eğitim Tarihi",
+    "ise_giris_tarihi": "İşe Giriş Tarihi",
+    "isten_ayrilis_tarihi": "İşten Ayrılış Tarihi",
+    "calisma_durumu": "Çalışma Durumu",
+    "bordro_ucret": "Bordro / Ücret",
+}
+
+_PERSON_SECONDARY_ROLE_KEY_WORDS = (
+    "amir", "yonetici", "mudur", "ekip basi", "sef", "ustabasi", "kefil",
+    "veli", "vasi", "ebeveyn", "tanik", "sahit", "imza", "onaylayan",
+    "egitmen", "egitici", "isveren", "refakatci",
+)
+
+
+def _canon_person_field_key(raw_label: str) -> str:
+    """Tablo başlığı veya anahtar etiketini kanonik kişi alan anahtarına eşler."""
+    norm = _fold_tr(str(raw_label or "")).strip(" *-_.:()[]")
+    if not norm or norm in _ROW_META_LABELS or norm in {
+        "alan", "bilgi", "deger", "ozellik", "veri", "sira", "no", "kayit",
+    }:
+        return ""
+    norm = re.sub(r"['’](?:n[ıiuü]n|[ıiuü]n|s[ıiuü]|[ıiuü]|lar[ıi]?)$", "", norm).strip()
+    if any(k in norm for k in ("tc kimlik", "t.c", "tckn", "tckno", "kimlik no", "kimlik numara")):
+        return "tc_kimlik_no"
+    if any(k in norm for k in ("sgk", "sosyal guvenlik", "sigorta sicil")) or norm in ("sicil", "sicil no", "sicil numarasi"):
+        return "sgk_sicil_no"
+    if re.search(r"\b(?:dogum\s*tarih\w*|d\.?\s*tarih\w*)\b", norm):
+        return "dogum_tarihi"
+    if re.search(r"\b(?:dogum\s*yer\w*|d\.?\s*yer\w*|memleket)\b", norm):
+        return "dogum_yeri"
+    if re.search(r"\bbaba\s*ad[ıi]?\b", norm):
+        return "baba_adi"
+    if re.search(r"\b(?:anne|ana)\s*ad[ıi]?\b", norm):
+        return "anne_adi"
+    if re.search(r"\b(?:egitim|sertifika|katilim|isg)\s*tarih\w*\b", norm):
+        return "egitim_tarihi"
+    if re.search(r"\b(?:ise\s*giris|giris\s*bildirge\w*|ise\s*baslama)\s*tarih\w*\b", norm) or norm == "giris tarihi":
+        return "ise_giris_tarihi"
+    if re.search(r"\b(?:isten\s*ayrilis|isten\s*cikis|ayrilis|cikis)\s*tarih\w*\b", norm):
+        return "isten_ayrilis_tarihi"
+    if re.search(r"\bcalisma\s*durum\w*\b", norm):
+        return "calisma_durumu"
+    if (
+        re.search(r"\b(?:gorev\w*|unvan\w*|mesle[gk]\w*|pozisyon\w*|brans\w*)\b", norm)
+        and "tarih" not in norm
+        and not any(rk in norm for rk in _PERSON_SECONDARY_ROLE_KEY_WORDS)
+    ):
+        return "gorev_unvan"
+    if (
+        re.search(r"\b(?:santiye\w*|proje\w*|isyeri|calisma\s*yeri|birim\w*|bolum\w*)\b", norm)
+        and "tarih" not in norm
+        and not any(rk in norm for rk in ("para birim", "doviz", "kur birim"))
+    ):
+        return "santiye_proje"
+    if (
+        re.search(r"\b(?:net\s*ucret|brut\s*ucret|net\s*maas|brut\s*maas|odenecek\s*tutar|toplam\s*kazanc|ucret|maas|bordro)\b", norm)
+        and "hesap" not in norm
+        and not any(rk in norm for rk in ("para birim", "doviz", "donem"))
+    ):
+        return "bordro_ucret"
+    return ""
+
+
+def detect_person_row_attribution_errors(
+    answer: str,
+    *,
+    person_records: Optional[Sequence[dict[str, Any]]] = None,
+    evidence_entries: Sequence[dict[str, Any]] = (),
+) -> list[str]:
+    """Nihai yanıtta geçen her kişi–alan–değer eşleşmesini doğrulanmış kişi satırları ve kanıtlarla karşılaştırır."""
+    if not answer or not answer.strip():
+        return []
+    if not person_records and not evidence_entries:
+        return []
+
+    def _norm_pname(name: str) -> str:
+        toks = [t for t in re.findall(r"[a-z]+", _fold_tr(name)) if len(t) >= 2]
+        return " ".join(toks).strip()
+
+    people: dict[str, dict[str, Any]] = {}
+
+    def _reg_person(raw_name: str, status: str = "") -> Optional[str]:
+        nm = str(raw_name or "").strip()
+        pk = _norm_pname(nm)
+        toks = pk.split()
+        if len(toks) < 2:
+            return None
+        info = people.get(pk)
+        if info is None:
+            info = {
+                "label": nm,
+                "tokens": toks,
+                "status": "unknown",
+                "tckns": set(),
+                "numbers": set(),
+                "text_values": {},
+                "field_entries": {},
+            }
+            people[pk] = info
+        st_f = _fold_tr(status)
+        if st_f:
+            if any(k in st_f for k in ("bulunamadi", "okunamadi", "kontrol edilmedi", "not_found", "unreadable", "unchecked")):
+                if info["status"] == "unknown":
+                    info["status"] = "missing"
+            elif any(k in st_f for k in ("dogrulandi", "kullanici beyani", "kismi", "verified", "partial", "conflict")):
+                info["status"] = "found"
+        return pk
+
+    def _phrase_in_folded(phrase_fold: str, text_fold: str) -> bool:
+        if not phrase_fold or not text_fold:
+            return False
+        left_b = r"(?<![a-z0-9-])" if phrase_fold[0].isalnum() else r"(?:(?<=^)|(?<=[\s|,:;(\[-]))"
+        right_b = r"(?:['’][a-z]+|(?:dir|dur|tir|tur|ydi|ydu|mis|mus))?(?![a-z0-9])"
+        return bool(re.search(left_b + re.escape(phrase_fold) + right_b, text_fold))
+
+    def _iter_scoped_kv_pairs(person_label: str, txt: str) -> list[tuple[str, str]]:
+        out_pairs: list[tuple[str, str]] = []
+        raw_lines = str(txt or "").splitlines()
+        block_held_sec: set[str] = set()
+        for bln in raw_lines:
+            if "|" in bln or ":" not in bln:
+                continue
+            bk_raw, bv_raw = bln.split(":", 1)
+            bk_f = _fold_tr(bk_raw).strip(" *-_")
+            b_attr = any(
+                ak in bk_f
+                for ak in (
+                    "dogum", "ucret", "maas", "tutar", "tc", "kimlik", "sgk", "sicil",
+                    "tarih", "gorev", "unvan", "santiye", "proje", "baba", "anne",
+                    "para", "birim", "donem", "calisma",
+                )
+            )
+            if not b_attr and _text_mentions_person(person_label, bv_raw):
+                for rk in _PERSON_SECONDARY_ROLE_KEY_WORDS:
+                    if rk in bk_f:
+                        block_held_sec.add(rk)
+
+        for ln in raw_lines:
+            segs = [sg.strip() for sg in ln.split("|")] if "|" in ln else [ln.strip()]
+            kv_segs: list[tuple[str, str, str]] = []
+            for sg in segs:
+                if ":" not in sg:
+                    continue
+                k_raw, v_raw = sg.split(":", 1)
+                k_f = _fold_tr(k_raw).strip(" *-_")
+                if not k_f or k_f in _ROW_META_LABELS:
+                    continue
+                kv_segs.append((k_raw, k_f, v_raw))
+
+            held_sec_roles: set[str] = set(block_held_sec)
+            holds_primary = False
+            foreign_primary = False
+            if "|" in ln:
+                for _kr, kf, vr in kv_segs:
+                    is_attr_col = any(
+                        ak in kf
+                        for ak in (
+                            "dogum", "ucret", "maas", "tutar", "tc", "kimlik", "sgk", "sicil",
+                            "tarih", "gorev", "unvan", "santiye", "proje", "baba", "anne",
+                            "para", "birim", "donem", "calisma",
+                        )
+                    )
+                    if is_attr_col or len(_norm_pname(vr).split()) < 2:
+                        continue
+                    sec_hits = [rk for rk in _PERSON_SECONDARY_ROLE_KEY_WORDS if rk in kf]
+                    if _text_mentions_person(person_label, vr):
+                        if sec_hits:
+                            held_sec_roles.update(sec_hits)
+                        else:
+                            holds_primary = True
+                    else:
+                        if not sec_hits:
+                            foreign_primary = True
+
+            for k_raw, k_f, v_raw in kv_segs:
+                sec_in_key = [rk for rk in _PERSON_SECONDARY_ROLE_KEY_WORDS if rk in k_f]
+                if sec_in_key:
+                    if not any(rk in held_sec_roles for rk in sec_in_key):
+                        continue
+                elif "|" in ln and foreign_primary and not holds_primary:
+                    continue
+                out_pairs.append((k_raw, v_raw))
+        return out_pairs
+
+    def _add_val(pk: str, val_raw: Any, *, field_key: str = "", is_tckn: bool = False) -> None:
+        v_str = str(val_raw or "").strip()
+        if not v_str:
+            return
+        v_fold = _fold_tr(v_str)
+        v_clean_cmp = re.sub(r"\s+", " ", v_fold).strip(" .,:;-|")
+        if (
+            "kullanici beyani" in v_fold
+            or v_clean_cmp in _EMPTY_CELL_PLACEHOLDERS
+            or v_clean_cmp in {"belirsiz", "bilinmiyor", "mevcut degil", "bulunamadi", "yoktur"}
+        ):
+            return
+        info = people[pk]
+        if info["status"] == "unknown":
+            info["status"] = "found"
+        canon_fk = "tc_kimlik_no" if is_tckn else (_canon_person_field_key(field_key) or (
+            str(field_key).strip() if str(field_key).strip() in _PERSON_FIELD_LABELS else ""
+        ))
+        f_bucket = None
+        if canon_fk:
+            f_bucket = info["field_entries"].setdefault(
+                canon_fk, {"tckns": set(), "numbers": set(), "text_values": {}, "raw_values": []}
+            )
+            if v_str not in f_bucket["raw_values"]:
+                f_bucket["raw_values"].append(v_str)
+        for tc in re.findall(r"(?<!\d)\d{11}(?!\d)", re.sub(r"[\s\-]+", "", v_str)):
+            if is_tckn or field_key == "tc_kimlik_no" or canon_fk == "tc_kimlik_no" or not tc.startswith("0"):
+                info["tckns"].add(tc)
+                info["numbers"].add(tc)
+                if f_bucket is not None:
+                    f_bucket["tckns"].add(tc)
+                    f_bucket["numbers"].add(tc)
+        v_no_dates = _strip_written_dates(v_str)
+        for cn in _extract_significant_numbers(v_no_dates):
+            info["numbers"].add(cn)
+            if f_bucket is not None:
+                f_bucket["numbers"].add(cn)
+        for big_d in re.findall(r"(?<!\d)\d{5,}(?!\d)", v_no_dates):
+            info["numbers"].add(big_d)
+            if f_bucket is not None:
+                f_bucket["numbers"].add(big_d)
+
+        # Metinsel alan değeri (ör. Görev, Ünvan, Doğum Yeri, Proje, Şantiye)
+        v_clean_txt = re.sub(r"\s+", " ", v_fold).strip(" .,:;-|")
+        if (
+            canon_fk != "tc_kimlik_no"
+            and field_key != "tc_kimlik_no"
+            and len(v_clean_txt) >= 4
+            and re.search(r"[a-z]{3,}", v_clean_txt)
+            and v_clean_txt not in _ROW_GENERIC_TEXT_VALUES
+            and v_clean_txt != pk
+            and not all(tok in info["tokens"] for tok in re.findall(r"[a-z]+", v_clean_txt))
+        ):
+            info["text_values"].setdefault(v_clean_txt, v_str)
+            if f_bucket is not None:
+                f_bucket["text_values"].setdefault(v_clean_txt, v_str)
+
+    def _scan_kv_text(pk: str, txt: str) -> None:
+        p_lbl = people[pk]["label"]
+        for k_raw, v_raw in _iter_scoped_kv_pairs(p_lbl, txt):
+            k_f = _fold_tr(k_raw).strip(" *-_")
+            canon_k = _canon_person_field_key(k_f)
+            is_tc_lbl = (canon_k == "tc_kimlik_no") or any(
+                tk in k_f for tk in ("tc kimlik", "t.c", "tckn", "kimlik no", "kimlik numara")
+            )
+            fkey_guess = "tc_kimlik_no" if is_tc_lbl else (canon_k or k_f)
+            _add_val(pk, v_raw, field_key=fkey_guess, is_tckn=is_tc_lbl)
+
+    for rec in (person_records or ()):
+        if not isinstance(rec, dict):
+            continue
+        r_stat = str(rec.get("status") or "")
+        pk = _reg_person(str(rec.get("person_name") or ""), status=r_stat)
+        if not pk:
+            continue
+        if people[pk]["status"] == "found" and rec.get("field_value"):
+            req_f = str(rec.get("requested_field") or "")
+            fv = str(rec.get("field_value") or "").strip()
+            is_tc_fv = req_f == "tc_kimlik_no" or bool(re.fullmatch(r"\d{11}", re.sub(r"\D+", "", fv)))
+            _add_val(pk, fv, field_key=req_f or ("tc_kimlik_no" if is_tc_fv else ""), is_tckn=is_tc_fv)
+        claims_map = rec.get("claims") or (rec.get("read_scope") or {}).get("claims") or {}
+        if isinstance(claims_map, dict):
+            for fkey, clist in claims_map.items():
+                for c_item in (clist or []):
+                    if not isinstance(c_item, dict):
+                        continue
+                    _add_val(
+                        pk,
+                        c_item.get("value"),
+                        field_key=str(fkey),
+                        is_tckn=(str(fkey) == "tc_kimlik_no"),
+                    )
+                    ctx_ex = str(c_item.get("context_excerpt") or c_item.get("excerpt") or "").strip()
+                    if ctx_ex:
+                        _scan_kv_text(pk, ctx_ex)
+        if people[pk]["status"] == "found":
+            for cand in (rec.get("candidates") or []):
+                if not isinstance(cand, dict):
+                    continue
+                if str(cand.get("value") or "").strip() == str(rec.get("field_value") or "").strip():
+                    c_ex = str(cand.get("excerpt") or "").strip()
+                    if c_ex:
+                        _scan_kv_text(pk, c_ex)
+
+    for ent in evidence_entries:
+        if not isinstance(ent, dict) or ent.get("is_delegated_summary"):
+            continue
+        if str(ent.get("source_type") or "") == "clock":
+            continue
+        ev_txt = "\n".join(
+            str(x)
+            for x in (ent.get("text") or ent.get("content") or ent.get("snippet") or "", ent.get("excerpt") or "")
+            if x
+        )
+        p_nm = str(ent.get("person_name") or ent.get("entity") or "").strip()
+        if not p_nm and ev_txt:
+            lbl_names: list[str] = []
+            for m_nm in re.finditer(
+                r"(?im)^(?:ad\s*soyad|ad[ıi]\s*soyad[ıi]|personel(?:\s+ad[ıi]\s*soyad[ıi])?|[çc]al[ıi][şs]an|kat[ıi]l[ıi]mc[ıi])\s*:\s*([^\n|]{3,60})$",
+                ev_txt,
+            ):
+                cand_nm = m_nm.group(1).strip(" .,:;-")
+                if cand_nm and len(_norm_pname(cand_nm).split()) >= 2:
+                    lbl_names.append(cand_nm)
+            uniq_lbl_pks = {_norm_pname(x) for x in lbl_names if _norm_pname(x)}
+            if len(uniq_lbl_pks) == 1 and lbl_names:
+                p_nm = lbl_names[0]
+        if not p_nm:
+            continue
+        pk = _reg_person(p_nm, status="found")
+        if not pk:
+            continue
+        _scan_kv_text(pk, ev_txt)
+
+    if not people:
+        return []
+    if len(people) < 2 and not any(inf["tckns"] for inf in people.values()):
+        return []
+
+    tckn_owners: dict[str, set[str]] = {}
+    number_owners: dict[str, set[str]] = {}
+    text_val_owners: dict[str, tuple[str, set[str]]] = {}
+    all_name_toks = {tok for inf in people.values() for tok in inf["tokens"]}
+
+    for pk, inf in people.items():
+        for tc in inf["tckns"]:
+            tckn_owners.setdefault(tc, set()).add(pk)
+        for num in inf["numbers"]:
+            number_owners.setdefault(num, set()).add(pk)
+        for nv, raw_disp in inf["text_values"].items():
+            nv_toks = set(re.findall(r"[a-z]+", nv))
+            if nv_toks and nv_toks <= all_name_toks:
+                continue
+            if nv not in text_val_owners:
+                text_val_owners[nv] = (raw_disp, set())
+            text_val_owners[nv][1].add(pk)
+
+    person_patterns: list[tuple[str, re.Pattern[str]]] = []
+    for pk, inf in sorted(people.items(), key=lambda kv: -len(kv[1]["tokens"])):
+        pat_s = r"\b" + r"\s+".join(re.escape(t) for t in inf["tokens"]) + r"(?:['’]?[a-z]+)?\b"
+        person_patterns.append((pk, re.compile(pat_s)))
+
+    def _find_persons(folded_txt: str) -> list[tuple[int, int, str]]:
+        spans: list[tuple[int, int, str]] = []
+        used_ranges: list[tuple[int, int]] = []
+        for pk, pat in person_patterns:
+            for m in pat.finditer(folded_txt):
+                st, en = m.start(), m.end()
+                if any(not (en <= us or st >= ue) for us, ue in used_ranges):
+                    continue
+                used_ranges.append((st, en))
+                spans.append((st, en, pk))
+        spans.sort(key=lambda x: x[0])
+        return spans
+
+    def _fmt_owners(owner_pks: set[str]) -> str:
+        return ", ".join(sorted(people[o]["label"] for o in owner_pks if o in people))
+
+    clean_ans = re.sub(r"\s*—\s*\[[^\]]+\]\(#source:[^)]+\)(?:\s*·\s*[^\n|]+)?", "", answer)
+    clean_ans = re.sub(r"\[([^\]]+)\]\(#source:[^)]+\)", "", clean_ans)
+    clean_ans = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*\]", "", clean_ans)
+    clean_ans = clean_ans.replace("**", "").replace("__", "")
+
+    errors: list[str] = []
+    seen_errors: set[str] = set()
+
+    def _add_err(msg: str) -> None:
+        if msg not in seen_errors:
+            seen_errors.add(msg)
+            errors.append(msg)
+
+    def _check_segment(pk: str, seg_txt: str, *, field_label: str = "") -> None:
+        seg_clean = (seg_txt or "").strip()
+        if not seg_clean:
+            return
+        seg_fold = _fold_tr(seg_clean)
+        if any(
+            skip in seg_fold
+            for skip in (
+                "dogrulama reddi", "durum:", "arastirma izi", "kaynakta", "uyusmazlik",
+                "aidiyet uyarisi", "secim karti", "karar bekleniyor",
+            )
+        ):
+            return
+        p_info = people[pk]
+        if p_info["status"] == "missing" and _sentence_indicates_missing_info(seg_fold):
+            return
+
+        # Kişi segmenti içinde açık "Alan: Değer" satırı varsa (ör. "Görev: 11111111110") alan etiketini çıkar
+        eff_field_label = str(field_label or "").strip()
+        eff_seg_for_field = seg_clean
+        if not eff_field_label and ":" in seg_clean and not re.search(r"\b\d{1,2}:\d{2}\b", seg_clean):
+            k_cand, v_cand = seg_clean.split(":", 1)
+            if _canon_person_field_key(k_cand):
+                eff_field_label = k_cand.strip()
+                eff_seg_for_field = v_cand.strip()
+        decl_fk = _canon_person_field_key(eff_field_label) if eff_field_label else ""
+
+        # Saat (HH:MM) ve tarihleri ayırarak rakam/tutar çıkarımı yap
+        seg_no_time = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", seg_clean)
+        seg_no_dates = _strip_structural_ordinals_and_dates(_strip_written_dates(seg_no_time))
+        seg_tckns = re.findall(r"(?<!\d)\d{11}(?!\d)", re.sub(r"(?<=\d)[\s\-]+(?=\d)", "", seg_no_dates))
+
+        reported_tckns: set[str] = set()
+        for tc in seg_tckns:
+            if tc in tckn_owners and pk not in tckn_owners[tc]:
+                reported_tckns.add(tc)
+                _add_err(
+                    f"Kişi-kimlik uyuşmazlığı: '{p_info['label']}' ile eşleştirilen '{tc}' "
+                    f"T.C. Kimlik Numarası kaynakta '{_fmt_owners(tckn_owners[tc])}' kaydına ait."
+                )
+            elif p_info["tckns"] and tc not in p_info["tckns"] and not tc.startswith("0"):
+                reported_tckns.add(tc)
+                _add_err(
+                    f"Kişi-kimlik uyuşmazlığı: '{p_info['label']}' ile eşleştirilen '{tc}' "
+                    f"T.C. Kimlik Numarası bu kişiye ait doğrulanmış kaynak kaydıyla ({', '.join(sorted(p_info['tckns']))}) eşleşmiyor."
+                )
+            elif p_info["status"] == "missing" and not tc.startswith("0"):
+                reported_tckns.add(tc)
+                _add_err(
+                    f"Kişi-kimlik uyuşmazlığı: Kaynakta kaydı bulunamayan '{p_info['label']}' "
+                    f"kişisine '{tc}' kimlik numarası atanamaz."
+                )
+
+        for cn in _extract_significant_numbers(seg_no_dates):
+            if cn in reported_tckns:
+                continue
+            if cn in number_owners and pk not in number_owners[cn]:
+                _add_err(
+                    f"Kişi-değer uyuşmazlığı: '{p_info['label']}' ile eşleştirilen '{cn}' değeri "
+                    f"kaynakta '{_fmt_owners(number_owners[cn])}' kaydına ait."
+                )
+            elif p_info["status"] == "missing" and cn in number_owners:
+                _add_err(
+                    f"Kişi-değer uyuşmazlığı: Kaynakta kaydı bulunamayan '{p_info['label']}' "
+                    f"kişisine '{cn}' değeri atanamaz."
+                )
+
+        for nv, (raw_disp, owners) in text_val_owners.items():
+            if pk in owners:
+                continue
+            if _phrase_in_folded(nv, seg_fold):
+                _add_err(
+                    f"Kişi-alan uyuşmazlığı: '{p_info['label']}' ile eşleştirilen '{raw_disp}' bilgisi "
+                    f"kaynakta '{_fmt_owners(owners)}' kaydına ait."
+                )
+
+        # (Kişi, Alan, Değer) üçlü doğrulaması: hücre/alan başlığı açıkça biliniyorsa değeri o alana da doğrula
+        if decl_fk and p_info["status"] == "found":
+            val_txt = eff_seg_for_field.strip()
+            val_parts = [vp.strip() for vp in re.split(r"\s*\|\s*", val_txt) if vp.strip()] or [val_txt]
+            f_entries = p_info.get("field_entries") or {}
+            decl_bucket = f_entries.get(decl_fk) or {}
+            for vp in val_parts:
+                vp_fold = _fold_tr(vp)
+                vp_clean_f = re.sub(r"\s+", " ", vp_fold).strip(" .,:;-|")
+                is_placeholder = vp_clean_f in {
+                    "", "-", "—", "–", "...", "…", "?", "n/a", "na", "null", "none", "yok", "bos", "belirtilmemis",
+                }
+                if is_placeholder or _sentence_indicates_missing_info(vp_fold):
+                    continue
+                vp_no_time = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", vp)
+                vp_no_dates = _strip_structural_ordinals_and_dates(_strip_written_dates(vp_no_time))
+                vp_tckns = re.findall(r"(?<!\d)\d{11}(?!\d)", re.sub(r"(?<=\d)[\s\-]+(?=\d)", "", vp_no_dates))
+                if decl_fk == "tc_kimlik_no":
+                    expected_tcs = decl_bucket.get("tckns") or p_info["tckns"]
+                    if expected_tcs:
+                        if not vp_tckns:
+                            other_fk_hit = ""
+                            for o_fk, o_b in f_entries.items():
+                                if o_fk == "tc_kimlik_no":
+                                    continue
+                                if any(
+                                    _phrase_in_folded(nv, vp_fold)
+                                    for nv in (o_b.get("text_values") or {})
+                                ):
+                                    other_fk_hit = o_fk
+                                    break
+                            if other_fk_hit:
+                                _add_err(
+                                    f"Kişi–alan–değer uyuşmazlığı: '{p_info['label']}' için '{eff_field_label}' alanına "
+                                    f"yazılan '{vp}' değeri kaynakta '{_PERSON_FIELD_LABELS.get(other_fk_hit, other_fk_hit)}' alanına ait."
+                                )
+                            else:
+                                _add_err(
+                                    f"Kişi–alan–değer uyuşmazlığı: '{p_info['label']}' için '{eff_field_label}' alanına "
+                                    f"yazılan '{vp}' değeri doğrulanmış T.C. Kimlik Numarası ile eşleşmiyor."
+                                )
+                        elif any(tc not in expected_tcs for tc in vp_tckns):
+                            _add_err(
+                                f"Kişi–alan–değer uyuşmazlığı: '{p_info['label']}' için '{eff_field_label}' alanındaki "
+                                f"değer bu kişinin T.C. Kimlik Numarası ({', '.join(sorted(expected_tcs))}) ile eşleşmiyor."
+                            )
+                else:
+                    # TCKN dışındaki bir alan başlığı altında TCKN yazılması (ör. Görev satırına 11111111110 yazılması)
+                    decl_tcs = decl_bucket.get("tckns") or set()
+                    for tc in vp_tckns:
+                        if tc in (tckn_owners.keys() | p_info["tckns"]) and tc not in decl_tcs:
+                            _add_err(
+                                f"Kişi–alan–değer uyuşmazlığı: '{p_info['label']}' için '{eff_field_label}' alanına "
+                                f"yazılan '{tc}' değeri kaynakta T.C. Kimlik Numarası alanına ait."
+                            )
+                    # Aynı kişinin başka bir alanının metinsel değerinin yanlış alan başlığına konması
+                    decl_txts = decl_bucket.get("text_values") or {}
+                    matched_other_fk = ""
+                    for o_fk, o_b in f_entries.items():
+                        if o_fk == decl_fk:
+                            continue
+                        for nv in (o_b.get("text_values") or {}):
+                            if nv in decl_txts:
+                                continue
+                            if _phrase_in_folded(nv, vp_fold):
+                                matched_other_fk = o_fk
+                                break
+                        if matched_other_fk:
+                            break
+                    if matched_other_fk:
+                        _add_err(
+                            f"Kişi–alan–değer uyuşmazlığı: '{p_info['label']}' için '{eff_field_label}' alanına "
+                            f"yazılan '{vp}' bilgisi kaynakta '{_PERSON_FIELD_LABELS.get(matched_other_fk, matched_other_fk)}' alanına ait."
+                        )
+                    elif decl_fk == "bordro_ucret" and (decl_txts or decl_bucket.get("numbers")):
+                        matched_bordro = any(_phrase_in_folded(exp_nv, vp_fold) for exp_nv in decl_txts)
+                        if not matched_bordro:
+                            raw_amts = [
+                                amt
+                                for rv in (decl_bucket.get("raw_values") or [])
+                                for amt in _extract_signed_amount_parts(rv)
+                            ]
+                            vp_amts = _extract_signed_amount_parts(vp)
+                            if vp_amts and raw_amts:
+                                matched_bordro = all(
+                                    any(
+                                        va[1] == ra[1]
+                                        and va[0] == ra[0]
+                                        and (not va[2] or not ra[2] or va[2] == ra[2])
+                                        for ra in raw_amts
+                                    )
+                                    for va in vp_amts
+                                )
+                            elif decl_bucket.get("numbers"):
+                                vp_nums = set(_extract_significant_numbers(vp_no_dates))
+                                matched_bordro = bool(vp_nums and (vp_nums & decl_bucket["numbers"]))
+                        if not matched_bordro:
+                            _add_err(
+                                f"Kişi–alan–değer uyuşmazlığı: '{p_info['label']}' için '{eff_field_label}' alanına "
+                                f"yazılan '{vp}' değeri kaynak kaydıyla eşleşmiyor."
+                            )
+                    elif decl_txts:
+                        matches_expected = any(
+                            _phrase_in_folded(exp_nv, vp_fold)
+                            or (len(vp_clean_f) >= 4 and _phrase_in_folded(vp_clean_f, exp_nv))
+                            for exp_nv in decl_txts
+                        )
+                        if not matches_expected:
+                            _add_err(
+                                f"Kişi–alan–değer uyuşmazlığı: '{p_info['label']}' için '{eff_field_label}' alanına "
+                                f"yazılan '{vp}' değeri kaynak kaydıyla ({', '.join(decl_txts.values())}) eşleşmiyor."
+                            )
+                    elif decl_bucket.get("numbers"):
+                        val_nums = set(_extract_significant_numbers(vp_no_dates))
+                        if val_nums and not (val_nums & decl_bucket["numbers"]):
+                            _add_err(
+                                f"Kişi–alan–değer uyuşmazlığı: '{p_info['label']}' için '{eff_field_label}' alanına "
+                                f"yazılan '{vp}' sayısal değeri kaynak kaydıyla eşleşmiyor."
+                            )
+
+    def _split_subclauses(sent: str) -> list[str]:
+        parts = [p.strip() for p in re.split(r",\s+", sent) if p.strip()]
+        out: list[str] = []
+        for part in parts:
+            # Sağ tarafta ayrı bir bilinen kişi adı varsa ' ve ' / ' ise ' sınırından böl
+            tokens_split = re.split(r"\s+(?:ve|ise)\s+", part, flags=re.IGNORECASE)
+            if len(tokens_split) > 1:
+                buf = tokens_split[0]
+                for nxt in tokens_split[1:]:
+                    if _find_persons(_fold_tr(nxt)):
+                        if buf.strip():
+                            out.append(buf.strip())
+                        buf = nxt
+                    else:
+                        buf = f"{buf} ve {nxt}"
+                if buf.strip():
+                    out.append(buf.strip())
+            else:
+                out.append(part)
+        return out
+
+    def _split_md_table_cells(md_line: str) -> list[str]:
+        inner = md_line.strip()
+        if inner.startswith("|"):
+            inner = inner[1:]
+        if inner.endswith("|"):
+            inner = inner[:-1]
+        return [c.strip() for c in re.split(r"(?<!\\)\|", inner)]
+
+    active_heading_pk: Optional[str] = None
+    table_col_pks: dict[int, str] = {}
+    table_col_headers: list[str] = []
+    for raw_line in clean_ans.splitlines():
+        line = raw_line.strip()
+        if not line:
+            table_col_pks = {}
+            table_col_headers = []
+            continue
+        m_hdr = re.match(r"^#{1,6}\s*(?:\d+\.\s*)?(.+)$", line)
+        if m_hdr:
+            table_col_pks = {}
+            table_col_headers = []
+            h_txt = m_hdr.group(1).strip()
+            h_pks = _find_persons(_fold_tr(h_txt))
+            if len(h_pks) == 1:
+                active_heading_pk = h_pks[0][2]
+            else:
+                active_heading_pk = None
+            if any(sep in h_txt for sep in (":", "—")) and len(h_pks) == 1:
+                _check_segment(h_pks[0][2], h_txt)
+            continue
+
+        if line.startswith("|"):
+            if re.fullmatch(r"[\s|:-]+", line):
+                continue
+            raw_cells = _split_md_table_cells(line)
+            cell_pks = [[pk for _, _, pk in _find_persons(_fold_tr(c))] for c in raw_cells]
+            row_pks: list[str] = []
+            for pks in cell_pks:
+                for pk in pks:
+                    if pk not in row_pks:
+                        row_pks.append(pk)
+            col_header_map = {
+                idx: pks[0]
+                for idx, pks in enumerate(cell_pks)
+                if len(pks) == 1 and not re.search(r"\d{4,}", raw_cells[idx])
+            }
+            if len(row_pks) >= 2 and len(col_header_map) >= 2 and len(set(col_header_map.values())) >= 2:
+                table_col_pks = col_header_map
+                table_col_headers = list(raw_cells)
+                continue
+            if table_col_pks:
+                non_person_cells = [raw_cells[i] for i in range(len(raw_cells)) if i not in table_col_pks and raw_cells[i]]
+                row_field_lbl = next((c for c in non_person_cells if _canon_person_field_key(c)), "")
+                if not row_field_lbl and non_person_cells:
+                    row_field_lbl = " | ".join(non_person_cells)
+                for col_idx, target_pk in table_col_pks.items():
+                    cell_val = raw_cells[col_idx] if col_idx < len(raw_cells) else ""
+                    if cell_val:
+                        _check_segment(target_pk, cell_val, field_label=row_field_lbl)
+                continue
+            if len(row_pks) == 1:
+                target_pk = row_pks[0]
+                person_col_idxs = {idx for idx, pks in enumerate(cell_pks) if target_pk in pks}
+                for col_idx, cell in enumerate(raw_cells):
+                    if col_idx in person_col_idxs or not cell:
+                        continue
+                    hdr_lbl = table_col_headers[col_idx] if col_idx < len(table_col_headers) else ""
+                    _check_segment(target_pk, cell, field_label=hdr_lbl)
+                continue
+            if not row_pks:
+                if active_heading_pk is not None and len(raw_cells) == 2 and _canon_person_field_key(raw_cells[0]):
+                    _check_segment(active_heading_pk, raw_cells[1], field_label=raw_cells[0])
+                elif active_heading_pk is not None and table_col_headers:
+                    for col_idx, cell in enumerate(raw_cells):
+                        if cell:
+                            hdr_lbl = table_col_headers[col_idx] if col_idx < len(table_col_headers) else ""
+                            _check_segment(active_heading_pk, cell, field_label=hdr_lbl)
+                else:
+                    table_col_headers = list(raw_cells)
+                continue
+
+        table_col_pks = {}
+        table_col_headers = []
+        body_line = re.sub(r"^(?:[-*•]\s+|\d+[.)]\s+)", "", line).strip()
+        if not body_line:
+            continue
+
+        for sent in _SAFE_ABBREV_SENT_SPLIT_RE.split(body_line):
+            sent_s = sent.strip()
+            if not sent_s:
+                continue
+            sent_active_pk: Optional[str] = None
+            for sub in _split_subclauses(sent_s):
+                sub_f = _fold_tr(sub)
+                p_spans = _find_persons(sub_f)
+                if len(p_spans) >= 2:
+                    if any(w in sub_f for w in ("toplam", "fark", "ikisinin", "birlikte", "genel toplam")):
+                        sent_active_pk = None
+                        continue
+                    # Pozisyon bazlı dilimleme: her kişi span'ı bir sonraki kişi span'ına kadar kendi değerlerini taşır
+                    slice_src = sub if len(sub_f) == len(sub) else sub_f
+                    for idx_p, (st_p, _en_p, pk) in enumerate(p_spans):
+                        slice_end = p_spans[idx_p + 1][0] if idx_p + 1 < len(p_spans) else len(slice_src)
+                        # İlk kişiden önce değer varsa ve 'aittir/ait' kalıbı varsa kontrol et
+                        slice_start = 0 if (idx_p == 0 and re.search(r"\b(?:ait(?:tir)?|numarali)\b", sub_f[:slice_end])) else st_p
+                        _check_segment(pk, slice_src[slice_start:slice_end])
+                    sent_active_pk = p_spans[-1][2]
+                elif len(p_spans) == 1:
+                    pk = p_spans[0][2]
+                    sent_active_pk = pk
+                    _check_segment(pk, sub)
+                else:
+                    if sent_active_pk is not None:
+                        if not any(clk_w in sub_f for clk_w in ("saat", "europe/istanbul", "utc", "sistem saati", "bugunun tarihi")):
+                            _check_segment(sent_active_pk, sub)
+                    elif active_heading_pk is not None:
+                        _check_segment(active_heading_pk, sub)
+
+    return errors
+
+
+_EMPTY_CELL_PLACEHOLDERS = frozenset({
+    "", "-", "—", "–", "...", "…", "?", "n/a", "na", "null", "none", "yok", "bos", "belirtilmemis",
+})
+
+_NON_PERSON_QUESTION_WORDS = frozenset({
+    "saat", "kac", "bugun", "tarih", "tarihi", "nedir", "nelerdir", "kimdir", "kimlerdir",
+    "bilgi", "bilgisi", "bilgileri", "bilgilerini", "tckn", "tc", "kimlik", "numara",
+    "numarasi", "numaralari", "gorev", "gorevi", "gorevleri", "unvan", "unvani",
+    "unvanlari", "bordro", "maas", "ucret", "sgk", "sicil", "tablo", "liste", "listele",
+    "sutun", "satir", "belge", "belgesi", "dosya", "dosyasi", "arsiv", "arsivde",
+    "istanbul", "ankara", "izmir", "bursa", "edirne", "konya", "turkiye", "europe",
+    "muze", "muzesi", "cami", "camii", "camisi", "okul", "belediye", "belediyesi",
+    "sirket", "sirketi", "proje", "santiye", "pdf", "excel", "xlsx", "alan", "alani",
+    "jeoloji", "muhendisi", "saha", "teknisyeni", "sefi", "su", "an", "simdi",
+})
+
+
+def _extract_person_names_from_question(question: str) -> list[str]:
+    """Kişi araştırması yapılan bir soruda açıkça istenen kişi adlarını çıkarır."""
+    raw = str(question or "").strip()
+    if not raw:
+        return []
+
+    found: list[str] = []
+    seen_pks: set[str] = set()
+
+    def _add_candidate(cand: str) -> None:
+        c = re.sub(
+            r"['’](?:n[ıiuü]n|[ıiuü]n|n[ıiuü]|y[ıiuü]|a|e|da|de|ta|te)$",
+            "",
+            str(cand or "").strip(" .,:;-()[]{}\"'?!"),
+            flags=re.IGNORECASE,
+        ).strip()
+        if not c or any(ch.isdigit() for ch in c):
+            return
+        words = [w.strip(".,;:-()") for w in c.split() if w.strip(".,;:-()")]
+        if len(words) < 2 or len(words) > 4:
+            return
+        folded_words = [_fold_tr(w) for w in words]
+        if any(len(fw) < 2 or not re.fullmatch(r"[a-z]+", fw) for fw in folded_words):
+            return
+        if any(fw in _NON_PERSON_QUESTION_WORDS or fw in _ROW_META_LABELS for fw in folded_words):
+            return
+        pk = " ".join(folded_words)
+        if pk not in seen_pks:
+            seen_pks.add(pk)
+            found.append(c)
+
+    # 1) Numaralı veya satır başı listeler (ör. "1. Ahmet Yılmaz\n2. Mehmet Demir")
+    for ln in raw.splitlines():
+        m_num = re.match(r"^\s*(?:\d{1,3}\s*[.)\-:]|[-*•])\s+(.+)$", ln)
+        if m_num:
+            seg = re.split(r"\s+[|\-/—–]\s+|\s*[,;:]\s*|\(", m_num.group(1), maxsplit=1)[0]
+            _add_candidate(seg)
+
+    # 2) Satır içi virgül / "ve" / "ile" kişi listeleri (yüklem öncesindeki kısım)
+    head = re.split(
+        r"(?:\b(?:t\.?\s*c\.?\s*kimlik|tckn|kimlik|kimdir|kimlerdir|g[oö]rev\w*|[uü]nvan\w*|"
+        r"bilgi\w*|profil\w*|bordro\w*|maa[şs]\w*|[üu]cret\w*|hakk[ıi]nda|nedir|nelerdir|ka[çc]t[ıi]r)\b)",
+        raw,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    head = re.sub(
+        r"^(?:bana|l[üu]tfen|acaba|ar[şs]ivde(?:ki)?|[şs]u|bu|a[şs]a[ğg][ıi]daki)\s+",
+        "",
+        head.strip(),
+        flags=re.IGNORECASE,
+    ).strip(" ,;:-.")
+    for part in re.split(r"\s*(?:,|;|\n|\bve\b|\bile\b)\s*", head, flags=re.IGNORECASE):
+        part_s = part.strip(" .,:;-?!")
+        if part_s:
+            _add_candidate(part_s)
+
+    return found
+
+
+def detect_person_request_coverage_issues(
+    question: str,
+    answer: str,
+    *,
+    person_records: Optional[Sequence[dict[str, Any]]] = None,
+    requested_persons: Sequence[str] = (),
+    requested_field: str = "",
+    evidence_entries: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """İstenen kişi–alan hedeflerinin nihai yanıtta eksiksiz ve boş hücresiz cevaplandığını denetler.
+
+    - Kayıtta doğrulanan/bulunan bir kişinin tamamen atlanması, tablo hücresinin boş/yer tutucu bırakılması
+      veya değerin yanlış alan başlığı altına yazılması kapsam hatası (`errors`) üretir; yanıt `completed` / `verified=True` sayılamaz.
+    - Arşivde gerçekten kaydı olmayan (`incelenen kaynaklarda bulunamadı` / `okunamadı`) kişi ayrı
+      `genuinely_missing_persons` listesinde tutulur; dürüstçe eksik bildirildiyse kapsam hatası üretmez.
+    """
+    records = [r for r in (person_records or ()) if isinstance(r, dict)]
+    req_list = [str(p or "").strip() for p in (requested_persons or ()) if str(p or "").strip()]
+    if not records and not req_list:
+        return {
+            "applicable": False,
+            "complete": True,
+            "missing_found_persons": [],
+            "empty_cell_persons": [],
+            "unsearched_question_persons": [],
+            "omitted_missing_persons": [],
+            "genuinely_missing_persons": [],
+            "errors": [],
+            "warnings": [],
+        }
+
+    def _norm_pname(name: str) -> str:
+        toks = [t for t in re.findall(r"[a-z]+", _fold_tr(name)) if len(t) >= 2]
+        return " ".join(toks).strip()
+
+    targets: dict[str, dict[str, Any]] = {}
+
+    def _ensure_target(raw_nm: str) -> Optional[str]:
+        nm = str(raw_nm or "").strip()
+        pk = _norm_pname(nm)
+        toks = pk.split()
+        if len(toks) < 2:
+            return None
+        if pk not in targets:
+            targets[pk] = {
+                "label": nm,
+                "tokens": toks,
+                "status": "unsearched",
+                "requested_field": str(requested_field or "").strip(),
+                "tckns": set(),
+                "field_values": [],
+                "claims": {},
+            }
+        return pk
+
+    def _scan_cov_kv(pk: str, txt: str) -> None:
+        info = targets[pk]
+        for ln in str(txt or "").splitlines():
+            segs = [sg.strip() for sg in ln.split("|")] if "|" in ln else [ln.strip()]
+            for sg in segs:
+                if ":" not in sg:
+                    continue
+                k_raw, v_raw = sg.split(":", 1)
+                v_clean = v_raw.strip()
+                if not v_clean or "belirsiz" in _fold_tr(v_clean) or "kullanici beyani" in _fold_tr(v_clean):
+                    continue
+                k_f = _fold_tr(k_raw).strip(" *-_")
+                if not k_f or k_f in _ROW_META_LABELS:
+                    continue
+                if any(rk in k_f for rk in _PERSON_SECONDARY_ROLE_KEY_WORDS) and not any(
+                    ok_k in k_f for ok_k in ("gorev", "unvan")
+                ):
+                    continue
+                canon_fk = _canon_person_field_key(k_f)
+                if not canon_fk:
+                    continue
+                if canon_fk == "tc_kimlik_no":
+                    for tc in re.findall(r"(?<!\d)\d{11}(?!\d)", re.sub(r"[\s\-]+", "", v_clean)):
+                        info["tckns"].add(tc)
+                        if tc not in info["claims"].setdefault("tc_kimlik_no", []):
+                            info["claims"]["tc_kimlik_no"].append(tc)
+                else:
+                    lst = info["claims"].setdefault(canon_fk, [])
+                    if v_clean not in lst:
+                        lst.append(v_clean)
+
+    for rec in records:
+        pk = _ensure_target(str(rec.get("person_name") or ""))
+        if not pk:
+            continue
+        info = targets[pk]
+        if rec.get("requested_field"):
+            info["requested_field"] = str(rec.get("requested_field") or "").strip()
+        r_stat_f = _fold_tr(str(rec.get("status") or ""))
+        claims_map = rec.get("claims") or (rec.get("read_scope") or {}).get("claims") or {}
+        has_claims = isinstance(claims_map, dict) and any(bool(v) for v in claims_map.values())
+        fv = str(rec.get("field_value") or "").strip()
+
+        if any(k in r_stat_f for k in ("celisk", "conflict")):
+            info["status"] = "conflict"
+        elif any(k in r_stat_f for k in ("bulunamadi", "okunamadi", "kontrol edilmedi", "not_found", "unreadable", "unchecked")):
+            if info["status"] == "unsearched":
+                info["status"] = "missing"
+        elif any(k in r_stat_f for k in ("dogrulandi", "kullanici beyani", "verified", "user_declared")):
+            info["status"] = "found"
+        elif "kismi" in r_stat_f or "partial" in r_stat_f:
+            info["status"] = "found" if (fv or has_claims) else "missing"
+        elif fv or has_claims:
+            info["status"] = "found"
+
+        if fv:
+            info["field_values"].append(fv)
+            for tc in re.findall(r"(?<!\d)\d{11}(?!\d)", re.sub(r"[\s\-]+", "", fv)):
+                if not tc.startswith("0") or info["requested_field"] == "tc_kimlik_no":
+                    info["tckns"].add(tc)
+        if isinstance(claims_map, dict):
+            for fkey, clist in claims_map.items():
+                canon_fkey = _canon_person_field_key(str(fkey)) or str(fkey)
+                for c_item in (clist or []):
+                    if not isinstance(c_item, dict):
+                        continue
+                    cv = str(c_item.get("value") or "").strip()
+                    if not cv:
+                        continue
+                    lst = info["claims"].setdefault(canon_fkey, [])
+                    if cv not in lst:
+                        lst.append(cv)
+                    if canon_fkey == "tc_kimlik_no":
+                        for tc in re.findall(r"(?<!\d)\d{11}(?!\d)", re.sub(r"[\s\-]+", "", cv)):
+                            info["tckns"].add(tc)
+                    ctx_ex = str(c_item.get("context_excerpt") or c_item.get("excerpt") or "").strip()
+                    if ctx_ex:
+                        _scan_cov_kv(pk, ctx_ex)
+        if info["status"] == "found":
+            for cand in (rec.get("candidates") or []):
+                if isinstance(cand, dict) and str(cand.get("value") or "").strip() == fv:
+                    c_ex = str(cand.get("excerpt") or "").strip()
+                    if c_ex:
+                        _scan_cov_kv(pk, c_ex)
+
+    for ent in (evidence_entries or ()):
+        if not isinstance(ent, dict) or ent.get("is_delegated_summary"):
+            continue
+        if str(ent.get("source_type") or "") == "clock":
+            continue
+        p_nm = str(ent.get("person_name") or ent.get("entity") or "").strip()
+        if not p_nm:
+            continue
+        pk = _norm_pname(p_nm)
+        if pk in targets and targets[pk]["status"] == "found":
+            ev_txt = "\n".join(
+                str(x)
+                for x in (ent.get("text") or ent.get("content") or ent.get("snippet") or "", ent.get("excerpt") or "")
+                if x
+            )
+            if ev_txt:
+                _scan_cov_kv(pk, ev_txt)
+
+    for rp in req_list:
+        _ensure_target(rp)
+
+    for q_nm in _extract_person_names_from_question(question):
+        _ensure_target(q_nm)
+
+    if not targets:
+        return {
+            "applicable": False,
+            "complete": True,
+            "missing_found_persons": [],
+            "empty_cell_persons": [],
+            "unsearched_question_persons": [],
+            "omitted_missing_persons": [],
+            "genuinely_missing_persons": [],
+            "errors": [],
+            "warnings": [],
+        }
+
+    person_patterns: list[tuple[str, re.Pattern[str]]] = []
+    for pk, inf in sorted(targets.items(), key=lambda kv: -len(kv[1]["tokens"])):
+        pat_s = r"\b" + r"\s+".join(re.escape(t) for t in inf["tokens"]) + r"(?:['’]?[a-z]+)?\b"
+        person_patterns.append((pk, re.compile(pat_s)))
+
+    def _find_persons(folded_txt: str) -> list[tuple[int, int, str]]:
+        spans: list[tuple[int, int, str]] = []
+        used_ranges: list[tuple[int, int]] = []
+        for pk, pat in person_patterns:
+            for m in pat.finditer(folded_txt):
+                st, en = m.start(), m.end()
+                if any(not (en <= us or st >= ue) for us, ue in used_ranges):
+                    continue
+                used_ranges.append((st, en))
+                spans.append((st, en, pk))
+        spans.sort(key=lambda x: x[0])
+        return spans
+
+    clean_ans = re.sub(r"\s*—\s*\[[^\]]+\]\(#source:[^)]+\)(?:\s*·\s*[^\n|]+)?", "", answer or "")
+    clean_ans = re.sub(r"\[([^\]]+)\]\(#source:[^)]+\)", "", clean_ans)
+    clean_ans = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*\]", "", clean_ans)
+    clean_ans = clean_ans.replace("**", "").replace("__", "")
+    ans_fold = _fold_tr(clean_ans)
+
+    def _split_md_table_cells(md_line: str) -> list[str]:
+        inner = md_line.strip()
+        if inner.startswith("|"):
+            inner = inner[1:]
+        if inner.endswith("|"):
+            inner = inner[:-1]
+        return [c.strip() for c in re.split(r"(?<!\\)\|", inner)]
+
+    def _is_empty_cell(val: str) -> bool:
+        v_clean = re.sub(r"[\s*_`]+", "", _fold_tr(val)).strip()
+        return v_clean in _EMPTY_CELL_PLACEHOLDERS
+
+    col_cells: dict[str, list[tuple[str, str]]] = {pk: [] for pk in targets}
+    row_cells: dict[str, list[tuple[str, str]]] = {pk: [] for pk in targets}
+    person_lines: dict[str, list[str]] = {pk: [] for pk in targets}
+    person_field_texts: dict[str, dict[str, list[str]]] = {pk: {} for pk in targets}
+    person_unlabeled_texts: dict[str, list[str]] = {pk: [] for pk in targets}
+
+    def _record_person_text(pk: str, lbl: str, val: str) -> None:
+        if not val:
+            return
+        person_lines[pk].append(f"{lbl}: {val}" if lbl else val)
+        fk = _canon_person_field_key(lbl) if lbl else ""
+        if fk:
+            person_field_texts[pk].setdefault(fk, []).append(val)
+        else:
+            person_unlabeled_texts[pk].append(val)
+
+    table_col_pks: dict[int, str] = {}
+    table_col_headers: list[str] = []
+    active_heading_pk: Optional[str] = None
+
+    for raw_line in clean_ans.splitlines():
+        line = raw_line.strip()
+        if not line:
+            table_col_pks = {}
+            table_col_headers = []
+            continue
+        m_hdr = re.match(r"^#{1,6}\s*(?:\d+\.\s*)?(.+)$", line)
+        if m_hdr:
+            table_col_pks = {}
+            table_col_headers = []
+            h_txt = m_hdr.group(1).strip()
+            h_pks = _find_persons(_fold_tr(h_txt))
+            active_heading_pk = h_pks[0][2] if len(h_pks) == 1 else None
+            if len(h_pks) == 1:
+                _record_person_text(h_pks[0][2], "", h_txt)
+            continue
+        if line.startswith("|"):
+            if re.fullmatch(r"[\s|:-]+", line):
+                continue
+            raw_cells = _split_md_table_cells(line)
+            cell_pks = [[pk for _, _, pk in _find_persons(_fold_tr(c))] for c in raw_cells]
+            row_pks: list[str] = []
+            for pks in cell_pks:
+                for pk in pks:
+                    if pk not in row_pks:
+                        row_pks.append(pk)
+            col_header_map = {
+                idx: pks[0]
+                for idx, pks in enumerate(cell_pks)
+                if len(pks) == 1 and not re.search(r"\d{4,}", raw_cells[idx])
+            }
+            if len(row_pks) >= 2 and len(col_header_map) >= 2 and len(set(col_header_map.values())) >= 2:
+                table_col_pks = col_header_map
+                table_col_headers = list(raw_cells)
+                continue
+            if table_col_pks:
+                non_person_cells = [raw_cells[i] for i in range(len(raw_cells)) if i not in table_col_pks and raw_cells[i]]
+                row_lbl = next((c for c in non_person_cells if _canon_person_field_key(c)), "")
+                if not row_lbl and non_person_cells:
+                    row_lbl = " | ".join(non_person_cells)
+                for col_idx, target_pk in table_col_pks.items():
+                    cell_val = raw_cells[col_idx] if col_idx < len(raw_cells) else ""
+                    col_cells[target_pk].append((row_lbl, cell_val))
+                    _record_person_text(target_pk, row_lbl, cell_val)
+                continue
+            if len(row_pks) == 1:
+                target_pk = row_pks[0]
+                person_col_idxs = {idx for idx, pks in enumerate(cell_pks) if target_pk in pks}
+                for col_idx, cell_val in enumerate(raw_cells):
+                    if col_idx in person_col_idxs:
+                        continue
+                    hdr_lbl = table_col_headers[col_idx] if col_idx < len(table_col_headers) else ""
+                    row_cells[target_pk].append((hdr_lbl, cell_val))
+                    _record_person_text(target_pk, hdr_lbl, cell_val)
+                continue
+            if not row_pks:
+                if active_heading_pk is not None and len(raw_cells) == 2 and _canon_person_field_key(raw_cells[0]):
+                    col_cells[active_heading_pk].append((raw_cells[0], raw_cells[1]))
+                    _record_person_text(active_heading_pk, raw_cells[0], raw_cells[1])
+                else:
+                    table_col_headers = list(raw_cells)
+                continue
+
+        table_col_pks = {}
+        table_col_headers = []
+        ln_pks = _find_persons(_fold_tr(line))
+        if len(ln_pks) == 1:
+            if ":" in line and not re.search(r"\b\d{1,2}:\d{2}\b", line):
+                k_ln, v_ln = line.split(":", 1)
+                if _canon_person_field_key(k_ln):
+                    _record_person_text(ln_pks[0][2], k_ln, v_ln.strip())
+                else:
+                    _record_person_text(ln_pks[0][2], "", line)
+            else:
+                _record_person_text(ln_pks[0][2], "", line)
+        elif len(ln_pks) >= 2:
+            ln_f = _fold_tr(line)
+            slice_src = line if len(ln_f) == len(line) else ln_f
+            for idx_p, (st_p, _en_p, pk) in enumerate(ln_pks):
+                slice_end = ln_pks[idx_p + 1][0] if idx_p + 1 < len(ln_pks) else len(slice_src)
+                _record_person_text(pk, "", slice_src[st_p:slice_end])
+        elif active_heading_pk is not None:
+            if ":" in line and not re.search(r"\b\d{1,2}:\d{2}\b", line):
+                k_ln, v_ln = line.split(":", 1)
+                if _canon_person_field_key(k_ln):
+                    _record_person_text(active_heading_pk, k_ln, v_ln.strip())
+                else:
+                    _record_person_text(active_heading_pk, "", line)
+            else:
+                _record_person_text(active_heading_pk, "", line)
+
+    q_fold = _fold_tr(question or "")
+    q_asks_tckn = any(k in q_fold for k in ("t.c", "tckn", "tc kimlik", "kimlik no", "kimlik numara"))
+    q_asks_role = any(k in q_fold for k in ("gorev", "unvan", "meslek", "pozisyon"))
+
+    missing_found_persons: list[str] = []
+    empty_cell_persons: list[str] = []
+    unsearched_question_persons: list[str] = []
+    omitted_missing_persons: list[str] = []
+    genuinely_missing_persons: list[str] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    all_ans_pks = {pk for _, _, pk in _find_persons(ans_fold)}
+
+    for pk, info in targets.items():
+        lbl = info["label"]
+        st = info["status"]
+        if st == "conflict":
+            continue
+        if st == "unsearched":
+            unsearched_question_persons.append(lbl)
+            errors.append(
+                f"İstek kapsamı eksik: '{lbl}' soruda/araç isteğinde yer aldığı halde kişi araştırması tamamlanmadı."
+            )
+            continue
+        if st == "missing":
+            genuinely_missing_persons.append(lbl)
+            if pk not in all_ans_pks:
+                omitted_missing_persons.append(lbl)
+                warnings.append(f"Kaynakta kaydı bulunamayan '{lbl}' yanıtta açıkça belirtilmedi.")
+            continue
+
+        # st == "found":
+        if pk not in all_ans_pks:
+            missing_found_persons.append(lbl)
+            errors.append(f"Kapsam eksikliği: Kaynakta doğrulanan '{lbl}' nihai yanıtta yer almadı.")
+            continue
+
+        c_list = col_cells.get(pk) or []
+        r_list = row_cells.get(pk) or []
+        has_empty_table_gap = False
+        if c_list and all(_is_empty_cell(val) for _, val in c_list):
+            has_empty_table_gap = True
+        elif r_list and all(_is_empty_cell(val) for _, val in r_list):
+            has_empty_table_gap = True
+        else:
+            # İstenen alan satırı/sütunu tabloda yer alıyorsa kendi hücresi boş olamaz
+            for field_hdr, val in (c_list + r_list):
+                fh_f = _fold_tr(field_hdr)
+                if not fh_f:
+                    continue
+                is_req_tckn_cell = (info["requested_field"] == "tc_kimlik_no" or q_asks_tckn) and any(
+                    k in fh_f for k in ("t.c", "tckn", "kimlik")
+                )
+                is_req_role_cell = q_asks_role and any(k in fh_f for k in ("gorev", "unvan"))
+                if (is_req_tckn_cell or is_req_role_cell) and _is_empty_cell(val):
+                    has_empty_table_gap = True
+                    break
+
+        if has_empty_table_gap:
+            empty_cell_persons.append(lbl)
+            errors.append(f"Kapsam eksikliği: '{lbl}' için tablo hücresi boş veya eksik bırakıldı.")
+            continue
+
+        f_texts = person_field_texts.get(pk) or {}
+        u_texts = person_unlabeled_texts.get(pk) or []
+        has_structured_fields = bool(f_texts)
+
+        if (info["requested_field"] == "tc_kimlik_no" or q_asks_tckn) and info["tckns"]:
+            # Alan etiketli bir TCKN satırı/sütunu varsa YALNIZCA o alandaki hücreleri denetle (başka alana konan TCKN sayılmaz!)
+            if "tc_kimlik_no" in f_texts:
+                tc_scope_txt = "\n".join(f_texts["tc_kimlik_no"])
+            elif has_structured_fields:
+                tc_scope_txt = "\n".join(u_texts)
+            else:
+                tc_scope_txt = "\n".join(person_lines.get(pk) or [])
+            tc_scope_digits = re.sub(r"(?<=\d)[\s\-]+(?=\d)", "", tc_scope_txt)
+            if not any(tc in tc_scope_digits for tc in info["tckns"]):
+                missing_found_persons.append(lbl)
+                errors.append(
+                    f"Kapsam eksikliği: Kaynakta doğrulanan '{lbl}' için istenen T.C. Kimlik Numarası kendi alanında verilmedi."
+                )
+                continue
+
+        if q_asks_role:
+            role_vals = (
+                list(info["claims"].get("gorev_unvan") or [])
+                + list(info["claims"].get("gorev") or [])
+                + list(info["claims"].get("unvan") or [])
+            )
+            if role_vals:
+                if "gorev_unvan" in f_texts:
+                    role_scope_fold = _fold_tr("\n".join(f_texts["gorev_unvan"]))
+                elif has_structured_fields:
+                    role_scope_fold = _fold_tr("\n".join(u_texts))
+                else:
+                    role_scope_fold = _fold_tr("\n".join(person_lines.get(pk) or []))
+                if not any(_fold_tr(rv) in role_scope_fold for rv in role_vals if len(_fold_tr(rv)) >= 3):
+                    missing_found_persons.append(lbl)
+                    errors.append(
+                        f"Kapsam eksikliği: Kaynakta doğrulanan '{lbl}' için istenen görev/ünvan bilgisi kendi alanında verilmedi."
+                    )
+                    continue
+
+    return {
+        "applicable": True,
+        "complete": not errors and not omitted_missing_persons,
+        "missing_found_persons": missing_found_persons,
+        "empty_cell_persons": empty_cell_persons,
+        "unsearched_question_persons": unsearched_question_persons,
+        "omitted_missing_persons": omitted_missing_persons,
+        "genuinely_missing_persons": genuinely_missing_persons,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def build_verified_person_table_markdown(
+    person_records: Optional[Sequence[dict[str, Any]]] = None,
+    evidence_entries: Sequence[dict[str, Any]] = (),
+    *,
+    requested_field: str = "",
+) -> str:
+    """Doğrulanmış kişi kayıtlarından kişi, alan ve değerleri tutarlı Markdown tablosu olarak üretir."""
+    records = [r for r in (person_records or ()) if isinstance(r, dict)]
+    if not records:
+        return ""
+
+    ordered_fields = (
+        "tc_kimlik_no",
+        "gorev_unvan",
+        "sgk_sicil_no",
+        "santiye_proje",
+        "dogum_tarihi",
+        "dogum_yeri",
+        "baba_adi",
+        "anne_adi",
+        "egitim_tarihi",
+        "ise_giris_tarihi",
+        "isten_ayrilis_tarihi",
+        "calisma_durumu",
+        "bordro_ucret",
+    )
+
+    def _norm_pname(name: str) -> str:
+        toks = [t for t in re.findall(r"[a-z]+", _fold_tr(name)) if len(t) >= 2]
+        return " ".join(toks).strip()
+
+    ev_by_pk: dict[str, list[dict[str, Any]]] = {}
+    for ent in (evidence_entries or ()):
+        if not isinstance(ent, dict) or ent.get("is_delegated_summary") or ent.get("source_type") == "clock":
+            continue
+        p_nm = str(ent.get("person_name") or ent.get("entity") or "").strip()
+        pk = _norm_pname(p_nm)
+        if pk:
+            ev_by_pk.setdefault(pk, []).append(ent)
+
+    parsed_rows: list[dict[str, Any]] = []
+    present_fields: list[str] = []
+
+    def _add_field_val(fdict: dict[str, list[str]], fk: str, val: str) -> None:
+        v = str(val or "").strip()
+        if not fk or not v:
+            return
+        lst = fdict.setdefault(fk, [])
+        if v not in lst:
+            lst.append(v)
+        if fk not in present_fields:
+            present_fields.append(fk)
+
+    def _scan_kv_into(
+        fdict: dict[str, list[str]],
+        person_label: str,
+        txt: str,
+        *,
+        skip_fields: set[str] = (),
+    ) -> None:
+        raw_lines = str(txt or "").splitlines()
+        block_held_sec: set[str] = set()
+        for bln in raw_lines:
+            if "|" in bln or ":" not in bln:
+                continue
+            bk_raw, bv_raw = bln.split(":", 1)
+            bk_f = _fold_tr(bk_raw).strip(" *-_")
+            b_attr = any(
+                ak in bk_f
+                for ak in (
+                    "dogum", "ucret", "maas", "tutar", "tc", "kimlik", "sgk", "sicil",
+                    "tarih", "gorev", "unvan", "santiye", "proje", "baba", "anne",
+                    "para", "birim", "donem", "calisma",
+                )
+            )
+            if not b_attr and _text_mentions_person(person_label, bv_raw):
+                for rk in _PERSON_SECONDARY_ROLE_KEY_WORDS:
+                    if rk in bk_f:
+                        block_held_sec.add(rk)
+
+        for ln in raw_lines:
+            segs = [sg.strip() for sg in ln.split("|")] if "|" in ln else [ln.strip()]
+            kv_segs: list[tuple[str, str, str]] = []
+            for sg in segs:
+                if ":" not in sg:
+                    continue
+                k_raw, v_raw = sg.split(":", 1)
+                k_f = _fold_tr(k_raw).strip(" *-_")
+                if not k_f or k_f in _ROW_META_LABELS:
+                    continue
+                kv_segs.append((k_raw, k_f, v_raw))
+
+            held_sec_roles: set[str] = set(block_held_sec)
+            holds_primary = False
+            foreign_primary = False
+            if "|" in ln:
+                for _kr, kf, vr in kv_segs:
+                    is_attr_col = any(
+                        ak in kf
+                        for ak in (
+                            "dogum", "ucret", "maas", "tutar", "tc", "kimlik", "sgk", "sicil",
+                            "tarih", "gorev", "unvan", "santiye", "proje", "baba", "anne",
+                            "para", "birim", "donem", "calisma",
+                        )
+                    )
+                    if is_attr_col or len(_norm_pname(vr).split()) < 2:
+                        continue
+                    sec_hits = [rk for rk in _PERSON_SECONDARY_ROLE_KEY_WORDS if rk in kf]
+                    if _text_mentions_person(person_label, vr):
+                        if sec_hits:
+                            held_sec_roles.update(sec_hits)
+                        else:
+                            holds_primary = True
+                    else:
+                        if not sec_hits:
+                            foreign_primary = True
+
+            for k_raw, k_f, v_raw in kv_segs:
+                sec_in_key = [rk for rk in _PERSON_SECONDARY_ROLE_KEY_WORDS if rk in k_f]
+                if sec_in_key:
+                    if not any(rk in held_sec_roles for rk in sec_in_key):
+                        continue
+                elif "|" in ln and foreign_primary and not holds_primary:
+                    continue
+                canon_fk = _canon_person_field_key(k_raw)
+                if canon_fk and canon_fk not in skip_fields:
+                    _add_field_val(fdict, canon_fk, v_raw.strip())
+
+    for rec in records:
+        p_nm = str(rec.get("person_name") or "").strip()
+        if not p_nm:
+            continue
+        pk = _norm_pname(p_nm)
+        fvals: dict[str, list[str]] = {}
+        r_stat = str(rec.get("status") or "").strip() or "kontrol edildi"
+        st_f = _fold_tr(r_stat)
+        is_missing = any(k in st_f for k in ("bulunamadi", "okunamadi", "kontrol edilmedi", "not_found", "unreadable", "unchecked"))
+
+        if not is_missing and rec.get("field_value"):
+            rf = str(rec.get("requested_field") or requested_field or "").strip()
+            rf_canon = _canon_person_field_key(rf) or ("tc_kimlik_no" if rf == "tc_kimlik_no" else "")
+            if rf_canon:
+                _add_field_val(fvals, rf_canon, str(rec["field_value"]))
+        claims_map = rec.get("claims") or (rec.get("read_scope") or {}).get("claims") or {}
+        structured_claim_fields: set[str] = set()
+        if not is_missing and isinstance(claims_map, dict):
+            for fkey, clist in claims_map.items():
+                cfk = _canon_person_field_key(str(fkey)) or (str(fkey) if str(fkey) in _PERSON_FIELD_LABELS else "")
+                for c_item in (clist or []):
+                    if not isinstance(c_item, dict):
+                        continue
+                    cv = str(c_item.get("value") or "").strip()
+                    if cv and cfk:
+                        _add_field_val(fvals, cfk, cv)
+                        structured_claim_fields.add(cfk)
+            for fkey, clist in claims_map.items():
+                for c_item in (clist or []):
+                    if not isinstance(c_item, dict):
+                        continue
+                    c_ex = str(c_item.get("context_excerpt") or c_item.get("excerpt") or "").strip()
+                    if c_ex:
+                        _scan_kv_into(fvals, p_nm, c_ex, skip_fields=structured_claim_fields)
+        if not is_missing:
+            for cand in (rec.get("candidates") or []):
+                if isinstance(cand, dict) and str(cand.get("value") or "").strip() == str(rec.get("field_value") or "").strip():
+                    c_ex = str(cand.get("excerpt") or "").strip()
+                    if c_ex:
+                        _scan_kv_into(fvals, p_nm, c_ex, skip_fields=structured_claim_fields)
+            for ent in ev_by_pk.get(pk, []):
+                _scan_kv_into(
+                    fvals,
+                    p_nm,
+                    str(ent.get("text") or ent.get("excerpt") or ""),
+                    skip_fields=structured_claim_fields,
+                )
+
+        src_fn = str(rec.get("source_file_name") or "").strip()
+        if not src_fn and isinstance(claims_map, dict):
+            for clist in claims_map.values():
+                for c_item in (clist or []):
+                    if isinstance(c_item, dict) and c_item.get("file_name"):
+                        src_fn = str(c_item["file_name"])
+                        break
+                if src_fn:
+                    break
+        parsed_rows.append({
+            "person_name": p_nm,
+            "fields": fvals,
+            "status": r_stat,
+            "source": src_fn or "—",
+        })
+
+    if not parsed_rows:
+        return ""
+    cols = [fk for fk in ordered_fields if fk in present_fields] + [
+        fk for fk in present_fields if fk not in ordered_fields
+    ]
+    if not cols and requested_field:
+        rf_c = _canon_person_field_key(requested_field)
+        if rf_c:
+            cols = [rf_c]
+
+    headers = ["Kişi"] + [_PERSON_FIELD_LABELS.get(c, c) for c in cols] + ["Durum", "Kaynak"]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "|" + "|".join(["---"] * len(headers)) + "|",
+    ]
+    for row in parsed_rows:
+        vals = [", ".join(row["fields"].get(c) or []) or "—" for c in cols]
+        cells = [row["person_name"]] + vals + [row["status"], row["source"]]
+        lines.append("| " + " | ".join(str(c).replace("|", "/") for c in cells) + " |")
+    return "\n".join(lines)
+
+
+_CURR_TOKEN_SIGN_RE = r"(?:[₺€$]|(?<![A-Za-zÇĞİÖŞÜçğıöşü])(?:TL|TRY|EUR|EURO|USD|DOLAR)(?![A-Za-zÇĞİÖŞÜçğıöşü]))"
+_SIGNED_AMT_PARTS_RE = re.compile(
+    rf"(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9.,/])"
+    rf"(?:([-+])\s*)?"
+    rf"(?:({_CURR_TOKEN_SIGN_RE})\s*)?"
+    rf"(?:([-+])\s*)?"
+    rf"((?:\d{{1,3}}(?:[.,]\d{{3}})+|\d+)(?:[.,]\d+)?)"
+    rf"(?:\s*({_CURR_TOKEN_SIGN_RE}))?"
+    rf"(?![A-Za-zÇĞİÖŞÜçğıöşü0-9.,/])",
+    flags=re.IGNORECASE,
+)
+
+
+def _canon_currency_code(tok: str) -> str:
+    t = _fold_tr(tok).strip(" .,:;()")
+    if t in ("tl", "try", "turk lirasi") or tok.strip() == "₺":
+        return "TL"
+    if t in ("eur", "euro") or tok.strip() == "€":
+        return "EUR"
+    if t in ("usd", "dolar") or tok.strip() == "$":
+        return "USD"
+    return ""
+
+
+def _extract_signed_amount_parts(text: str) -> list[tuple[bool, str, str]]:
+    """Metindeki tutarların (negatif_mi, kanonik_mutlak_sayi, kanonik_para_birimi) üçlülerini çıkarır."""
+    if not text:
+        return []
+    cleaned = str(text).replace("\u2212", "-")
+    cleaned = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", cleaned)
+    cleaned = re.sub(r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b", " ", cleaned)
+    cleaned = re.sub(
+        r"\b[A-Za-zÇĞİÖŞÜçğıöşü0-9]*[A-Za-zÇĞİÖŞÜçğıöşü][A-Za-zÇĞİÖŞÜçğıöşü0-9]*(?:[-_][A-Za-zÇĞİÖŞÜçğıöşü0-9]+)+\b",
+        " ",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?<![-−+])\b\d+(?:[.,]\d+)?\s*[-–]\s*\d+(?:[.,]\d+)?\b", " ", cleaned)
+    out: list[tuple[bool, str, str]] = []
+    for m in _SIGNED_AMT_PARTS_RE.finditer(cleaned):
+        pre_s, lead_c, inner_s, num_raw, trail_c = m.groups()
+        canon = _canonical_num(num_raw)
+        if not canon:
+            continue
+        is_zero = canon == "0"
+        is_neg = (not is_zero) and ("-" in (pre_s or "", inner_s or ""))
+        curr = _canon_currency_code(lead_c or trail_c or "")
+        out.append((is_neg, canon, curr))
+    return out
+
+
+_TR_MONTH_MAP = {
+    "ocak": "01",
+    "subat": "02",
+    "mart": "03",
+    "nisan": "04",
+    "mayis": "05",
+    "haziran": "06",
+    "temmuz": "07",
+    "agustos": "08",
+    "eylul": "09",
+    "ekim": "10",
+    "kasim": "11",
+    "aralik": "12",
+}
+
+
+def _extract_period_tokens(text: str, *, allow_month_only: bool = False) -> set[str]:
+    if not text:
+        return set()
+    f = _fold_tr(text)
+    out: set[str] = set()
+    for m in re.finditer(r"\b((?:19|20)\d{2})[-./](0[1-9]|1[0-2])\b", f):
+        out.add(f"{m.group(1)}-{m.group(2)}")
+    for m in re.finditer(r"\b(0[1-9]|1[0-2])[-./]((?:19|20)\d{2})\b", f):
+        out.add(f"{m.group(2)}-{m.group(1)}")
+    for m in re.finditer(
+        r"\b(ocak|subat|mart|nisan|mayis|haziran|temmuz|agustos|eylul|ekim|kasim|aralik)\s+((?:19|20)\d{2})\b",
+        f,
+    ):
+        mm = _TR_MONTH_MAP.get(m.group(1))
+        if mm:
+            out.add(f"{m.group(2)}-{mm}")
+    if allow_month_only:
+        for m in re.finditer(
+            r"\b(ocak|subat|mart|nisan|mayis|haziran|temmuz|agustos|eylul|ekim|kasim|aralik)\b",
+            f,
+        ):
+            mm = _TR_MONTH_MAP.get(m.group(1))
+            if mm and not any(tok.endswith(f"-{mm}") for tok in out):
+                out.add(f"m:{mm}")
+    return out
+
+
+_FILENAME_PERIOD_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?P<y1>(?:19|20)\d{2})[-_.]?(?P<m1>0[1-9]|1[0-2])(?![0-9])"
+    r"|(?P<m2>0[1-9]|1[0-2])[-_.](?P<y2>(?:19|20)\d{2})(?![0-9])"
+    r"|(?P<mn>ocak|subat|mart|nisan|mayis|haziran|temmuz|agustos|eylul|ekim|kasim|aralik)[-_.\s]+(?P<y3>(?:19|20)\d{2})(?![0-9])"
+    r")"
+)
+
+
+def resolve_filename_period(file_name: str) -> tuple[str, list[str], bool]:
+    """Dosya adından tüm YYYY-MM dönem adaylarını çıkarıp normalize eder; birden fazla farklı ay varsa belirsiz döner."""
+    raw = str(file_name or "").strip()
+    if not raw:
+        return "", [], False
+    base = raw.replace("\\", "/").rsplit("/", 1)[-1]
+    stem = re.sub(r"\.[A-Za-z0-9]{1,8}$", "", base)
+    folded_stem = _fold_tr(stem)
+    unique_months: list[str] = []
+    seen_months: set[str] = set()
+    for m in _FILENAME_PERIOD_RE.finditer(folded_stem):
+        ym = ""
+        if m.group("y1") and m.group("m1"):
+            ym = f"{m.group('y1')}-{m.group('m1')}"
+        elif m.group("m2") and m.group("y2"):
+            ym = f"{m.group('y2')}-{m.group('m2')}"
+        elif m.group("mn") and m.group("y3"):
+            mm = _TR_MONTH_MAP.get(m.group("mn"))
+            if mm:
+                ym = f"{m.group('y3')}-{mm}"
+        if ym and ym not in seen_months:
+            seen_months.add(ym)
+            unique_months.append(ym)
+    if len(unique_months) == 1:
+        return unique_months[0], unique_months, False
+    if len(unique_months) > 1:
+        return "", unique_months, True
+    return "", [], False
+
+
+def _periods_compatible(claim_periods: set[str], entry_periods: set[str]) -> bool:
+    if not claim_periods or not entry_periods:
+        return False
+    if claim_periods & entry_periods:
+        return True
+    for cp in claim_periods:
+        if cp.startswith("m:"):
+            mm = cp[2:]
+            if any(ep.endswith(f"-{mm}") for ep in entry_periods):
+                return True
+    for ep in entry_periods:
+        if ep.startswith("m:"):
+            mm = ep[2:]
+            if any(cp.endswith(f"-{mm}") for cp in claim_periods):
+                return True
+    return False
+
+
+def _parse_location_metadata(loc_str: str) -> tuple[str, Optional[int], list[str]]:
+    s = (loc_str or "").strip()
+    if not s:
+        return "", None, []
+    cells: list[str] = []
+    m_cells = re.search(r"\(([^)]+)\)\s*$", s)
+    core = s
+    if m_cells:
+        cells = [
+            c.strip().upper()
+            for c in m_cells.group(1).split(",")
+            if re.fullmatch(r"(?:[A-Za-z]{1,3}\d+|R\d+C\d+)", c.strip(), re.IGNORECASE)
+        ]
+        if cells:
+            core = s[: m_cells.start()].strip()
+    row_num: Optional[int] = None
+    sheet_name = ""
+    m_sr = re.match(r"^(?:(.+?)\s*·\s*)?(?:Satır|Satir|Tablo\s+satırı|Tablo\s+satiri)\s+(\d+)$", core, flags=re.IGNORECASE)
+    if m_sr:
+        sheet_name = (m_sr.group(1) or "").strip()
+        row_num = int(m_sr.group(2))
+    else:
+        sheet_name = core
+    return sheet_name, row_num, cells
+
+
+def _parse_claim_scope_from_text(seg_full: str, *, is_bordro: bool = False) -> dict[str, Any]:
+    s = (seg_full or "").strip()
+    m_src = re.search(r"#source:doc=(\d+)(?:&ver=(\d+))?", s)
+    doc_id = int(m_src.group(1)) if m_src else None
+    version_id = int(m_src.group(2)) if (m_src and m_src.group(2)) else None
+    sheet_name = ""
+    row_num: Optional[int] = None
+    cells: list[str] = []
+    if m_src:
+        after_link = s[m_src.end():]
+        m_tail = re.search(r"\)\s*·\s*(.+)$", after_link)
+        if m_tail:
+            sheet_name, row_num, cells = _parse_location_metadata(m_tail.group(1))
+
+    before_src = re.split(r"\s+—\s+|\[[^\]]+\]\(#source:", s, maxsplit=1)[0].strip()
+    periods: set[str] = set()
+    m_paren = re.search(r"\(([^)]+)\)\s*$", before_src)
+    if m_paren:
+        for part in m_paren.group(1).split("·"):
+            pf = _fold_tr(part).strip()
+            if not pf or "belirsiz" in pf:
+                continue
+            periods.update(_extract_period_tokens(part, allow_month_only=True))
+    if not periods and not is_bordro:
+        periods.update(_extract_period_tokens(before_src, allow_month_only=False))
+    elif not periods and is_bordro:
+        periods.update(_extract_period_tokens(before_src, allow_month_only=False))
+
+    return {
+        "doc_id": doc_id,
+        "version_id": version_id,
+        "sheet_name": sheet_name,
+        "row_num": row_num,
+        "cells": cells,
+        "periods": periods,
+    }
+
+
+def _entry_scope_fields(entry: dict[str, Any]) -> tuple[str, Optional[int], list[str], set[str]]:
+    loc_str = str(entry.get("location_label") or entry.get("section_title") or "").strip()
+    sh, rn, cells = _parse_location_metadata(loc_str)
+    if entry.get("sheet_name"):
+        sh = str(entry["sheet_name"]).strip()
+    if entry.get("row_index") is not None and rn is None:
+        try:
+            rn = int(entry["row_index"])
+        except (TypeError, ValueError):
+            pass
+    explicit_cells: list[str] = []
+    for c in (entry.get("evidence_cells") or []):
+        cs = str(c or "").strip().upper()
+        if cs and cs not in explicit_cells:
+            explicit_cells.append(cs)
+    if entry.get("cell_address"):
+        ca = str(entry["cell_address"]).strip().upper()
+        if ca and ca not in explicit_cells:
+            explicit_cells.insert(0, ca)
+    eff_cells = explicit_cells or cells
+
+    raw_txt = "\n".join(
+        str(x)
+        for x in (
+            entry.get("text") or entry.get("content") or entry.get("snippet") or "",
+            entry.get("excerpt") or "",
+        )
+        if x
+    )
+    periods: set[str] = set()
+    if entry.get("period"):
+        periods.update(_extract_period_tokens(str(entry["period"]), allow_month_only=True))
+    # Satırdaki Dönem alanından veya metinden dönem bilgisi çıkar
+    for seg in raw_txt.split("|"):
+        if re.search(r"\b(?:d[öo]nem|ay|period|bordro\s*ay[ıi])\b", _fold_tr(seg)):
+            periods.update(_extract_period_tokens(seg, allow_month_only=True))
+    periods.update(_extract_period_tokens(raw_txt, allow_month_only=False))
+    if not periods:
+        # Hücreye/metne yazılmış açık dönem önceliklidir; yalnız açık dönem yoksa tek-aylı dosya adı dönemine düş
+        dp_raw = str(entry.get("doc_period") or "").strip()
+        if dp_raw:
+            dp_single, _, dp_ambig = resolve_filename_period(dp_raw)
+            if dp_single and not dp_ambig:
+                periods.add(dp_single)
+        elif entry.get("file_name"):
+            fn_single, _, fn_ambig = resolve_filename_period(str(entry["file_name"]))
+            if fn_single and not fn_ambig:
+                periods.add(fn_single)
+    return sh, rn, eff_cells, periods
+
+
+def _filter_entries_by_claim_scope(
+    evidence_entries: Sequence[dict[str, Any]],
+    scope: dict[str, Any],
+    *,
+    person_name: str = "",
+    strict_bordro: bool = False,
+) -> tuple[list[dict[str, Any]], Optional[str]]:
+    pool = [
+        e for e in evidence_entries
+        if not person_name or not e.get("person_name") or _text_mentions_person(person_name, str(e.get("person_name")))
+    ]
+    if not pool:
+        return [], None
+
+    doc_id = scope.get("doc_id")
+    if doc_id is not None and any(e.get("doc_id") is not None for e in pool):
+        d_pool = [e for e in pool if e.get("doc_id") is not None and int(e["doc_id"]) == int(doc_id)]
+        if strict_bordro and not d_pool:
+            return [], f"atıf yaptığı belge (doc={doc_id}) ile eşleşmedi."
+        if d_pool:
+            pool = d_pool
+
+    ver_id = scope.get("version_id")
+    if ver_id is not None and any(e.get("version_id") is not None for e in pool):
+        v_pool = [e for e in pool if e.get("version_id") is not None and int(e["version_id"]) == int(ver_id)]
+        if strict_bordro and not v_pool:
+            return [], f"atıf yaptığı belge sürümü (v{ver_id}) ile eşleşmedi."
+        if v_pool:
+            pool = v_pool
+
+    parsed_pool = [(e, _entry_scope_fields(e)) for e in pool]
+
+    sh_name = str(scope.get("sheet_name") or "").strip()
+    if sh_name and any(sh for _, (sh, _, _, _) in parsed_pool):
+        sh_f = _fold_tr(sh_name)
+        sh_pool = [(e, meta) for e, meta in parsed_pool if meta[0] and _fold_tr(meta[0]) == sh_f]
+        if strict_bordro and not sh_pool:
+            return [], f"atıf yaptığı sayfa ({sh_name}) ile eşleşmedi."
+        if sh_pool:
+            parsed_pool = sh_pool
+
+    cited_cells = list(scope.get("cells") or [])
+    if cited_cells and any(cells for _, (_, _, cells, _) in parsed_pool):
+        fee_cell = cited_cells[0]
+        cited_set = set(cited_cells)
+        c_pool = [
+            (e, meta) for e, meta in parsed_pool
+            if meta[2] and (fee_cell in meta[2] or bool(cited_set & set(meta[2])))
+        ]
+        if strict_bordro and not c_pool:
+            return [], f"atıf yaptığı hücre ({', '.join(cited_cells)}) ile eşleşmedi."
+        if c_pool:
+            parsed_pool = c_pool
+    elif scope.get("row_num") is not None and any(rn is not None for _, (_, rn, _, _) in parsed_pool):
+        rn_target = int(scope["row_num"])
+        r_pool = [(e, meta) for e, meta in parsed_pool if meta[1] == rn_target]
+        if strict_bordro and not r_pool:
+            return [], f"atıf yaptığı satır (Satır {rn_target}) ile eşleşmedi."
+        if r_pool:
+            parsed_pool = r_pool
+
+    claim_periods = set(scope.get("periods") or ())
+    if claim_periods and any(pers for _, (_, _, _, pers) in parsed_pool):
+        p_pool = [(e, meta) for e, meta in parsed_pool if _periods_compatible(claim_periods, meta[3])]
+        if strict_bordro and not p_pool:
+            return [], "atıf yaptığı dönem kaynak kanıtıyla eşleşmedi."
+        if p_pool:
+            parsed_pool = p_pool
+
+    return [e for e, _ in parsed_pool], None
+
+
+def detect_sign_inversions(
+    answer: str,
+    evidence_entries: Sequence[dict[str, Any]],
+    calculations: Optional[Sequence[dict[str, Any]]] = None,
+) -> list[str]:
+    """Yanıttaki para/bordro tutarlarının kaynaktaki eksi/artı işaretini kendi kaynak bağlamında koruyup korumadığını denetler."""
+    if not answer or not evidence_entries:
+        return []
+
+    def _collect_signs(entries: Sequence[dict[str, Any]]) -> dict[str, set[bool]]:
+        signs: dict[str, set[bool]] = {}
+        for ent in entries:
+            if ent.get("is_delegated_summary"):
+                continue
+            txt = "\n".join(
+                str(x)
+                for x in (
+                    ent.get("text") or ent.get("content") or ent.get("snippet") or "",
+                    ent.get("excerpt") or "",
+                )
+                if x
+            )
+            for is_neg, canon, _ in _extract_signed_amount_parts(txt):
+                if canon != "0":
+                    signs.setdefault(canon, set()).add(is_neg)
+        return signs
+
+    global_signs = _collect_signs(evidence_entries)
+    if not global_signs:
+        return []
+
+    calc_nums: set[str] = set()
+    for tok in _calculation_allowed_tokens(calculations):
+        c = _canonical_num(tok)
+        if c:
+            calc_nums.add(c)
+
+    errs: list[str] = []
+    seen: set[str] = set()
+    cur_person = ""
+    for ln in answer.splitlines():
+        ls = ln.strip()
+        if not ls:
+            continue
+        m_hdr = re.match(r"^#{2,4}\s*(?:\d+\.\s*)?([^\n]+)$", ls)
+        if m_hdr:
+            cur_person = m_hdr.group(1).strip()
+            continue
+
+        # Liste madde işaretini temizle ki '- 1000.5 TL' madde imiyle eksi işareti karışmasın
+        ls_no_bullet = re.sub(r"^(?:[-*•]\s+|#{1,6}\s+|\d+[.)]\s+)", "", ls)
+        ls_f_head = _fold_tr(ls_no_bullet)
+        if any(
+            ls_f_head.startswith(skip)
+            for skip in (
+                "durum:", "dogrulama reddi:", "butce notu:", "aidiyet uyarisi:",
+                "bilgi:", "hata:", "kapsam:", "arastirma izi:", "verilen ipucu",
+            )
+        ):
+            continue
+
+        has_line_payroll_ctx = any(
+            k in ls_f_head for k in ("bordro", "ucret", "maas", "tutar", "net", "brut", "kesinti", "odeme")
+        )
+        segs = [sg.strip() for sg in ls_no_bullet.split("|") if sg.strip()] if "|" in ls_no_bullet else [ls_no_bullet]
+        for seg in segs:
+            scope = _parse_claim_scope_from_text(seg, is_bordro=has_line_payroll_ctx)
+            seg_no_src = re.sub(r"\s+—\s+\[[^\]]+\]\(#source:[^)]+\)(?:\s*·\s*[^|]+)?", "", seg)
+            seg_no_src = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*\]", "", seg_no_src)
+            seg_f = _fold_tr(seg_no_src)
+            has_payroll_ctx = has_line_payroll_ctx or any(
+                k in seg_f for k in ("bordro", "ucret", "maas", "tutar", "net", "brut", "kesinti", "odeme")
+            )
+            amts = _extract_signed_amount_parts(seg_no_src)
+            if not amts:
+                continue
+
+            scoped_entries, scope_err = _filter_entries_by_claim_scope(
+                evidence_entries,
+                scope,
+                person_name=cur_person,
+                strict_bordro=has_payroll_ctx,
+            )
+            if scope_err:
+                if scope_err not in seen:
+                    seen.add(scope_err)
+                    errs.append(f"Bordro tutarı doğrulanamadı ({scope_err})")
+                continue
+            ev_signs = _collect_signs(scoped_entries) if scoped_entries else global_signs
+
+            for is_neg, canon, curr in amts:
+                if not curr and not has_payroll_ctx:
+                    continue
+                if canon in calc_nums:
+                    continue
+                allowed_signs = ev_signs.get(canon)
+                if allowed_signs and is_neg not in allowed_signs:
+                    if is_neg:
+                        msg = f"Yanıtta '{canon}' tutarı eksi işaretli verilmiş ancak kaynakta negatif desteklenmiyor."
+                    else:
+                        msg = f"Kaynaktaki negatif '{canon}' tutarının eksi işareti yanıtta korunmamış."
+                    if msg not in seen:
+                        seen.add(msg)
+                        errs.append(msg)
+    return errs
+
+
+_QUESTION_STOPWORDS = {
+    "nedir", "nelerdir", "kactir", "kac", "hangi", "nerede", "nereye", "nereden",
+    "nasil", "ne", "mi", "midir", "mudur", "musunuz", "misiniz", "misin", "var",
+    "yok", "hakkinda", "bilgi", "bilgisi", "genel", "bana", "lutfen", "acaba",
+    "bir", "bu", "su", "o", "ve", "veya", "ile", "icin", "olan", "olarak",
+    "daha", "cok", "az", "en", "gibi", "kadar", "sonra", "once", "ama", "ancak",
+    "ki", "de", "da", "yaz", "soyle", "acikla", "listele", "bul", "ara",
+    "kontrol", "et", "eder", "misin", "mudur", "midir", "midi",
+}
+
+
+def _content_tokens(text: str) -> set[str]:
+    norm = _normalize_for_match(text)
+    stop = set(_ENTITY_STOPWORDS) | set(_POLARITY_STOPWORDS) | set(_QUESTION_STOPWORDS)
+    return {t for t in re.findall(r"[a-z0-9]+", norm) if len(t) >= 3 and t not in stop}
+
+
+def _tokens_overlap(left: set[str], right: set[str]) -> set[str]:
+    """Tam eşleşme veya 4 karakterlik Türkçe kök önekiyle alan sözcüklerini eşleştirir."""
+    matched: set[str] = set()
+    for a in left:
+        for b in right:
+            if a == b or (len(a) >= 4 and len(b) >= 4 and a[:4] == b[:4]):
+                matched.add(a if len(a) <= len(b) else b)
+    return matched
+
+
+# Yalnızca bu tür ortak adlar üzerinden eşleşmek, farklı hedefleri birbirine karıştırır.
+_GENERIC_OVERLAP_TOKENS = {
+    "muzesi", "muze", "camii", "cami", "parki", "park", "binasi", "bina", "merkezi",
+    "merkez", "ilcesi", "ilce", "koyu", "koy", "mahallesi", "mahalle", "sokagi",
+    "sokak", "caddesi", "cadde", "bolgesi", "bolge", "sahasi", "saha", "raporu",
+    "rapor", "dosyasi", "dosya", "belgesi", "belge", "kaydi", "kayit", "degeri",
+    "deger", "tarihi", "tarih", "yili", "yil", "acilisi", "acilis", "kurulusu",
+    "kurulus", "bilgisi", "bilgi", "sonucu", "sonuc", "notu", "not",
+}
+
+
+def detect_contradicted_missing_info_claims(
+    answer: str,
+    evidence_entries: Sequence[dict[str, Any]],
+    question: str = "",
+) -> list[str]:
+    """Yanıt bir alan için 'kayıt yok' derken kanıt aynı alanda sayısal değer içeriyorsa çelişkiyi bildirir.
+
+    Yalnızca aynı kanıt tümcesinde sorulan alan sözcüğü ve sayı birlikte geçerse çelişki sayılır.
+    Böylece envanter tarihi gibi meta sayılar, açılış yılı yokluğu iddiasını yanlışlıkla çelişkili göstermez.
+    """
+    if not answer or not evidence_entries or not question:
+        return []
+
+    q_tokens = _content_tokens(question)
+    if not q_tokens:
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_sent in re.split(r"(?<=[.!?])\s+|\n+|;\s*", answer):
+        sent = raw_sent.strip()
+        if not sent:
+            continue
+        sent_norm = _normalize_for_match(sent)
+        if not _sentence_indicates_missing_info(sent_norm):
+            continue
+        asked = _tokens_overlap(q_tokens, _content_tokens(sent))
+        if not asked:
+            continue
+
+        found_for_sent = False
+        for ev in evidence_entries:
+            ev_text = str(ev.get("text") or ev.get("content") or ev.get("snippet") or "")
+            if not ev_text:
+                continue
+            ev_name_tokens = _content_tokens(str(ev.get("file_name") or ""))
+            for seg in re.split(r"[\n\r;]+|(?<=[.!?])\s+", ev_text):
+                seg = seg.strip()
+                if not seg:
+                    continue
+                seg_norm = _normalize_for_match(seg)
+                if _sentence_indicates_missing_info(seg_norm):
+                    continue
+                if any(c in seg_norm for c in _COMMERCE_NOISE_CUES):
+                    continue
+                matched = _tokens_overlap(asked, _content_tokens(seg))
+                matched = {
+                    m for m in matched
+                    if m not in _GENERIC_OVERLAP_TOKENS and m not in ev_name_tokens
+                }
+                if not matched:
+                    continue
+                if not _extract_significant_numbers(seg):
+                    continue
+                label = ", ".join(sorted(matched)[:3])
+                msg = (
+                    f"Yanıt '{label}' için kayıt bulunamadığını belirtiyor; "
+                    f"ancak kaynakta aynı alanda sayısal değer var: '{seg[:180]}'."
+                )
+                if msg not in seen:
+                    seen.add(msg)
+                    out.append(msg)
+                found_for_sent = True
+                break
+            if found_for_sent:
+                break
+    return out
+
+
 def verify_answer_claims(
     answer: str,
     evidence_entries: Sequence[dict[str, Any]],
     calculations: Optional[Sequence[dict[str, Any]]] = None,
     knowledge_type: str = "archive",
+    question: str = "",
 ) -> ValidationReport:
     """Yanıtı sayısal dayanak, varlık-tutar eşleşmesi ve koşul kutupluluğu açısından denetler."""
     if not answer or not answer.strip():
@@ -669,7 +3154,7 @@ def verify_answer_claims(
         f"{e.get('text') or e.get('content') or e.get('snippet') or ''}\n"
         f"| {e.get('file_name') or ''} | {e.get('doc_id') or ''} | {e.get('section_id') or ''} "
         f"| {e.get('section_title') or ''} | {e.get('page_number') or ''} "
-        f"| {e.get('sheet_name') or ''} | {e.get('cell_address') or ''} | {e.get('source_value') or ''}"
+        f"| {e.get('sheet_name') or ''} | {e.get('cell_address') or ''} | {e.get('doc_period') or ''} | {e.get('source_value') or ''}"
         for e in evidence_entries
     )
     if not source_blob.strip():
@@ -682,7 +3167,11 @@ def verify_answer_claims(
 
     bad_nums = unsupported_numbers(answer, source_blob, calculations=calculations)
     attr_errs = detect_entity_amount_mismatches(answer, evidence_entries, calculations=calculations)
+    attr_errs.extend(detect_person_profile_attribution_errors(answer, evidence_entries))
+    if question:
+        attr_errs.extend(detect_contradicted_missing_info_claims(answer, evidence_entries, question))
     pol_errs = detect_polarity_inversions(answer, source_blob)
+    pol_errs.extend(detect_sign_inversions(answer, evidence_entries, calculations=calculations))
 
     warnings: list[str] = []
     if bad_nums:
@@ -1057,7 +3546,15 @@ def verify_citation_location_and_claim(
 
     # 2) Sürüm Doğruluğu (Version Accuracy) ve Kaynak İzi (Source Trace)
     # KURAL: Bulunamayan sürümü otomatik olarak aktif sürümle ASLA doldurma!
-    active_ver = catalog.get_active_document_version(p_doc_id) if (catalog is not None and p_doc_id) else None
+    active_ver = (
+        (
+            catalog.get_searchable_document_version(p_doc_id)
+            if hasattr(catalog, "get_searchable_document_version")
+            else catalog.get_active_document_version(p_doc_id)
+        )
+        if (catalog is not None and p_doc_id)
+        else None
+    )
     active_ver_id = int(active_ver["id"]) if active_ver and active_ver.get("id") is not None else None
     target_ver_id = int(exp_version_id) if exp_version_id is not None else active_ver_id
 
@@ -1501,4 +3998,1810 @@ def summarize_grounding_criteria(records: Sequence[dict[str, Any]]) -> dict[str,
             "accuracy_on_verifiable": round(passed / denom, 4) if denom > 0 else None,
         }
     return summary
+
+
+# ==============================================================================
+# 011 · Yanıt Çekimserliği, Alt Hedef / Olay Türü Kanıt Doğrulama & Atıf Budama
+# ==============================================================================
+
+def _normalize_for_match(text: str) -> str:
+    return _fold_tr(text or "")
+
+
+_MISSING_INFO_PHRASES = (
+    "yeterli kayit",
+    "yeterli kanit",
+    "yeterli bilgi",
+    "bilinmiyor",
+    "bilinmemektedir",
+    "tespit edilemedi",
+    "dogrulanamadi",
+    "ulasilamadi",
+    "yer almiyor",
+    "belirtilmemis",
+    "bilgi yok",
+    "kayit yok",
+    "veri yok",
+    "sonuc yok",
+    "sonuc bulunamadi",
+    "mevcut degil",
+    "eksik bilgi",
+    "yanitlanamadi",
+    "bulamadim",
+    "bulunamadi",
+    "bulunmamaktadir",
+    "erisim saglanamadi",
+    "zaman asimina ugradi",
+    "gercek veri yok",
+)
+
+_METADATA_DATE_LINE_RE = re.compile(
+    r"(?:envanter(?:e\s+giris)?|kayit|rapor|belge|duzenlenme|guncelleme|erisim(?:\s+zamani)?|son\s+degisiklik|yayin)\s*tarihi\s*[:\-]",
+    re.IGNORECASE,
+)
+_NEGATED_FIELD_LINE_RE = re.compile(
+    r"(?:bilinmiyor|bilinmemektedir|yer\s+almiyor|belirtilmemis|bulunamadi|bulamadim|yoktur|mevcut\s+degil|tespit\s+edilemedi)",
+    re.IGNORECASE,
+)
+_COMMERCE_NOISE_CUES = (
+    "kartpostal",
+    "hediyelik",
+    "sepete ekle",
+    "kargo",
+    "satisi",
+    "siparis",
+    "urun aciklamasi",
+    "magaza",
+)
+_OPENING_EVENT_CUES = (
+    "acildi",
+    "acilis",
+    "acilmistir",
+    "acilmasi",
+    "kuruldu",
+    "kurulus",
+    "kurulan",
+    "insa",
+    "yapildi",
+    "yapilmistir",
+    "yapimi",
+    "hizmete girdi",
+    "ziyarete ac",
+    "muzeye donustur",
+    "yaptiril",
+    "yuzyil",
+    "donem",
+)
+_LOCATION_CUES = (
+    "ilce",
+    "ilcesi",
+    "ilcesinde",
+    "mahalle",
+    "mahallesi",
+    "mahallesinde",
+    "sokak",
+    "cadde",
+    "bulvar",
+    "meydan",
+    "meydaninda",
+    "adres",
+    "adresi",
+    "konum",
+    "konumlan",
+    "bulunur",
+    "bulunan",
+    "bulunmaktadir",
+    "yer alir",
+    "yer alan",
+    "yer almaktadir",
+    "sinirlari icinde",
+    "merkezde",
+    "merkezdedir",
+    "merkezinde",
+    "ili ",
+    "ilinde",
+    "bolgesi",
+    "koy",
+    "semt",
+)
+_TR_MAJOR_CITY_NAMES = frozenset({
+    "adana", "adiyaman", "afyon", "afyonkarahisar", "agri", "aksaray", "amasya", "ankara",
+    "antalya", "ardahan", "artvin", "aydin", "balikesir", "bartin", "batman", "bayburt",
+    "bilecik", "bingol", "bitlis", "bolu", "burdur", "bursa", "canakkale", "cankiri",
+    "corum", "denizli", "diyarbakir", "duzce", "edirne", "elazig", "erzincan", "erzurum",
+    "eskisehir", "gaziantep", "giresun", "gumushane", "hakkari", "hatay", "igdir", "isparta",
+    "istanbul", "izmir", "kahramanmaras", "karabuk", "karaman", "kars", "kastamonu", "kayseri",
+    "kilis", "kirikkale", "kirklareli", "kirsehir", "kocaeli", "konya", "kutahya", "malatya",
+    "manisa", "mardin", "mersin", "mugla", "mus", "nevsehir", "nigde", "ordu", "osmaniye",
+    "rize", "sakarya", "samsun", "sanliurfa", "siirt", "sinop", "sirnak", "sivas", "tekirdag",
+    "tokat", "trabzon", "tunceli", "usak", "van", "yalova", "yozgat", "zonguldak",
+})
+_RELATED_PLACE_SUFFIX_STEMS = (
+    "kutuphane",
+    "kitaplik",
+    "istasyon",
+    "metro",
+    "tramvay",
+    "durag",
+    "durak",
+    "marmaray",
+    "otopark",
+    "garaj",
+    "sube",
+    "kafe",
+    "kafeterya",
+    "restoran",
+    "lokanta",
+    "magaza",
+    "dukkan",
+    "satis",
+    "kartpostal",
+    "gise",
+    "salon",
+    "sahne",
+    "tiyatro",
+    "sinema",
+    "park",
+    "bahce",
+    "sokak",
+    "sokag",
+    "cadde",
+    "bulvar",
+    "mahalle",
+    "kapisi",
+    "kapi",
+    "kopru",
+    "kavsak",
+    "tunel",
+    "hastane",
+    "okul",
+    "lise",
+    "universite",
+    "fakulte",
+    "muze",
+    "cami",
+    "dernek",
+    "vakif",
+    "otel",
+    "yurt",
+    "lojman",
+    "karsi",
+    "yakin",
+    "cevre",
+    "dere",
+)
+_TRAILING_EXPORT_DIRECTIVE_RE = re.compile(
+    r"(?:[.,;]*\s*(?:ve\s+)?(?:bunu|sonucu|cevaplari)?\s*"
+    r"(?:pdf|excel|xlsx|csv|word|docx)(?:\s+dosyasi)?(?:\s+olarak)?\s+"
+    r"(?:kaydet\w*|ver\w*|hazirla\w*|uret\w*|olustur\w*|indir\w*|cikar\w*)|"
+    r"\s*(?:ve\s+)?(?:bilgilerini|sonuclari|cevaplari)?\s*alt\s+alta\s+yaz\w*|"\
+    r"\s*(?:ve\s+)?masaustune\s+kaydet\w*)\.?$",
+    re.IGNORECASE,
+)
+_TARGET_CONJUNCTION_SPLIT_RE = re.compile(
+    r"\s*(?:\?+|;|\bve\b|\bayrica\b)\s*",
+    re.IGNORECASE,
+)
+_PROPER_ENTITY_PHRASE_RE = re.compile(
+    r"(?:[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü0-9'’-]{1,28}(?:\s+(?:[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü0-9'’-]{1,28}|ve)){0,5})"
+)
+_GENERIC_ENTITY_SKIP = {
+    "istanbul", "türkiye", "turkiye", "bizim", "şirketimiz", "sirketimiz", "kurumumuz",
+    "şu", "su", "an", "bugün", "bugun", "yarın", "yarin", "dün", "dun", "saat", "kaç", "kac", "tarih", "tarihi",
+    "nerede", "hangi", "yıl", "yil", "açıldı", "acildi", "nedir", "nelerdir", "kimsin", "kimsiniz",
+    "yeni", "eski", "konu", "yalnız", "yalniz", "sadece", "arşiv", "arsiv", "web",
+    "peki", "lütfen", "lutfen", "hakkında", "hakkinda", "genel", "bilgi", "merhaba", "selam",
+    "burada", "oraya", "orada", "orasi", "yaptığımız", "yaptigimiz", "var", "mı", "mi",
+    "ne", "kadar", "tutar", "yazıyor", "yaziyor", "kodlu", "teklif", "teklifimizde",
+    "belgesi", "belgesinin", "raporu", "raporumuzda",
+    "sen", "ben", "biz", "siz", "onlar", "bu", "iki", "uc", "dort", "bes", "üç", "dört", "beş",
+    "evet", "hayır", "hayir", "ilk", "son", "diğer", "diger", "tüm", "tum", "bütün", "butun",
+    "nasıl", "nasil", "neden", "niçin", "nicin", "kısa", "kisa", "uzun", "özgün", "ozgun",
+    "düzelt", "duzelt", "cümledeki", "cumledeki", "yazım", "yazim", "hatasını", "hatasini",
+}
+_CORP_CLAUSE_CUES = (
+    "bizim",
+    "sirketimiz",
+    "kurumumuz",
+    "istanbulzemin",
+    "teklifimiz",
+    "teklifimizde",
+    "teklifte",
+    "teklif",
+    "sozlesmemiz",
+    "sozlesmede",
+    "hakedis",
+    "raporumuz",
+    "raporumuzda",
+    "yaptigimiz is",
+    "yaptiginiz is",
+    "eski kayitlar",
+    "arsivimizde",
+    "arsivde",
+    "tutar yaziyor",
+    "ne tutar",
+    "dosyamiz",
+    "belgemiz",
+    "personelimiz",
+    "bordro",
+)
+_INTERNAL_REF_CODE_RE = re.compile(
+    r"\b[A-ZÇĞİÖŞÜ]{2,8}-\d{2,6}(?:-[A-ZÇĞİÖŞÜ0-9]+)*\b|\b[A-ZÇĞİÖŞÜ]{2,8}-[A-ZÇĞİÖŞÜ]{2,10}-\d{1,6}\b"
+)
+
+
+def _strip_markdown_sources_footer(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(
+        r"\n+---\s*\n+###\s*Dayanak Kaynaklar\b[\s\S]*$",
+        "",
+        str(text),
+        flags=re.IGNORECASE,
+    )
+    return cleaned.strip()
+
+
+def _sentence_indicates_missing_info(sent_norm: str) -> bool:
+    if not sent_norm:
+        return False
+    return any(phrase in sent_norm for phrase in _MISSING_INFO_PHRASES)
+
+
+def answer_indicates_missing_info(text: str) -> bool:
+    """Yanıt metninin bütünüyle çekimser / 'bilgi bulunamadı' sonucu verip vermediğini saptar."""
+    body = _strip_markdown_sources_footer(text or "")
+    if not body:
+        return True
+    norm_full = _normalize_for_match(body)
+    if not norm_full:
+        return True
+
+    sentences = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?\n])\s+|\n+", body)
+        if len(s.strip()) >= 8
+    ]
+    if not sentences:
+        return _sentence_indicates_missing_info(norm_full)
+
+    missing_sents = 0
+    positive_sents = 0
+    for sent in sentences:
+        s_norm = _normalize_for_match(sent)
+        if not s_norm:
+            continue
+        if s_norm.startswith(("aranan yerler", "ipucu", "dayanak kaynak")):
+            continue
+        if _sentence_indicates_missing_info(s_norm):
+            missing_sents += 1
+        elif len(re.findall(r"[a-z0-9]{3,}", s_norm)) >= 3:
+            positive_sents += 1
+
+    if missing_sents == 0:
+        return False
+    if positive_sents == 0:
+        return True
+    # Model tek bir varlık hakkında önce meta/bahane yazıp sonra "yeterli kayıt bulamadım" dediyse çekimserdir
+    return missing_sents >= positive_sents
+
+
+def _extract_clean_web_title(raw_title: str) -> str:
+    txt = str(raw_title or "").strip()
+    if not txt:
+        return ""
+    return re.split(r"\s+(?:—|–|\||-)\s+", txt, maxsplit=1)[0].strip()
+
+
+def _web_entity_target_phrases(entity_tokens: list[str]) -> list[list[str]]:
+    phrases: list[list[str]] = []
+    if entity_tokens:
+        phrases.append(list(entity_tokens))
+    if len(entity_tokens) >= 4 and entity_tokens[0] in _TR_MAJOR_CITY_NAMES:
+        phrases.append(list(entity_tokens[1:]))
+    return phrases
+
+
+def _has_contiguous_phrase_match(
+    text_fold: str,
+    phrase_toks: list[str],
+    allowed_toks: set[str],
+    *,
+    allow_derived_suffix: bool,
+) -> bool:
+    if not text_fold or not phrase_toks:
+        return False
+    pat = re.compile(
+        r"\b"
+        + r"[\s\-]+".join(re.escape(t) for t in phrase_toks)
+        + r"(?:['’]?[a-z]{1,4})?\b"
+    )
+    for m in pat.finditer(text_fold):
+        if allow_derived_suffix:
+            return True
+        tail = text_fold[m.end():]
+        m_next = re.match(r"^\s+([a-z0-9]+)", tail)
+        if m_next:
+            nxt_w = m_next.group(1)
+            if nxt_w not in allowed_toks and any(nxt_w.startswith(st) for st in _RELATED_PLACE_SUFFIX_STEMS):
+                continue
+        return True
+    return False
+
+
+def _has_city_conflict(clean_title: str, context_norm: str, entity_tokens: list[str]) -> bool:
+    if not clean_title or not context_norm:
+        return False
+    ctx_cities = set(re.findall(r"[a-z]+", context_norm)) & _TR_MAJOR_CITY_NAMES
+    if not ctx_cities:
+        return False
+    ent_set = set(entity_tokens)
+    for paren_inner in re.findall(r"\(([^)]+)\)", clean_title):
+        p_toks = set(re.findall(r"[a-z]+", _normalize_for_match(paren_inner)))
+        p_cities = (p_toks & _TR_MAJOR_CITY_NAMES) - ent_set
+        if p_cities and not (p_cities & ctx_cities):
+            return True
+    return False
+
+
+def _analyze_web_entity_evidence(
+    ev: dict[str, Any],
+    entity_tokens: list[str],
+    *,
+    context_norm: str = "",
+) -> dict[str, bool]:
+    clean_title = _extract_clean_web_title(str(ev.get("file_name") or ""))
+    if _has_city_conflict(clean_title, context_norm, entity_tokens):
+        return {"matches": False, "title_direct": False, "derived_title": False, "city_conflict": True}
+
+    phrases = _web_entity_target_phrases(entity_tokens)
+    allowed_toks = set(entity_tokens)
+    title_no_parens = re.sub(r"\([^)]*\)", " ", clean_title)
+    title_fold = _normalize_for_match(title_no_parens)
+
+    title_any = any(
+        _has_contiguous_phrase_match(title_fold, ph, allowed_toks, allow_derived_suffix=True)
+        for ph in phrases
+    )
+    title_direct = any(
+        _has_contiguous_phrase_match(title_fold, ph, allowed_toks, allow_derived_suffix=False)
+        for ph in phrases
+    )
+    derived_title = bool(title_any and not title_direct)
+    if derived_title:
+        return {"matches": False, "title_direct": False, "derived_title": True, "city_conflict": False}
+    if title_direct:
+        return {"matches": True, "title_direct": True, "derived_title": False, "city_conflict": False}
+
+    pos_lines = _positive_lines_for_evidence(str(ev.get("text") or ""))
+    body_direct = any(
+        _has_contiguous_phrase_match(_normalize_for_match(ln), ph, allowed_toks, allow_derived_suffix=False)
+        for ln in pos_lines
+        for ph in phrases
+    )
+    return {"matches": body_direct, "title_direct": False, "derived_title": False, "city_conflict": False}
+
+
+def _evidence_matches_entity(
+    ev: dict[str, Any],
+    entity_tokens: list[str],
+    *,
+    context_norm: str = "",
+) -> bool:
+    if not entity_tokens:
+        return True
+    if str(ev.get("source_type") or "") == "web" and len(entity_tokens) >= 2:
+        return _analyze_web_entity_evidence(ev, entity_tokens, context_norm=context_norm)["matches"]
+    blob = _normalize_for_match(
+        f"{ev.get('file_name') or ''} {ev.get('section_id') or ''} {ev.get('text') or ''}"
+    )
+    matched = 0
+    for tok in entity_tokens:
+        if tok in blob or (len(tok) >= 6 and tok[:5] in blob):
+            matched += 1
+    if len(entity_tokens) == 1:
+        return matched == 1
+    return matched >= max(2, len(entity_tokens) - 1)
+
+
+def _positive_lines_for_evidence(text: str) -> list[str]:
+    out: list[str] = []
+    for raw_ln in str(text or "").replace("\r\n", "\n").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        for sub_ln in re.split(r"(?<=[.!?])\s+", ln):
+            s = sub_ln.strip()
+            if not s:
+                continue
+            s_norm = _normalize_for_match(s)
+            if _METADATA_DATE_LINE_RE.search(s_norm):
+                continue
+            if _NEGATED_FIELD_LINE_RE.search(s_norm):
+                continue
+            out.append(s)
+    return out
+
+
+def _line_is_about_derived_subfacility(line_fold: str, entity_tokens: list[str]) -> bool:
+    if not line_fold or len(entity_tokens) < 2:
+        return False
+    phrases = _web_entity_target_phrases(entity_tokens)
+    allowed_toks = set(entity_tokens)
+    any_hit = any(_has_contiguous_phrase_match(line_fold, ph, allowed_toks, allow_derived_suffix=True) for ph in phrases)
+    standalone_hit = any(_has_contiguous_phrase_match(line_fold, ph, allowed_toks, allow_derived_suffix=False) for ph in phrases)
+    return bool(any_hit and not standalone_hit)
+
+
+def _evidence_supports_opening_year(
+    ev: dict[str, Any],
+    entity_tokens: Optional[list[str]] = None,
+    *,
+    context_norm: str = "",
+) -> bool:
+    pos_lines = _positive_lines_for_evidence(str(ev.get("text") or ""))
+    if not pos_lines:
+        return False
+    if str(ev.get("source_type") or "") == "web" and entity_tokens and len(entity_tokens) >= 2:
+        info = _analyze_web_entity_evidence(ev, entity_tokens, context_norm=context_norm)
+        if not info["matches"]:
+            return False
+        if not info["title_direct"]:
+            phrases = _web_entity_target_phrases(entity_tokens)
+            allowed_toks = set(entity_tokens)
+            for ln in pos_lines:
+                ln_f = _normalize_for_match(ln)
+                if not any(_has_contiguous_phrase_match(ln_f, ph, allowed_toks, allow_derived_suffix=False) for ph in phrases):
+                    continue
+                if re.search(r"\b(?:1[0-9]{3}|20[0-2][0-9])\b|\b\d{1,2}\.\s*yuzyil\b", ln_f) and any(
+                    cue in ln_f for cue in _OPENING_EVENT_CUES
+                ):
+                    return True
+            return False
+    pos_blob = _normalize_for_match(" ".join(pos_lines))
+    has_year = bool(re.search(r"\b(?:1[0-9]{3}|20[0-2][0-9])\b|\b\d{1,2}\.\s*yuzyil\b", pos_blob))
+    has_event = any(cue in pos_blob for cue in _OPENING_EVENT_CUES)
+    return has_year and has_event
+
+
+def _evidence_supports_location(
+    ev: dict[str, Any],
+    entity_tokens: list[str],
+    *,
+    context_norm: str = "",
+) -> bool:
+    pos_lines = _positive_lines_for_evidence(str(ev.get("text") or ""))
+    if not pos_lines:
+        return False
+
+    if str(ev.get("source_type") or "") == "web" and len(entity_tokens) >= 2:
+        info = _analyze_web_entity_evidence(ev, entity_tokens, context_norm=context_norm)
+        if not info["matches"]:
+            return False
+        phrases = _web_entity_target_phrases(entity_tokens)
+        allowed_toks = set(entity_tokens)
+        if info["title_direct"]:
+            non_derived_lines = [
+                ln for ln in pos_lines
+                if not _line_is_about_derived_subfacility(_normalize_for_match(ln), entity_tokens)
+            ]
+            if not non_derived_lines:
+                return False
+            pos_blob = _normalize_for_match(" ".join(non_derived_lines))
+            if any(c in pos_blob for c in _COMMERCE_NOISE_CUES):
+                return False
+            if any(cue in pos_blob for cue in _LOCATION_CUES):
+                return True
+            return bool(len(entity_tokens) >= 3 and all(t in pos_blob for t in entity_tokens))
+
+        # Başlık başka bir konuysa, konum ifadesi hedef varlığın geçtiği olumlu cümlede bulunmalı
+        for ln in pos_lines:
+            ln_f = _normalize_for_match(ln)
+            if any(c in ln_f for c in _COMMERCE_NOISE_CUES):
+                continue
+            if not any(_has_contiguous_phrase_match(ln_f, ph, allowed_toks, allow_derived_suffix=False) for ph in phrases):
+                continue
+            if any(cue in ln_f for cue in _LOCATION_CUES):
+                return True
+        return False
+
+    pos_blob = _normalize_for_match(" ".join(pos_lines))
+    has_loc = any(cue in pos_blob for cue in _LOCATION_CUES)
+    if has_loc:
+        return True
+    # Niteleyici şehir/ilçe adı metnin kendisinde konum ifadesi olmadan geçiyor ve yalnız ürün/satış sayfası ise reddet!
+    is_commerce = any(c in pos_blob for c in _COMMERCE_NOISE_CUES)
+    if is_commerce:
+        return False
+    return bool(len(entity_tokens) >= 3 and all(t in pos_blob for t in entity_tokens))
+
+
+_NON_PLACE_CLAIM_WORDS = frozenset({
+    "turkiye", "avrupa", "asya", "anadolu", "trakya",
+    "ocak", "subat", "mart", "nisan", "mayis", "haziran",
+    "temmuz", "agustos", "eylul", "ekim", "kasim", "aralik",
+    "pazartesi", "sali", "carsamba", "persembe", "cuma", "cumartesi", "pazar",
+    "vikipedi", "wikipedia", "google", "arsiv", "kaynak", "belge", "dosya",
+    "rapor", "web", "internet", "sistem", "harita", "liste", "tablo",
+    "cumhuriyet", "osmanli", "bura", "ora", "sura", "burada", "orada", "surada",
+    "hatta", "genel", "genelde", "aslin", "aslinda", "esas", "esasen", "bas", "basta",
+    "orta", "ortada", "sonuc", "sonucta", "hakkin", "hakkinda", "konu", "konusunda",
+    "tarih", "tarihte", "donem", "donemde", "gunumuz", "gunumuzde", "ilk", "son",
+    "ilgili", "ayni", "farkli", "baska", "hangi", "diger", "ozel", "resmi", "turistik",
+    "tarihi", "yerel", "bu", "su", "bir", "her", "tum", "butun", "yeni", "eski",
+    "buyuk", "kucuk", "dogu", "bati", "kuzey", "guney", "ana", "cevre", "karsi",
+    "yakin", "uzak", "adi", "gecen", "belirtilen", "kendi", "yalniz", "sadece",
+    "bugun", "yarin", "dun", "simdi", "europe", "time", "utc",
+    "ilce", "ilcesi", "ilcesinde", "mahalle", "mahallesi", "mahallesinde",
+    "meydan", "meydani", "meydaninda", "cadde", "caddesi", "caddesinde",
+    "sokak", "sokagi", "sokaginda", "bulvar", "bulvari", "bulvarinda",
+    "semt", "semti", "semtinde", "belde", "beldesi", "koy", "koyu",
+    "il", "ili", "ilinde", "merkezi", "bakanlik", "bakanligi", "mudurluk", "mudurlugu",
+    "ancak", "fakat", "lakin", "ayrica", "bunun", "bununla", "buna", "bundan",
+    "boylece", "dolayisiyla", "mevcut", "guncel", "verilen", "eldeki", "yapilan",
+    "bilinen", "bulunan", "yer", "alan", "konumlanan", "yukaridaki", "asagidaki",
+    "tabloda", "tabloya", "kaynaga", "kaynakta", "kaynaklara", "kurum", "kurumu",
+    "kultur", "sanat", "turizm", "muze", "muzesi", "galeri", "galerisi",
+    "tiyatro", "cami", "camii", "saray", "sarayi", "kule", "kulesi", "park", "parki",
+    "saat", "saati", "mekan", "mekani", "yerleske", "yerleskesi", "tesis", "tesisi",
+    "bina", "binasi", "yapi", "yapisi", "salon", "salonu", "konser", "sergi",
+    "etkinlik", "bilgi", "detay", "deger", "yanit", "cevap", "soru", "vakfi", "dernegi",
+    "onemli", "guzel", "bilinmiyor", "bilinmemektedir", "belirtilmemis", "belirtilmemistir",
+    "bulunamadi", "bulamadim", "yok", "yoktur", "degil", "tespit", "edilemedi",
+    "dogrulanamadi", "verilmemis", "verilmemistir", "bos", "eksik", "belirsiz",
+    "konum", "konumu", "adres", "adresi", "mevki", "mevkii", "bolge", "bolgesi",
+    "almaktadir", "alir", "aliyor", "bulunur", "bulunmaktadir", "bulunuyor",
+    "konumlanir", "konumlanmistir", "konumlanmaktadir", "verir", "vermektedir",
+    "olup", "olan", "olarak", "merkezidir", "alanidir", "yapisidir", "binasidir",
+    "kurulmustur", "acilmistir", "hizmet", "sunmaktadir", "ait", "aittir",
+    "ortalama", "toplam", "minimum", "maksimum", "darbe", "sayisi", "seviyesi",
+    "degeri", "miktari", "tutari", "orani", "ozet", "aciklama", "not",
+    "arama", "aramasi", "sonucu", "sonuclari", "araci", "web", "arsiv",
+})
+
+_LOCATION_TRANSIT_OR_COMPARISON_RE = re.compile(
+    r"\b(?:uzaklik\w*|mesafe\w*|dakika|vapur\w*|otobus\w*|metro\w*|tramvay\w*|ulasim\w*|bagimsiz|haric\w*|yerine|disinda|alternatif|karsilastir\w*)\b",
+    re.IGNORECASE,
+)
+
+_OTHER_SUBJECT_INSTITUTION_RE = re.compile(
+    r"\b[a-z0-9]{3,}\s+(?:belediye\w*|sube\w*|kutuphane\w*|tiyatro\w*|sahne\w*|salon\w*|istasyon\w*|durag\w*|durak\w*|universite\w*|hastane\w*|otel\w*|lokanta\w*|restoran\w*|magaza\w*)\b",
+    re.IGNORECASE,
+)
+
+_ADMIN_MODIFIER_RAW_RE = re.compile(
+    r"([A-Za-zÇĞİÖŞÜçğıöşü]{3,})(?:['’][A-Za-zÇĞİÖŞÜçğıöşü]{1,4})?\s+"
+    r"(?:ilçe\w*|ilce\w*|mahalle\w*|semt\w*|cadde\w*|bulvar\w*|meydan\w*|soka[ğg]\w*|sokak\w*|belde\w*|köy[üu]\w*|koy[üu]\w*|ili|ilinde|ilindeki|ilindedir)\b",
+    re.IGNORECASE,
+)
+
+_LOCATION_LABEL_VALUE_RAW_RE = re.compile(
+    r"\b(?:il[çc]e(?:si|de|dir)?|konum(?:u)?|adres(?:i)?|yer(?:i|le[sş]imi)?|mahalle(?:si)?|semt(?:i)?|b[öo]lge(?:si)?|mevki(?:i)?|il(?:i)?)\s*"
+    r"[:=\-—–]\s*([^\n|;]+)",
+    re.IGNORECASE,
+)
+
+_SEPARATED_PROPER_PLACE_RAW_RE = re.compile(
+    r"[:=\-—–(/,|]\s*([A-ZÇĞİÖŞÜ][a-zçğıöşü]{2,})(?:['’][A-Za-zÇĞİÖŞÜçğıöşü]{1,5})?"
+)
+
+_CITY_GENITIVE_DISTRICT_RAW_RE = re.compile(
+    r"([A-ZÇĞİÖŞÜ][a-zçğıöşü]{2,})['’](?:n[ıiuü]n|[ıiuü]n)\s+([A-ZÇĞİÖŞÜ][a-zçğıöşü]{2,})"
+)
+
+_APOSTROPHE_LOCATIVE_RAW_RE = re.compile(
+    r"([A-ZÇĞİÖŞÜ][a-zçğıöşü]{2,})\s*['’]\s*(?:n?[dt][ae](?:ki)?(?:d[ıiuü]r)?)\b"
+)
+
+_PLAIN_LOCATIVE_RAW_RE = re.compile(
+    r"([A-ZÇĞİÖŞÜ][a-zçğıöşü]{3,}?)(?:ndad[ıi]r|nded[iı]r|dad[ıi]r|ded[iı]r|tad[ıi]r|ted[iı]r|ndaki|ndeki|daki|deki|taki|teki|nda|nde|da|de|ta|te)\b"
+)
+
+_LOCATION_LABEL_WORDS = frozenset({
+    "konum", "konumu", "ilce", "ilcesi", "il", "ili", "adres", "adresi",
+    "yer", "yeri", "mahalle", "mahallesi", "semt", "semti", "bolge", "bolgesi",
+    "mevki", "mevkii",
+})
+
+_TURKISH_SOFTENING_REV = {
+    "b": "p",
+    "c": "c",
+    "d": "t",
+    "g": "k",
+    "ğ": "k",
+}
+
+
+def _line_is_disambiguation_list(ln_f: str, entity_tokens: list[str], ctx_cities: set[str]) -> bool:
+    if not ln_f:
+        return False
+    if "anlamlarina gelebilir" in ln_f or "anlam ayrimi" in ln_f:
+        return True
+    toks = set(re.findall(r"[a-z]+", ln_f))
+    other_cities = (toks & _TR_MAJOR_CITY_NAMES) - ctx_cities - set(entity_tokens)
+    if len(other_cities) >= 2 and not (toks & ctx_cities):
+        return True
+    if entity_tokens and len(entity_tokens) >= 2:
+        ph_pat = r"\b" + r"[\s\-]+".join(re.escape(t) for t in entity_tokens) + r"\b"
+        if len(re.findall(ph_pat, ln_f)) >= 3:
+            return True
+    return False
+
+
+def _extract_supporting_location_lines(
+    ev: dict[str, Any],
+    entity_tokens: list[str],
+    *,
+    context_norm: str = "",
+) -> list[str]:
+    """Hedef varlığın konumunu doğrudan destekleyen pozitif kanıt satırlarını döndürür.
+
+    İlişkili alt birim, ticari gürültü, anlam ayrımı listesi veya metnin başka yerindeki alakasız konum adlarını ayırır.
+    """
+    pos_lines = _positive_lines_for_evidence(str(ev.get("text") or ""))
+    if not pos_lines:
+        return []
+
+    ctx_cities = set(re.findall(r"[a-z]+", context_norm or "")) & _TR_MAJOR_CITY_NAMES
+    filtered_lines: list[str] = []
+    for ln in pos_lines:
+        ln_f = _normalize_for_match(ln)
+        if any(c in ln_f for c in _COMMERCE_NOISE_CUES):
+            continue
+        if len(entity_tokens) >= 2 and _line_is_about_derived_subfacility(ln_f, entity_tokens):
+            continue
+        if _line_is_disambiguation_list(ln_f, entity_tokens, ctx_cities):
+            continue
+        filtered_lines.append(ln)
+    if not filtered_lines:
+        return []
+
+    phrases = _web_entity_target_phrases(entity_tokens)
+    allowed_toks = set(entity_tokens)
+
+    if str(ev.get("source_type") or "") == "web" and len(entity_tokens) >= 2:
+        info = _analyze_web_entity_evidence(ev, entity_tokens, context_norm=context_norm)
+        if not info["matches"]:
+            return []
+        if info["title_direct"]:
+            direct_ent_loc: list[str] = []
+            direct_title_loc: list[str] = []
+            for ln in filtered_lines:
+                ln_f = _normalize_for_match(ln)
+                if not any(cue in ln_f for cue in _LOCATION_CUES):
+                    continue
+                if _LOCATION_TRANSIT_OR_COMPARISON_RE.search(ln_f):
+                    continue
+                has_ent = any(
+                    _has_contiguous_phrase_match(ln_f, ph, allowed_toks, allow_derived_suffix=False)
+                    for ph in phrases
+                )
+                if has_ent:
+                    direct_ent_loc.append(ln)
+                elif not _OTHER_SUBJECT_INSTITUTION_RE.search(ln_f):
+                    direct_title_loc.append(ln)
+            combined = direct_ent_loc + [ln for ln in direct_title_loc if ln not in direct_ent_loc]
+            if combined:
+                return combined
+            if len(entity_tokens) >= 3:
+                return [
+                    ln for ln in filtered_lines
+                    if all(t in _normalize_for_match(ln) for t in entity_tokens)
+                    and any(cue in _normalize_for_match(ln) for cue in _LOCATION_CUES)
+                ]
+            return []
+
+        matched_body_loc: list[str] = []
+        for ln in filtered_lines:
+            ln_f = _normalize_for_match(ln)
+            if not any(_has_contiguous_phrase_match(ln_f, ph, allowed_toks, allow_derived_suffix=False) for ph in phrases):
+                continue
+            if any(cue in ln_f for cue in _LOCATION_CUES) and not _LOCATION_TRANSIT_OR_COMPARISON_RE.search(ln_f):
+                matched_body_loc.append(ln)
+        return matched_body_loc
+
+    loc_lines = [
+        ln for ln in filtered_lines
+        if any(cue in _normalize_for_match(ln) for cue in _LOCATION_CUES)
+        and not _LOCATION_TRANSIT_OR_COMPARISON_RE.search(_normalize_for_match(ln))
+    ]
+    if loc_lines:
+        if entity_tokens:
+            ent_loc = [
+                ln for ln in loc_lines
+                if all(t in _normalize_for_match(ln) for t in entity_tokens)
+            ]
+            if ent_loc:
+                return ent_loc
+        return loc_lines
+    if len(entity_tokens) >= 3:
+        return [
+            ln for ln in filtered_lines
+            if all(t in _normalize_for_match(ln) for t in entity_tokens)
+        ]
+    return []
+
+
+def _isolate_entity_location_clauses(sent: str, entity_tokens: list[str]) -> str:
+    """Tek cümlede saat gibi yardımcı hedef ifadeleri varsa yalnızca varlığa ait bölümleri bırakır."""
+    parts = [p.strip() for p in re.split(r"(?:;|\bolup\b|\bve\b(?=\s+[A-ZÇĞİÖŞÜ])|\bayrıca\b)", sent, flags=re.IGNORECASE) if p.strip()]
+    if len(parts) <= 1:
+        return sent
+    kept: list[str] = []
+    for part in parts:
+        p_fold = _normalize_for_match(part)
+        has_clock = bool(re.search(r"\b\d{1,2}[:.]\d{2}\b|\bsaat\b", p_fold))
+        has_ent = bool(entity_tokens and any(t in p_fold or (len(t) >= 6 and t[:5] in p_fold) for t in entity_tokens))
+        if has_clock and not has_ent:
+            continue
+        kept.append(part)
+    return " ".join(kept) if kept else sent
+
+
+def _mask_entity_phrase_in_sentence(sent: str, entity_tokens: list[str]) -> str:
+    if not sent or not entity_tokens:
+        return sent
+    out = sent
+    for ph in _web_entity_target_phrases(entity_tokens):
+        if len(ph) < 2:
+            continue
+        pat_parts: list[str] = []
+        for tok in ph:
+            tr_ch = tok.replace("i", "[iİıI]").replace("c", "[cçCÇ]").replace("g", "[gğGĞ]").replace("o", "[oöOÖ]").replace("s", "[sşSŞ]").replace("u", "[uüUÜ]")
+            pat_parts.append(tr_ch)
+        rx = re.compile(
+            r"\b" + r"[\s\-]+".join(pat_parts) + r"(?:['’]?[A-Za-zÇĞİÖŞÜçğıöşü]{1,5})?\b",
+            re.IGNORECASE,
+        )
+        out = rx.sub(" ", out)
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
+def _extract_answer_location_claims(
+    sent: str,
+    entity_tokens: list[str],
+    *,
+    is_loc_labeled: bool = False,
+) -> list[tuple[str, str]]:
+    """Yanıt cümlesi, etiket/değer ifadesi veya tablo hücresinde ileri sürülen ilçe/semt/yer adlarını çıkarır."""
+    scoped = _isolate_entity_location_clauses(sent, entity_tokens)
+    masked = _mask_entity_phrase_in_sentence(scoped, entity_tokens)
+    if not masked:
+        return []
+    masked_plain = re.sub(r"[*_`]", "", masked).strip()
+    masked_plain = re.sub(
+        r"\(\s*(?:Kaynak(?:lar)?|Source)\s*:[^)]*\)|\[\s*(?:Kaynak(?:lar)?|Source)\s*:[^\]]*\]",
+        " ",
+        masked_plain,
+        flags=re.IGNORECASE,
+    ).strip()
+    ent_set = set(entity_tokens)
+    scoped_fold = _normalize_for_match(masked_plain)
+    has_loc_context = is_loc_labeled or any(cue in scoped_fold for cue in _LOCATION_CUES) or bool(
+        re.search(r"\b(?:yer\s+al\w*|bulun\w*|konum\w*|adres\w*|il[cç]e\w*)\b", scoped_fold)
+    )
+
+    claims: list[tuple[str, str]] = []
+    seen_fold: set[str] = set()
+
+    def _add_claim(raw_word: str, tail_text: str = "") -> None:
+        w = raw_word.strip(".,;:!?\"'()[]*—–- ")
+        if not w:
+            return
+        w_fold = _normalize_for_match(w)
+        if len(w_fold) < 3 or w_fold in _NON_PLACE_CLAIM_WORDS or w_fold in ent_set:
+            return
+        if tail_text and re.match(r"^\s*(?:degil|değil|yerine|haric|hariç)\b", tail_text, re.IGNORECASE):
+            return
+        if w_fold not in seen_fold:
+            seen_fold.add(w_fold)
+            claims.append((w, w_fold))
+
+    def _strip_tr_apostrophe_suffix(raw_txt: str) -> str:
+        return re.sub(
+            r"([A-Za-zÇĞİÖŞÜçğıöşü]{3,})['’][A-Za-zÇĞİÖŞÜçğıöşü]{1,6}\b",
+            r"\1",
+            raw_txt,
+        )
+
+    for m in _ADMIN_MODIFIER_RAW_RE.finditer(masked_plain):
+        _add_claim(m.group(1), masked_plain[m.end():])
+
+    for m in _LOCATION_LABEL_VALUE_RAW_RE.finditer(masked_plain):
+        val_raw = _strip_tr_apostrophe_suffix(m.group(1).strip())
+        val_tokens = list(re.finditer(r"[A-Za-zÇĞİÖŞÜçğıöşü]{3,}", val_raw))
+        non_skip_cnt = sum(
+            1 for tm in val_tokens
+            if _normalize_for_match(tm.group(0)) not in _NON_PLACE_CLAIM_WORDS
+        )
+        short_val = non_skip_cnt <= 3
+        for tm in val_tokens:
+            tok_txt = tm.group(0)
+            if short_val or tok_txt[0].isupper():
+                _add_claim(tok_txt, val_raw[tm.end():])
+
+    for m in _CITY_GENITIVE_DISTRICT_RAW_RE.finditer(masked_plain):
+        _add_claim(m.group(1), masked_plain[m.end():])
+        _add_claim(m.group(2), masked_plain[m.end():])
+
+    for m in _APOSTROPHE_LOCATIVE_RAW_RE.finditer(masked_plain):
+        _add_claim(m.group(1), masked_plain[m.end():])
+
+    if has_loc_context or is_loc_labeled:
+        for m in _PLAIN_LOCATIVE_RAW_RE.finditer(masked_plain):
+            full_w_fold = _normalize_for_match(m.group(0))
+            if full_w_fold in _NON_PLACE_CLAIM_WORDS:
+                continue
+            _add_claim(m.group(1), masked_plain[m.end():])
+
+    if is_loc_labeled:
+        clean_val = _strip_tr_apostrophe_suffix(masked_plain)
+        for tm in re.finditer(r"[A-Za-zÇĞİÖŞÜçğıöşü]{3,}", clean_val):
+            _add_claim(tm.group(0), clean_val[tm.end():])
+    elif masked != scoped.strip():
+        # Varlık adı çıkarıldıktan sonra ayırıcı/parantez sonrası doğrudan yazılan özel yer adı (örn. "— Kadıköy.", "(Kadıköy)")
+        # Başlangıçtaki madde işareti ve iki noktadan önceki ölçüm/başlık anahtarlarını ayırma.
+        sep_cand = re.sub(r"^\s*[-*•]\s+", "", masked_plain).strip()
+        for m in _SEPARATED_PROPER_PLACE_RAW_RE.finditer(sep_cand):
+            tail_s = sep_cand[m.end():]
+            if re.match(r"^(?:\s+[A-Za-zÇĞİÖŞÜçğıöşü]+){0,4}\s*:", tail_s):
+                continue
+            _add_claim(m.group(1), tail_s)
+
+    return claims
+
+
+def _parse_markdown_table_blocks(text: str) -> list[dict[str, Any]]:
+    lines = str(text or "").replace("\r\n", "\n").splitlines()
+    blocks: list[dict[str, Any]] = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if "|" in ln and i + 1 < len(lines) and re.match(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$", lines[i + 1]):
+            start = i
+            j = i + 2
+            while j < len(lines) and "|" in lines[j] and lines[j].strip():
+                j += 1
+            raw_lines = lines[start:j]
+            headers = [re.sub(r"[*_`]", "", c).strip() for c in raw_lines[0].strip().strip("|").split("|")]
+            data_rows: list[tuple[str, list[str]]] = []
+            for r_ln in raw_lines[2:]:
+                cells = [re.sub(r"[*_`]", "", c).strip() for c in r_ln.strip().strip("|").split("|")]
+                data_rows.append((r_ln, cells))
+            blocks.append({
+                "raw_block": "\n".join(raw_lines),
+                "headers": headers,
+                "data_rows": data_rows,
+            })
+            i = j
+        else:
+            i += 1
+    return blocks
+
+
+def _extract_target_table_and_multiline_units(
+    ans_body: str,
+    entity_tokens: list[str],
+    other_ent_tok_sets: Sequence[list[str]],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Markdown tablo satır/hücrelerini ve çok satırlı etiket bloklarını hedef varlığa bağlar."""
+    units: list[dict[str, Any]] = []
+    entity_seen_in_structure = False
+
+    def _score(txt: str, toks: list[str]) -> int:
+        tf = _normalize_for_match(txt)
+        return sum(1 for t in toks if t in tf or (len(t) >= 6 and t[:5] in tf)) if tf and toks else 0
+
+    def _is_clock_text(txt: str) -> bool:
+        tf = _normalize_for_match(txt)
+        return bool(re.fullmatch(r"\s*\d{1,2}[:.]\d{2}(?:\s*\([^)]+\))?\s*", txt) or ("saat" in tf and re.search(r"\d{1,2}[:.]\d{2}", tf)))
+
+    def _is_loc_label(lbl_txt: str) -> bool:
+        lf = _normalize_for_match(lbl_txt)
+        toks = set(re.findall(r"[a-z]+", lf))
+        return bool(toks & _LOCATION_LABEL_WORDS)
+
+    for tbl in _parse_markdown_table_blocks(ans_body):
+        headers = tbl["headers"]
+        data_rows = tbl["data_rows"]
+        raw_block = tbl["raw_block"]
+
+        # 1) Başlıkta hedef varlık sütunu var mı? (örn. | Alan | Atatürk Kültür Merkezi |)
+        matched_col = -1
+        best_col_sc = 0
+        for ci, h in enumerate(headers):
+            sc = _score(h, entity_tokens)
+            other_sc = max((_score(h, ot) for ot in other_ent_tok_sets), default=0)
+            if sc > best_col_sc and sc >= other_sc:
+                best_col_sc = sc
+                matched_col = ci
+
+        if matched_col >= 0:
+            entity_seen_in_structure = True
+            for r_ln, cells in data_rows:
+                if matched_col >= len(cells):
+                    continue
+                row_lbl = cells[0] if matched_col > 0 and cells else ""
+                val_cell = cells[matched_col]
+                if _normalize_for_match(row_lbl) in {"saat", "tarih", "zaman"} or _is_clock_text(val_cell):
+                    continue
+                units.append({
+                    "text": val_cell,
+                    "raw_line": r_ln,
+                    "table_block": raw_block,
+                    "is_loc_labeled": _is_loc_label(row_lbl) or len(data_rows) <= 3,
+                })
+            continue
+
+        # 2) Satırlarda hedef varlık var mı?
+        table_entity_rows: list[tuple[str, list[str]]] = []
+        other_entity_rows_count = 0
+        for r_ln, cells in data_rows:
+            row_txt = " ".join(cells)
+            sc = _score(row_txt, entity_tokens)
+            other_sc = max((_score(row_txt, ot) for ot in other_ent_tok_sets), default=0)
+            if sc > 0 and sc >= other_sc:
+                table_entity_rows.append((r_ln, cells))
+            elif other_sc > sc:
+                other_entity_rows_count += 1
+
+        if not table_entity_rows:
+            continue
+        entity_seen_in_structure = True
+
+        # 2a) Tekil dikey anahtar-değer tablosu (| Bilgi | Değer | -> | Mekân | AKM | + | İlçe | Kadıköy |)
+        _kv_non_loc_labels = {"mekan", "kurum", "yer adi", "ad", "isim", "saat", "tarih", "zaman", "baslik"}
+        is_kv_two_col = len(headers) == 2 and other_entity_rows_count == 0 and (
+            any(_is_loc_label(cells[0]) for _, cells in data_rows if len(cells) >= 2)
+            or (
+                len(table_entity_rows) == 1
+                and any(_normalize_for_match(cells[0]) in _kv_non_loc_labels for _, cells in data_rows if len(cells) >= 2)
+            )
+        )
+        if is_kv_two_col:
+            for r_ln, cells in data_rows:
+                if len(cells) < 2:
+                    continue
+                if _is_loc_label(cells[0]):
+                    units.append({
+                        "text": cells[1],
+                        "raw_line": r_ln,
+                        "table_block": raw_block,
+                        "is_loc_labeled": True,
+                    })
+            continue
+
+        # 2b) Yatay satır tablosu (| Saat | Mekân | İlçe | -> | 10:15 | AKM | Kadıköy |)
+        for r_ln, cells in table_entity_rows:
+            cand_parts: list[str] = []
+            has_loc_hdr = False
+            for ci, cell_val in enumerate(cells):
+                hdr_txt = headers[ci] if ci < len(headers) else ""
+                hdr_f = _normalize_for_match(hdr_txt)
+                if hdr_f in {"saat", "tarih", "zaman"} or _is_clock_text(cell_val):
+                    continue
+                if not _mask_entity_phrase_in_sentence(cell_val, entity_tokens):
+                    continue
+                if _is_loc_label(hdr_txt):
+                    has_loc_hdr = True
+                    cand_parts.append(cell_val)
+                elif hdr_f not in {"mekan", "kurum", "yer adi", "ad", "isim", "baslik"}:
+                    cand_parts.append(cell_val)
+            units.append({
+                "text": " ".join(cand_parts).strip(),
+                "raw_line": r_ln,
+                "table_block": raw_block,
+                "is_loc_labeled": has_loc_hdr or bool(cand_parts),
+            })
+
+    # 3) Çok satırlı madde / etiket bloğu: "Atatürk Kültür Merkezi:\n- İlçe: Kadıköy"
+    lines = str(ans_body or "").replace("\r\n", "\n").splitlines()
+    in_ent_block = False
+    for ln in lines:
+        s_ln = ln.strip()
+        if not s_ln or "|" in s_ln:
+            if not s_ln:
+                in_ent_block = False
+            continue
+        sc = _score(s_ln, entity_tokens)
+        other_sc = max((_score(s_ln, ot) for ot in other_ent_tok_sets), default=0)
+        if sc > 0 and sc >= other_sc:
+            in_ent_block = True
+            continue
+        if other_sc > sc or (_is_clock_text(s_ln) and not _is_loc_label(s_ln)):
+            if other_sc > sc:
+                in_ent_block = False
+            continue
+        if in_ent_block and _LOCATION_LABEL_VALUE_RAW_RE.search(s_ln):
+            units.append({
+                "text": s_ln,
+                "raw_line": s_ln,
+                "table_block": "",
+                "is_loc_labeled": True,
+            })
+
+    return units, entity_seen_in_structure
+
+
+def _claim_matches_location_lines(claim_fold: str, loc_lines: Sequence[str]) -> bool:
+    if not claim_fold or not loc_lines:
+        return False
+    suffix_pat = (
+        r"(?:['’]?(?:"
+        r"ndadir|ndedir|dadir|dedir|tadir|tedir|ndaki|ndeki|daki|deki|taki|teki|"
+        r"nda|nde|da|de|ta|te|nin|nun|in|un|na|ne|ya|ye|yi|yu"
+        r"))?"
+    )
+    variants = [claim_fold]
+    if len(claim_fold) >= 4 and claim_fold[-1] in {"p", "c", "t", "k"}:
+        soft_map = {"p": "b", "c": "c", "t": "d", "k": "g"}
+        variants.append(claim_fold[:-1] + soft_map[claim_fold[-1]])
+
+    for ln in loc_lines:
+        ln_fold = _normalize_for_match(ln)
+        for v in variants:
+            if re.search(rf"\b{re.escape(v)}{suffix_pat}\b", ln_fold):
+                return True
+    return False
+
+
+
+def _evidence_supports_corporate_clause(ev: dict[str, Any], clause_norm: str, target_tokens: list[str]) -> bool:
+    if str(ev.get("source_type") or "") != "archive":
+        return False
+    pos_lines = _positive_lines_for_evidence(str(ev.get("text") or ""))
+    if not pos_lines:
+        return False
+    pos_blob = _normalize_for_match(f"{ev.get('file_name') or ''} " + " ".join(pos_lines))
+    if target_tokens and not all(t in pos_blob or (len(t) >= 6 and t[:5] in pos_blob) for t in target_tokens):
+        return False
+    if any(k in clause_norm for k in ("tutar", "fiyat", "bedel", "ucret", "maas", "kac tl")):
+        return bool(re.search(r"\d+(?:[.,]\d+)?", pos_blob))
+    return len(pos_blob.strip()) >= 15
+
+
+def _extract_clause_entity(clause: str) -> tuple[str, list[str]]:
+    cleaned = re.sub(r"['\"“”][^'\"“”]{1,200}['\"“”]", " ", clause.strip())
+    # Sondaki soru sözcüklerini at
+    cleaned = re.sub(
+        r"\b(?:nerede|konumu|hangi\s+yil\s+acildi|ne\s+zaman\s+acildi|acilis\s+yili|tarihcesi|nedir|nelerdir|kactir|var\s+mi|ne\s+tutar\s+yaziyor)\b.*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip(" :,-?\"'“”")
+    matches = _PROPER_ENTITY_PHRASE_RE.findall(cleaned)
+    best = ""
+    for m in matches:
+        toks = [
+            _normalize_for_match(w)
+            for w in re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü0-9]+", m)
+            if _normalize_for_match(w) not in _GENERIC_ENTITY_SKIP and len(_normalize_for_match(w)) >= 3
+        ]
+        if toks and len(m.strip()) > len(best):
+            best = m.strip()
+    if best:
+        ent_toks = [
+            _normalize_for_match(w)
+            for w in re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü0-9]+", best)
+            if _normalize_for_match(w) not in {"ve", "ile", "icin"} and len(_normalize_for_match(w)) >= 3
+        ]
+        return best, ent_toks
+    return "", []
+
+
+def verify_question_grounding(
+    question: str,
+    answer: str,
+    evidence_entries: Sequence[dict[str, Any]],
+    *,
+    knowledge_type: str = "general",
+    executed_tools: Sequence[str] = (),
+    model_subgoals: Optional[Sequence[Any]] = None,
+) -> dict[str, Any]:
+    """Kullanıcı isteğindeki her hedef ve sorulan olay/alan türü için yanıt ve kanıt bütünlüğünü denetler.
+
+    - 'bulamadım / bilinmiyor' yanıtlarını asla tam doğrulanmış saymaz.
+    - Açılış yılı sorusunda envanter tarihi veya kartpostal satış sayfasını geçerli kanıt saymaz.
+    - Çoklu hedef / çoklu iş turlarında (örn. saat + müze, veya iki farklı müze) eksik/cevaplanmamış hedefi görünür kılar.
+    """
+    raw_q = (question or "").strip()
+    ans_body = _strip_markdown_sources_footer(answer or "")
+    norm_ans = _normalize_for_match(ans_body)
+    whole_abstained = answer_indicates_missing_info(ans_body)
+
+    if not raw_q or not ans_body:
+        return {
+            "applicable": False,
+            "all_verified": bool(ans_body),
+            "whole_abstained": whole_abstained,
+            "target_checks": [],
+            "missing_targets": [],
+            "unverified_targets": [],
+            "warnings": [],
+        }
+
+    q_unquoted_norm = _normalize_for_match(re.sub(r"['\"“”][^'\"“”]{1,200}['\"“”]", " ", raw_q))
+    has_tool_evidence = bool(evidence_entries)
+    exec_tool_set = {str(t).strip().lower() for t in (executed_tools or ())}
+    is_direct_non_factual = bool(
+        not has_tool_evidence
+        and not (exec_tool_set & {"search_archive", "read_archive_document", "web_search", "get_current_time"})
+        and any(
+            cue in q_unquoted_norm
+            for cue in (
+                "yazim hatasi",
+                "yazim yanlisi",
+                "cumledeki",
+                "duzelt",
+                "sen kimsin",
+                "kimsiniz",
+                "iki paragraf",
+                "ozgun yazi",
+                "cevir",
+            )
+        )
+    )
+    if is_direct_non_factual:
+        return {
+            "applicable": False,
+            "all_verified": not whole_abstained,
+            "whole_abstained": whole_abstained,
+            "target_checks": [],
+            "missing_targets": [],
+            "unverified_targets": [],
+            "warnings": [],
+        }
+
+    # Dosya / alt alta yazma eklerini ayır
+    trimmed_q = _TRAILING_EXPORT_DIRECTIVE_RE.sub("", raw_q).strip()
+    trimmed_q = re.sub(r"^\s*(?:yeni\s+konu|baska\s+konu|farkli\s+konu|yalniz(?:ca)?\s+arsiv(?:den)?\s+bak)\s*[:\-]?\s*", "", trimmed_q, flags=re.IGNORECASE).strip()
+
+    raw_clauses = [c.strip() for c in _TARGET_CONJUNCTION_SPLIT_RE.split(trimmed_q) if len(c.strip()) >= 4]
+    if not raw_clauses:
+        raw_clauses = [trimmed_q]
+
+    target_specs: list[dict[str, Any]] = []
+    last_entity_label = ""
+    last_entity_tokens: list[str] = []
+
+    for cl in raw_clauses:
+        cl_norm = _normalize_for_match(cl)
+        cl_unquoted_norm = _normalize_for_match(re.sub(r"['\"“”][^'\"“”]{1,200}['\"“”]", " ", cl))
+        if not cl_norm:
+            continue
+        is_doc_date = bool(
+            re.search(r"\b(?:belge\w*|tutanak\w*|dosya\w*|rapor\w*|sozlesme\w*)\b", cl_norm)
+            or re.search(r"\.[a-z0-9]{2,5}\b", cl_norm)
+        ) and any(k in cl_norm for k in ("tarih", "tarihi", "ne zaman"))
+        is_clock = bool(
+            not is_doc_date
+            and (
+                "saat kac" in cl_norm
+                or "saati yaz" in cl_norm
+                or "saatini yaz" in cl_norm
+                or "bugunun tarihi" in cl_norm
+                or (("su an" in cl_norm or "simdi" in cl_norm) and "saat" in cl_norm)
+            )
+        )
+        if is_clock:
+            target_specs.append({
+                "kind": "clock",
+                "label": "Sistem saati / tarih",
+                "clause": cl,
+                "clause_norm": cl_norm,
+                "entity_tokens": [],
+                "field": "clock",
+            })
+            continue
+
+        codes = _INTERNAL_REF_CODE_RE.findall(cl)
+        is_corp = bool(codes or any(c in cl_unquoted_norm for c in _CORP_CLAUSE_CUES))
+        ent_lbl, ent_toks = _extract_clause_entity(cl)
+        if not ent_lbl and last_entity_label and (
+            any(w in cl_norm for w in ("burada", "oraya", "orada", "tarihce", "yaptigimiz", "bu yer"))
+            or len(cl_norm.split()) <= 5
+        ):
+            ent_lbl = last_entity_label
+            ent_toks = list(last_entity_tokens)
+        elif ent_lbl:
+            last_entity_label = ent_lbl
+            last_entity_tokens = list(ent_toks)
+
+        wants_opening = any(
+            k in cl_norm
+            for k in ("acildi", "acilis", "kurulus", "kuruldu", "tarihce", "ne zaman yapildi", "hangi yil")
+        )
+        wants_loc = any(k in cl_norm for k in ("nerede", "konum", "hangi ilce", "hangi il", "adres", "mahalle"))
+        has_factual_cue = bool(
+            wants_opening
+            or wants_loc
+            or any(k in cl_norm for k in ("kimdir", "kactir", "kac", "nedir", "nelerdir", "genel bilgi", "hakkinda", "var mi", "tarih"))
+        )
+
+        if is_corp:
+            target_specs.append({
+                "kind": "corporate_archive",
+                "label": (codes[0] if codes else ent_lbl or cl[:48]),
+                "clause": cl,
+                "clause_norm": cl_norm,
+                "entity_tokens": ent_toks + [_normalize_for_match(c) for c in codes],
+                "field": "corporate",
+            })
+            continue
+
+        if (ent_lbl and (has_factual_cue or has_tool_evidence)) or wants_opening or wants_loc:
+            if wants_opening and not wants_loc:
+                f_kind = "opening_year"
+            elif wants_loc and not wants_opening:
+                f_kind = "location"
+            elif wants_opening and wants_loc:
+                f_kind = "location_and_opening"
+            else:
+                f_kind = "general_fact"
+            target_specs.append({
+                "kind": "factual_entity",
+                "label": ent_lbl or cl[:48],
+                "clause": cl,
+                "clause_norm": cl_norm,
+                "entity_tokens": ent_toks,
+                "field": f_kind,
+            })
+
+    # Dış kanıt veya kurumsal/olgusal/saat hedefi yoksa (ör. yazım düzeltme, kimlik, PDF biçimi): kural devre dışı
+    has_evidence = bool(evidence_entries)
+    if not target_specs and not has_evidence:
+        return {
+            "applicable": False,
+            "all_verified": not whole_abstained,
+            "whole_abstained": whole_abstained,
+            "target_checks": [],
+            "missing_targets": [],
+            "unverified_targets": [],
+            "warnings": [],
+        }
+
+    if not target_specs and whole_abstained:
+        return {
+            "applicable": True,
+            "all_verified": False,
+            "whole_abstained": True,
+            "target_checks": [{"label": "Genel soru", "verified": False, "reason": "Yanıt eksik/çekimser bilgi bildirdi."}],
+            "missing_targets": ["Genel soru"],
+            "unverified_targets": [],
+            "warnings": ["Yanıt istenen bilgiyi doğrulayamadığını bildirdi."],
+        }
+
+    # Yanıttaki cümleleri hedef bazlı eşleştirmek için böl
+    ans_sentences = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?\n])\s+|\n+|;\s*", ans_body)
+        if s.strip()
+    ]
+    exec_tool_set = {str(t).strip().lower() for t in (executed_tools or ())}
+
+    target_checks: list[dict[str, Any]] = []
+    missing_targets: list[str] = []
+    unverified_targets: list[str] = []
+    warnings: list[str] = []
+    location_mismatches: list[dict[str, Any]] = []
+
+    def _entity_tok_score(s_fold: str, toks: list[str]) -> int:
+        if not s_fold or not toks:
+            return 0
+        return sum(1 for t in toks if t in s_fold or (len(t) >= 6 and t[:5] in s_fold))
+
+    for spec_idx, spec in enumerate(target_specs):
+        kind = spec["kind"]
+        lbl = spec["label"]
+        e_toks = spec["entity_tokens"]
+        field = spec["field"]
+
+        if kind == "clock":
+            clock_evs = [e for e in evidence_entries if e.get("source_type") == "clock"]
+            ran_clock = ("get_current_time" in exec_tool_set) or bool(clock_evs)
+            has_time_in_ans = bool(re.search(r"\b\d{1,2}[:.]\d{2}\b|\b\d{2}\.\d{2}\.\d{4}\b", ans_body))
+            ok_clk = ran_clock and has_time_in_ans
+            reason = ""
+            if not ran_clock:
+                reason = "Sistem saati aracı (get_current_time) çalıştırılmadı."
+            elif not has_time_in_ans:
+                reason = "Yanıtta sistem saati / tarihi yer almıyor."
+            target_checks.append({"label": lbl, "kind": kind, "verified": ok_clk, "reason": reason})
+            if not ok_clk:
+                missing_targets.append(lbl)
+                warnings.append(f"Saat/tarih hedefi eksik kaldı: {reason}")
+            continue
+
+        # İlgili hedefe dair yanıt cümleleri (çok hedefli sorularda başka varlığın cümlesiyle karışmayı önle)
+        other_ent_tok_sets = [
+            other["entity_tokens"]
+            for o_idx, other in enumerate(target_specs)
+            if o_idx != spec_idx and other.get("entity_tokens")
+        ]
+        struct_units, struct_seen = _extract_target_table_and_multiline_units(ans_body, e_toks, other_ent_tok_sets)
+        if e_toks:
+            rel_ans_sents = []
+            for s in ans_sentences:
+                s_fold = _normalize_for_match(s)
+                own_sc = _entity_tok_score(s_fold, e_toks)
+                if own_sc <= 0:
+                    continue
+                if other_ent_tok_sets and max((_entity_tok_score(s_fold, ot) for ot in other_ent_tok_sets), default=0) > own_sc:
+                    continue
+                rel_ans_sents.append(s)
+        else:
+            rel_ans_sents = ans_sentences
+        if kind == "corporate_archive":
+            # Kurumsal hedefe dair cümleler varlık adını tekrar etmeyebilir ("Kurum arşivinde ... kayıt bulunamadı")
+            for s in ans_sentences:
+                s_n = _normalize_for_match(s)
+                if s not in rel_ans_sents and any(c in s_n for c in ("arsiv", "kayit", "yaptigimiz", "teklif", "dosyamiz")):
+                    rel_ans_sents.append(s)
+
+        q_ctx_norm = _normalize_for_match(raw_q)
+        non_clock_evs = [ev for ev in evidence_entries if ev.get("source_type") != "clock"]
+        matching_evs = [
+            ev for ev in non_clock_evs
+            if _evidence_matches_entity(ev, e_toks, context_norm=q_ctx_norm)
+        ]
+        loc_supporting_evs = [
+            ev for ev in matching_evs
+            if _evidence_supports_location(ev, e_toks, context_norm=q_ctx_norm)
+        ]
+        supported_loc_lines: list[str] = []
+        best_loc_ev: Optional[dict[str, Any]] = None
+        for ev in loc_supporting_evs:
+            ev_lines = _extract_supporting_location_lines(ev, e_toks, context_norm=q_ctx_norm)
+            if ev_lines:
+                if best_loc_ev is None:
+                    best_loc_ev = ev
+                supported_loc_lines.extend(ev_lines)
+
+        if not rel_ans_sents and not struct_seen and len(target_specs) >= 2:
+            if field in {"location", "location_and_opening"} and supported_loc_lines:
+                location_mismatches.append({
+                    "label": lbl,
+                    "claimed_locations": [],
+                    "conflicted_sentences": [],
+                    "conflicted_table_rows": [],
+                    "missing_location_value": True,
+                    "supported_snippet": supported_loc_lines[0],
+                    "source_title": str((best_loc_ev or {}).get("file_name") or "").strip(),
+                    "source_url": str((best_loc_ev or {}).get("url") or "").strip(),
+                })
+            target_checks.append({
+                "label": lbl,
+                "kind": kind,
+                "verified": False,
+                "reason": f"Yanıtta '{lbl}' hedefi ele alınmadı.",
+            })
+            missing_targets.append(lbl)
+            warnings.append(f"İstenen hedef yanıtta atlandı veya yanıtlanmadı: {lbl}")
+            continue
+
+        rel_ans_norm = _normalize_for_match(" ".join(rel_ans_sents)) if rel_ans_sents else norm_ans
+        rel_abstained = bool(rel_ans_sents) and all(
+            _sentence_indicates_missing_info(_normalize_for_match(s)) for s in rel_ans_sents
+        )
+        if len(target_specs) >= 2 and rel_ans_sents:
+            # Çok hedefli soruda bir hedefin boşluğu diğer hedefin olumlu cevabını çekimser yapmaz
+            target_ans_abstained = rel_abstained
+        else:
+            target_ans_abstained = whole_abstained or rel_abstained
+        # Eğer ilgili cümlelerde hem bilgi hem "bilinmiyor/bulunamadı" geçiyorsa ve alan sorulmuşsa kontrol et:
+        if not target_ans_abstained and rel_ans_sents:
+            if field == "opening_year" and any(
+                _sentence_indicates_missing_info(_normalize_for_match(s))
+                and any(k in _normalize_for_match(s) for k in ("acilis", "yil", "tarih", "bilgi", "kayit"))
+                for s in rel_ans_sents
+            ):
+                target_ans_abstained = True
+            elif kind == "corporate_archive" and any(_sentence_indicates_missing_info(_normalize_for_match(s)) for s in rel_ans_sents):
+                target_ans_abstained = True
+
+        if target_ans_abstained:
+            if field in {"location", "location_and_opening"} and supported_loc_lines:
+                abs_sents = [s for s in rel_ans_sents if "|" not in s]
+                abs_tbl_rows = [
+                    {"raw_line": u["raw_line"], "table_block": u["table_block"]}
+                    for u in struct_units
+                    if u.get("table_block")
+                ]
+                location_mismatches.append({
+                    "label": lbl,
+                    "claimed_locations": [],
+                    "conflicted_sentences": abs_sents,
+                    "conflicted_table_rows": abs_tbl_rows,
+                    "missing_location_value": True,
+                    "supported_snippet": supported_loc_lines[0],
+                    "source_title": str((best_loc_ev or {}).get("file_name") or "").strip(),
+                    "source_url": str((best_loc_ev or {}).get("url") or "").strip(),
+                })
+            target_checks.append({
+                "label": lbl,
+                "kind": kind,
+                "verified": False,
+                "reason": f"'{lbl}' için yanıt bilgi bulunamadığını/bilinmediğini belirtti.",
+            })
+            missing_targets.append(lbl)
+            warnings.append(f"'{lbl}' için yeterli doğrulanabilir kayıt bulunamadı.")
+            continue
+
+        # Kanıt eşleşmesi ve olay/alan türü denetimi
+        if kind == "corporate_archive":
+            corp_evs = [ev for ev in matching_evs if _evidence_supports_corporate_clause(ev, spec["clause_norm"], e_toks)]
+            if not corp_evs:
+                target_checks.append({
+                    "label": lbl,
+                    "kind": kind,
+                    "verified": False,
+                    "reason": f"Kurum arşivinde '{lbl}' için doğrulanabilir kayıt bulunamadı.",
+                })
+                unverified_targets.append(lbl)
+                warnings.append(f"Kurum arşivinde '{lbl}' için doğrulanabilir kayıt bulunamadı.")
+            else:
+                target_checks.append({"label": lbl, "kind": kind, "verified": True, "evidence_count": len(corp_evs)})
+            continue
+
+        def _record_unverified_location_claims_without_evidence() -> None:
+            if field not in {"location", "location_and_opening"}:
+                return
+            sents_to_scan = rel_ans_sents if rel_ans_sents else (ans_sentences if len(target_specs) == 1 else [])
+            bad_sents: list[str] = []
+            bad_tbls: list[dict[str, str]] = []
+            bad_claims: list[str] = []
+            for s_chk in sents_to_scan:
+                if "|" in s_chk:
+                    continue
+                clms = _extract_answer_location_claims(s_chk, e_toks)
+                if clms:
+                    if s_chk not in bad_sents:
+                        bad_sents.append(s_chk)
+                    for r_d, _ in clms:
+                        if r_d not in bad_claims:
+                            bad_claims.append(r_d)
+            for u_chk in struct_units:
+                u_t = str(u_chk.get("text") or "")
+                u_l = str(u_chk.get("raw_line") or "")
+                u_tb = str(u_chk.get("table_block") or "")
+                clms = _extract_answer_location_claims(u_t, e_toks, is_loc_labeled=bool(u_chk.get("is_loc_labeled")))
+                if clms:
+                    if u_tb:
+                        bad_tbls.append({"raw_line": u_l, "table_block": u_tb})
+                    elif u_l and u_l not in bad_sents:
+                        bad_sents.append(u_l)
+                    for r_d, _ in clms:
+                        if r_d not in bad_claims:
+                            bad_claims.append(r_d)
+            if bad_claims:
+                location_mismatches.append({
+                    "label": lbl,
+                    "claimed_locations": bad_claims,
+                    "conflicted_sentences": bad_sents,
+                    "conflicted_table_rows": bad_tbls,
+                    "missing_location_value": False,
+                    "supported_snippet": "",
+                    "source_title": "",
+                    "source_url": "",
+                })
+
+        if not matching_evs:
+            # Hiçbir kaynakta doğrudan kanıt yokken (ör. yalnızca ilişkili/farklı yer kaynağı varken) doğrulanmadı say
+            _record_unverified_location_claims_without_evidence()
+            has_related_only = any(
+                ev.get("source_type") == "web"
+                and (
+                    _analyze_web_entity_evidence(ev, e_toks, context_norm=q_ctx_norm)["derived_title"]
+                    or _analyze_web_entity_evidence(ev, e_toks, context_norm=q_ctx_norm)["city_conflict"]
+                )
+                for ev in non_clock_evs
+            ) or any(
+                ev.get("source_type") == "web"
+                and any(t in _normalize_for_match(f"{ev.get('file_name') or ''} {ev.get('text') or ''}") for t in e_toks)
+                for ev in non_clock_evs
+            )
+            miss_reason = (
+                f"'{lbl}' için doğrudan ana kaynak kanıtı bulunamadı (yalnız ilişkili veya farklı yer kaynakları döndü)."
+                if has_related_only
+                else f"'{lbl}' için arşiv veya web kanıtı bulunamadı."
+            )
+            target_checks.append({
+                "label": lbl,
+                "kind": kind,
+                "verified": False,
+                "reason": miss_reason,
+            })
+            unverified_targets.append(lbl)
+            warnings.append(
+                f"'{lbl}' konumu/bilgisi yalnız ilişkili veya farklı yer kaynaklarından doğrulanamadı."
+                if has_related_only
+                else f"'{lbl}' için kaynak kanıtı doğrulanamadı."
+            )
+            continue
+
+        if field == "opening_year":
+            ev_ok = any(
+                _evidence_supports_opening_year(ev, e_toks, context_norm=q_ctx_norm)
+                for ev in matching_evs
+            )
+            if not ev_ok:
+                target_checks.append({
+                    "label": lbl,
+                    "kind": kind,
+                    "verified": False,
+                    "reason": f"'{lbl}' için kaynaklarda açılış/kuruluş yılı olayını doğrulayan kayıt yok (yalnız meta tarih veya ilgisiz içerik mevcut).",
+                })
+                unverified_targets.append(lbl)
+                warnings.append(f"'{lbl}' açılış/kuruluş yılı eldeki kanıtlardan doğrulanamadı.")
+                continue
+        elif field == "location":
+            if not loc_supporting_evs:
+                _record_unverified_location_claims_without_evidence()
+                target_checks.append({
+                    "label": lbl,
+                    "kind": kind,
+                    "verified": False,
+                    "reason": f"'{lbl}' için konum/adres kanıtı bulunamadı.",
+                })
+                unverified_targets.append(lbl)
+                warnings.append(f"'{lbl}' konumu eldeki kanıtlardan doğrulanamadı.")
+                continue
+        elif field == "location_and_opening":
+            op_ok = any(
+                _evidence_supports_opening_year(ev, e_toks, context_norm=q_ctx_norm)
+                for ev in matching_evs
+            )
+            if not (loc_supporting_evs and op_ok):
+                if not loc_supporting_evs:
+                    _record_unverified_location_claims_without_evidence()
+                target_checks.append({
+                    "label": lbl,
+                    "kind": kind,
+                    "verified": False,
+                    "reason": f"'{lbl}' için hem konum hem tarihçe/açılış kanıtı tam değil.",
+                })
+                unverified_targets.append(lbl)
+                warnings.append(f"'{lbl}' konum veya tarihçe bilgisi kısmi.")
+                continue
+
+        # Nihai yanıttaki konum/ilçe iddialarını aynı hedefe ait kanıt pasajıyla açık olumlu eşleşmeye bağla
+        if field in {"location", "location_and_opening"} and loc_supporting_evs:
+            sents_to_check = rel_ans_sents if rel_ans_sents else (ans_sentences if len(target_specs) == 1 else [])
+            non_table_rel_sents = [s for s in sents_to_check if "|" not in s]
+
+            conflicted_sentences: list[str] = []
+            conflicted_table_rows: list[dict[str, str]] = []
+            unverified_sentences: list[str] = []
+            unverified_table_rows: list[dict[str, str]] = []
+            mismatched_claims: list[str] = []
+            verified_loc_claims = 0
+
+            for sent in non_table_rel_sents:
+                claims = _extract_answer_location_claims(sent, e_toks)
+                if not claims:
+                    sent_f = _normalize_for_match(sent)
+                    is_block_intro = (
+                        bool(struct_units)
+                        and sent.rstrip().endswith(":")
+                        and not _LOCATION_LABEL_VALUE_RAW_RE.search(sent)
+                        and not any(cue in sent_f for cue in _LOCATION_CUES)
+                    )
+                    if not is_block_intro and sent not in unverified_sentences:
+                        unverified_sentences.append(sent)
+                    continue
+                sent_bad = False
+                for raw_disp, claim_fold in claims:
+                    if _claim_matches_location_lines(claim_fold, supported_loc_lines):
+                        verified_loc_claims += 1
+                    else:
+                        sent_bad = True
+                        if raw_disp not in mismatched_claims:
+                            mismatched_claims.append(raw_disp)
+                if sent_bad and sent not in conflicted_sentences:
+                    conflicted_sentences.append(sent)
+
+            for unit in struct_units:
+                u_txt = str(unit.get("text") or "")
+                u_line = str(unit.get("raw_line") or "")
+                u_tbl = str(unit.get("table_block") or "")
+                claims = _extract_answer_location_claims(
+                    u_txt,
+                    e_toks,
+                    is_loc_labeled=bool(unit.get("is_loc_labeled")),
+                )
+                if not claims:
+                    if u_tbl:
+                        unverified_table_rows.append({"raw_line": u_line, "table_block": u_tbl})
+                    elif u_line and u_line not in unverified_sentences:
+                        unverified_sentences.append(u_line)
+                    continue
+                unit_bad = False
+                for raw_disp, claim_fold in claims:
+                    if _claim_matches_location_lines(claim_fold, supported_loc_lines):
+                        verified_loc_claims += 1
+                    else:
+                        unit_bad = True
+                        if raw_disp not in mismatched_claims:
+                            mismatched_claims.append(raw_disp)
+                if unit_bad:
+                    if u_tbl:
+                        conflicted_table_rows.append({"raw_line": u_line, "table_block": u_tbl})
+                    elif u_line and u_line not in conflicted_sentences:
+                        conflicted_sentences.append(u_line)
+
+            requires_positive_location = field in {"location", "location_and_opening"}
+            failed_missing_positive = requires_positive_location and verified_loc_claims == 0
+
+            if mismatched_claims or failed_missing_positive:
+                best_snippet = supported_loc_lines[0] if supported_loc_lines else ""
+                src_title = str((best_loc_ev or {}).get("file_name") or "").strip()
+                src_url = str((best_loc_ev or {}).get("url") or "").strip()
+                if mismatched_claims:
+                    bad_sents = conflicted_sentences
+                    bad_tbls = conflicted_table_rows
+                    mismatch_reason = (
+                        f"'{lbl}' için yanıttaki konum iddiası ({', '.join(mismatched_claims)}) "
+                        "aynı hedefe ait kaynak pasajı tarafından desteklenmiyor."
+                    )
+                else:
+                    bad_sents = unverified_sentences
+                    bad_tbls = unverified_table_rows
+                    mismatch_reason = (
+                        f"'{lbl}' için yanıtta kaynak pasajıyla doğrulanabilir bir konum/ilçe değeri yer almıyor."
+                    )
+                location_mismatches.append({
+                    "label": lbl,
+                    "claimed_locations": mismatched_claims,
+                    "conflicted_sentences": bad_sents,
+                    "conflicted_table_rows": bad_tbls,
+                    "missing_location_value": failed_missing_positive and not mismatched_claims,
+                    "supported_snippet": best_snippet,
+                    "source_title": src_title,
+                    "source_url": src_url,
+                })
+                target_checks.append({
+                    "label": lbl,
+                    "kind": kind,
+                    "verified": False,
+                    "reason": mismatch_reason,
+                })
+                unverified_targets.append(lbl)
+                warnings.append(mismatch_reason)
+                continue
+
+        target_checks.append({"label": lbl, "kind": kind, "verified": True, "evidence_count": len(matching_evs)})
+
+    # Yanıt bir alanı "yok/bulunamadı" diye kapatırken kanıt aynı alanda sayısal değer içeriyorsa
+    # hedefi doğrulanmış sayma; aksi halde çelişkili çekimser iddia completed görünür.
+    contradicted_claims = detect_contradicted_missing_info_claims(ans_body, evidence_entries, raw_q)
+    if contradicted_claims:
+        warnings.extend(contradicted_claims)
+        unverified_targets.append("Eksik bilgi iddiası")
+        target_checks.append({
+            "label": "Eksik bilgi iddiası",
+            "kind": "claim_contradiction",
+            "verified": False,
+            "reason": contradicted_claims[0],
+        })
+
+    all_verified = (
+        not whole_abstained
+        and not missing_targets
+        and not unverified_targets
+        and (all(tc.get("verified") for tc in target_checks) if target_checks else True)
+    )
+    return {
+        "applicable": bool(target_specs) or whole_abstained,
+        "all_verified": all_verified,
+        "whole_abstained": whole_abstained,
+        "target_checks": target_checks,
+        "missing_targets": missing_targets,
+        "unverified_targets": unverified_targets,
+        "warnings": warnings,
+        "location_mismatches": location_mismatches,
+    }
+
+
+def prune_supporting_citations(
+    question: str,
+    answer: str,
+    citations: Sequence[dict[str, Any]],
+    evidence_entries: Sequence[dict[str, Any]],
+    *,
+    rejected_namesakes: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    """Nihai yanıttaki iddiaları gerçekten destekleyen atıfları korur, ilgisiz/adaş gürültü atıflarını budar."""
+    if not citations:
+        return []
+
+    rej_names = {_normalize_for_match(str(n)) for n in (rejected_namesakes or ()) if str(n or "").strip()}
+    base_cits = [
+        c for c in citations
+        if _normalize_for_match(str(c.get("file_name") or "")) not in rej_names
+    ]
+    if not base_cits:
+        return []
+
+    q_norm = _normalize_for_match(question or "")
+    # Toplu belge listeleme sorgularında (örn. 'Tüm fore kazık belgelerini bul') tüm eşleşen belgeleri koru
+    is_bulk_list_query = bool(
+        any(k in q_norm for k in ("tum ", "butun ", "listele", "dokumanlari bul", "belgelerini bul", "belgeleri bul"))
+        and len(base_cits) >= 3
+    )
+    if is_bulk_list_query:
+        return base_cits
+
+    ans_clean = _strip_markdown_sources_footer(answer or "")
+    ans_norm = _normalize_for_match(ans_clean)
+    whole_abstained = answer_indicates_missing_info(ans_clean)
+
+    # Yanıt tamamen "bulunamadı/bilinmiyor" ise ilgisiz web kaynaklarını at
+    if whole_abstained:
+        kept_abs: list[dict[str, Any]] = []
+        for c in base_cits:
+            fn_norm = _normalize_for_match(str(c.get("file_name") or ""))
+            url_low = str(c.get("url") or "").lower()
+            if c.get("source_type") == "web":
+                # Yanıt web kaynağını açıkça anmıyorsa veya kaynak yalnızca alakasız içerikse çıkar
+                if (fn_norm and len(fn_norm) >= 6 and fn_norm in ans_norm) or (url_low and url_low in ans_clean.lower()):
+                    kept_abs.append(c)
+                continue
+            if fn_norm and fn_norm in ans_norm:
+                kept_abs.append(c)
+        return kept_abs
+
+    # Cevaptaki anlamlı içerik tokenlarını ve sayısal değerleri çıkar
+    ans_words = {
+        t for t in re.findall(r"[a-z0-9]{4,}", ans_norm)
+        if t not in _POLARITY_STOPWORDS and t not in _GENERIC_ENTITY_SKIP
+    }
+    ans_nums = set(re.findall(r"\b\d+(?:[.,]\d+)?\b", ans_norm))
+
+    ev_text_by_doc: dict[int, str] = {}
+    ev_text_by_url: dict[str, str] = {}
+    for ev in evidence_entries:
+        txt = str(ev.get("text") or "")
+        if ev.get("doc_id") is not None:
+            did = int(ev["doc_id"])
+            ev_text_by_doc[did] = (ev_text_by_doc.get(did, "") + "\n" + txt).strip()
+        if ev.get("url"):
+            u = str(ev["url"])
+            ev_text_by_url[u] = (ev_text_by_url.get(u, "") + "\n" + txt).strip()
+
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for c in base_cits:
+        fn = str(c.get("file_name") or "")
+        fn_norm = _normalize_for_match(fn)
+        u = str(c.get("url") or "")
+        ev_blob = ""
+        if c.get("doc_id") is not None and int(c["doc_id"]) in ev_text_by_doc:
+            ev_blob = ev_text_by_doc[int(c["doc_id"])]
+        elif u and u in ev_text_by_url:
+            ev_blob = ev_text_by_url[u]
+        else:
+            ev_blob = str(c.get("snippet") or c.get("section_title") or fn)
+
+        ev_norm = _normalize_for_match(f"{fn} {ev_blob}")
+        ev_words = {t for t in re.findall(r"[a-z0-9]{4,}", ev_norm) if t not in _POLARITY_STOPWORDS}
+        ev_nums = set(re.findall(r"\b\d+(?:[.,]\d+)?\b", ev_norm))
+
+        score = len(ans_words & ev_words) + 3 * len(ans_nums & ev_nums)
+        if fn_norm and len(fn_norm) >= 5 and fn_norm in ans_norm:
+            score += 10
+        if u and u.lower() in ans_clean.lower():
+            score += 10
+        if any(cm in ev_norm for cm in _COMMERCE_NOISE_CUES) and not any(cm in ans_norm for cm in _COMMERCE_NOISE_CUES):
+            score = min(score, 0)
+        scored.append((score, c))
+
+    max_score = max((sc for sc, _ in scored), default=0)
+    if max_score >= 2:
+        # En az 2 ortak içerik tokeni (veya açık dosya/URL/sayı eşleşmesi) olanları koru
+        threshold = 2 if max_score < 6 else max(2, max_score // 3)
+        filtered = [c for sc, c in scored if sc >= threshold]
+        if filtered:
+            return filtered
+
+    return base_cits
+
 

@@ -145,6 +145,14 @@ class EngineModel:
             expected_model_digest=expected_digest,
         )
         self.catalog.register_close_hook(self.vector_store.close)
+        if hasattr(self.catalog, "attach_vector_store"):
+            self.catalog.attach_vector_store(self.vector_store)
+        if self.vector_store.enabled and hasattr(self.catalog, "has_pending_staged_vector_cleanups"):
+            if self.catalog.has_pending_staged_vector_cleanups():
+                try:
+                    self.catalog.run_pending_staged_vector_cleanups(self.vector_store, due_only=False)
+                except Exception:
+                    pass
         if self.vector_store.enabled and not self.vector_store.collection_exists():
             if self.catalog._conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone():
                 self.vector_store.sync_from_catalog(self.catalog)
@@ -548,25 +556,35 @@ class EngineModel:
             }
             if not q_ok:
                 return []
-            q_hits = self.vector_store.search(aligned_q, level=3, limit=top_k, min_score=0.16)
-            if not q_hits:
+            filtered_hits = self.retrieval_service.search_qdrant_searchable_hits(
+                aligned_q,
+                level=3,
+                limit=max(top_k * 3, top_k),
+                min_score=0.16,
+            )
+            if not filtered_hits:
                 return []
-            chunk_ids = [int(h["record_id"]) for h in q_hits]
+            chunk_ids = [int(h["record_id"]) for h in filtered_hits]
             placeholders = ",".join("?" for _ in chunk_ids)
+            searchable_sql = (
+                self.catalog._searchable_version_sql("d", "c")
+                if hasattr(self.catalog, "_searchable_version_sql")
+                else "c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)"
+            )
             c_rows = self.catalog._conn.execute(
                 f"""
-                SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.text,
+                SELECT c.id AS chunk_id, c.doc_id, c.version_id, c.chunk_index, c.text,
                        c.page_number, c.section_title, c.section_id, d.file_path, d.file_name
                 FROM chunks c
                 JOIN documents d ON c.doc_id = d.id
                 WHERE c.id IN ({placeholders}) AND d.is_deleted = 0
-                  AND c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)
+                  AND {searchable_sql}
                 """,
                 tuple(chunk_ids),
             ).fetchall()
             by_id = {int(r["chunk_id"]): dict(r) for r in c_rows}
             scored: list[SearchHit] = []
-            for qh in q_hits:
+            for qh in filtered_hits:
                 cid = int(qh["record_id"])
                 r = by_id.get(cid)
                 if not r:
@@ -584,14 +602,20 @@ class EngineModel:
                         page_number=r["page_number"],
                         section_title=r["section_title"],
                         section_id=r.get("section_id"),
+                        version_id=int(r["version_id"]) if r.get("version_id") is not None else None,
                     )
                 )
             return scored[:top_k]
 
-        rows = [dict(r) for r in self.catalog._conn.execute("""
+        searchable_sql = (
+            self.catalog._searchable_version_sql("d", "c")
+            if hasattr(self.catalog, "_searchable_version_sql")
+            else "c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)"
+        )
+        rows = [dict(r) for r in self.catalog._conn.execute(f"""
             SELECT c.*, c.id AS chunk_id, d.file_path, d.file_name FROM chunks c
-            JOIN documents d ON d.id=c.doc_id JOIN document_versions v ON v.id=c.version_id
-            WHERE d.is_deleted=0 AND v.is_active=1 LIMIT 513
+            JOIN documents d ON d.id=c.doc_id
+            WHERE d.is_deleted=0 AND {searchable_sql} LIMIT 513
         """).fetchall()]
         if len(rows) > 512:
             self.retrieval_service.last_retrieval_status = {
@@ -648,6 +672,7 @@ class EngineModel:
                         page_number=r["page_number"],
                         section_title=r["section_title"],
                         section_id=r.get("section_id"),
+                        version_id=int(r["version_id"]) if r.get("version_id") is not None else None,
                     )
                 )
 
@@ -793,6 +818,7 @@ class EngineModel:
                     page_number=chosen.page_number,
                     section_title=chosen.section_title,
                     section_id=chosen.section_id,
+                    version_id=chosen.version_id,
                 )
             )
 
@@ -921,6 +947,7 @@ class EngineModel:
                             page_number=ml.page_number or 1,
                             section_title=ml.title,
                             section_id=ml.section_id,
+                            version_id=meta.get("version_id"),
                         )
                         fused_scores[synth_cid] = card_score
 
@@ -946,6 +973,11 @@ class EngineModel:
                     if did not in represented_docs and did not in missing_graph_docs:
                         missing_graph_docs.append(did)
 
+        searchable_sql = (
+            self.catalog._searchable_version_sql("d", "c")
+            if hasattr(self.catalog, "_searchable_version_sql")
+            else "c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)"
+        )
         if graph_doc_ids:
             for cid, hit in list(fused_by_chunk.items()):
                 if hit.doc_id in graph_doc_ids:
@@ -953,13 +985,13 @@ class EngineModel:
             limit_missing = max(2, len(entities) * 2) if len(entities) >= 2 else 2
             for gd_id in missing_graph_docs[:limit_missing]:
                 row = self.catalog._conn.execute(
-                    """
-                    SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.text,
+                    f"""
+                    SELECT c.id AS chunk_id, c.doc_id, c.version_id, c.chunk_index, c.text,
                            c.page_number, c.section_title, c.section_id, d.file_path, d.file_name
                     FROM chunks c
                     JOIN documents d ON c.doc_id = d.id
                     WHERE c.doc_id = ? AND d.is_deleted = 0
-                      AND c.version_id IN (SELECT id FROM document_versions WHERE is_active=1)
+                      AND {searchable_sql}
                     ORDER BY c.chunk_index ASC
                     LIMIT 1
                     """,
@@ -979,6 +1011,7 @@ class EngineModel:
                         page_number=row["page_number"],
                         section_title=row["section_title"],
                         section_id=row["section_id"],
+                        version_id=int(row["version_id"]) if row["version_id"] is not None else None,
                     )
                     fused_scores[cid] = 0.28
 
@@ -1030,6 +1063,7 @@ class EngineModel:
                     page_number=hit.page_number,
                     section_title=hit.section_title,
                     section_id=hit.section_id,
+                    version_id=hit.version_id,
                 )
             )
 
@@ -1089,22 +1123,41 @@ class EngineModel:
         """Kısa/parçalı belgeleri (ör. bölünmüş SGK İGB/İAB ve Excel formlarını) tam veya genişletilmiş komşu bağlamıyla zenginleştirir."""
         out = list(hits)
         full_doc_expanded: set[int] = set()
+        searchable_sql = (
+            self.catalog._searchable_version_sql("d", "c")
+            if hasattr(self.catalog, "_searchable_version_sql")
+            else "c.version_id IN (SELECT id FROM document_versions WHERE is_active = 1)"
+        )
         for idx, hit in enumerate(out[:30]):
             if hit.chunk_id <= 0:
                 continue
             if hit.doc_id in full_doc_expanded:
                 continue
 
-            doc_rows = self.catalog._conn.execute(
-                """
-                SELECT chunk_index, text FROM chunks
-                WHERE doc_id = ?
-                  AND version_id IN (SELECT id FROM document_versions WHERE is_active = 1)
-                ORDER BY chunk_index ASC
-                LIMIT 61
-                """,
-                (hit.doc_id,),
-            ).fetchall()
+            if hit.version_id is not None:
+                doc_rows = self.catalog._conn.execute(
+                    f"""
+                    SELECT c.chunk_index, c.text FROM chunks c
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE c.doc_id = ? AND d.is_deleted = 0
+                      AND c.version_id = ? AND {searchable_sql}
+                    ORDER BY c.chunk_index ASC
+                    LIMIT 61
+                    """,
+                    (hit.doc_id, int(hit.version_id)),
+                ).fetchall()
+            else:
+                doc_rows = self.catalog._conn.execute(
+                    f"""
+                    SELECT c.chunk_index, c.text FROM chunks c
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE c.doc_id = ? AND d.is_deleted = 0
+                      AND {searchable_sql}
+                    ORDER BY c.chunk_index ASC
+                    LIMIT 61
+                    """,
+                    (hit.doc_id,),
+                ).fetchall()
 
             expanded_snip = ""
             if doc_rows and len(doc_rows) <= 60:
@@ -1119,16 +1172,30 @@ class EngineModel:
                     full_doc_expanded.add(hit.doc_id)
 
             if not expanded_snip and len(hit.snippet) < 700:
-                neighbors = self.catalog._conn.execute(
-                    """
-                    SELECT text FROM chunks
-                    WHERE doc_id = ?
-                      AND version_id IN (SELECT id FROM document_versions WHERE is_active = 1)
-                      AND chunk_index BETWEEN ? AND ?
-                    ORDER BY chunk_index ASC
-                    """,
-                    (hit.doc_id, max(0, hit.chunk_index - 2), hit.chunk_index + 8),
-                ).fetchall()
+                if hit.version_id is not None:
+                    neighbors = self.catalog._conn.execute(
+                        f"""
+                        SELECT c.text FROM chunks c
+                        JOIN documents d ON d.id = c.doc_id
+                        WHERE c.doc_id = ? AND d.is_deleted = 0
+                          AND c.version_id = ? AND {searchable_sql}
+                          AND c.chunk_index BETWEEN ? AND ?
+                        ORDER BY c.chunk_index ASC
+                        """,
+                        (hit.doc_id, int(hit.version_id), max(0, hit.chunk_index - 2), hit.chunk_index + 8),
+                    ).fetchall()
+                else:
+                    neighbors = self.catalog._conn.execute(
+                        f"""
+                        SELECT c.text FROM chunks c
+                        JOIN documents d ON d.id = c.doc_id
+                        WHERE c.doc_id = ? AND d.is_deleted = 0
+                          AND {searchable_sql}
+                          AND c.chunk_index BETWEEN ? AND ?
+                        ORDER BY c.chunk_index ASC
+                        """,
+                        (hit.doc_id, max(0, hit.chunk_index - 2), hit.chunk_index + 8),
+                    ).fetchall()
                 merged_parts: list[str] = []
                 for nb in neighbors:
                     txt = str(nb["text"] or "").strip()
@@ -1150,6 +1217,7 @@ class EngineModel:
                     page_number=hit.page_number,
                     section_title=hit.section_title,
                     section_id=hit.section_id,
+                    version_id=hit.version_id,
                 )
         if not full_doc_expanded:
             return out
@@ -1167,6 +1235,11 @@ class EngineModel:
     def _load_target_doc_fallback_hits(self, target_doc_ids: Sequence[int], question: str) -> list[SearchHit]:
         """Hedef belge bağlamı (B07) mevcutsa doğrudan o belgeden kanıt parçaları yükler."""
         out: list[SearchHit] = []
+        searchable_sql = (
+            self.catalog._searchable_version_sql("d", "c")
+            if hasattr(self.catalog, "_searchable_version_sql")
+            else "c.version_id IN (SELECT id FROM document_versions WHERE is_active = 1)"
+        )
         for tid in list(target_doc_ids)[:3]:
             doc_row = self.catalog.get_document_by_id(int(tid))
             if not doc_row or doc_row.get("is_deleted"):
@@ -1176,11 +1249,11 @@ class EngineModel:
             if not snippet:
                 continue
             chunk_row = self.catalog._conn.execute(
-                """
-                SELECT c.id, c.chunk_index, c.page_number, c.section_title, c.section_id
+                f"""
+                SELECT c.id, c.version_id, c.chunk_index, c.page_number, c.section_title, c.section_id
                 FROM chunks c
-                JOIN document_versions v ON v.id = c.version_id
-                WHERE c.doc_id = ? AND v.is_active = 1
+                JOIN documents d ON d.id = c.doc_id
+                WHERE c.doc_id = ? AND d.is_deleted = 0 AND {searchable_sql}
                 ORDER BY c.chunk_index ASC
                 LIMIT 1
                 """,
@@ -1199,6 +1272,7 @@ class EngineModel:
                     page_number=rng.get("page_start") if rng.get("page_start") is not None else (chunk_row["page_number"] if chunk_row else None),
                     section_title=chunk_row["section_title"] if chunk_row else None,
                     section_id=chunk_row["section_id"] if chunk_row else None,
+                    version_id=(int(chunk_row["version_id"]) if chunk_row and chunk_row["version_id"] is not None else None),
                 )
             )
         return out

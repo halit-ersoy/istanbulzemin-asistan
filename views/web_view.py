@@ -25,6 +25,20 @@ class ScanRequest(BaseModel):
     directories: list[str] = Field(min_length=1, max_length=10)
 
 
+class ArchiveScanStartRequest(BaseModel):
+    directories: Optional[list[str]] = Field(default=None, max_length=20)
+    run_kind: str = Field(default="initial_scan", max_length=40)
+
+
+class ArchiveSourceRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    path: str = Field(min_length=1, max_length=1000)
+    name: Optional[str] = Field(default=None, max_length=160)
+    source_id: Optional[str] = Field(default=None, max_length=80)
+    watch_enabled: bool = True
+    read_only: bool = True
+
+
 class QueryRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     question: str = Field(min_length=1, max_length=12000)
@@ -289,6 +303,8 @@ def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
 
 def _ndjson_streaming_response(
     make_iter: Callable[[threading.Event], Iterator[dict[str, Any]]],
+    *,
+    request: Optional[Request] = None,
 ) -> StreamingResponse:
     cancel_event = threading.Event()
 
@@ -302,6 +318,8 @@ def _ndjson_streaming_response(
                 gen = make_iter(cancel_event)
                 for event in gen:
                     if cancel_event.is_set() and event.get("type") not in {"cancelled", "done"}:
+                        if event.get("type") in {"status", "heartbeat"}:
+                            continue
                         break
                     line = json.dumps(event, ensure_ascii=False) + "\n"
                     try:
@@ -340,7 +358,18 @@ def _ndjson_streaming_response(
         worker.start()
         try:
             while True:
-                item = await queue.get()
+                if request is not None:
+                    try:
+                        if await request.is_disconnected():
+                            cancel_event.set()
+                    except Exception:
+                        pass
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=0.15)
+                    except asyncio.TimeoutError:
+                        continue
+                else:
+                    item = await queue.get()
                 if item is None:
                     break
                 yield item
@@ -417,6 +446,33 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
     def get_status() -> dict[str, Any]:
         return main_vm.get_system_status()
 
+    @app.post("/api/system/graceful-stop")
+    def request_graceful_shutdown() -> dict[str, Any]:
+        active_desc = ""
+        watcher = getattr(getattr(main_vm, "archive_ops_vm", None), "watcher", None)
+        if watcher is not None:
+            try:
+                watcher.request_stop()
+                active_desc = watcher.describe_active_work()
+            except Exception:
+                pass
+        jobs_vm = getattr(main_vm, "jobs_vm", None)
+        if jobs_vm is not None:
+            try:
+                jobs_vm.stop_worker()
+            except Exception:
+                pass
+        hook = getattr(app.state, "shutdown_hook", None)
+        if callable(hook):
+            timer = threading.Timer(0.15, hook)
+            timer.daemon = True
+            timer.start()
+        return {
+            "stopping": True,
+            "hook_registered": callable(hook),
+            "active_work": active_desc or "boşta",
+        }
+
     @app.get("/api/models/local")
     def get_local_models() -> dict[str, Any]:
         return main_vm.get_local_models_state()
@@ -470,6 +526,99 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    @app.get("/api/archive/operations")
+    def get_archive_operations() -> dict[str, Any]:
+        return main_vm.archive_ops_vm.get_operations_overview()
+
+    @app.post("/api/archive/scans")
+    def start_background_archive_scan(
+        req: Optional[ArchiveScanStartRequest] = Body(default=None),
+    ) -> Any:
+        from services.archive_watcher_service import WorkerLockConflictError
+
+        dirs = req.directories if (req and req.directories) else None
+        kind = req.run_kind if req else "initial_scan"
+        try:
+            return main_vm.archive_ops_vm.start_background_scan(directories=dirs, run_kind=kind)
+        except WorkerLockConflictError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "error": "worker_lock_conflict",
+                    "lock_conflict": True,
+                    "worker": exc.worker_state,
+                },
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.get("/api/archive/runs/{run_id}")
+    def get_archive_run_detail(run_id: str) -> dict[str, Any]:
+        run = main_vm.archive_ops_vm.get_run_detail(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Arşiv çalışması bulunamadı.")
+        return run
+
+    @app.get("/api/archive/sources")
+    def list_archive_sources() -> list[dict[str, Any]]:
+        return main_vm.archive_ops_vm.get_operations_overview().get("sources", [])
+
+    @app.post("/api/archive/sources")
+    def register_archive_source(req: ArchiveSourceRequest) -> dict[str, Any]:
+        return main_vm.archive_ops_vm.register_source(
+            req.path,
+            name=req.name,
+            source_id=req.source_id,
+            watch_enabled=req.watch_enabled,
+            read_only=req.read_only,
+        )
+
+    @app.post("/api/archive/sources/{source_id}/reconcile")
+    def reconcile_archive_source(source_id: str) -> Any:
+        from services.archive_watcher_service import WorkerLockConflictError
+
+        try:
+            return main_vm.archive_ops_vm.reconcile_sources(source_id=source_id)
+        except WorkerLockConflictError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "error": "worker_lock_conflict",
+                    "lock_conflict": True,
+                    "worker": exc.worker_state,
+                },
+            )
+
+    @app.post("/api/archive/watcher/reconcile")
+    def reconcile_all_archive_sources() -> Any:
+        from services.archive_watcher_service import WorkerLockConflictError
+
+        try:
+            return main_vm.archive_ops_vm.reconcile_sources(source_id=None)
+        except WorkerLockConflictError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "error": "worker_lock_conflict",
+                    "lock_conflict": True,
+                    "worker": exc.worker_state,
+                },
+            )
+
+    @app.post("/api/archive/queue/{item_id}/retry")
+    def retry_archive_queue_item(item_id: int) -> dict[str, Any]:
+        try:
+            return main_vm.archive_ops_vm.retry_queue_item(item_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/archive/queue/retry-failed")
+    def retry_failed_archive_queue_items() -> dict[str, Any]:
+        return main_vm.archive_ops_vm.retry_failed_items()
+
     @app.post("/api/query")
     def query_archive(req: QueryRequest) -> dict[str, Any]:
         return main_vm.query_vm.ask(
@@ -514,7 +663,7 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.post("/api/assistant/stream")
-    async def stream_general_assistant(req: AssistantRequest) -> StreamingResponse:
+    async def stream_general_assistant(req: AssistantRequest, request: Request) -> StreamingResponse:
         def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
             kw: dict[str, Any] = {
                 "question": req.question,
@@ -532,7 +681,7 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
                 kw["cancel_event"] = cancel_event
             return main_vm.query_vm.stream_assistant(**kw)
 
-        return _ndjson_streaming_response(_make_iter)
+        return _ndjson_streaming_response(_make_iter, request=request)
 
     @app.get("/api/chats")
     def list_chats() -> list[dict[str, Any]]:
@@ -562,8 +711,36 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         return session
 
     @app.delete("/api/chats/{session_id}")
-    def delete_chat(session_id: str) -> dict[str, Any]:
-        ok = main_vm.query_vm.delete_chat_session(session_id)
+    def delete_chat(session_id: str) -> Any:
+        import sqlite3
+        from models.catalog_model import CatalogBusyError, is_sqlite_lock_error
+
+        try:
+            ok = main_vm.query_vm.delete_chat_session(session_id)
+        except CatalogBusyError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": str(exc),
+                    "error_code": "database_busy",
+                    "retryable": True,
+                    "retry_after": 2,
+                },
+                headers={"Retry-After": "2"},
+            )
+        except sqlite3.Error as exc:
+            if is_sqlite_lock_error(exc):
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": "Veritabanı yazma kilidi geçici olarak meşgul; sohbet silme işlemi birkaç saniye sonra yeniden denenebilir.",
+                        "error_code": "database_busy",
+                        "retryable": True,
+                        "retry_after": 2,
+                    },
+                    headers={"Retry-After": "2"},
+                )
+            raise HTTPException(status_code=500, detail=f"Sohbet silinirken veritabanı hatası oluştu: {exc}") from exc
         if not ok:
             raise HTTPException(status_code=404, detail="Sohbet oturumu bulunamadı.")
         return {"deleted": True, "session_id": session_id}
@@ -834,8 +1011,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         return [d for d in docs if d.get("health_status") != "healthy"]
 
     @app.get("/api/jobs/overview")
-    def get_jobs_overview() -> dict[str, Any]:
-        return main_vm.jobs_vm.get_queue_overview()
+    def get_jobs_overview(doc_limit: int = 120, doc_filter: Optional[str] = None) -> dict[str, Any]:
+        return main_vm.jobs_vm.get_queue_overview(doc_limit=doc_limit, doc_filter=doc_filter)
 
     @app.get("/api/jobs/model-status")
     def get_local_model_status() -> dict[str, Any]:
@@ -844,6 +1021,10 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
     @app.get("/api/jobs/model")
     def get_jobs_model_settings() -> dict[str, Any]:
         return main_vm.jobs_vm.get_model_settings()
+
+    @app.get("/api/jobs/model/preview")
+    def preview_jobs_model_transition(model: Optional[str] = None) -> dict[str, Any]:
+        return main_vm.jobs_vm.preview_model_transition(target_model=model)
 
     @app.post("/api/jobs/model")
     def configure_jobs_model_settings(req: LocalModelConfigRequest) -> dict[str, Any]:
@@ -1016,6 +1197,27 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             )
 
         return _ndjson_streaming_response(_make_iter)
+
+    @app.get("/api/person-table/{task_id}")
+    def get_person_table_status(task_id: str) -> dict[str, Any]:
+        info = main_vm.query_vm.get_person_table_state(task_id)
+        if info is None:
+            raise HTTPException(status_code=404, detail="Kişi listesi tablo görevi bulunamadı.")
+        return info
+
+    @app.post("/api/person-table/{task_id}/resume")
+    async def resume_person_table_stream(task_id: str, request: Request) -> StreamingResponse:
+        info = main_vm.query_vm.get_person_table_state(task_id)
+        if info is None:
+            raise HTTPException(status_code=404, detail="Kişi listesi tablo görevi bulunamadı.")
+
+        def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            return main_vm.query_vm.stream_resume_person_table(
+                task_id,
+                cancel_event=cancel_event,
+            )
+
+        return _ndjson_streaming_response(_make_iter, request=request)
 
     return app
 

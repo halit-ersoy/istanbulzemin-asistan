@@ -553,7 +553,8 @@ def test_local_model_listing_and_switching_with_thinking_toggle(tmp_path: Path, 
         assert body["active_model"] == "qwen3:4b-instruct"
         assert body["think_enabled"] is True
         assert main_vm.engine.provider.ollama_model == "qwen3:4b-instruct"
-        assert main_vm.engine.ollama.llm_model == "qwen3:4b-instruct"
+        # Derin analiz modeli sohbet modeli değişikliğinden etkilenmemelidir
+        assert main_vm.engine.ollama.llm_model == "qwen3.5:4b"
 
         # Runtime çözümü think_enabled=True ile ölçeklenmeli
         resolved_m, allow_think, num_ctx, num_predict, _, _ = main_vm.engine.provider._resolve_ollama_runtime()
@@ -1040,7 +1041,113 @@ def test_open_tc_display_and_conflict_asks_user_without_suppressing_draft(tmp_pa
         )
         assert ans_res["completed"] is True
         assert ans_res["payload"]["status"] == "completed"
+        main_vm.close()
         assert "Taslak değerleriyle kalsın" in ans_res["payload"]["answer_text"]
     finally:
         main_vm.close()
 
+
+
+
+def test_pdf_definition_question_does_not_trigger_file_nudge(tmp_path: Path):
+    """Karar B1: PDF tanim sorusunda dogrudan yanit kabul edilmeli; format sozcugu dosya istegi sayilmamali."""
+    archive = tmp_path / "archive"
+    archive.mkdir()
+
+    main_vm = MainViewModel(
+        allowed_roots=[archive],
+        db_path=tmp_path / "pdf_def_test.db",
+        allow_cloud_for_internal=True,
+        allow_cloud_for_confidential=True,
+    )
+    try:
+        main_vm.query_vm.assistant_service.web_search.search_and_extract = MagicMock(return_value=[])
+        turn_counter = {"n": 0}
+
+        def fake_def_stream(prompt, **kwargs):
+            turn_counter["n"] += 1
+            yield {"type": "token", "delta": "PDF, yani Portable Document Format'tir. Dijital belge bicimidir."}
+
+        main_vm.engine.provider.stream_ollama_api = fake_def_stream
+        app = create_app(main_vm)
+        client = TestClient(app)
+
+        res = client.post(
+            "/api/assistant/stream",
+            json={
+                "question": "PDF ne demek?",
+                "prefer_cloud": False,
+                "allow_web_search": False,
+                "allow_archive_search": False,
+            },
+        )
+        assert res.status_code == 200
+        events = [json.loads(line) for line in res.text.splitlines() if line.strip()]
+        done_payload = events[-1]["payload"]
+        assert turn_counter["n"] == 1
+        assert done_payload["executed_scripts"] == []
+        assert "Portable Document Format" in done_payload["answer_text"]
+        assert done_payload["status"] in {"completed", "partial"}
+    finally:
+        main_vm.close()
+
+
+def test_person_research_partial_then_independent_clock_completes(tmp_path: Path):
+    """Kisiler arastirmasi kismi kalabilir; baglamsiz saat araci ayni turda tamamlanmali."""
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "personel.md").write_text("# Personel\nHalit Ersoy: 11537478422\n", encoding="utf-8")
+
+    main_vm = MainViewModel(
+        allowed_roots=[archive],
+        db_path=tmp_path / "pdf_def_person_test.db",
+        allow_cloud_for_internal=True,
+        allow_cloud_for_confidential=True,
+    )
+    try:
+        main_vm.query_vm.assistant_service.web_search.search_and_extract = MagicMock(return_value=[])
+        main_vm.query_vm.assistant_service.python_executor.desktop_dir = tmp_path / "Desktop"
+        main_vm.query_vm.assistant_service.pdf_export.desktop_dir = tmp_path / "Desktop"
+
+        def fake_multi(prompt, **kwargs):
+            if "ARAÇ SONUCU" in prompt:
+                m_clk = re.search(r'"time_hh_mm":\s*"(\d{2}:\d{2})"', prompt)
+                hhmm = m_clk.group(1) if m_clk else "12:42"
+                yield {
+                    "type": "token",
+                    "delta": f"Halit Ersoy için arşiv taraması kısmi sonuç verdi. Sistem saati şu an {hhmm}.",
+                }
+                return
+            yield {
+                "type": "token",
+                "delta": json.dumps({"tool": "research_person_profiles", "args": {"question": "Halit Ersoy kimdir?", "persons": ["Halit Ersoy"]}}),
+            }
+            yield {"type": "token", "delta": json.dumps({"tool": "get_current_time", "args": {"timezone": "Europe/Istanbul"}})}
+
+        main_vm.engine.provider.stream_ollama_api = fake_multi
+        app = create_app(main_vm)
+        client = TestClient(app)
+
+        res = client.post(
+            "/api/assistant/stream",
+            json={
+                "question": "Halit Ersoy kimdir ve su an saat kac?",
+                "prefer_cloud": False,
+                "allow_web_search": False,
+                "allow_archive_search": True,
+            },
+        )
+        assert res.status_code == 200
+        events = [json.loads(line) for line in res.text.splitlines() if line.strip()]
+        done_events = [e for e in events if e.get("type") == "done"]
+        assert len(done_events) == 1, f"Akista tek bir dis done event olmali, gelen={len(done_events)}"
+        done_payload = done_events[0]["payload"]
+        coverage = done_payload.get("coverage") or {}
+        plan = coverage.get("execution_plan") or {}
+        tools_used = set(plan.get("executed_tools") or done_payload.get("executed_tools") or [])
+        assert "research_person_profiles" in tools_used
+        assert "get_current_time" in tools_used
+        assert "12:" in done_payload["answer_text"] or ":" in done_payload["answer_text"]
+        assert done_payload.get("executed_scripts") == []
+    finally:
+        main_vm.close()

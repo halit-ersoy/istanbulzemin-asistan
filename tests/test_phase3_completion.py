@@ -215,13 +215,289 @@ def test_boundary_aware_segmentation_keeps_numbers_intact(engine):
 
 def test_empty_body_section_skips_model_without_prompt_leakage(engine):
     c = engine.catalog._conn
+    # 1) Heading-only meaningful title must reach the model cleanly without prompt leakage
     c.execute("UPDATE sections SET title='1. Hayat sigorta primleri,', content=''")
     c.commit()
-    engine.ollama.generate_structured_json = MagicMock(side_effect=AssertionError('Model should not be called on empty body'))
+    engine.ollama.generate_structured_json = MagicMock(
+        return_value=dict(summary='1. Hayat sigorta primleri, kapsamındadır.', key_concepts=[], key_amounts=[], key_dates=[])
+    )
     assert engine.deep_index_service.process_pending_jobs(1)['succeeded_count'] == 1
-    prof = c.execute('SELECT summary, analysis_state, exceptions_notes_json FROM section_profiles').fetchone()
+    assert engine.ollama.generate_structured_json.call_count == 1
+    prof = c.execute('SELECT summary, analysis_state, production_method, exceptions_notes_json FROM section_profiles').fetchone()
     assert prof['analysis_state'] == 'model_generated'
+    assert prof['production_method'] == 'llm_single'
     assert '1. Hayat sigorta primleri,' in prof['summary']
     assert prof['exceptions_notes_json'] == '[]'
+
+    # 2) Truly empty source (empty title, empty body, no cells, healthy doc) skips model as empty_verified
+    v2 = engine.deep_index_service.prepare_model_version('digest-empty-check')
+    c.execute("UPDATE sections SET title='', content='   '")
+    c.commit()
+    engine.ollama.generate_structured_json = MagicMock(side_effect=AssertionError('Model should not be called on truly empty section'))
+    assert engine.deep_index_service.process_pending_jobs(1)['succeeded_count'] == 1
+    prof_empty = c.execute(
+        'SELECT analysis_state, production_method FROM section_profiles WHERE index_version_id=?',
+        (v2,),
+    ).fetchone()
+    assert prof_empty['analysis_state'] == 'empty_verified'
+    assert prof_empty['production_method'] == 'empty_verified'
+
+
+
+def test_default_deep_analysis_model_is_qwen35_4b(monkeypatch):
+    from pathlib import Path
+    from models.settings_model import DEFAULT_DEEP_ANALYSIS_MODEL
+
+    assert DEFAULT_DEEP_ANALYSIS_MODEL == 'qwen3.5:4b'
+    monkeypatch.delenv('ISTANBULZEMIN_LLM_MODEL', raising=False)
+    assert OllamaModel().llm_model == 'qwen3.5:4b'
+    monkeypatch.setenv('ISTANBULZEMIN_LLM_MODEL', '   ')
+    assert OllamaModel().llm_model == 'qwen3.5:4b'
+
+    root = Path(__file__).resolve().parents[1]
+    antigravity_text = (root / 'antigravity.bat').read_text(encoding='utf-8')
+    assert 'ISTANBULZEMIN_LLM_MODEL=qwen3.5:4b' in antigravity_text
+    assert 'qwen3:4b-instruct' not in antigravity_text
+
+    derin_text = (root / 'Derin-Analiz.bat').read_text(encoding='utf-8')
+    assert 'max_seconds=None' in derin_text
+    assert 'main_vm.close()' in derin_text
+
+
+def test_enqueue_and_ingest_follow_active_index_version_after_prepare(tmp_path):
+    from viewmodels.main_viewmodel import MainViewModel
+
+    root = tmp_path / 'archive'
+    root.mkdir()
+    (root / 'doc1.md').write_text('# Bölüm 1\nTemel kazı 12500 TL.\n', encoding='utf-8')
+    vm = MainViewModel(allowed_roots=[root], db_path=tmp_path / 'catalog.db')
+    try:
+        vm.engine.scan_and_index([root])
+        v1_jobs_before = vm.engine.catalog._conn.execute(
+            'SELECT COUNT(*) FROM processing_jobs WHERE index_version_id=1'
+        ).fetchone()[0]
+        v2 = vm.engine.deep_index_service.prepare_model_version('digest-qwen35')
+        assert v2 != 1
+        assert vm.engine.catalog.get_current_index_version_id() == v2
+
+        # Enqueue must NOT create duplicate jobs under index_version_id=1 or v2, while preserving v1 history
+        enq = vm.jobs_vm.enqueue_unindexed_documents()
+        assert enq['enqueued_jobs'] == 0
+        v1_jobs_after = vm.engine.catalog._conn.execute(
+            'SELECT COUNT(*) FROM processing_jobs WHERE index_version_id=1'
+        ).fetchone()[0]
+        assert v1_jobs_after == v1_jobs_before
+        active_vers = [
+            r['index_version_id'] for r in vm.engine.catalog.get_pending_jobs(limit=50)
+        ]
+        assert active_vers and set(active_vers) == {v2}
+
+        # Newly ingested document after prepare_model_version must target v2 and run cleanly
+        (root / 'doc2.md').write_text('# Bölüm A\nSüre 30 gün, bedel 5000 TL.\n', encoding='utf-8')
+        vm.engine.scan_and_index([root])
+        def _grounded_mock(prompt, json_schema, fallback_data=None):
+            text = 'Kaynak özeti: 30 gün, 5000 TL.' if '5000' in prompt else 'Kaynak özeti: 12500 TL.'
+            return {
+                key: ([] if spec['type'] == 'array' else (False if spec['type'] == 'boolean' else text))
+                for key, spec in json_schema['properties'].items()
+            }
+
+        vm.engine.ollama.generate_structured_json = MagicMock(side_effect=_grounded_mock)
+        stats = vm.engine.deep_index_service.process_pending_jobs(batch_size=20)
+        assert stats['failed_count'] == 0
+        assert vm.engine.catalog.get_job_counts(active_only=True)['pending'] == 0
+    finally:
+        vm.close()
+
+
+def test_skipped_section_does_not_block_document_profile(tmp_path):
+    root = tmp_path / 'archive'
+    root.mkdir()
+    (root / 'multi.md').write_text(
+        '# Başlık\n\n## 1. Birinci Bölüm\nİlk kısım 100 TL.\n\n## 2. Eksik Bölüm\nİkinci kısım 200 TL.\n',
+        encoding='utf-8',
+    )
+    e = EngineModel(SecurityPolicy(allowed_roots=[root]), tmp_path / 'catalog.db')
+    try:
+        e.scan_and_index([root])
+        c = e.catalog._conn
+        sec_jobs = c.execute(
+            "SELECT id, section_db_id FROM processing_jobs WHERE job_type='section_profile' ORDER BY id"
+        ).fetchall()
+        assert len(sec_jobs) >= 2
+        # Simulate last section missing in sections / skipped
+        c.execute("UPDATE processing_jobs SET status='skipped', error_message='Atlandı' WHERE id=?", (sec_jobs[-1]['id'],))
+        c.commit()
+
+        def _grounded_multi(prompt, json_schema, fallback_data=None):
+            text = 'İlk kısım 100 TL özetidir.' if '100' in prompt else 'Belge başlık bölümü.'
+            return {
+                key: ([] if spec['type'] == 'array' else (False if spec['type'] == 'boolean' else text))
+                for key, spec in json_schema['properties'].items()
+            }
+
+        e.ollama.generate_structured_json = MagicMock(side_effect=_grounded_multi)
+        res = e.deep_index_service.process_pending_jobs(batch_size=20)
+        assert res['failed_count'] == 0
+        doc_job = c.execute("SELECT status FROM processing_jobs WHERE job_type='document_profile'").fetchone()
+        assert doc_job['status'] == 'completed'
+    finally:
+        e.close()
+
+
+def test_deep_index_preserves_metadata_in_normalized_summary(engine):
+    c = engine.catalog._conn
+    c.execute("UPDATE document_profiles SET related_project_codes_json='[\"IZM-2026-77\"]'")
+    c.commit()
+
+    def _fake(prompt, json_schema, fallback_data=None):
+        if 'summary' in json_schema['properties']:
+            return {
+                'summary': 'Temel inşaatı 45 gün sürer. Bedel 12500 TL.',
+                'key_concepts': ['Kazık İmalatı'],
+                'key_amounts': ['12500 TL'],
+                'key_dates': ['45 gün'],
+            }
+        return {
+            'document_type': 'Sözleşme',
+            'subject': 'Fikirtepe İksa İşi',
+            'purpose': 'Temel güvenliği',
+            'scope': 'Fore kazık imalatı',
+            'overall_summary': 'Bedel 12500 TL ve süre 45 gündür.',
+            'key_entities': ['Anadolu Yapı'],
+        }
+
+    engine.ollama.generate_structured_json = MagicMock(side_effect=_fake)
+    res = engine.deep_index_service.process_pending_jobs(batch_size=10)
+    assert res['failed_count'] == 0
+
+    sp_norm = c.execute('SELECT normalized_summary FROM section_profiles').fetchone()[0]
+    assert 'kazik imalati' in sp_norm
+    assert 'is kapsami' in sp_norm
+
+    dp_norm = c.execute('SELECT normalized_summary FROM document_profiles').fetchone()[0]
+    assert 'fikirtepe iksa isi' in dp_norm
+    assert 'anadolu yapi' in dp_norm
+    assert 'izm-2026-77' in dp_norm
+
+
+def test_start_worker_cycle_passes_live_model_digest(tmp_path, monkeypatch):
+    from viewmodels.main_viewmodel import MainViewModel
+
+    vm = MainViewModel(allowed_roots=[tmp_path], db_path=tmp_path / 'digest_test.db')
+    try:
+        monkeypatch.setattr(vm.engine.ollama, 'is_available', lambda: True)
+        monkeypatch.setattr(vm.engine.ollama, 'readiness', lambda: {'ready': True, 'model_digest': 'sha256-live'})
+        captured = {}
+
+        def _fake_cycle(**kwargs):
+            captured.update(kwargs)
+            return {'total_processed': 0}
+
+        monkeypatch.setattr(vm.jobs_vm.worker, 'run_worker_cycle', _fake_cycle)
+        vm.jobs_vm.start_worker_cycle(max_jobs=10, max_seconds=None)
+        assert captured['model_digest'] == 'sha256-live'
+        assert captured['max_seconds'] is None
+    finally:
+        vm.close()
+
+
+def test_outer_quoted_evidence_quote_still_grounds_fact(tmp_path):
+    root = tmp_path / 'archive'
+    root.mkdir()
+    (root / 'quote.md').write_text('# Maliyet\nProje (B2): IZM-2025-901 bedeli 85000 TL.\n', encoding='utf-8')
+    e = EngineModel(SecurityPolicy(allowed_roots=[root]), tmp_path / 'catalog.db')
+    try:
+        e.scan_and_index([root])
+
+        def _fake(prompt, json_schema, fallback_data=None):
+            if 'summary' in json_schema['properties']:
+                return {
+                    'summary': 'IZM-2025-901 bedeli 85000 TL.',
+                    'key_concepts': ['Maliyet'],
+                    'key_amounts': ['85000 TL'],
+                    'key_dates': [],
+                    'exceptions_and_notes': [],
+                    'facts': [
+                        {
+                            'kind': 'project_code',
+                            'value': 'IZM-2025-901',
+                            'evidence_quote': '"Proje (B2): IZM-2025-901"',
+                        }
+                    ],
+                }
+            return {
+                'document_type': 'Not',
+                'subject': 'Maliyet',
+                'purpose': 'Takip',
+                'scope': 'Proje bedeli',
+                'overall_summary': 'IZM-2025-901 bedeli 85000 TL.',
+                'key_entities': ['IZM-2025-901'],
+            }
+
+        e.ollama.generate_structured_json = MagicMock(side_effect=_fake)
+        res = e.deep_index_service.process_pending_jobs(batch_size=10)
+        assert res['failed_count'] == 0
+        ev = e.catalog._conn.execute('SELECT accepted, fact_id FROM analysis_evidence').fetchall()
+        assert len(ev) == 1
+        assert ev[0]['accepted'] == 1
+        assert ev[0]['fact_id'] is not None
+    finally:
+        e.close()
+
+
+def test_ungrounded_numbers_in_section_arrays_are_filtered(tmp_path):
+    root = tmp_path / 'archive'
+    root.mkdir()
+    (root / 'clean.md').write_text('# Rapor\nStandart deney sonucu 42 darbedir.\n', encoding='utf-8')
+    e = EngineModel(SecurityPolicy(allowed_roots=[root]), tmp_path / 'catalog.db')
+    try:
+        e.scan_and_index([root])
+
+        def _fake(prompt, json_schema, fallback_data=None):
+            if 'summary' in json_schema['properties']:
+                return {
+                    'summary': 'Ortalama 42 darbe ölçüldü.',
+                    'key_concepts': ['Deney sonucu', 'Uydurma 999 kavram'],
+                    'key_amounts': ['%75', '42 darbe'],
+                    'key_dates': ['4 gün'],
+                    'exceptions_and_notes': ['100 TL ek maliyet'],
+                    'facts': [],
+                }
+            assert '%75' not in prompt
+            assert '100 TL' not in prompt
+            assert '4 gün' not in prompt
+            return {
+                'document_type': 'Rapor',
+                'subject': 'Arazi Deneyi',
+                'purpose': 'Sonuç',
+                'scope': 'Deney',
+                'overall_summary': 'Ortalama 42 darbe ölçüldü.',
+                'key_entities': ['Arazi Deneyi'],
+            }
+
+        e.ollama.generate_structured_json = MagicMock(side_effect=_fake)
+        res = e.deep_index_service.process_pending_jobs(batch_size=10)
+        assert res['failed_count'] == 0
+        sp = e.catalog._conn.execute(
+            'SELECT key_concepts_json, key_amounts_json, key_dates_json, exceptions_notes_json FROM section_profiles'
+        ).fetchone()
+        assert sp['key_concepts_json'] == '["Deney sonucu"]'
+        assert sp['key_amounts_json'] == '["42 darbe"]'
+        assert sp['key_dates_json'] == '[]'
+        assert sp['exceptions_notes_json'] == '[]'
+    finally:
+        e.close()
+
+
+def test_numeric_grounding_accepts_turkish_scale_words_when_exact_value_exists():
+    from services.answer_validation import require_numeric_grounding, unsupported_numbers
+
+    assert unsupported_numbers('Toplam tutar 85 bin liradır.', 'Tutar_TL: 85000') == []
+    assert unsupported_numbers('Proje bedeli 2,5 milyon TL.', 'Bedel: 2.500.000 TL') == []
+    assert unsupported_numbers('Toplam tutar 84 bin liradır.', 'Tutar_TL: 85000') == ['84']
+    require_numeric_grounding('Toplam 85 bin TL ve tarih 15.03.2025.', '85.000 TL 15.03.2025')
+
+
 
 

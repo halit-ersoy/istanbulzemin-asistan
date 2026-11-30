@@ -23,7 +23,19 @@ class ScanViewModel:
         progress_callback: Any = None,
         use_remote_embeddings: bool = True,
     ) -> dict[str, Any]:
+        from datetime import datetime, timezone
+        from services.archive_watcher_service import ArchiveWatcherService
+
         paths = [Path(p) for p in target_dirs]
+        ArchiveWatcherService(self.engine).sync_allowed_roots_to_sources(self.engine.catalog)
+        run = self.engine.catalog.create_archive_run(
+            run_kind="initial_scan",
+            roots=[str(p.resolve()) for p in paths],
+            vector_profile_name=(getattr(self.engine, "runtime_profile", {}) or {}).get("profile_name"),
+            vector_model=getattr(self.engine.ollama, "embedding_model", None),
+            status="running",
+        )
+        run_id = str(run["run_id"])
         kwargs: dict[str, Any] = {}
         if progress_callback is not None:
             kwargs["progress_callback"] = progress_callback
@@ -31,10 +43,68 @@ class ScanViewModel:
             kwargs["use_remote_embeddings"] = False
         report = self.engine.scan_and_index(paths, **kwargs)
         self.last_inventory = report
+        now_iso = datetime.now(timezone.utc).isoformat()
+        total = int(report.total_files)
+        ready = sum(
+            1
+            for r in report.records
+            if r.health_status.value in {"healthy", "partial_ocr"}
+        )
+        skipped = sum(
+            1
+            for r in report.records
+            if r.health_status.value in {"unsupported", "empty"}
+        )
+        failed = sum(
+            1
+            for r in report.records
+            if r.health_status.value in {"corrupted", "encrypted", "access_denied"}
+        )
+        walk_errors = list(getattr(report, "walk_errors", []) or [])
+        failed_total = failed + len(walk_errors)
+        has_partial_walk = len(walk_errors) > 0
+        self.engine.catalog.update_archive_run(
+            run_id,
+            status="completed_with_errors" if failed_total > 0 else "completed",
+            discovery_complete=1,
+            discovered_files=total,
+            total_files=total + len(walk_errors),
+            processed_files=total + len(walk_errors),
+            succeeded_files=ready,
+            skipped_files=skipped,
+            failed_files=failed_total,
+            current_stage="partial_access" if has_partial_walk else "done",
+            eta_note=(
+                f"Eksik tarama ({len(walk_errors)} klasör/dosya erişim hatası); sağlam kayıtlar korundu"
+                if has_partial_walk
+                else "Tamamlandı"
+            ),
+            error_message=walk_errors[0].get("error") if has_partial_walk else None,
+            finished_at=now_iso,
+        )
+        for p in paths:
+            sid = self.engine.catalog.resolve_source_id_for_path(p)
+            if sid:
+                if has_partial_walk:
+                    self.engine.catalog.update_archive_source_state(
+                        sid,
+                        status="partial",
+                        last_scan_at=now_iso,
+                        last_error=f"Kısmi erişim hatası ({len(walk_errors)}): {walk_errors[0].get('error', '')}",
+                    )
+                else:
+                    self.engine.catalog.update_archive_source_state(
+                        sid,
+                        status="online",
+                        last_scan_at=now_iso,
+                        last_success_scan_at=now_iso,
+                        last_error=None,
+                    )
         return self.format_inventory_summary(report)
 
     @staticmethod
     def format_inventory_summary(report: ArchiveInventoryReport) -> dict[str, Any]:
+        walk_errors = list(getattr(report, "walk_errors", []) or [])
         return {
             "scanned_at": report.scanned_at,
             "root_paths": report.root_paths,
@@ -47,4 +117,7 @@ class ScanViewModel:
             "by_health_status": report.by_health_status,
             "problematic_file_count": len(report.problematic_files),
             "problematic_files": [asdict(r) for r in report.problematic_files],
+            "walk_error_count": len(walk_errors),
+            "walk_errors": walk_errors,
+            "partial_scan": len(walk_errors) > 0,
         }

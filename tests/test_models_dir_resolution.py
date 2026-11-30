@@ -283,14 +283,20 @@ def test_model_max_context_show_cache_and_auto_expansion_up_to_256k(monkeypatch)
 
     monkeypatch.setattr("httpx.post", fake_generate_post)
     _mp_setattr(monkeypatch, ollama, "is_available", lambda: True)
+    # Varsayılan qwen3.5:4b modeli 131072 tavanıyla 90k istemde 65536 bağlama büyümeli
+    res_q35 = ollama.generate_structured_json("A" * 90000, {"type": "object"})
+    assert res_q35 == {"ok": True}
+    assert captured_gen[0]["options"]["num_ctx"] == 65536
+
+    _mp_setattr(monkeypatch, ollama, "llm_model", "qwen3:8b")
     res_q8 = ollama.generate_structured_json("A" * 90000, {"type": "object"})
     assert res_q8 == {"ok": True}
-    assert captured_gen[0]["options"]["num_ctx"] == 40960
+    assert captured_gen[1]["options"]["num_ctx"] == 40960
 
     _mp_setattr(monkeypatch, ollama, "llm_model", "qwen3.6:35b-a3b")
     res_json = ollama.generate_structured_json("A" * 180000, {"type": "object"})
     assert res_json == {"ok": True}
-    assert captured_gen[1]["options"]["num_ctx"] >= 65536
+    assert captured_gen[2]["options"]["num_ctx"] >= 65536
 
 
 def test_model_pull_stream_cli_fallback_and_delete_endpoints(tmp_path: Path, monkeypatch):

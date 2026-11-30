@@ -178,9 +178,10 @@ def relations_env():
             sections=[sec2],
         )
 
+        doc2_v = int(catalog.get_active_document_version(doc2_id)["id"])
         card2_doc = DocumentProfileCard(
             doc_id=doc2_id,
-            version_id=1,
+            version_id=doc2_v,
             index_version_id=1,
             document_type="İksa Sözleşmesi",
             subject="Kadıköy İksa ve Fore Kazık Sözleşmesi",
@@ -194,7 +195,7 @@ def relations_env():
 
         card2_sec = SectionProfileCard(
             doc_id=doc2_id,
-            version_id=1,
+            version_id=doc2_v,
             index_version_id=1,
             section_db_id=2,
             section_id="SEC-02",
@@ -258,10 +259,11 @@ def relations_env():
             embeddings=[ollama.embed_text(c.text) for c in chunks3],
             sections=[sec3],
         )
+        doc3_v = int(catalog.get_active_document_version(doc3_id)["id"])
 
         card3_doc = DocumentProfileCard(
             doc_id=doc3_id,
-            version_id=1,
+            version_id=doc3_v,
             index_version_id=1,
             document_type="İlerleme Raporu",
             subject="Kadıköy İlerleme Raporu No 1",
@@ -275,7 +277,7 @@ def relations_env():
 
         card3_sec = SectionProfileCard(
             doc_id=doc3_id,
-            version_id=1,
+            version_id=doc3_v,
             index_version_id=1,
             section_db_id=3,
             section_id="SEC-03",
@@ -500,13 +502,14 @@ def test_faz7_08_turkish_dates_and_budget_exceeded_discrepancy(tmp_path):
             cells=[], embeddings=[],
             sections=[DocumentSection(section_id="S2", title="S2", level=1, element_type=StructuralElementType.HEADING, page_start=1, page_end=1, char_start=0, char_end=30, content="Proje SOZ-2026-10", parent_section_id=None, section_path="S2")],
         )
+        d2_v = int(catalog.get_active_document_version(d2)["id"])
         catalog.save_document_profile(DocumentProfileCard(
-            doc_id=d2, version_id=1, index_version_id=1, document_type="Hakediş Raporu",
+            doc_id=d2, version_id=d2_v, index_version_id=1, document_type="Hakediş Raporu",
             subject="Hakediş", purpose="Ödeme", scope="SOZ-2026-10", overall_summary="Hakediş",
             related_project_codes=["SOZ-2026-10"],
         ))
         catalog.save_section_profile(SectionProfileCard(
-            doc_id=d2, version_id=1, index_version_id=1, section_db_id=2, section_id="S2",
+            doc_id=d2, version_id=d2_v, index_version_id=1, section_db_id=2, section_id="S2",
             section_title="Tutar", section_path="Tutar", page_start=1, page_end=1, char_start=0, char_end=30,
             summary="Hakediş tutarı 3.850.000,50 TL", key_amounts=["3.850.000,50 TL"], key_dates=["20.01.2026"],
         ))

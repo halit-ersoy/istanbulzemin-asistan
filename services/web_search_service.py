@@ -276,6 +276,20 @@ class WebSearchService:
         self.max_bytes = max(1024, int(max_bytes))
         self.dns_resolver = dns_resolver
         self.transport = transport
+        self.last_search_meta: dict[str, Any] = {
+            "status": "ok",
+            "error": "",
+            "result_count": 0,
+        }
+
+    @staticmethod
+    def _classify_search_error(err_val: Any) -> str:
+        low = str(err_val or "").lower()
+        if not low:
+            return "error"
+        if any(k in low for k in ("timeout", "timed out", "readtimeout", "connecttimeout", "zaman asim")):
+            return "timeout"
+        return "error"
 
     def _build_pinned_client(
         self,
@@ -530,6 +544,7 @@ class WebSearchService:
                 status = resp.status_code
                 html_text = resp.text or ""
                 accessed_at = _utc_now_iso()
+                req_err = "" if status == 200 else f"http_{status}"
             else:
                 res = self._request_controlled(
                     "POST",
@@ -540,7 +555,10 @@ class WebSearchService:
                 status = int(res["status_code"])
                 html_text = str(res["text"] or "")
                 accessed_at = str(res["accessed_at"] or _utc_now_iso())
+                req_err = str(res.get("error") or "")
 
+            if req_err and status != 200:
+                self._provider_outcomes.append((self._classify_search_error(req_err), req_err))
             if status != 200 or not html_text:
                 return []
             doc = lxml_html.fromstring(html_text)
@@ -566,8 +584,11 @@ class WebSearchService:
                     )
                 if len(results) >= max_results:
                     break
+            self._provider_outcomes.append(("ok" if results else "not_found", ""))
             return results
-        except Exception:
+        except Exception as exc:
+            err_s = str(exc) or exc.__class__.__name__
+            self._provider_outcomes.append((self._classify_search_error(err_s), err_s))
             return []
 
     def _search_duckduckgo_lite(self, query: str, max_results: int = 5) -> list[dict[str, str]]:
@@ -585,6 +606,7 @@ class WebSearchService:
                 status = resp.status_code
                 html_text = resp.text or ""
                 accessed_at = _utc_now_iso()
+                req_err = "" if status == 200 else f"http_{status}"
             else:
                 res = self._request_controlled(
                     "POST",
@@ -595,7 +617,10 @@ class WebSearchService:
                 status = int(res["status_code"])
                 html_text = str(res["text"] or "")
                 accessed_at = str(res["accessed_at"] or _utc_now_iso())
+                req_err = str(res.get("error") or "")
 
+            if req_err and status != 200:
+                self._provider_outcomes.append((self._classify_search_error(req_err), req_err))
             if status != 200 or not html_text:
                 return []
             doc = lxml_html.fromstring(html_text)
@@ -618,8 +643,11 @@ class WebSearchService:
                     )
                 if len(results) >= max_results:
                     break
+            self._provider_outcomes.append(("ok" if results else "not_found", ""))
             return results
-        except Exception:
+        except Exception as exc:
+            err_s = str(exc) or exc.__class__.__name__
+            self._provider_outcomes.append((self._classify_search_error(err_s), err_s))
             return []
 
     def _search_wikipedia_tr(self, query: str, max_results: int = 3) -> list[dict[str, str]]:
@@ -643,6 +671,7 @@ class WebSearchService:
                     trust_env=False,
                 )
                 if resp.status_code != 200:
+                    self._provider_outcomes.append(("error", f"http_{resp.status_code}"))
                     return []
                 data = resp.json()
                 accessed_at = _utc_now_iso()
@@ -654,6 +683,8 @@ class WebSearchService:
                     headers=headers,
                 )
                 if int(res["status_code"]) != 200 or not res["text"]:
+                    req_err = str(res.get("error") or f"http_{res['status_code']}")
+                    self._provider_outcomes.append((self._classify_search_error(req_err), req_err))
                     return []
                 import json
 
@@ -677,14 +708,19 @@ class WebSearchService:
                             "accessed_at": accessed_at,
                         }
                     )
+            self._provider_outcomes.append(("ok" if out else "not_found", ""))
             return out
-        except Exception:
+        except Exception as exc:
+            err_s = str(exc) or exc.__class__.__name__
+            self._provider_outcomes.append((self._classify_search_error(err_s), err_s))
             return []
 
     def search(self, query: str, max_results: int = 5) -> list[dict[str, str]]:
         """Web araması yapar ve en alakalı herkese açık sonuçları döner."""
         clean_q = " ".join((query or "").split()).strip()
+        self._provider_outcomes: list[tuple[str, str]] = []
         if not clean_q:
+            self.last_search_meta = {"status": "not_found", "error": "", "result_count": 0}
             return []
 
         results = self._search_duckduckgo_html(clean_q, max_results=max_results)
@@ -700,7 +736,21 @@ class WebSearchService:
         for r in results:
             r.setdefault("source_type", "web")
             r.setdefault("accessed_at", _utc_now_iso())
-        return results[:max_results]
+
+        final = results[:max_results]
+        if final:
+            self.last_search_meta = {"status": "ok", "error": "", "result_count": len(final)}
+        else:
+            outcomes = getattr(self, "_provider_outcomes", [])
+            if any(st == "timeout" for st, _ in outcomes):
+                err_msg = next((msg for st, msg in outcomes if st == "timeout" and msg), "timeout")
+                self.last_search_meta = {"status": "timeout", "error": err_msg, "result_count": 0}
+            elif outcomes and all(st == "error" for st, _ in outcomes):
+                err_msg = next((msg for _, msg in outcomes if msg), "web_error")
+                self.last_search_meta = {"status": "error", "error": err_msg, "result_count": 0}
+            else:
+                self.last_search_meta = {"status": "not_found", "error": "", "result_count": 0}
+        return final
 
     def fetch_page(self, url: str, max_chars: int = 2400) -> dict[str, Any]:
         """Güvenli web sayfasından temizlenmiş ana metin özeti ile kaynak/zaman bilgisini döner."""
@@ -775,8 +825,16 @@ class WebSearchService:
         """Birden fazla web sorgusunu birleştirir, tekilleştirir ve üst sayfaların içeriğini okur."""
         merged: list[dict[str, Any]] = []
         seen_urls: set[str] = set()
+        query_metas: list[dict[str, Any]] = []
         for q in queries[:4]:
-            for item in self.search(q, max_results=max_results_per_query):
+            try:
+                found = self.search(q, max_results=max_results_per_query)
+                query_metas.append(dict(getattr(self, "last_search_meta", None) or {}))
+            except Exception as exc:
+                err_s = str(exc) or exc.__class__.__name__
+                query_metas.append({"status": self._classify_search_error(err_s), "error": err_s, "result_count": 0})
+                found = []
+            for item in found:
                 url = item["url"]
                 if url not in seen_urls:
                     seen_urls.add(url)
@@ -796,5 +854,49 @@ class WebSearchService:
                 item["accessed_at"] = page["accessed_at"]
                 item["source_type"] = "web"
                 fetched += 1
+
+        if merged:
+            self.last_search_meta = {"status": "ok", "error": "", "result_count": len(merged)}
+        elif any(m.get("status") == "timeout" for m in query_metas):
+            err_msg = next((m.get("error") for m in query_metas if m.get("status") == "timeout" and m.get("error")), "timeout")
+            self.last_search_meta = {"status": "timeout", "error": err_msg, "result_count": 0}
+        elif query_metas and all(m.get("status") == "error" for m in query_metas):
+            err_msg = next((m.get("error") for m in query_metas if m.get("error")), "web_error")
+            self.last_search_meta = {"status": "error", "error": err_msg, "result_count": 0}
+        else:
+            self.last_search_meta = {"status": "not_found", "error": "", "result_count": 0}
         return merged
+
+    def search_and_extract_with_status(
+        self,
+        queries: Sequence[str] | list[str],
+        max_results_per_query: int = 4,
+        fetch_top_pages: int = 2,
+    ) -> dict[str, Any]:
+        """Web arama sonuçlarını durum bilgisi (`ok`/`not_found`/`timeout`/`error`) ile döndürür."""
+        self.last_search_meta = {"status": "not_found", "error": "", "result_count": 0}
+        try:
+            items = self.search_and_extract(
+                queries,
+                max_results_per_query=max_results_per_query,
+                fetch_top_pages=fetch_top_pages,
+            )
+            meta = dict(getattr(self, "last_search_meta", None) or {})
+            st = meta.get("status") or ("ok" if items else "not_found")
+            if items:
+                st = "ok"
+            return {
+                "items": items,
+                "status": st,
+                "error": str(meta.get("error") or ""),
+            }
+        except Exception as exc:
+            err_s = str(exc) or exc.__class__.__name__
+            st = self._classify_search_error(err_s)
+            self.last_search_meta = {"status": st, "error": err_s, "result_count": 0}
+            return {
+                "items": [],
+                "status": st,
+                "error": err_s,
+            }
 

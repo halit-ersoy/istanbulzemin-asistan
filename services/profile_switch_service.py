@@ -1447,6 +1447,23 @@ def _copy_and_reembed_document_versions(
                 }
             )
 
+        effective_searchable_vid = (
+            target_active_ver_id
+            if int(f_doc.get("is_deleted") or 0) == 0
+            else None
+        )
+        if effective_searchable_vid is None and int(f_doc.get("is_deleted") or 0) == 0:
+            row_act = cur.execute(
+                "SELECT id FROM document_versions WHERE doc_id = ? AND is_active = 1 ORDER BY id DESC LIMIT 1",
+                (target_doc_id,),
+            ).fetchone()
+            effective_searchable_vid = int(row_act["id"]) if row_act else None
+        if not (target_vector_store is not None and target_vector_store.enabled):
+            cur.execute(
+                "UPDATE documents SET searchable_version_id = ? WHERE id = ?",
+                (effective_searchable_vid, target_doc_id),
+            )
+
     if target_vector_store is not None and target_vector_store.enabled:
         if qdrant_points:
             written = target_vector_store.upsert_points(qdrant_points, recreate_on_dim_mismatch=False)
@@ -1456,6 +1473,11 @@ def _copy_and_reembed_document_versions(
                 )
         if target_active_ver_id is not None:
             target_vector_store.delete_obsolete_doc_versions(target_doc_id, target_active_ver_id)
+        with _bypass_write_gate(), to_catalog.atomic():
+            to_catalog._conn.execute(
+                "UPDATE documents SET searchable_version_id = ? WHERE id = ?",
+                (effective_searchable_vid, target_doc_id),
+            )
 
     return {
         "file_path": f_doc["file_path"],

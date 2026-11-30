@@ -478,9 +478,13 @@ def test_b09_50_question_pilot_eval_with_predeclared_thresholds(tmp_path: Path):
 
         # Dosya üretimi soruları için gerçek PythonExecutorService + validate_output_file çalıştıran akış
         def assistant_file_stream(prompt, **kwargs):
+            from tests._mock_model_helpers import extract_prompt_sections
+
+            user_q, _ctx_b, _turn_suf = extract_prompt_sections(prompt)
+            norm_uq = normalize_turkish(user_q.lower())
             norm_p = normalize_turkish(prompt.lower())
             if "arac sonucu (run_python)" in norm_p:
-                if "xlsx" in norm_p or "excel" in norm_p:
+                if "xlsx" in norm_uq or "excel" in norm_uq:
                     yield {"type": "token", "delta": "IZ-2025-S01 verileri için doğrulanmış Excel raporu oluşturuldu (450.000 TL)."}
                 else:
                     yield {"type": "token", "delta": "IZ-2025-S01 verileri için doğrulanmış PDF raporu oluşturuldu (450.000 TL)."}
@@ -488,7 +492,7 @@ def test_b09_50_question_pilot_eval_with_predeclared_thresholds(tmp_path: Path):
             if "arac sonucu (search_archive)" not in norm_p:
                 yield {"type": "token", "delta": json.dumps({"tool": "search_archive", "args": {"query": "IZ-2025-S01 450.000"}})}
                 return
-            wants_xlsx = "excel" in norm_p or ".xlsx" in norm_p
+            wants_xlsx = "excel" in norm_uq or ".xlsx" in norm_uq
             if wants_xlsx:
                 code = (
                     "import os, openpyxl\n"
