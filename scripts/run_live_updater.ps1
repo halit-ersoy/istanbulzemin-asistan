@@ -37,7 +37,7 @@ $argsList = @(
     '--repo-dir', $resolvedRepo,
     '--remote', $Remote,
     '--branch', $Branch,
-    '--marker', $Marker,
+    "--marker=$Marker",
     '--state-file', $stateFile,
     '--log-file', $logFile,
     '--lock-file', $lockFile,

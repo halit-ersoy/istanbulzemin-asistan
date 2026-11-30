@@ -832,7 +832,7 @@ class ArchiveWatcherService:
             recovery = self.engine.catalog.recover_interrupted_archive_runs_and_queue()
             vector_cleanup = self._run_vector_cleanup_pass(self.engine.catalog)
             self.sync_allowed_roots_to_sources(self.engine.catalog)
-            self._attach_watchers()
+            self._attach_watchers(defer_initial_snapshot=True)
 
             self._is_running = True
             self._worker_status = "running"
@@ -910,7 +910,7 @@ class ArchiveWatcherService:
             "min_free_disk_mb": self.min_free_disk_mb,
         }
 
-    def _attach_watchers(self) -> None:
+    def _attach_watchers(self, *, defer_initial_snapshot: bool = False) -> None:
         cat = self.engine.catalog
         sources = cat.list_archive_sources(active_only=True)
         protected = self._protected_paths()
@@ -969,8 +969,9 @@ class ArchiveWatcherService:
                     max_detection_interval_sec=round(self._effective_poll_interval(stype) + self.stability_window_sec, 2),
                     last_error=None,
                 )
-            # Başlangıç dosya durum tablosunu doldur (kısmi erişim hatalarını kaybetme)
-            if sid not in self._poll_snapshots:
+            # Başlangıç dosya durum tablosunu arka plan döngüsü/uzlaştırmaya bırakabilir;
+            # aksi halde büyük arşivlerde HTTP sunucusu açılışı dakika bazında gecikir.
+            if (not defer_initial_snapshot) and (sid not in self._poll_snapshots):
                 snap, walk_errors, _ = self._walk_root_safely(root, protected=protected)
                 if walk_errors:
                     cat.update_archive_source_state(
@@ -1145,7 +1146,7 @@ class ArchiveWatcherService:
         if prev_status == "offline":
             cat.update_archive_source_state(sid, status="online", last_error=None)
             self._reconcile_needed_sources.add(sid)
-            self._attach_watchers()
+            self._attach_watchers(defer_initial_snapshot=True)
 
         # Polling modundaysa veya recheck gerekiyorsa walk snapshot karşılaştır
         protected = self._protected_paths()

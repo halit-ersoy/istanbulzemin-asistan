@@ -2125,6 +2125,35 @@ def test_section_deep_read_preserves_version_id_and_profiles_across_activation_p
         vm2.close()
 
 
+def test_watcher_start_does_not_block_on_initial_root_walk(tmp_path: Path):
+    """Sunucu açılışında _attach_watchers tüm arşivi senkron yürütüp HTTP bind'i bloklamamalı."""
+    archive = tmp_path / "arsiv_hizli_acilis"
+    archive.mkdir()
+    (archive / "ornek.txt").write_text("Sondaj SK-1 örnek metin", encoding="utf-8")
+
+    db_path = tmp_path / "work" / "fast_start.db"
+    db_path.parent.mkdir()
+    engine = EngineModel(security_policy=SecurityPolicy(allowed_roots=[archive]), db_path=db_path)
+    _mock_dense_embeddings(engine, dim=8)
+    vm = MainViewModel(engine=engine)
+    watcher = vm.archive_ops_vm.watcher
+
+    def _slow_walk(*args: Any, **kwargs: Any):
+        time.sleep(2.5)
+        return {}, [], True
+
+    try:
+        with patch.object(watcher, "_walk_root_safely", side_effect=_slow_walk):
+            t0 = time.monotonic()
+            st = vm.start_archive_automation(run_startup_reconcile=False)
+            elapsed = time.monotonic() - t0
+            assert st["status"] == "running"
+            assert elapsed < 1.0
+    finally:
+        vm.close()
+
+
+
 
 
 

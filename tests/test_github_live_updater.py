@@ -302,3 +302,58 @@ def test_install_main_system_powershell_creates_isolated_eg2_profile(tmp_path: P
     upd_cmd = (instance_root / "start-live-updater.cmd").read_text(encoding="utf-8")
     assert '-Branch "main"' in upd_cmd
     assert '-Marker "-live-"' in upd_cmd
+
+
+def test_run_live_updater_powershell_dry_run_with_hyphen_marker(tmp_path: Path):
+    if os.name != "nt":
+        return
+    repo_root = Path(__file__).resolve().parents[1]
+    _, dev_dir, prod_dir, _ = _init_bare_and_clone(tmp_path)
+    live_sha = _commit_and_push(
+        dev_dir,
+        {"scripts/github_live_updater.py": (repo_root / "scripts" / "github_live_updater.py").read_text(encoding="utf-8")},
+        "chore: updater betigi -live-",
+    )
+    _git(prod_dir, "pull", "--ff-only", "origin", "main")
+    instance_root = tmp_path / "inst"
+    state_file = instance_root / "logs" / "live-state.json"
+
+    env = dict(os.environ)
+    env["PATH"] = f"{repo_root / '.venv' / 'Scripts'}{os.pathsep}{env.get('PATH', '')}"
+
+    proc = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(repo_root / "scripts" / "run_live_updater.ps1"),
+            "-RepoDir",
+            str(prod_dir),
+            "-InstanceRoot",
+            str(instance_root),
+            "-Branch",
+            "main",
+            "-Marker",
+            "-live-",
+            "-Once",
+            "-DryRun",
+        ],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    state = json.loads(proc.stdout)
+    assert state["last_status"] == "up_to_date"
+    assert state["last_live_sha"] == live_sha
+    assert state["marker"] == "-live-"
+
+
+
+

@@ -322,6 +322,39 @@ def default_stop_app(
     while time.monotonic() < deadline:
         alive = _find_repo_main_pids(repo_dir)
         if not alive:
+            if task_name and os.name == "nt":
+                task_wait_until = time.monotonic() + 5.0
+                while time.monotonic() < task_wait_until:
+                    st_chk = subprocess.run(
+                        [
+                            "powershell",
+                            "-NoProfile",
+                            "-Command",
+                            f"(Get-ScheduledTask -TaskName '{task_name}' -ErrorAction SilentlyContinue).State",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=10,
+                    )
+                    state_txt = (st_chk.stdout or "").strip()
+                    if state_txt != "Running":
+                        break
+                    time.sleep(0.4)
+                else:
+                    subprocess.run(
+                        [
+                            "powershell",
+                            "-NoProfile",
+                            "-Command",
+                            f"Stop-ScheduledTask -TaskName '{task_name}' -ErrorAction SilentlyContinue",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    time.sleep(0.6)
             logger.log("INFO", "Uygulama süreci güvenli şekilde kapandı.")
             return True
         time.sleep(1.0)
