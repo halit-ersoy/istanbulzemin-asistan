@@ -167,7 +167,12 @@ class EngineModel:
             ollama=self.ollama,
             vector_store=self.vector_store,
         )
-        self.provider = ProviderModel(security_policy=security_policy)
+        from models.settings_model import resolve_cloud_settings_path
+
+        self.provider = ProviderModel(
+            security_policy=security_policy,
+            cloud_settings_path=resolve_cloud_settings_path(effective_db),
+        )
         self.query_planner = QueryPlannerService(security_policy=security_policy)
         self.analytics_service = AnalyticsService(catalog=self.catalog)
         self.relation_service = RelationService(catalog=self.catalog)

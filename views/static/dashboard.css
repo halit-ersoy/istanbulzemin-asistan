@@ -3848,3 +3848,55 @@ main,
 }
 
 @media(prefers-reduced-motion:reduce){.chat-think-track::after{transition:none;}}
+
+/* Cloud / Gemini Setup Card inside Model Management Dialog */
+.model-manager-dialog {
+  width: min(780px, 94vw);
+  max-height: 88vh;
+  overflow-y: auto;
+}
+.cloud-manager-card {
+  margin: 14px 0;
+  padding: 15px 16px;
+  border: 1px solid rgba(152, 166, 224, 0.22);
+  border-radius: 12px;
+  background: rgba(23, 26, 48, 0.84);
+  color: var(--ink);
+}
+.cloud-manager-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.cloud-manager-head h3 { margin: 0 0 3px; font-size: 14.5px; color: #f2f5ff; }
+.cloud-manager-head p { margin: 0; }
+.cloud-settings-form { display: flex; flex-direction: column; gap: 10px; }
+.cloud-form-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.cloud-key-row .inline-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cloud-key-row .inline-form input { flex: 1; min-width: 220px; }
+.cloud-manager-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 2px; }
+.cloud-mgr-error { margin: 0 0 8px; color: #ffb4b9; }
+.cloud-mgr-feedback {
+  margin: 4px 0 0;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(74, 212, 165, 0.36);
+  background: rgba(25, 84, 67, 0.42);
+  color: #9cf5d4;
+}
+.cloud-mgr-feedback.is-error {
+  border-color: rgba(255, 118, 125, 0.44);
+  background: rgba(114, 30, 42, 0.52);
+  color: #ffc2c6;
+}
+@media (max-width: 720px) {
+  .cloud-form-grid { grid-template-columns: 1fr; }
+}
+

@@ -244,9 +244,64 @@
   <pre id="source-text"></pre><div id="source-card"></div></div></div>
 </dialog>
 <dialog id="model-manager-dialog" class="model-manager-dialog" aria-labelledby="model-manager-title">
-  <div class="source-heading"><div><h2 id="model-manager-title">Yerel Model Yönetimi</h2><p class="muted small">HuggingFace GGUF bağlantısı veya Ollama model adıyla yerel depoya model indirin ya da kurulu modelleri kaldırın.</p></div><button id="model-manager-close" class="button secondary" type="button">Kapat</button></div>
+  <div class="source-heading"><div><h2 id="model-manager-title">Model Yönetimi (Yerel &amp; Bulut Gemini)</h2><p class="muted small">Yerel depoya HuggingFace / Ollama modeli ekleyin veya Bulut Gemini (API Anahtarı / Antigravity CLI) kurun.</p></div><button id="model-manager-close" class="button secondary" type="button">Kapat</button></div>
+  <section class="cloud-manager-card" aria-labelledby="cloud-manager-title">
+    <div class="cloud-manager-head">
+      <div>
+        <h3 id="cloud-manager-title">Bulut / Gemini Sağlayıcısı</h3>
+        <p id="cloud-mgr-summary" class="muted small">Bulut Gemini durumu kontrol ediliyor…</p>
+      </div>
+      <span id="cloud-mgr-status-badge" class="tag">Kontrol ediliyor</span>
+    </div>
+    <p id="cloud-mgr-error" class="muted small cloud-mgr-error" hidden></p>
+    <form id="cloud-settings-form" class="cloud-settings-form">
+      <div class="cloud-form-grid">
+        <div>
+          <label for="cloud-backend-select">Sağlayıcı önceliği</label>
+          <select id="cloud-backend-select">
+            <option value="auto">Otomatik (API Anahtarı → CLI)</option>
+            <option value="rest">Yalnız Gemini REST API</option>
+            <option value="antigravity_cli">Yalnız Antigravity CLI (agy.exe)</option>
+          </select>
+        </div>
+        <div>
+          <label for="cloud-gemini-model-input">Gemini REST modeli</label>
+          <input id="cloud-gemini-model-input" type="text" list="cloud-gemini-models-list" maxlength="120" placeholder="gemini-2.5-flash">
+          <datalist id="cloud-gemini-models-list">
+            <option value="gemini-2.5-flash"></option>
+            <option value="gemini-2.5-pro"></option>
+            <option value="gemini-2.0-flash"></option>
+          </datalist>
+        </div>
+        <div>
+          <label for="cloud-agy-model-input">Antigravity CLI modeli</label>
+          <input id="cloud-agy-model-input" type="text" list="cloud-agy-models-list" maxlength="120" placeholder="Gemini 4 Hydrogen (Low)">
+          <datalist id="cloud-agy-models-list">
+            <option value="Gemini 4 Hydrogen (Low)"></option>
+            <option value="Gemini 4 Hydrogen (Medium)"></option>
+            <option value="Gemini 4 Hydrogen (High)"></option>
+            <option value="Gemini 4 Neon (Low)"></option>
+            <option value="Gemini 4 Carbon (Low)"></option>
+          </datalist>
+        </div>
+      </div>
+      <div class="cloud-key-row">
+        <label for="cloud-api-key-input">Gemini API Anahtarı (REST API — sunucuda OAuth gerektirmez)</label>
+        <div class="inline-form">
+          <input id="cloud-api-key-input" type="password" autocomplete="new-password" maxlength="512" placeholder="AIza... (boş bırakılırsa mevcut anahtar korunur)">
+          <button id="cloud-clear-key-btn" class="button secondary danger-ghost" type="button" hidden>Anahtarı Kaldır</button>
+        </div>
+      </div>
+      <div class="cloud-manager-actions">
+        <button id="cloud-save-btn" class="button" type="submit">Gemini Ayarlarını Kaydet</button>
+        <button id="cloud-install-cli-btn" class="button secondary" type="button">Antigravity CLI (Gemini) Kur</button>
+        <button id="cloud-test-btn" class="button secondary" type="button">Bağlantıyı Test Et</button>
+      </div>
+      <p id="cloud-mgr-feedback" class="muted small cloud-mgr-feedback" role="status" aria-live="polite" hidden></p>
+    </form>
+  </section>
   <form id="hf-model-pull-form" class="model-pull-form">
-    <label for="hf-model-input">HuggingFace linki veya Ollama model adı</label>
+    <label for="hf-model-input">HuggingFace linki veya Ollama model adı (Yerel)</label>
     <div class="inline-form">
       <input id="hf-model-input" type="text" required maxlength="600" placeholder="https://huggingface.co/ggml-org/Qwen3.6-35B-A3B-GGUF:Q4_K_M veya hf.co/... veya qwen3.5:9b">
       <button id="hf-model-pull-btn" class="button" type="submit">Modeli İndir / Ekle</button>

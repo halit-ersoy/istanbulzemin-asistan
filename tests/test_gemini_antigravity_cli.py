@@ -284,3 +284,162 @@ def test_confidential_and_pii_can_route_to_cloud_when_enabled(tmp_path: Path, ca
     assert "cloud_gemini" in out
     assert "85.000 TL" in out
 
+
+def test_cloud_model_settings_persist_mask_and_refresh_readiness(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("ISTANBULZEMIN_AGY_PATH", raising=False)
+    monkeypatch.setattr(ProviderModel, "_resolve_antigravity_cli", lambda self: None)
+
+    db_path = tmp_path / "cloud_cfg.db"
+    policy = SecurityPolicy(allowed_roots=[], allow_cloud_for_internal=True)
+    eng = EngineModel(policy, db_path=db_path)
+    try:
+        vm = MainViewModel(engine=eng)
+        client = TestClient(create_app(vm))
+
+        init_res = client.get("/api/models/cloud")
+        assert init_res.status_code == 200
+        init_body = init_res.json()
+        assert init_body["ready"] is False
+        assert init_body["rest_api_configured"] is False
+        assert init_body["rest_api_key_masked"] is None
+
+        secret_key = "AIzaSyTestSecretKey987654"
+        save_res = client.post(
+            "/api/models/cloud",
+            json={
+                "gemini_api_key": secret_key,
+                "gemini_backend": "rest",
+                "gemini_model": "gemini-2.5-pro",
+            },
+        )
+        assert save_res.status_code == 200
+        saved = save_res.json()
+        assert saved["ready"] is True
+        assert saved["active_backend"] == "gemini_rest_api"
+        assert saved["model"] == "gemini-2.5-pro"
+        assert saved["rest_api_configured"] is True
+        assert saved["rest_api_key_source"] == "config"
+        assert saved["rest_api_key_masked"] == "AIza••••7654"
+        assert secret_key not in json.dumps(saved)
+
+        # /api/models/local de güncel cloud_provider bilgisini taşır
+        local_res = client.get("/api/models/local")
+        assert local_res.status_code == 200
+        assert local_res.json()["cloud_provider"]["ready"] is True
+
+        # Bağlantı testi
+        def fake_post(url, json=None, timeout=None, trust_env=None):
+            assert "gemini-2.5-pro:generateContent" in url
+            req = httpx.Request("POST", url)
+            return httpx.Response(
+                200,
+                request=req,
+                json={"candidates": [{"content": {"parts": [{"text": "OK"}]}}]},
+            )
+
+        monkeypatch.setattr("httpx.post", fake_post)
+        test_res = client.post("/api/models/cloud/test")
+        assert test_res.status_code == 200
+        assert test_res.json()["ok"] is True
+        assert test_res.json()["active_backend"] == "gemini_rest_api"
+    finally:
+        eng.close()
+
+    # Yeniden başlatma sonrasında ayarlar korunur
+    eng2 = EngineModel(policy, db_path=db_path)
+    try:
+        vm2 = MainViewModel(engine=eng2)
+        client2 = TestClient(create_app(vm2))
+        reloaded = client2.get("/api/models/cloud").json()
+        assert reloaded["ready"] is True
+        assert reloaded["model"] == "gemini-2.5-pro"
+        assert reloaded["rest_api_key_masked"] == "AIza••••7654"
+
+        cleared = client2.post("/api/models/cloud", json={"clear_api_key": True}).json()
+        assert cleared["ready"] is False
+        assert cleared["rest_api_configured"] is False
+    finally:
+        eng2.close()
+
+
+def test_cloud_install_antigravity_cli_endpoint_and_ui_presence(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("ISTANBULZEMIN_AGY_PATH", raising=False)
+
+    fake_local_app = tmp_path / "local_app"
+    fake_local_app.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_local_app))
+    monkeypatch.setattr("shutil.which", lambda name: "powershell.exe" if "powershell" in name else None)
+
+    installed_bin = fake_local_app / "agy" / "bin" / "agy.exe"
+
+    # İlk yoklamada kurulu değil; install sonrası kurulu kabul et
+    def fake_resolve(self):
+        return installed_bin if installed_bin.is_file() else None
+
+    monkeypatch.setattr(ProviderModel, "_resolve_antigravity_cli", fake_resolve)
+
+    def fake_get(url, timeout=None, follow_redirects=None):
+        assert "antigravity.google/cli/install.ps1" in url
+        req = httpx.Request("GET", url)
+        return httpx.Response(200, request=req, text="Write-Host 'installed'")
+
+    auth_mode = {"authenticated": True}
+
+    def fake_run(cmd, **kwargs):
+        if str(cmd[0]).lower().endswith("powershell.exe") or str(cmd[0]).lower() == "powershell.exe":
+            installed_bin.parent.mkdir(parents=True, exist_ok=True)
+            installed_bin.write_text("stub agy", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="Installed", stderr="")
+        if Path(cmd[0]) == installed_bin and len(cmd) > 1 and cmd[1] == "models":
+            if auth_mode["authenticated"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="Authentication required: please run agy to login.",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("httpx.get", fake_get)
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    db_path = tmp_path / "cli_install.db"
+    eng = EngineModel(SecurityPolicy(allowed_roots=[], allow_cloud_for_internal=True), db_path=db_path)
+    try:
+        vm = MainViewModel(engine=eng)
+        client = TestClient(create_app(vm))
+
+        install_res = client.post("/api/models/cloud/install-cli", json={"force_update": False})
+        assert install_res.status_code == 200
+        body = install_res.json()
+        assert body["installed"] is True
+        assert body["authenticated"] is True
+        assert body["ready"] is True
+        assert body["active_backend"] == "antigravity_cli"
+        assert Path(body["agy_path"]) == installed_bin
+
+        # Oturum açılmamışsa login_required=True ve açıklayıcı uyarı döner
+        auth_mode["authenticated"] = False
+        recheck = client.post("/api/models/cloud/install-cli", json={"force_update": False})
+        assert recheck.status_code == 200
+        re_body = recheck.json()
+        assert re_body["already_installed"] is True
+        assert re_body["authenticated"] is False
+        assert re_body["login_required"] is True
+        assert "Google" in re_body["message"]
+
+        html = client.get("/").text
+        assert 'id="cloud-settings-form"' in html
+        assert 'id="cloud-api-key-input"' in html
+        assert 'id="cloud-install-cli-btn"' in html
+        assert 'id="cloud-test-btn"' in html
+    finally:
+        eng.close()

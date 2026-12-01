@@ -236,6 +236,182 @@ function renderInstalledModelsList(){
   host.append(row);
  });
 }
+function setCloudFeedback(message, isError=false){
+ const el=$('cloud-mgr-feedback');
+ if(!el)return;
+ if(!message){el.hidden=true;el.textContent='';el.classList.remove('is-error');return;}
+ el.hidden=false;
+ el.textContent=message;
+ el.classList.toggle('is-error',Boolean(isError));
+}
+function renderCloudManagerState(data={}){
+ const cp=(data&&data.cloud_provider)?data.cloud_provider:data;
+ if(cp&&typeof cp==='object'&&('ready' in cp||'active_backend' in cp)){
+  state.cloudInfo=cp;
+ }
+ const info=state.cloudInfo||{};
+ const badge=$('cloud-mgr-status-badge');
+ const summary=$('cloud-mgr-summary');
+ const errEl=$('cloud-mgr-error');
+ const backendSel=$('cloud-backend-select');
+ const gemModelIn=$('cloud-gemini-model-input');
+ const agyModelIn=$('cloud-agy-model-input');
+ const apiKeyIn=$('cloud-api-key-input');
+ const clearKeyBtn=$('cloud-clear-key-btn');
+ const installBtn=$('cloud-install-cli-btn');
+ const probe=data&&data.cli_probe?data.cli_probe:null;
+
+ if(badge){
+  if(info.ready){
+   const lbl=info.active_backend==='gemini_rest_api'?'Hazır · REST API':'Hazır · Antigravity CLI';
+   badge.textContent=lbl;
+   badge.className='tag ok';
+  }else if(info.antigravity_cli_available){
+   badge.textContent='Kurulu · Giriş Gerekli';
+   badge.className='tag is-paused';
+  }else{
+   badge.textContent='Kurulu Değil';
+   badge.className='tag warn';
+  }
+ }
+ if(summary){
+  const parts=[];
+  parts.push(info.rest_api_configured?`API Anahtarı: Kayıtlı (${info.rest_api_key_masked||'****'})`:'API Anahtarı: Yok');
+  if(info.antigravity_cli_available){
+   const authNote=probe?(probe.authenticated?'Oturum açık':'Google oturum girişi gerekli'):'Kurulu';
+   parts.push(`Antigravity CLI: ${authNote} (${info.antigravity_cli_path||'agy.exe'})`);
+  }else{
+   parts.push('Antigravity CLI (agy.exe): Kurulu değil');
+  }
+  summary.textContent=parts.join(' · ');
+ }
+ const errText=info.last_cloud_error||(probe&&!probe.authenticated&&probe.error)||'';
+ if(errEl){
+  if(errText){errEl.hidden=false;errEl.textContent=errText;}
+  else{errEl.hidden=true;errEl.textContent='';}
+ }
+ if(backendSel&&info.configured_backend&&document.activeElement!==backendSel){
+  backendSel.value=info.configured_backend;
+ }
+ if(gemModelIn&&info.gemini_model&&document.activeElement!==gemModelIn){
+  gemModelIn.value=info.gemini_model;
+ }
+ if(agyModelIn&&info.agy_model&&document.activeElement!==agyModelIn){
+  agyModelIn.value=info.agy_model;
+ }
+ if(Array.isArray(data.rest_models)){
+  const dl=$('cloud-gemini-models-list');
+  if(dl){dl.replaceChildren(...data.rest_models.map(m=>{const o=document.createElement('option');o.value=String(m);return o;}));}
+ }
+ if(Array.isArray(data.agy_models)){
+  const dl=$('cloud-agy-models-list');
+  if(dl){dl.replaceChildren(...data.agy_models.map(m=>{const o=document.createElement('option');o.value=String(m);return o;}));}
+ }
+ if(apiKeyIn){
+  apiKeyIn.placeholder=info.rest_api_configured
+   ?`Kayıtlı (${info.rest_api_key_masked||'****'}) — değiştirmek için yeni anahtar girin`
+   :'AIza... (sunucuda CLI/OAuth gerektirmez)';
+ }
+ if(clearKeyBtn){
+  clearKeyBtn.hidden=!(info.rest_api_configured&&info.rest_api_key_source==='config');
+ }
+ if(installBtn){
+  installBtn.textContent=info.antigravity_cli_available?'Antigravity CLI (agy.exe) Güncelle':'Antigravity CLI (Gemini) Kur';
+ }
+}
+async function refreshCloudModelsSettings({probe=false}={}){
+ const qs=probe?'?probe=true':'';
+ const data=await api('/api/models/cloud'+qs);
+ renderCloudManagerState(data);
+ syncLocalModelUI(data);
+ return data;
+}
+async function handleCloudSettingsSubmit(event){
+ event.preventDefault();
+ const saveBtn=$('cloud-save-btn');
+ const backendSel=$('cloud-backend-select');
+ const gemModelIn=$('cloud-gemini-model-input');
+ const agyModelIn=$('cloud-agy-model-input');
+ const apiKeyIn=$('cloud-api-key-input');
+ if(saveBtn)saveBtn.disabled=true;
+ setCloudFeedback('Bulut ayarları kaydediliyor…');
+ try{
+  const body={
+   gemini_backend:backendSel?backendSel.value:'auto',
+   gemini_model:(gemModelIn?.value||'').trim()||'gemini-2.5-flash',
+   agy_model:(agyModelIn?.value||'').trim()||'Gemini 4 Hydrogen (Low)'
+  };
+  const rawKey=(apiKeyIn?.value||'').trim();
+  if(rawKey)body.gemini_api_key=rawKey;
+  const res=await api('/api/models/cloud',body);
+  if(apiKeyIn)apiKeyIn.value='';
+  renderCloudManagerState(res);
+  syncLocalModelUI(res);
+  setCloudFeedback(res.message||'Bulut Gemini ayarları kaydedildi.');
+  notice(res.message||'Bulut Gemini ayarları kaydedildi.');
+  refresh().catch(()=>{});
+ }catch(error){
+  setCloudFeedback(error.message||'Bulut ayarları kaydedilemedi.',true);
+  notice(error.message,true);
+ }finally{
+  if(saveBtn)saveBtn.disabled=false;
+ }
+}
+async function handleCloudClearKey(){
+ const btn=$('cloud-clear-key-btn');
+ if(!window.confirm('Kayıtlı Gemini API anahtarını kaldırmak istiyor musunuz?'))return;
+ if(btn)btn.disabled=true;
+ try{
+  const res=await api('/api/models/cloud',{clear_api_key:true});
+  renderCloudManagerState(res);
+  syncLocalModelUI(res);
+  setCloudFeedback('Kayıtlı Gemini API anahtarı kaldırıldı.');
+  notice('Kayıtlı Gemini API anahtarı kaldırıldı.');
+  refresh().catch(()=>{});
+ }catch(error){
+  setCloudFeedback(error.message||'Anahtar kaldırılamadı.',true);
+  notice(error.message,true);
+ }finally{
+  if(btn)btn.disabled=false;
+ }
+}
+async function handleCloudInstallCli(){
+ const btn=$('cloud-install-cli-btn');
+ const isUpdate=Boolean(state.cloudInfo?.antigravity_cli_available);
+ if(btn)btn.disabled=true;
+ setCloudFeedback(isUpdate?'Antigravity CLI güncelleniyor…':'Antigravity CLI (agy.exe) indiriliyor ve kuruluyor… Bu işlem bir dakika sürebilir.');
+ try{
+  const res=await api('/api/models/cloud/install-cli',{force_update:isUpdate});
+  renderCloudManagerState(res);
+  syncLocalModelUI(res);
+  const needsLogin=Boolean(res.login_required&&!res.authenticated);
+  setCloudFeedback(res.message||'Antigravity CLI hazır.',false);
+  notice(res.message||(needsLogin?'Antigravity CLI kuruldu; sunucuda Google oturumu açılması gerekiyor.':'Antigravity CLI hazır.'));
+  refresh().catch(()=>{});
+ }catch(error){
+  setCloudFeedback(error.message||'Antigravity CLI kurulumu başarısız oldu.',true);
+  notice(error.message||'Antigravity CLI kurulamadı.',true);
+ }finally{
+  if(btn)btn.disabled=false;
+ }
+}
+async function handleCloudTestConnection(){
+ const btn=$('cloud-test-btn');
+ if(btn)btn.disabled=true;
+ setCloudFeedback('Bulut Gemini bağlantısı test ediliyor…');
+ try{
+  const res=await api('/api/models/cloud/test',{});
+  renderCloudManagerState(res);
+  syncLocalModelUI(res);
+  setCloudFeedback(res.message||(res.ok?'Bağlantı başarılı.':'Bağlantı başarısız.'),!res.ok);
+  notice(res.message||(res.ok?'Bulut bağlantısı doğrulandı.':'Bulut bağlantısı başarısız.'),!res.ok);
+ }catch(error){
+  setCloudFeedback(error.message||'Bağlantı testi başarısız oldu.',true);
+  notice(error.message,true);
+ }finally{
+  if(btn)btn.disabled=false;
+ }
+}
 async function refreshLocalModelsList(){
  const data=await api('/api/models/local');
  syncLocalModelUI(data);
@@ -246,8 +422,15 @@ async function openModelManager(){
  const dlg=$('model-manager-dialog');
  if(!dlg)return;
  if(!dlg.open)dlg.showModal();
+ setCloudFeedback('');
+ renderCloudManagerState(state.cloudInfo||{});
  renderInstalledModelsList();
- try{await refreshLocalModelsList();}catch(err){notice(err.message,true);}
+ try{
+  await Promise.all([
+   refreshLocalModelsList(),
+   refreshCloudModelsSettings({probe:true})
+  ]);
+ }catch(err){notice(err.message,true);}
 }
 function closeModelManager(){
  const dlg=$('model-manager-dialog');
@@ -2833,10 +3016,15 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  if(jobsThinkTgl)jobsThinkTgl.addEventListener('change',()=>applyJobsModelSettings({thinkEnabled:jobsThinkTgl.checked}));
  document.querySelectorAll('[data-open-model-manager]').forEach(b=>b.addEventListener('click',openModelManager));
  const modelMgrClose=$('model-manager-close'),modelMgrRefresh=$('model-manager-refresh-btn'),hfPullForm=$('hf-model-pull-form'),hfPullCancel=$('hf-model-pull-cancel-btn');
+ const cloudForm=$('cloud-settings-form'),cloudClearKey=$('cloud-clear-key-btn'),cloudInstallCli=$('cloud-install-cli-btn'),cloudTestBtn=$('cloud-test-btn');
  if(modelMgrClose)modelMgrClose.addEventListener('click',closeModelManager);
- if(modelMgrRefresh)modelMgrRefresh.addEventListener('click',()=>{refreshLocalModelsList().catch(err=>notice(err.message,true));});
+ if(modelMgrRefresh)modelMgrRefresh.addEventListener('click',()=>{Promise.all([refreshLocalModelsList(),refreshCloudModelsSettings({probe:true})]).catch(err=>notice(err.message,true));});
  if(hfPullForm)hfPullForm.addEventListener('submit',handleModelPullSubmit);
  if(hfPullCancel)hfPullCancel.addEventListener('click',()=>{if(modelPullAbortController){try{modelPullAbortController.abort('user_cancelled');}catch{}}});
+ if(cloudForm)cloudForm.addEventListener('submit',handleCloudSettingsSubmit);
+ if(cloudClearKey)cloudClearKey.addEventListener('click',handleCloudClearKey);
+ if(cloudInstallCli)cloudInstallCli.addEventListener('click',handleCloudInstallCli);
+ if(cloudTestBtn)cloudTestBtn.addEventListener('click',handleCloudTestConnection);
  document.querySelectorAll('[data-job]').forEach(b=>b.addEventListener('click',async()=>{
   const action=b.dataset.job;
   b.disabled=true;

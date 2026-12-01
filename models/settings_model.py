@@ -433,3 +433,21 @@ def resolve_runtime_profile(
     }
 
 
+def resolve_cloud_settings_path(db_path: Optional[Path | str] = None) -> Optional[Path]:
+    """Bulut (Gemini API / Antigravity CLI) ayarlarının git dışındaki kalıcı JSON yolunu çözer."""
+    explicit = os.getenv("ISTANBULZEMIN_CLOUD_SETTINGS_PATH", "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        if db_path and str(db_path).strip() and str(db_path).strip() != ":memory:":
+            return Path(str(db_path)).expanduser().resolve().parent / "cloud-settings.json"
+        return None
+    env_work = os.getenv("ISTANBULZEMIN_WORK_DIR", "").strip()
+    if env_work:
+        return Path(env_work).expanduser().resolve() / "cloud-settings.json"
+    if db_path and str(db_path).strip() and str(db_path).strip() != ":memory:":
+        p_db = Path(str(db_path)).expanduser().resolve()
+        if p_db.parent.name.lower() in {"index", "db"}:
+            return p_db.parent.parent / "config" / "cloud-settings.json"
+        return p_db.parent / "cloud-settings.json"
+    return PROJECT_ROOT / "work" / "cloud-settings.json"

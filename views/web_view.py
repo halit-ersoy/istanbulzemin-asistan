@@ -97,6 +97,20 @@ class LocalModelDeleteRequest(BaseModel):
     model: str = Field(min_length=1, max_length=240)
 
 
+class CloudModelConfigRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    gemini_api_key: Optional[str] = Field(default=None, max_length=512)
+    clear_api_key: bool = False
+    gemini_backend: Optional[str] = Field(default=None, max_length=32)
+    gemini_model: Optional[str] = Field(default=None, max_length=120)
+    agy_model: Optional[str] = Field(default=None, max_length=120)
+    agy_cli_path: Optional[str] = Field(default=None, max_length=512)
+
+
+class CloudCliInstallRequest(BaseModel):
+    force_update: bool = False
+
+
 class ChatCreateRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     title: Optional[str] = Field(default=None, max_length=120)
@@ -538,6 +552,35 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/models/cloud")
+    def get_cloud_models(probe: bool = False) -> dict[str, Any]:
+        return main_vm.get_cloud_model_settings(probe_cli=probe)
+
+    @app.post("/api/models/cloud")
+    def configure_cloud_models(req: CloudModelConfigRequest) -> dict[str, Any]:
+        try:
+            return main_vm.update_cloud_model_settings(
+                gemini_api_key=req.gemini_api_key,
+                clear_api_key=req.clear_api_key,
+                gemini_backend=req.gemini_backend,
+                gemini_model=req.gemini_model,
+                agy_model=req.agy_model,
+                agy_cli_path=req.agy_cli_path,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/models/cloud/install-cli")
+    def install_cloud_antigravity_cli(req: CloudCliInstallRequest = Body(default_factory=CloudCliInstallRequest)) -> dict[str, Any]:
+        try:
+            return main_vm.install_antigravity_cli(force_update=req.force_update)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/models/cloud/test")
+    def test_cloud_connection() -> dict[str, Any]:
+        return main_vm.test_cloud_connection()
 
     @app.get("/api/system/hardware")
     def get_system_hardware(refresh: bool = False) -> dict[str, Any]:

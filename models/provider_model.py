@@ -239,6 +239,32 @@ class AnswerPayload:
     file_exports: list[dict[str, Any]] = field(default_factory=list)
 
 
+_VALID_GEMINI_BACKENDS = {"auto", "rest", "antigravity_cli"}
+DEFAULT_GEMINI_REST_MODELS: tuple[str, ...] = (
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+)
+DEFAULT_ANTIGRAVITY_MODELS: tuple[str, ...] = (
+    "Gemini 4 Hydrogen (Low)",
+    "Gemini 4 Hydrogen (Medium)",
+    "Gemini 4 Hydrogen (High)",
+    "Gemini 4 Neon (Low)",
+    "Gemini 4 Carbon (Low)",
+)
+ANTIGRAVITY_INSTALL_PS1_URL = "https://antigravity.google/cli/install.ps1"
+ANTIGRAVITY_INSTALL_SH_URL = "https://antigravity.google/cli/install.sh"
+
+
+def _mask_secret_key(raw: Optional[str]) -> Optional[str]:
+    clean = str(raw or "").strip()
+    if not clean:
+        return None
+    if len(clean) <= 8:
+        return "••••"
+    return f"{clean[:4]}••••{clean[-4:]}"
+
+
 class ProviderModel:
     """Bulut (Gemini API / Antigravity CLI) ve yerel model (Ollama Qwen3) yönlendiricisi ve Prompt Injection koruma katmanı."""
 
@@ -254,16 +280,53 @@ class ProviderModel:
         agy_cli_path: Optional[str] = None,
         agy_model: Optional[str] = None,
         agy_timeout_sec: float = 90.0,
+        cloud_settings_path: Optional[Path | str] = None,
     ) -> None:
         self.security_policy = security_policy
-        self.gemini_api_key = gemini_api_key or os.getenv("GEMINI_API_KEY")
-        raw_backend = (gemini_backend or os.getenv("ISTANBULZEMIN_GEMINI_BACKEND", "auto")).strip().lower()
-        if raw_backend not in {"auto", "rest", "antigravity_cli"}:
+        self._cloud_config_lock = threading.Lock()
+        self.cloud_settings_path: Optional[Path] = (
+            Path(cloud_settings_path).expanduser().resolve()
+            if cloud_settings_path
+            else None
+        )
+        saved_cloud = self._load_saved_cloud_config()
+
+        explicit_key = str(gemini_api_key).strip() if gemini_api_key is not None else ""
+        saved_key = str(saved_cloud.get("gemini_api_key") or "").strip()
+        env_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if explicit_key:
+            self.gemini_api_key = explicit_key
+            self._api_key_from_config = False
+        elif saved_key:
+            self.gemini_api_key = saved_key
+            self._api_key_from_config = True
+        elif env_key:
+            self.gemini_api_key = env_key
+            self._api_key_from_config = False
+        else:
+            self.gemini_api_key = None
+            self._api_key_from_config = False
+
+        raw_backend = (
+            gemini_backend
+            or str(saved_cloud.get("gemini_backend") or "")
+            or os.getenv("ISTANBULZEMIN_GEMINI_BACKEND", "auto")
+        ).strip().lower()
+        if raw_backend not in _VALID_GEMINI_BACKENDS:
             raise ValueError("Geçersiz Gemini arka ucu. İzin verilen değerler: auto, rest, antigravity_cli")
         self.gemini_backend = raw_backend
-        self.gemini_model = (gemini_model or os.getenv("ISTANBULZEMIN_GEMINI_MODEL", "gemini-2.5-flash")).strip()
-        self.agy_cli_path = agy_cli_path or os.getenv("ISTANBULZEMIN_AGY_PATH")
-        self.agy_model = (agy_model or os.getenv("ISTANBULZEMIN_AGY_MODEL", "Gemini 4 Hydrogen (Low)")).strip()
+        self.gemini_model = (
+            gemini_model
+            or str(saved_cloud.get("gemini_model") or "")
+            or os.getenv("ISTANBULZEMIN_GEMINI_MODEL", "gemini-2.5-flash")
+        ).strip()
+        saved_agy_path = str(saved_cloud.get("agy_cli_path") or "").strip()
+        self.agy_cli_path = (agy_cli_path or saved_agy_path or os.getenv("ISTANBULZEMIN_AGY_PATH") or "").strip() or None
+        self.agy_model = (
+            agy_model
+            or str(saved_cloud.get("agy_model") or "")
+            or os.getenv("ISTANBULZEMIN_AGY_MODEL", "Gemini 4 Hydrogen (Low)")
+        ).strip()
         self.agy_timeout_sec = agy_timeout_sec
         self.last_cloud_backend: Optional[str] = None
         self.last_cloud_error: Optional[str] = None
@@ -283,6 +346,36 @@ class ProviderModel:
         self._ollama_multi_step_hint: bool = False
         self._model_ctx_cache: dict[str, int] = {}
 
+    def _load_saved_cloud_config(self) -> dict[str, Any]:
+        path = getattr(self, "cloud_settings_path", None)
+        if path is None or not path.exists():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_cloud_config(self) -> None:
+        path = getattr(self, "cloud_settings_path", None)
+        if path is None:
+            return
+        payload: dict[str, Any] = {
+            "gemini_backend": self.gemini_backend,
+            "gemini_model": self.gemini_model,
+            "agy_model": self.agy_model,
+        }
+        if self._api_key_from_config and self.gemini_api_key:
+            payload["gemini_api_key"] = self.gemini_api_key
+        if self.agy_cli_path:
+            payload["agy_cli_path"] = self.agy_cli_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
     def get_think_enabled(self) -> bool:
         """Aktif yerel düşünme (thinking) modu tercihini döner (UI ayarı yoksa env varsayılanı)."""
         if self.think_enabled is not None:
@@ -293,10 +386,19 @@ class ProviderModel:
         candidates: list[Path] = []
         if self.agy_cli_path:
             candidates.append(Path(self.agy_cli_path))
+        env_agy = os.getenv("ISTANBULZEMIN_AGY_PATH", "").strip()
+        if env_agy:
+            candidates.append(Path(env_agy))
         which_agy = shutil.which("agy")
         if which_agy:
             candidates.append(Path(which_agy))
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "agy" / "bin" / "agy.exe")
         candidates.append(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
+        candidates.append(Path.home() / ".local" / "bin" / "agy")
+        if self.cloud_settings_path is not None:
+            candidates.append(self.cloud_settings_path.parent / "tools" / "agy" / "agy.exe")
         for candidate in candidates:
             try:
                 if candidate.exists() and candidate.is_file():
@@ -307,7 +409,14 @@ class ProviderModel:
 
     def cloud_readiness(self) -> dict[str, Any]:
         """Bulut Gemini sağlayıcısının (REST API veya Antigravity CLI) hazırlık durumunu döner."""
-        has_rest_key = bool(self.gemini_api_key or os.getenv("GEMINI_API_KEY"))
+        env_key = os.getenv("GEMINI_API_KEY", "").strip()
+        effective_key = str(self.gemini_api_key or env_key).strip()
+        has_rest_key = bool(effective_key)
+        key_source = (
+            "config"
+            if (self._api_key_from_config and self.gemini_api_key)
+            else ("config" if (self.gemini_api_key and not env_key) else ("env" if env_key else "none"))
+        )
         agy_path = self._resolve_antigravity_cli()
         if self.gemini_backend == "rest":
             active = "gemini_rest_api" if has_rest_key else "none"
@@ -330,9 +439,368 @@ class ProviderModel:
             "configured_backend": self.gemini_backend,
             "active_backend": active,
             "rest_api_configured": has_rest_key,
+            "rest_api_key_masked": _mask_secret_key(effective_key),
+            "rest_api_key_source": key_source,
+            "gemini_model": self.gemini_model,
+            "agy_model": self.agy_model,
             "antigravity_cli_available": agy_path is not None,
             "antigravity_cli_path": str(agy_path) if agy_path else None,
+            "last_cloud_backend": self.last_cloud_backend,
+            "last_cloud_error": self.last_cloud_error,
+            "settings_persisted": self.cloud_settings_path is not None,
             "model": model_name,
+        }
+
+    def probe_antigravity_cli(self, *, timeout_sec: float = 12.0) -> dict[str, Any]:
+        """Kurulu `agy` CLI ikilisinin model listesi ve oturum durumunu yoklar."""
+        agy_path = self._resolve_antigravity_cli()
+        if agy_path is None:
+            return {
+                "installed": False,
+                "agy_path": None,
+                "authenticated": False,
+                "login_required": False,
+                "models": [],
+                "error": "Antigravity CLI (agy.exe) bu sunucuda kurulu değil.",
+            }
+        try:
+            proc = subprocess.run(
+                [str(agy_path), "models"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "installed": True,
+                "agy_path": str(agy_path),
+                "authenticated": False,
+                "login_required": False,
+                "models": [],
+                "error": "Antigravity CLI model listesi zaman aşımına uğradı.",
+            }
+        except Exception as exc:
+            return {
+                "installed": True,
+                "agy_path": str(agy_path),
+                "authenticated": False,
+                "login_required": False,
+                "models": [],
+                "error": f"Antigravity CLI çalıştırılamadı: {type(exc).__name__}",
+            }
+
+        models: list[dict[str, str]] = []
+        for raw_line in (proc.stdout or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if "\t" in line:
+                mid, label = line.split("\t", 1)
+                if mid.strip():
+                    models.append({"id": mid.strip(), "label": label.strip() or mid.strip()})
+        stderr = (proc.stderr or "").strip()
+        combined_lower = f"{stderr}\n{proc.stdout or ''}".lower()
+        auth_hint = any(
+            tok in combined_lower
+            for tok in ("login", "sign in", "authenticate", "auth", "oauth", "not logged", "unauthorized")
+        )
+        if proc.returncode == 0 and models:
+            return {
+                "installed": True,
+                "agy_path": str(agy_path),
+                "authenticated": True,
+                "login_required": False,
+                "models": models,
+                "error": None,
+            }
+        first_err = stderr.splitlines()[0][:220] if stderr else ""
+        return {
+            "installed": True,
+            "agy_path": str(agy_path),
+            "authenticated": False,
+            "login_required": bool(auth_hint or proc.returncode != 0),
+            "models": models,
+            "error": first_err or f"Antigravity CLI çıkış={proc.returncode} (oturum doğrulaması gerekebilir).",
+        }
+
+    def get_cloud_settings(self, *, probe_cli: bool = False) -> dict[str, Any]:
+        """Arayüz Model Yönetimi penceresi için güvenli bulut/Gemini durumunu döner."""
+        readiness = self.cloud_readiness()
+        cli_probe = self.probe_antigravity_cli() if probe_cli else None
+        agy_choices: list[str] = list(DEFAULT_ANTIGRAVITY_MODELS)
+        if self.agy_model and self.agy_model not in agy_choices:
+            agy_choices.insert(0, self.agy_model)
+        if cli_probe and isinstance(cli_probe.get("models"), list):
+            for item in cli_probe["models"]:
+                lbl = str(item.get("label") or item.get("id") or "").strip()
+                if lbl and lbl not in agy_choices:
+                    agy_choices.append(lbl)
+        rest_choices: list[str] = list(DEFAULT_GEMINI_REST_MODELS)
+        if self.gemini_model and self.gemini_model not in rest_choices:
+            rest_choices.insert(0, self.gemini_model)
+        return {
+            **readiness,
+            "cloud_provider": readiness,
+            "rest_models": rest_choices,
+            "agy_models": agy_choices,
+            "cli_probe": cli_probe,
+        }
+
+    def update_cloud_settings(
+        self,
+        *,
+        gemini_api_key: Optional[str] = None,
+        clear_api_key: bool = False,
+        gemini_backend: Optional[str] = None,
+        gemini_model: Optional[str] = None,
+        agy_model: Optional[str] = None,
+        agy_cli_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Bulut Gemini (REST API veya Antigravity CLI) ayarlarını çalışma zamanında günceller ve diske yazar."""
+        with self._cloud_config_lock:
+            if gemini_backend is not None:
+                clean_backend = gemini_backend.strip().lower()
+                if clean_backend not in _VALID_GEMINI_BACKENDS:
+                    raise ValueError("Geçersiz Gemini arka ucu. İzin verilen değerler: auto, rest, antigravity_cli")
+                self.gemini_backend = clean_backend
+            if gemini_model is not None:
+                clean_gm = gemini_model.strip()
+                if not clean_gm:
+                    raise ValueError("Gemini REST model adı boş olamaz.")
+                self.gemini_model = clean_gm
+            if agy_model is not None:
+                clean_am = agy_model.strip()
+                if not clean_am:
+                    raise ValueError("Antigravity CLI model adı boş olamaz.")
+                self.agy_model = clean_am
+            if agy_cli_path is not None:
+                clean_path = agy_cli_path.strip()
+                self.agy_cli_path = clean_path or None
+            if clear_api_key:
+                env_key = os.getenv("GEMINI_API_KEY", "").strip()
+                self.gemini_api_key = env_key or None
+                self._api_key_from_config = False
+            elif gemini_api_key is not None:
+                clean_key = gemini_api_key.strip()
+                if clean_key:
+                    self.gemini_api_key = clean_key
+                    self._api_key_from_config = True
+            self.last_cloud_error = None
+            self._save_cloud_config()
+        state = self.get_cloud_settings(probe_cli=False)
+        if state.get("ready"):
+            backend_lbl = "Gemini REST API" if state["active_backend"] == "gemini_rest_api" else "Antigravity CLI"
+            state["message"] = f"Bulut ayarları kaydedildi · Aktif sağlayıcı: {backend_lbl} ({state['model']})"
+        else:
+            state["message"] = "Bulut ayarları kaydedildi; henüz aktif bir API anahtarı veya kurulu CLI bulunamadı."
+        return state
+
+    def install_antigravity_cli(self, *, force_update: bool = False) -> dict[str, Any]:
+        """Antigravity CLI (`agy.exe`) ikilisini sunucuya kurar veya günceller."""
+        with self._cloud_config_lock:
+            existing = self._resolve_antigravity_cli()
+            if existing is not None and not force_update:
+                self.agy_cli_path = str(existing)
+                self._save_cloud_config()
+                probe = self.probe_antigravity_cli()
+                settings = self.get_cloud_settings(probe_cli=False)
+                settings["cli_probe"] = probe
+                msg = (
+                    f"Antigravity CLI zaten kurulu ve oturum açık ({existing})."
+                    if probe.get("authenticated")
+                    else (
+                        f"Antigravity CLI zaten kurulu ({existing}), ancak Google oturum doğrulaması gerekiyor. "
+                        "Sunucuda bu Windows kullanıcısıyla bir kez 'agy' çalıştırıp Google girişini tamamlayın veya API anahtarı girin."
+                    )
+                )
+                return {
+                    **settings,
+                    "installed": True,
+                    "already_installed": True,
+                    "updated": False,
+                    "agy_path": str(existing),
+                    "authenticated": bool(probe.get("authenticated")),
+                    "login_required": bool(probe.get("login_required", not probe.get("authenticated"))),
+                    "message": msg,
+                }
+
+            if existing is not None and force_update:
+                try:
+                    proc = subprocess.run(
+                        [str(existing), "update"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=180.0,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError("Antigravity CLI güncellemesi zaman aşımına uğradı.") from exc
+                if proc.returncode != 0:
+                    err_line = (proc.stderr or proc.stdout or "").strip().splitlines()
+                    detail = err_line[0][:200] if err_line else f"çıkış={proc.returncode}"
+                    raise RuntimeError(f"Antigravity CLI güncellenemedi: {detail}")
+                probe = self.probe_antigravity_cli()
+                settings = self.get_cloud_settings(probe_cli=False)
+                settings["cli_probe"] = probe
+                return {
+                    **settings,
+                    "installed": True,
+                    "already_installed": True,
+                    "updated": True,
+                    "agy_path": str(existing),
+                    "authenticated": bool(probe.get("authenticated")),
+                    "login_required": bool(probe.get("login_required", not probe.get("authenticated"))),
+                    "message": f"Antigravity CLI güncellendi ({existing}).",
+                }
+
+            if os.name == "nt":
+                try:
+                    resp = httpx.get(ANTIGRAVITY_INSTALL_PS1_URL, timeout=30.0, follow_redirects=True)
+                except Exception as exc:
+                    raise RuntimeError(f"Antigravity CLI kurulum betiği indirilemedi: {type(exc).__name__}") from exc
+                if resp.status_code != 200 or not resp.text.strip():
+                    raise RuntimeError(f"Antigravity CLI kurulum betiği alınamadı (HTTP {resp.status_code}).")
+
+                ps_bin = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
+                if not ps_bin:
+                    raise RuntimeError("PowerShell yürütücüsü bulunamadı.")
+
+                custom_dir: Optional[Path] = None
+                local_app = os.environ.get("LOCALAPPDATA", "").strip()
+                if not local_app and self.cloud_settings_path is not None:
+                    custom_dir = self.cloud_settings_path.parent / "tools" / "agy"
+
+                with tempfile.TemporaryDirectory(prefix="iz_agy_install_") as tmpdir:
+                    script_file = Path(tmpdir) / "install_agy.ps1"
+                    script_file.write_text(resp.text, encoding="utf-8")
+                    cmd = [
+                        ps_bin,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(script_file),
+                    ]
+                    if custom_dir is not None:
+                        custom_dir.mkdir(parents=True, exist_ok=True)
+                        cmd.extend(["-d", str(custom_dir)])
+                    try:
+                        proc = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=240.0,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        raise RuntimeError("Antigravity CLI kurulumu zaman aşımına uğradı (240 sn).") from exc
+                if proc.returncode != 0:
+                    err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+                    detail = err_lines[-1][:220] if err_lines else f"çıkış={proc.returncode}"
+                    raise RuntimeError(f"Antigravity CLI kurulamadı: {detail}")
+                if custom_dir is not None and (custom_dir / "agy.exe").is_file():
+                    self.agy_cli_path = str(custom_dir / "agy.exe")
+            else:
+                try:
+                    resp = httpx.get(ANTIGRAVITY_INSTALL_SH_URL, timeout=30.0, follow_redirects=True)
+                except Exception as exc:
+                    raise RuntimeError(f"Antigravity CLI kurulum betiği indirilemedi: {type(exc).__name__}") from exc
+                if resp.status_code != 200 or not resp.text.strip():
+                    raise RuntimeError(f"Antigravity CLI kurulum betiği alınamadı (HTTP {resp.status_code}).")
+                sh_bin = shutil.which("bash") or shutil.which("sh")
+                if not sh_bin:
+                    raise RuntimeError("Kabuk (bash/sh) bulunamadı.")
+                try:
+                    proc = subprocess.run(
+                        [sh_bin, "-s"],
+                        input=resp.text,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=240.0,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError("Antigravity CLI kurulumu zaman aşımına uğradı.") from exc
+                if proc.returncode != 0:
+                    err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+                    detail = err_lines[-1][:220] if err_lines else f"çıkış={proc.returncode}"
+                    raise RuntimeError(f"Antigravity CLI kurulamadı: {detail}")
+
+            resolved = self._resolve_antigravity_cli()
+            if resolved is None:
+                raise RuntimeError("Kurulum tamamlandı ancak agy ikilisi diskte bulunamadı.")
+            self.agy_cli_path = str(resolved)
+            self.last_cloud_error = None
+            self._save_cloud_config()
+
+        probe = self.probe_antigravity_cli()
+        settings = self.get_cloud_settings(probe_cli=False)
+        settings["cli_probe"] = probe
+        if probe.get("authenticated"):
+            msg = f"Antigravity CLI kuruldu ve Google oturumu hazır ({resolved})."
+        else:
+            msg = (
+                f"Antigravity CLI kuruldu ({resolved}). İlk kullanım için sunucuda bu Windows hesabı altında "
+                "bir kez 'agy' komutunu çalıştırıp Google OAuth girişini tamamlamanız gerekir."
+            )
+        return {
+            **settings,
+            "installed": True,
+            "already_installed": False,
+            "updated": False,
+            "agy_path": str(resolved),
+            "authenticated": bool(probe.get("authenticated")),
+            "login_required": bool(probe.get("login_required", not probe.get("authenticated"))),
+            "message": msg,
+        }
+
+    def test_cloud_connection(self) -> dict[str, Any]:
+        """Etkin Bulut Gemini arka ucuna kısa bir doğrulama isteği göndererek çalışmasını test eder."""
+        import time
+
+        readiness = self.cloud_readiness()
+        if not readiness.get("ready"):
+            return {
+                "ok": False,
+                "active_backend": "none",
+                "latency_ms": 0,
+                "error": "Etkin bulut sağlayıcısı yapılandırılmamış (API anahtarı veya agy.exe gerekli).",
+                "cloud_provider": readiness,
+                "message": "Önce Gemini API anahtarı girin veya Antigravity CLI kurun.",
+            }
+        started = time.perf_counter()
+        out = self._dispatch_gemini("Bağlantı doğrulaması: yalnızca tek kelime olarak OK yaz.")
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        updated = self.cloud_readiness()
+        if out:
+            backend = self.last_cloud_backend or updated["active_backend"]
+            backend_lbl = "Gemini REST API" if backend == "gemini_rest_api" else "Antigravity CLI"
+            return {
+                "ok": True,
+                "active_backend": backend,
+                "latency_ms": latency_ms,
+                "response_preview": out[:120],
+                "error": None,
+                "cloud_provider": updated,
+                "message": f"Bağlantı başarılı ({backend_lbl} · {updated['model']} · {latency_ms} ms).",
+            }
+        err = self.last_cloud_error or "Bulut sağlayıcısı yanıt vermedi."
+        return {
+            "ok": False,
+            "active_backend": updated["active_backend"],
+            "latency_ms": latency_ms,
+            "error": err,
+            "cloud_provider": updated,
+            "message": f"Bağlantı başarısız: {err}",
         }
 
     def _call_gemini_rest(self, prompt: str, key: str, model: Optional[str] = None) -> Optional[str]:
