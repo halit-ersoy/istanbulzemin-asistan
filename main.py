@@ -82,6 +82,24 @@ def _is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
+def _detect_lan_ipv4() -> Optional[str]:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ip and not ip.startswith("127.") and ":" not in ip:
+                return ip
+    except OSError:
+        pass
+    return None
+
+
 def _ensure_local_ollama(timeout_sec: float = 15.0) -> Optional[subprocess.Popen[Any]]:
     """Yerel taşınabilir Ollama sunucusu kapalıysa otomatik olarak başlatır."""
     if os.getenv("ISTANBULZEMIN_AUTO_START_OLLAMA", "1") == "0":
@@ -332,6 +350,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 pass
         _install_shield_handlers()
 
+        if str(args.host).strip().lower() not in {"127.0.0.1", "localhost", "::1", ""}:
+            os.environ["ISTANBULZEMIN_BIND_HOST"] = str(args.host).strip()
+            os.environ.setdefault("ISTANBULZEMIN_ALLOW_LAN", "1")
+
         ollama_proc = _ensure_local_ollama()
         print("Arşiv kataloğu ve vektör indeksi yükleniyor (ilk açılış ~25-40 sn sürebilir)...")
         watch_flag = (not args.no_watcher) and (os.getenv("ISTANBULZEMIN_NO_WATCHER", "0") != "1")
@@ -371,6 +393,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         server.handle_exit = _shielded_signal_handler  # type: ignore[method-assign]
 
         print(f"İstanbulzemin AI Sistem Yönetim Merkezi başlatılıyor: {app_url}")
+        if str(args.host).strip() in {"0.0.0.0", "::"}:
+            lan_ip = _detect_lan_ipv4()
+            if lan_ip:
+                print(f"Ağ üzerinden erişim (LAN): http://{lan_ip}:{args.port} (dinlenen: {args.host}:{args.port})")
+            else:
+                print(f"Ağ üzerinden erişim aktif (dinlenen: {args.host}:{args.port})")
         print("Kapatmak için bu pencerede Ctrl+C tuşlarına basın.")
         if open_browser:
             _open_browser_when_ready(app_url)

@@ -438,14 +438,15 @@ def default_start_app(
         return True
 
     creation = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    bind_host = os.getenv("ISTANBULZEMIN_HOST", "").strip() or "127.0.0.1"
     subprocess.Popen(
-        [str(python_exe), str(repo_dir / "main.py"), "--host", "127.0.0.1", "--port", str(port), "--no-browser"],
+        [str(python_exe), str(repo_dir / "main.py"), "--host", bind_host, "--port", str(port), "--no-browser"],
         cwd=str(repo_dir),
         creationflags=creation,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    logger.log("INFO", f"main.py doğrudan başlatıldı (port={port}).")
+    logger.log("INFO", f"main.py doğrudan başlatıldı (host={bind_host}, port={port}).")
     return True
 
 

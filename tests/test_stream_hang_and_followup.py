@@ -439,3 +439,56 @@ def test_frontend_stream_cancel_and_timeout_contract():
         "signal:abortController.signal",
     ):
         assert required_token in js_text, f"dashboard.js içinde eksik sözleşme parçası: {required_token}"
+
+
+def test_lan_host_security_middleware(tmp_path: Path, monkeypatch):
+    from views.web_view import _is_allowed_request_host
+
+    monkeypatch.delenv("ISTANBULZEMIN_ALLOW_LAN", raising=False)
+    monkeypatch.delenv("ISTANBULZEMIN_BIND_HOST", raising=False)
+    monkeypatch.delenv("ISTANBULZEMIN_HOST", raising=False)
+    monkeypatch.delenv("ISTANBULZEMIN_ALLOWED_HOSTS", raising=False)
+
+    assert _is_allowed_request_host("127.0.0.1") is True
+    assert _is_allowed_request_host("192.168.1.50") is False
+    assert _is_allowed_request_host("evil.example") is False
+
+    monkeypatch.setenv("ISTANBULZEMIN_HOST", "0.0.0.0")
+    assert _is_allowed_request_host("192.168.1.50") is True
+    assert _is_allowed_request_host("10.0.0.12") is True
+    assert _is_allowed_request_host("evil.example") is False
+
+    monkeypatch.setenv("ISTANBULZEMIN_ALLOWED_HOSTS", "asistan.ofis.internal")
+    assert _is_allowed_request_host("asistan.ofis.internal") is True
+
+    vm = MainViewModel(
+        allowed_roots=[tmp_path],
+        db_path=tmp_path / "lan_sec.db",
+        qdrant_path=tmp_path / "lan_sec.qdrant",
+    )
+    try:
+        app = create_app(vm)
+        with _run_uvicorn(app) as base_url:
+            ok_lan_ip = httpx.get(
+                f"{base_url}/api/status",
+                headers={"Host": "192.168.1.50:8000", "Origin": "http://192.168.1.50:8000"},
+                timeout=5.0,
+            )
+            assert ok_lan_ip.status_code == 200
+
+            bad_origin = httpx.get(
+                f"{base_url}/api/status",
+                headers={"Host": "192.168.1.50:8000", "Origin": "https://evil.example"},
+                timeout=5.0,
+            )
+            assert bad_origin.status_code == 403
+
+            bad_host = httpx.get(
+                f"{base_url}/api/status",
+                headers={"Host": "evil.example"},
+                timeout=5.0,
+            )
+            assert bad_host.status_code == 403
+    finally:
+        vm.close()
+

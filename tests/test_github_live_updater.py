@@ -297,6 +297,8 @@ def test_install_main_system_powershell_creates_isolated_eg2_profile(tmp_path: P
     app_cmd = (instance_root / "start-istanbulzemin.cmd").read_text(encoding="utf-8")
     assert "chcp 65001 > nul" in app_cmd
     assert "GENEL-İZ-Arşiv" in app_cmd
+    assert 'ISTANBULZEMIN_ALLOW_LAN=1' in app_cmd
+    assert "--host 0.0.0.0 --port 8000" in app_cmd
     assert (instance_root / "start-live-updater.cmd").is_file()
     upd_cmd = (instance_root / "start-live-updater.cmd").read_text(encoding="utf-8")
     assert '-Branch "main"' in upd_cmd

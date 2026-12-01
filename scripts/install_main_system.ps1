@@ -7,6 +7,7 @@ param(
     [string]$Remote = 'origin',
     [string]$Branch = '',
     [string]$Marker = '-live-',
+    [string]$BindHost = '0.0.0.0',
     [int]$Port = 8000,
     [int]$PollSeconds = 60,
     [string]$ProfileName = 'main_eg2',
@@ -190,6 +191,7 @@ print('PROFILE_OK')
     Write-Host "Mevcut profil korundu (uzerine yazilmadi): $profilePath"
 }
 
+$allowLanVal = if ($BindHost -notin @('127.0.0.1', 'localhost', '::1')) { '1' } else { '0' }
 $ollamaEnvLine = if ($OllamaExe -and (Test-Path -LiteralPath $OllamaExe)) { "set `"ISTANBULZEMIN_OLLAMA_EXE=$OllamaExe`"`r`n" } else { '' }
 $appCmdContent = @"
 @echo off
@@ -206,12 +208,32 @@ set "ISTANBULZEMIN_ARCHIVE_ROOTS=$ArchiveRoots"
 set "ISTANBULZEMIN_WORK_DIR=$workDir"
 set "ISTANBULZEMIN_EXPORTS_DIR=$exportsDir"
 set "ISTANBULZEMIN_NO_BROWSER=1"
+set "ISTANBULZEMIN_HOST=$BindHost"
+set "ISTANBULZEMIN_ALLOW_LAN=$allowLanVal"
 set "ISTANBULZEMIN_PORT=$Port"
 if not exist "$logsDir" mkdir "$logsDir"
-"$venvPy" "$resolvedApp\main.py" --host 127.0.0.1 --port $Port --no-browser >> "$logsDir\service.log" 2>&1
+"$venvPy" "$resolvedApp\main.py" --host $BindHost --port $Port --no-browser >> "$logsDir\service.log" 2>&1
 "@
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($startAppCmd, ($appCmdContent -replace "`r?`n", "`r`n"), $utf8NoBom)
+
+if ($allowLanVal -eq '1') {
+    $ruleName = "Istanbulzemin-Asistan-Web-$Port"
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($isAdmin) {
+        try {
+            $existingRule = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+            if (-not $existingRule) {
+                New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Any | Out-Null
+                Write-Host "Windows Guvenlik Duvari kurali eklendi: $ruleName (TCP $Port)"
+            }
+        } catch {
+            Write-Warning "Guvenlik duvari kurali eklenemedi ($ruleName): $($_.Exception.Message)"
+        }
+    } else {
+        Write-Warning "Yonetici yetkisi yok; agdan erisim icin Windows Guvenlik Duvarinda TCP $Port portunu acin."
+    }
+}
 
 $gitEnvLine = if ($GitExe -and (Test-Path -LiteralPath $GitExe)) { "set `"ISTANBULZEMIN_GIT_EXE=$GitExe`"`r`n" } else { '' }
 $taskArg = if ($RegisterTasks) { ' -TaskName "Istanbulzemin-Asistan"' } else { '' }

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import ipaddress
 import json
 import os
+import socket
 import threading
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
@@ -271,8 +273,53 @@ class BulkResumeRequest(BaseModel):
 
 
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "testserver"}
+
+
+def _is_lan_access_enabled() -> bool:
+    allow_lan = os.getenv("ISTANBULZEMIN_ALLOW_LAN", "").strip().lower()
+    if allow_lan in {"1", "true", "yes", "on"}:
+        return True
+    if allow_lan in {"0", "false", "no", "off"}:
+        return False
+    bind_host = (os.getenv("ISTANBULZEMIN_BIND_HOST") or os.getenv("ISTANBULZEMIN_HOST") or "").strip().lower()
+    return bool(bind_host and bind_host not in {"127.0.0.1", "localhost", "::1"})
+
+
+def _is_allowed_request_host(host: Optional[str]) -> bool:
+    if not host:
+        return False
+    clean = host.strip().lower().strip("[]")
+    if clean in _LOOPBACK_HOSTS:
+        return True
+
+    raw_extra = os.getenv("ISTANBULZEMIN_ALLOWED_HOSTS", "").strip()
+    if raw_extra:
+        extras = {part.strip().lower().strip("[]") for part in raw_extra.split(",") if part.strip()}
+        if "*" in extras or clean in extras:
+            return True
+
+    if not _is_lan_access_enabled():
+        return False
+
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        pass
+
+    try:
+        local_names = {
+            socket.gethostname().strip().lower(),
+            socket.getfqdn().strip().lower(),
+        }
+    except Exception:
+        local_names = set()
+    return clean in local_names or clean.endswith(".local") or clean.endswith(".lan")
+
+
 class _LocalAccessSecurityMiddleware:
-    """Pure ASGI loopback/Origin koruması ve güvenlik başlıkları (akış tamponlamasız)."""
+    """Pure ASGI loopback/LAN/Origin koruması ve güvenlik başlıkları (akış tamponlamasız)."""
 
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -283,9 +330,8 @@ class _LocalAccessSecurityMiddleware:
             return
 
         url = URL(scope=scope)
-        host = url.hostname
-        if host not in {"localhost", "127.0.0.1", "::1", "testserver"}:
-            resp = JSONResponse({"detail": "Bu pilot yalnızca yerel erişime açıktır."}, status_code=403)
+        if not _is_allowed_request_host(url.hostname):
+            resp = JSONResponse({"detail": "Bu sunucu adresi (Host) üzerinden erişime izin verilmiyor."}, status_code=403)
             await resp(scope, receive, send)
             return
 
