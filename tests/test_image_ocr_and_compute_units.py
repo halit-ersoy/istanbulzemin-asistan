@@ -366,3 +366,21 @@ def test_hardware_ui_elements_and_no_innerhtml():
     assert 'data-view="hardware"' in html
     assert 'data-panel="hardware"' in html
     assert re.search(r"\.innerHTML\b", js) is None
+
+
+def test_resolve_compute_settings_path_isolated_from_git_root(tmp_path: Path, monkeypatch):
+    from services.compute_service import PROJECT_ROOT, resolve_compute_settings_path
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("ISTANBULZEMIN_COMPUTE_SETTINGS_PATH", raising=False)
+    monkeypatch.delenv("ISTANBULZEMIN_WORK_DIR", raising=False)
+
+    assert resolve_compute_settings_path() == PROJECT_ROOT / "work" / "compute-settings.json"
+
+    idx_db = tmp_path / "index" / "main-archive.db"
+    assert resolve_compute_settings_path(idx_db) == tmp_path / "config" / "compute-settings.json"
+
+    work_dir = tmp_path / "work"
+    monkeypatch.setenv("ISTANBULZEMIN_WORK_DIR", str(work_dir))
+    assert resolve_compute_settings_path(idx_db) == work_dir.resolve() / "compute-settings.json"
+

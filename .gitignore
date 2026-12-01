@@ -46,3 +46,6 @@ work/
 exports/
 py_runs/
 *.log
+compute-settings.json
+cloud-settings.json
+

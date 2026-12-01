@@ -97,7 +97,15 @@ def resolve_compute_settings_path(db_path: Optional[Path | str] = None) -> Optio
         if db_path and str(db_path).strip() and str(db_path).strip() != ":memory:":
             return Path(str(db_path)).expanduser().resolve().parent / "compute-settings.json"
         return None
-    return PROJECT_ROOT / "compute-settings.json"
+    env_work = os.getenv("ISTANBULZEMIN_WORK_DIR", "").strip()
+    if env_work:
+        return Path(env_work).expanduser().resolve() / "compute-settings.json"
+    if db_path and str(db_path).strip() and str(db_path).strip() != ":memory:":
+        p_db = Path(str(db_path)).expanduser().resolve()
+        if p_db.parent.name.lower() in {"index", "db"}:
+            return p_db.parent.parent / "config" / "compute-settings.json"
+        return p_db.parent / "compute-settings.json"
+    return PROJECT_ROOT / "work" / "compute-settings.json"
 
 
 def _read_cpu_model_name() -> str:
@@ -280,9 +288,16 @@ class ComputeService:
             qdrant_mode="server_cpu" if getattr(vec, "mode", "") == "remote" else "embedded_cpu",
             qdrant_url=str(getattr(vec, "qdrant_url", "") or ""),
         )
+        source_path: Optional[Path] = None
         if self.settings_path and self.settings_path.is_file():
+            source_path = self.settings_path
+        elif not os.getenv("PYTEST_CURRENT_TEST"):
+            legacy_path = PROJECT_ROOT / "compute-settings.json"
+            if legacy_path.is_file():
+                source_path = legacy_path
+        if source_path is not None:
             try:
-                raw = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                raw = json.loads(source_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     prefs = ComputePreferences(
                         ocr_device=raw.get("ocr_device", prefs.ocr_device),
