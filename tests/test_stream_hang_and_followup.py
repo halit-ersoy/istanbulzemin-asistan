@@ -456,6 +456,7 @@ def test_lan_host_security_middleware(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ISTANBULZEMIN_HOST", "0.0.0.0")
     assert _is_allowed_request_host("192.168.1.50") is True
     assert _is_allowed_request_host("10.0.0.12") is True
+    assert _is_allowed_request_host("asistan.istanbulzemin.com") is True
     assert _is_allowed_request_host("evil.example") is False
 
     monkeypatch.setenv("ISTANBULZEMIN_ALLOWED_HOSTS", "asistan.ofis.internal")
@@ -476,6 +477,13 @@ def test_lan_host_security_middleware(tmp_path: Path, monkeypatch):
             )
             assert ok_lan_ip.status_code == 200
 
+            ok_domain = httpx.get(
+                f"{base_url}/api/status",
+                headers={"Host": "asistan.istanbulzemin.com", "Origin": "https://asistan.istanbulzemin.com:443"},
+                timeout=5.0,
+            )
+            assert ok_domain.status_code == 200
+
             bad_origin = httpx.get(
                 f"{base_url}/api/status",
                 headers={"Host": "192.168.1.50:8000", "Origin": "https://evil.example"},
@@ -491,4 +499,17 @@ def test_lan_host_security_middleware(tmp_path: Path, monkeypatch):
             assert bad_host.status_code == 403
     finally:
         vm.close()
+
+
+def test_local_tls_cert_generation_when_openssl_available(tmp_path: Path):
+    from main import _ensure_local_tls_cert, _find_openssl_exe
+
+    if _find_openssl_exe() is None:
+        return
+    pair = _ensure_local_tls_cert(ssl_dir=tmp_path / "ssl", lan_ip="192.168.1.50")
+    assert pair is not None
+    cert_file, key_file = pair
+    assert cert_file.is_file() and cert_file.stat().st_size > 100
+    assert key_file.is_file() and key_file.stat().st_size > 100
+
 

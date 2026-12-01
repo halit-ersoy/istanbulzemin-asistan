@@ -4,7 +4,7 @@ param(
     [string]$Remote = 'origin',
     [string]$Branch = 'main',
     [string]$Marker = '-live-',
-    [int]$Port = 8000,
+    [int]$Port = 80,
     [int]$PollSeconds = 60,
     [string]$TaskName = '',
     [string]$StartCmd = '',

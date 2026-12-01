@@ -100,6 +100,115 @@ def _detect_lan_ipv4() -> Optional[str]:
     return None
 
 
+def _find_openssl_exe() -> Optional[Path]:
+    import shutil
+
+    found = shutil.which("openssl")
+    if found:
+        return Path(found)
+    candidates: list[Path] = []
+    git_exe = os.getenv("ISTANBULZEMIN_GIT_EXE", "").strip()
+    if git_exe:
+        p_git = Path(git_exe).expanduser()
+        candidates.append(p_git.parent.parent / "usr" / "bin" / "openssl.exe")
+    local_app = os.getenv("LOCALAPPDATA", "").strip()
+    if local_app:
+        candidates.append(Path(local_app) / "Programs" / "Git" / "usr" / "bin" / "openssl.exe")
+    candidates.extend(
+        [
+            Path(r"C:\Program Files\Git\usr\bin\openssl.exe"),
+            Path(r"C:\Program Files (x86)\Git\usr\bin\openssl.exe"),
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _ensure_local_tls_cert(*, ssl_dir: Path, lan_ip: Optional[str] = None) -> Optional[tuple[Path, Path]]:
+    env_cert = os.getenv("ISTANBULZEMIN_SSL_CERT", "").strip()
+    env_key = os.getenv("ISTANBULZEMIN_SSL_KEY", "").strip()
+    if env_cert and env_key:
+        cp = Path(env_cert).expanduser()
+        kp = Path(env_key).expanduser()
+        if cp.is_file() and kp.is_file():
+            return cp, kp
+
+    cert_file = ssl_dir / "server.crt"
+    key_file = ssl_dir / "server.key"
+    if cert_file.is_file() and key_file.is_file():
+        return cert_file, key_file
+
+    openssl_exe = _find_openssl_exe()
+    if openssl_exe is None:
+        return None
+
+    ssl_dir.mkdir(parents=True, exist_ok=True)
+    san_entries = [
+        "DNS:asistan.istanbulzemin.com",
+        "DNS:*.istanbulzemin.com",
+        "DNS:istanbulzemin.com",
+        "DNS:localhost",
+        "IP:127.0.0.1",
+    ]
+    try:
+        host_name = socket.gethostname().strip()
+        if host_name:
+            san_entries.append(f"DNS:{host_name}")
+    except Exception:
+        pass
+    if lan_ip:
+        san_entries.append(f"IP:{lan_ip}")
+
+    cfg_file = ssl_dir / "openssl-san.cnf"
+    cfg_file.write_text(
+        "\n".join(
+            [
+                "[req]",
+                "distinguished_name = req_distinguished_name",
+                "x509_extensions = v3_req",
+                "prompt = no",
+                "",
+                "[req_distinguished_name]",
+                "CN = asistan.istanbulzemin.com",
+                "",
+                "[v3_req]",
+                f"subjectAltName = {','.join(san_entries)}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            str(openssl_exe),
+            "req",
+            "-x509",
+            "-nodes",
+            "-newkey",
+            "rsa:2048",
+            "-days",
+            "3650",
+            "-keyout",
+            str(key_file),
+            "-out",
+            str(cert_file),
+            "-config",
+            str(cfg_file),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode == 0 and cert_file.is_file() and key_file.is_file():
+        return cert_file, key_file
+    return None
+
+
 def _ensure_local_ollama(timeout_sec: float = 15.0) -> Optional[subprocess.Popen[Any]]:
     """Yerel taşınabilir Ollama sunucusu kapalıysa otomatik olarak başlatır."""
     if os.getenv("ISTANBULZEMIN_AUTO_START_OLLAMA", "1") == "0":
@@ -256,15 +365,28 @@ def main(argv: Optional[list[str]] = None) -> int:
     _maybe_reexec_in_venv()
 
     parser = argparse.ArgumentParser(description="İstanbulzemin AI Web Paneli Başlatıcısı")
-    parser.add_argument("--host", default=os.getenv("ISTANBULZEMIN_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.getenv("ISTANBULZEMIN_PORT", "8000")))
+    parser.add_argument("--host", default=os.getenv("ISTANBULZEMIN_HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.getenv("ISTANBULZEMIN_PORT", "80")))
+    parser.add_argument("--ssl-port", type=int, default=None, help="HTTPS portu (varsayılan: 443, devre dışı için 0)")
+    parser.add_argument("--no-ssl", action="store_true", help="HTTPS (443) dinleyicisini başlatma")
     parser.add_argument("--no-browser", action="store_true", help="Tarayıcıyı otomatik açma")
     parser.add_argument("--no-ollama", action="store_true", help="Yerel Ollama'yı otomatik başlatma")
     parser.add_argument("--no-watcher", action="store_true", help="Arşiv dosya izleyicisini başlatma")
     args = parser.parse_args(argv)
 
+    if args.no_ssl:
+        effective_ssl_port = 0
+    elif args.ssl_port is not None:
+        effective_ssl_port = int(args.ssl_port)
+    elif os.getenv("PYTEST_CURRENT_TEST"):
+        effective_ssl_port = 0
+    else:
+        effective_ssl_port = int(os.getenv("ISTANBULZEMIN_SSL_PORT", "443"))
+    if effective_ssl_port == args.port:
+        effective_ssl_port = 0
+
     browser_host = "127.0.0.1" if args.host in {"0.0.0.0", "::", ""} else args.host
-    app_url = f"http://{browser_host}:{args.port}"
+    app_url = f"http://{browser_host}:{args.port}" if args.port != 80 else f"http://{browser_host}"
     open_browser = (not args.no_browser) and (os.getenv("ISTANBULZEMIN_NO_BROWSER", "0") != "1")
 
     if _is_port_open(args.host, args.port):
@@ -278,7 +400,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
         print(
             f"Hata: {args.host}:{args.port} portu başka bir süreç tarafından kullanılıyor. "
-            f"Farklı bir port için `--port 8001` kullanabilirsiniz.",
+            f"Farklı bir port için `--port 8000` kullanabilirsiniz.",
             file=sys.stderr,
         )
         return 1
@@ -288,7 +410,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     ollama_proc: Optional[subprocess.Popen[Any]] = None
     vm: Any = None
-    shutdown_state: dict[str, Any] = {"count": 0, "server": None, "closing": False}
+    shutdown_state: dict[str, Any] = {"count": 0, "servers": [], "closing": False}
     tracked_signals: list[int] = [signal.SIGINT]
     if hasattr(signal, "SIGTERM"):
         tracked_signals.append(signal.SIGTERM)
@@ -318,8 +440,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 active_desc = watcher.describe_active_work()
             except Exception:
                 active_desc = "durum okunamadı"
-        srv = shutdown_state.get("server")
-        if srv is not None:
+        for srv in shutdown_state.get("servers") or []:
             srv.should_exit = True
             srv.force_exit = False
         if cnt == 1:
@@ -358,28 +479,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("Arşiv kataloğu ve vektör indeksi yükleniyor (ilk açılış ~25-40 sn sürebilir)...")
         watch_flag = (not args.no_watcher) and (os.getenv("ISTANBULZEMIN_NO_WATCHER", "0") != "1")
         vm, fastapi_app = build_app(start_watcher=watch_flag, validate_roots=True)
-        import uvicorn
-
-        config = uvicorn.Config(fastapi_app, host=args.host, port=args.port)
-        server = uvicorn.Server(config)
-        shutdown_state["server"] = server
-
-        def _request_uvicorn_exit() -> None:
-            watcher = getattr(getattr(vm, "archive_ops_vm", None), "watcher", None) if vm is not None else None
-            if watcher is not None:
-                try:
-                    watcher.request_stop()
-                except Exception:
-                    pass
-            srv = shutdown_state.get("server")
-            if srv is not None:
-                srv.should_exit = True
-                srv.force_exit = False
-
-        fastapi_app.state.shutdown_hook = _request_uvicorn_exit
-        _install_shield_handlers()
-
+        import asyncio
         import contextlib
+        import uvicorn
 
         @contextlib.contextmanager
         def _shielded_capture_signals():
@@ -389,20 +491,95 @@ def main(argv: Optional[list[str]] = None) -> int:
             finally:
                 _install_shield_handlers()
 
-        server.capture_signals = _shielded_capture_signals  # type: ignore[method-assign]
-        server.handle_exit = _shielded_signal_handler  # type: ignore[method-assign]
+        http_config = uvicorn.Config(fastapi_app, host=args.host, port=args.port)
+        http_server = uvicorn.Server(http_config)
+        http_server.capture_signals = _shielded_capture_signals  # type: ignore[method-assign]
+        http_server.handle_exit = _shielded_signal_handler  # type: ignore[method-assign]
+        servers_to_run: list[Any] = [http_server]
+
+        lan_ip = _detect_lan_ipv4() if str(args.host).strip() in {"0.0.0.0", "::"} else None
+        https_server: Any = None
+        if effective_ssl_port > 0:
+            if _is_port_open(args.host, effective_ssl_port):
+                print(
+                    f"Uyarı: HTTPS portu ({args.host}:{effective_ssl_port}) zaten kullanımda; yalnız HTTP ({args.port}) başlatılıyor.",
+                    file=sys.stderr,
+                )
+            else:
+                work_base = os.getenv("ISTANBULZEMIN_WORK_DIR", "").strip()
+                ssl_dir = Path(work_base).expanduser() / "ssl" if work_base else (ROOT_DIR / "work" / "ssl")
+                tls_pair = _ensure_local_tls_cert(ssl_dir=ssl_dir, lan_ip=lan_ip)
+                if tls_pair is not None:
+                    cert_file, key_file = tls_pair
+                    https_config = uvicorn.Config(
+                        fastapi_app,
+                        host=args.host,
+                        port=effective_ssl_port,
+                        ssl_certfile=str(cert_file),
+                        ssl_keyfile=str(key_file),
+                    )
+                    https_server = uvicorn.Server(https_config)
+                    https_server.capture_signals = _shielded_capture_signals  # type: ignore[method-assign]
+                    https_server.handle_exit = _shielded_signal_handler  # type: ignore[method-assign]
+                    servers_to_run.append(https_server)
+                else:
+                    print(
+                        "Uyarı: OpenSSL bulunamadı veya TLS sertifikası üretilemedi; yalnız HTTP başlatılıyor.",
+                        file=sys.stderr,
+                    )
+
+        shutdown_state["servers"] = servers_to_run
+
+        def _request_uvicorn_exit() -> None:
+            watcher = getattr(getattr(vm, "archive_ops_vm", None), "watcher", None) if vm is not None else None
+            if watcher is not None:
+                try:
+                    watcher.request_stop()
+                except Exception:
+                    pass
+            for srv in shutdown_state.get("servers") or []:
+                srv.should_exit = True
+                srv.force_exit = False
+
+        fastapi_app.state.shutdown_hook = _request_uvicorn_exit
+        _install_shield_handlers()
 
         print(f"İstanbulzemin AI Sistem Yönetim Merkezi başlatılıyor: {app_url}")
         if str(args.host).strip() in {"0.0.0.0", "::"}:
-            lan_ip = _detect_lan_ipv4()
+            port_suffix = "" if args.port == 80 else f":{args.port}"
+            ssl_suffix = "" if effective_ssl_port == 443 else f":{effective_ssl_port}"
             if lan_ip:
-                print(f"Ağ üzerinden erişim (LAN): http://{lan_ip}:{args.port} (dinlenen: {args.host}:{args.port})")
+                print(f"Ağ üzerinden HTTP erişimi : http://{lan_ip}{port_suffix} (dinlenen: {args.host}:{args.port})")
+                if https_server is not None:
+                    print(f"Ağ üzerinden HTTPS erişimi: https://{lan_ip}{ssl_suffix} (dinlenen: {args.host}:{effective_ssl_port})")
             else:
-                print(f"Ağ üzerinden erişim aktif (dinlenen: {args.host}:{args.port})")
+                print(f"Ağ üzerinden erişim aktif (HTTP: {args.host}:{args.port})")
+        elif https_server is not None:
+            print(f"HTTPS aktif: https://{browser_host}:{effective_ssl_port}")
         print("Kapatmak için bu pencerede Ctrl+C tuşlarına basın.")
         if open_browser:
             _open_browser_when_ready(app_url)
-        server.run()
+
+        async def _serve_all() -> None:
+            if https_server is None:
+                await http_server.serve()
+                return
+
+            async def _run_https_safe() -> None:
+                try:
+                    await https_server.serve()
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:
+                    print(
+                        f"Uyarı: HTTPS ({effective_ssl_port}) başlatılamadı ({exc}); HTTP ({args.port}) çalışmaya devam ediyor.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            await asyncio.gather(http_server.serve(), _run_https_safe())
+
+        asyncio.run(_serve_all())
         return 0
     finally:
         shutdown_state["closing"] = True

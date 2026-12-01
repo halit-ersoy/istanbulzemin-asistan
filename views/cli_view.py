@@ -532,8 +532,9 @@ def main() -> None:
             profile=args.profile,
         )
         app = create_app(vm)
-        print(f"🚀 İstanbulzemin AI Sistem Yönetim Merkezi başlatılıyor: http://127.0.0.1:{args.port}")
-        uvicorn.run(app, host="127.0.0.1", port=args.port)
+        print(f"🚀 İstanbulzemin AI Sistem Yönetim Merkezi başlatılıyor: http://0.0.0.0:{args.port}")
+        os.environ.setdefault("ISTANBULZEMIN_ALLOW_LAN", "1")
+        uvicorn.run(app, host="0.0.0.0", port=args.port)
     else:
         parser.print_help()
 

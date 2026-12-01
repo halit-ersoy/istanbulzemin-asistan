@@ -8,7 +8,9 @@ param(
     [string]$Branch = '',
     [string]$Marker = '-live-',
     [string]$BindHost = '0.0.0.0',
-    [int]$Port = 8000,
+    [int]$Port = 80,
+    [int]$SslPort = 443,
+    [string]$AllowedHosts = 'asistan.istanbulzemin.com,*.istanbulzemin.com',
     [int]$PollSeconds = 60,
     [string]$ProfileName = 'main_eg2',
     [string]$CollectionName = 'istanbulzemin_main_eg2',
@@ -210,28 +212,34 @@ set "ISTANBULZEMIN_EXPORTS_DIR=$exportsDir"
 set "ISTANBULZEMIN_NO_BROWSER=1"
 set "ISTANBULZEMIN_HOST=$BindHost"
 set "ISTANBULZEMIN_ALLOW_LAN=$allowLanVal"
+set "ISTANBULZEMIN_ALLOWED_HOSTS=$AllowedHosts"
 set "ISTANBULZEMIN_PORT=$Port"
+set "ISTANBULZEMIN_SSL_PORT=$SslPort"
 if not exist "$logsDir" mkdir "$logsDir"
-"$venvPy" "$resolvedApp\main.py" --host $BindHost --port $Port --no-browser >> "$logsDir\service.log" 2>&1
+"$venvPy" "$resolvedApp\main.py" --host $BindHost --port $Port --ssl-port $SslPort --no-browser >> "$logsDir\service.log" 2>&1
 "@
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($startAppCmd, ($appCmdContent -replace "`r?`n", "`r`n"), $utf8NoBom)
 
 if ($allowLanVal -eq '1') {
-    $ruleName = "Istanbulzemin-Asistan-Web-$Port"
+    $fwPorts = @($Port)
+    if ($SslPort -gt 0 -and $SslPort -ne $Port) { $fwPorts += $SslPort }
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if ($isAdmin) {
-        try {
-            $existingRule = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-            if (-not $existingRule) {
-                New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Any | Out-Null
-                Write-Host "Windows Guvenlik Duvari kurali eklendi: $ruleName (TCP $Port)"
+        foreach ($fwPort in $fwPorts) {
+            $ruleName = "Istanbulzemin-Asistan-Web-$fwPort"
+            try {
+                $existingRule = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+                if (-not $existingRule) {
+                    New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Protocol TCP -LocalPort $fwPort -Action Allow -Profile Any | Out-Null
+                    Write-Host "Windows Guvenlik Duvari kurali eklendi: $ruleName (TCP $fwPort)"
+                }
+            } catch {
+                Write-Warning "Guvenlik duvari kurali eklenemedi ($ruleName): $($_.Exception.Message)"
             }
-        } catch {
-            Write-Warning "Guvenlik duvari kurali eklenemedi ($ruleName): $($_.Exception.Message)"
         }
     } else {
-        Write-Warning "Yonetici yetkisi yok; agdan erisim icin Windows Guvenlik Duvarinda TCP $Port portunu acin."
+        Write-Warning "Yonetici yetkisi yok; agdan erisim icin Windows Guvenlik Duvarinda TCP $($fwPorts -join ', ') portlarini acin."
     }
 }
 

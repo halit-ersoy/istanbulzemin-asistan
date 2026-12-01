@@ -438,7 +438,7 @@ def default_start_app(
         return True
 
     creation = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    bind_host = os.getenv("ISTANBULZEMIN_HOST", "").strip() or "127.0.0.1"
+    bind_host = os.getenv("ISTANBULZEMIN_HOST", "").strip() or "0.0.0.0"
     subprocess.Popen(
         [str(python_exe), str(repo_dir / "main.py"), "--host", bind_host, "--port", str(port), "--no-browser"],
         cwd=str(repo_dir),
@@ -545,7 +545,7 @@ def check_and_apply_live_update(
     python_exe: Optional[Path] = None,
     task_name: Optional[str] = None,
     start_cmd: Optional[Path] = None,
-    port: int = 8000,
+    port: int = 80,
     health_url: Optional[str] = None,
     stop_url: Optional[str] = None,
     grace_timeout_seconds: float = 120.0,
@@ -757,7 +757,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--python-exe", type=Path, default=None)
     p.add_argument("--task-name", type=str, default=os.getenv("ISTANBULZEMIN_TASK_NAME") or None)
     p.add_argument("--start-cmd", type=Path, default=None)
-    p.add_argument("--port", type=int, default=int(os.getenv("ISTANBULZEMIN_PORT", "8000")))
+    p.add_argument("--port", type=int, default=int(os.getenv("ISTANBULZEMIN_PORT", "80")))
     p.add_argument("--poll-seconds", type=int, default=int(os.getenv("ISTANBULZEMIN_LIVE_POLL_SECONDS", "60")))
     p.add_argument("--grace-timeout-seconds", type=float, default=120.0)
     p.add_argument("--health-timeout-seconds", type=float, default=120.0)

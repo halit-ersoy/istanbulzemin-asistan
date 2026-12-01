@@ -286,6 +286,29 @@ def _is_lan_access_enabled() -> bool:
     return bool(bind_host and bind_host not in {"127.0.0.1", "localhost", "::1"})
 
 
+def _host_matches_pattern(clean_host: str, pattern: str) -> bool:
+    pat = pattern.strip().lower().strip("[]")
+    if not pat:
+        return False
+    if pat == "*" or clean_host == pat:
+        return True
+    if pat.startswith("*.") and len(pat) > 2:
+        suffix = pat[1:]  # '.istanbulzemin.com'
+        return clean_host.endswith(suffix) or clean_host == pat[2:]
+    return False
+
+
+def _normalize_netloc(netloc: str, scheme: str) -> str:
+    low = (netloc or "").strip().lower()
+    if not low:
+        return ""
+    if scheme == "http" and low.endswith(":80") and not low.endswith("]:80"):
+        return low[:-3]
+    if scheme == "https" and low.endswith(":443") and not low.endswith("]:443"):
+        return low[:-4]
+    return low
+
+
 def _is_allowed_request_host(host: Optional[str]) -> bool:
     if not host:
         return False
@@ -295,9 +318,9 @@ def _is_allowed_request_host(host: Optional[str]) -> bool:
 
     raw_extra = os.getenv("ISTANBULZEMIN_ALLOWED_HOSTS", "").strip()
     if raw_extra:
-        extras = {part.strip().lower().strip("[]") for part in raw_extra.split(",") if part.strip()}
-        if "*" in extras or clean in extras:
-            return True
+        for part in raw_extra.split(","):
+            if _host_matches_pattern(clean, part):
+                return True
 
     if not _is_lan_access_enabled():
         return False
@@ -307,6 +330,9 @@ def _is_allowed_request_host(host: Optional[str]) -> bool:
         return True
     except ValueError:
         pass
+
+    if clean == "istanbulzemin.com" or clean.endswith(".istanbulzemin.com"):
+        return True
 
     try:
         local_names = {
@@ -337,10 +363,13 @@ class _LocalAccessSecurityMiddleware:
 
         headers = Headers(scope=scope)
         origin = headers.get("origin")
-        if origin and urlsplit(origin).netloc != url.netloc:
-            resp = JSONResponse({"detail": "Farklı kaynaktan erişim reddedildi."}, status_code=403)
-            await resp(scope, receive, send)
-            return
+        if origin:
+            parsed_origin = urlsplit(origin)
+            req_scheme = (url.scheme or "http").lower()
+            if _normalize_netloc(parsed_origin.netloc, parsed_origin.scheme.lower()) != _normalize_netloc(url.netloc, req_scheme):
+                resp = JSONResponse({"detail": "Farklı kaynaktan erişim reddedildi."}, status_code=403)
+                await resp(scope, receive, send)
+                return
 
         sec_headers: dict[bytes, bytes] = {
             b"x-content-type-options": b"nosniff",
