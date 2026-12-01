@@ -14,6 +14,8 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
 import hashlib
+import inspect
+import json
 import logging
 import os
 from pathlib import Path
@@ -25,7 +27,7 @@ from typing import Any, Callable, Optional
 
 from models.catalog_model import CatalogModel
 from models.filesystem_model import IGNORED_DIRS
-from models.ollama_model import OllamaModel
+from models.ollama_model import OllamaModel, OperationPausedError
 from models.schemas import FileHealthStatus
 from models.settings_model import default_protected_runtime_paths
 from services.ingestion_service import IngestionService
@@ -412,6 +414,7 @@ class ArchiveWatcherService:
 
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
+        self._pause_event = threading.Event()
         self._state_lock = threading.RLock()
         self._worker_thread: Optional[threading.Thread] = None
         self._poll_thread: Optional[threading.Thread] = None
@@ -427,9 +430,26 @@ class ArchiveWatcherService:
         self._lock_conflict: bool = False
         self._is_running: bool = False
         self._stop_requested: bool = False
+        self._paused: bool = False
+        self._pausing: bool = False
         self._stop_logged_once: bool = False
         self._active_job_info: Optional[dict[str, Any]] = None
         self._reconcile_needed_sources: set[str] = set()
+        self._progress_seq: int = 0
+        self._progress_cond = threading.Condition()
+
+    def _bump_progress(self) -> int:
+        with self._progress_cond:
+            self._progress_seq += 1
+            seq = self._progress_seq
+            self._progress_cond.notify_all()
+            return seq
+
+    def wait_for_progress(self, last_seq: int, timeout: float = 0.5) -> int:
+        with self._progress_cond:
+            if self._progress_seq == last_seq:
+                self._progress_cond.wait(timeout=max(0.02, float(timeout)))
+            return self._progress_seq
 
     def _tracked_threads(self) -> list[threading.Thread]:
         out: list[threading.Thread] = []
@@ -452,6 +472,16 @@ class ArchiveWatcherService:
             and not self._stop_requested
             and bool([t for t in self._tracked_threads() if t.is_alive()])
         )
+
+    @property
+    def is_paused(self) -> bool:
+        return bool(self._pause_event.is_set() or self._paused)
+
+    def _is_pause_requested(self) -> bool:
+        return bool(self._pause_event.is_set())
+
+    def _is_cancelled(self) -> bool:
+        return bool(self._stop_event.is_set() or self._stop_requested or self._pause_event.is_set())
 
     def describe_active_work(self) -> str:
         with self._state_lock:
@@ -564,10 +594,36 @@ class ArchiveWatcherService:
         root: str | Path,
         *,
         protected: Optional[dict[str, Path]] = None,
+        on_progress: Optional[Callable[[int, str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> tuple[dict[str, tuple[int, int]], list[dict[str, str]], bool]:
         """Alt klasör listeleme (`onerror`) ve dosya `stat()` hatalarını kaydetmeye devam ederek güvenle yürür."""
         walk_errors: list[dict[str, str]] = []
         root_p = Path(root)
+        protected_dirs: list[Path] = []
+        if protected:
+            for key, target in protected.items():
+                if key == "db_path":
+                    continue
+                try:
+                    protected_dirs.append(Path(target).resolve())
+                except Exception:
+                    protected_dirs.append(Path(target))
+
+        def _is_protected_dir(dir_path: Path) -> bool:
+            if not protected_dirs:
+                return False
+            try:
+                res = dir_path.resolve()
+            except Exception:
+                res = dir_path
+            for t_res in protected_dirs:
+                try:
+                    if res == t_res or res.is_relative_to(t_res):
+                        return True
+                except Exception:
+                    pass
+            return False
 
         def _record_err(path_str: str, stage: str, exc: BaseException) -> None:
             walk_errors.append({
@@ -580,18 +636,48 @@ class ArchiveWatcherService:
             err_path = getattr(exc, "filename", None) or str(root_p)
             _record_err(str(err_path), "list_dir", exc)
 
+        def _cancelled() -> bool:
+            if self._stop_event.is_set() or self._stop_requested:
+                return True
+            if cancel_check is not None:
+                try:
+                    return bool(cancel_check())
+                except Exception:
+                    return False
+            return False
+
         files_map: dict[str, tuple[int, int]] = {}
         try:
             for dp, dns, fns in os.walk(root_p, onerror=_on_walk_error):
-                if self._stop_event.is_set():
+                if _cancelled():
+                    is_paused_abort = self._pause_event.is_set() and not (self._stop_event.is_set() or self._stop_requested)
                     walk_errors.append({
                         "path": str(dp),
-                        "stage": "stopped",
-                        "error": "Durdurma istendiği için tarama tamamlanmadı.",
+                        "stage": "paused" if is_paused_abort else "stopped",
+                        "error": (
+                            "Kullanıcı tarafından duraklatıldığı için tarama bekletildi."
+                            if is_paused_abort
+                            else "Durdurma istendiği için tarama tamamlanmadı."
+                        ),
                     })
                     return files_map, walk_errors, False
-                dns[:] = [d for d in dns if d not in IGNORED_DIRS]
+                dns[:] = [
+                    d for d in dns
+                    if d not in IGNORED_DIRS and not _is_protected_dir(Path(dp) / d)
+                ]
                 for fn in sorted(fns):
+                    if _cancelled():
+                        is_paused_abort = self._pause_event.is_set() and not (self._stop_event.is_set() or self._stop_requested)
+                        walk_errors.append({
+                            "path": str(dp),
+                            "stage": "paused" if is_paused_abort else "stopped",
+                            "error": (
+                                "Kullanıcı tarafından duraklatıldığı için tarama bekletildi."
+                                if is_paused_abort
+                                else "Durdurma istendiği için tarama tamamlanmadı."
+                            ),
+                        })
+                        return files_map, walk_errors, False
                     fp = Path(dp) / fn
                     if is_ignored_archive_path(fp, protected):
                         continue
@@ -599,6 +685,11 @@ class ArchiveWatcherService:
                         res_fp = str(fp.resolve())
                         st = fp.stat()
                         files_map[res_fp] = (int(st.st_size), int(st.st_mtime_ns))
+                        if on_progress is not None:
+                            try:
+                                on_progress(len(files_map), res_fp)
+                            except Exception:
+                                pass
                     except OSError as exc:
                         _record_err(str(fp), "stat", exc)
         except OSError as exc:
@@ -690,6 +781,9 @@ class ArchiveWatcherService:
                 self._is_running = False
                 self._worker_status = "stopped"
                 self._stop_requested = False
+                self._paused = False
+                self._pausing = False
+                self._pause_event.clear()
                 self._stop_logged_once = False
                 self._active_job_info = None
                 self._stop_event.clear()
@@ -803,6 +897,35 @@ class ArchiveWatcherService:
             out.append(src)
         return out
 
+    def ensure_roots_registered(self, roots: list[Path]) -> list[dict[str, Any]]:
+        """İzin politikasınca geçerli ve var olan yeni dizinleri kaynak listesine ekler ve izlemeye alır."""
+        existing_roots: list[Path] = []
+        for raw_r in list(getattr(self.engine.security_policy, "allowed_roots", []) or []):
+            try:
+                existing_roots.append(Path(raw_r).expanduser().resolve())
+            except Exception:
+                pass
+        added = False
+        for raw in roots:
+            try:
+                r = Path(raw).expanduser().resolve()
+            except Exception:
+                continue
+            if not self.engine.security_policy.is_path_allowed(r):
+                continue
+            if not (r.exists() and r.is_dir()):
+                continue
+            already_covered = any(ar == r or ar in r.parents for ar in existing_roots)
+            if not already_covered:
+                existing_roots.append(r)
+                added = True
+        if added:
+            self.engine.security_policy.allowed_roots = existing_roots
+        sources = self.sync_allowed_roots_to_sources(self.engine.catalog)
+        if added and self.is_running:
+            self._attach_watchers(defer_initial_snapshot=True)
+        return sources
+
     def start(self, *, run_startup_reconcile: bool = True) -> dict[str, Any]:
         with self._state_lock:
             if self._worker_status == "stopping" or self._alive_tracked_threads():
@@ -830,8 +953,24 @@ class ArchiveWatcherService:
             self.sync_allowed_roots_to_sources(self.engine.catalog)
             self._attach_watchers(defer_initial_snapshot=True)
 
+            paused_row = self.engine.catalog._conn.execute(
+                "SELECT 1 FROM archive_runs WHERE status = 'paused' LIMIT 1"
+            ).fetchone()
+            active_row = self.engine.catalog._conn.execute(
+                "SELECT 1 FROM archive_runs WHERE status IN ('discovering', 'running') LIMIT 1"
+            ).fetchone()
+            start_paused = bool(paused_row and not active_row)
+
             self._is_running = True
-            self._worker_status = "running"
+            self._pausing = False
+            if start_paused:
+                self._pause_event.set()
+                self._paused = True
+                self._worker_status = "paused"
+            else:
+                self._pause_event.clear()
+                self._paused = False
+                self._worker_status = "running"
             self._last_reconcile_at = 0.0 if run_startup_reconcile else time.monotonic()
 
             self._worker_thread = threading.Thread(
@@ -892,6 +1031,8 @@ class ArchiveWatcherService:
         return {
             "is_running": self.is_running,
             "status": self._worker_status,
+            "is_paused": self.is_paused,
+            "pause_requested": bool(self._pausing),
             "stop_requested": bool(self._stop_requested),
             "lock_conflict": self._lock_conflict,
             "lock_owned": self._os_lock_handle is not None,
@@ -978,9 +1119,18 @@ class ArchiveWatcherService:
                 self._poll_snapshots[sid] = snap
 
     def _handle_native_events(self, source_id: str, events: list[tuple[int, str]]) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if self._pause_event.is_set() or self._pausing or self._stop_event.is_set() or self._stop_requested:
+            self._reconcile_needed_sources.add(source_id)
+            cat, should_close = self._new_catalog()
+            try:
+                cat.update_archive_source_state(source_id, last_event_at=now_iso)
+            finally:
+                if should_close:
+                    cat.close()
+            return
         cat, should_close = self._new_catalog()
         protected = self._protected_paths()
-        now_iso = datetime.now(timezone.utc).isoformat()
         try:
             any_enqueued = False
             for action, raw_path in events:
@@ -1123,6 +1273,8 @@ class ArchiveWatcherService:
         return rid
 
     def _poll_source_once(self, cat: CatalogModel, src: dict[str, Any]) -> None:
+        if self._stop_event.is_set() or self._stop_requested or self._pause_event.is_set() or self._pausing:
+            return
         sid = str(src["source_id"])
         root = str(src["root_path"])
         stype = str(src.get("source_type") or "local")
@@ -1146,8 +1298,12 @@ class ArchiveWatcherService:
 
         # Polling modundaysa veya recheck gerekiyorsa walk snapshot karşılaştır
         protected = self._protected_paths()
-        now_snap, walk_errors, _ = self._walk_root_safely(root, protected=protected)
-        if self._stop_event.is_set():
+        now_snap, walk_errors, _ = self._walk_root_safely(
+            root,
+            protected=protected,
+            cancel_check=self._is_cancelled,
+        )
+        if self._is_cancelled():
             return
 
         error_scopes = self._error_scopes_from_walk_errors(walk_errors)
@@ -1205,10 +1361,13 @@ class ArchiveWatcherService:
         cat, should_close = self._new_catalog()
         try:
             while not self._stop_event.is_set():
+                if self._pause_event.is_set() or self._pausing:
+                    self._stop_event.wait(min(0.25, self.poll_interval_sec))
+                    continue
                 now_m = time.monotonic()
                 sources = cat.list_archive_sources(active_only=True)
                 for src in sources:
-                    if self._stop_event.is_set():
+                    if self._is_cancelled():
                         break
                     sid = str(src["source_id"])
                     stype = str(src.get("source_type") or "local")
@@ -1228,7 +1387,7 @@ class ArchiveWatcherService:
                                 if w:
                                     w.stop()
 
-                if not (self._stop_event.is_set() or self._stop_requested) and (
+                if not self._is_cancelled() and not self._pausing and (
                     (now_m - self._last_reconcile_at) >= self.reconcile_interval_sec or self._reconcile_needed_sources
                 ):
                     self._last_reconcile_at = now_m
@@ -1237,7 +1396,7 @@ class ArchiveWatcherService:
                     try:
                         if pending_sids:
                             for psid in pending_sids:
-                                if self._stop_event.is_set() or self._stop_requested:
+                                if self._is_cancelled() or self._pausing:
                                     break
                                 self.reconcile_sources(source_id=psid, catalog=cat, create_run=False)
                         else:
@@ -1356,13 +1515,19 @@ class ArchiveWatcherService:
         return promoted
 
     def _next_ready_queue_item(self, cat: CatalogModel) -> Optional[dict[str, Any]]:
+        if self._pause_event.is_set() or self._pausing:
+            return None
         now_iso = datetime.now(timezone.utc).isoformat()
         row = cat._conn.execute(
             """
-            SELECT * FROM archive_ingestion_queue
-            WHERE status = 'pending'
-               OR (status = 'retry_wait' AND (next_retry_at IS NULL OR next_retry_at <= ?))
-            ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id ASC
+            SELECT q.* FROM archive_ingestion_queue q
+            LEFT JOIN archive_runs r ON r.run_id = q.run_id
+            WHERE (
+                q.status = 'pending'
+                OR (q.status = 'retry_wait' AND (q.next_retry_at IS NULL OR q.next_retry_at <= ?))
+            )
+              AND (r.status IS NULL OR r.status != 'paused')
+            ORDER BY CASE q.status WHEN 'pending' THEN 0 ELSE 1 END, q.id
             LIMIT 1
             """,
             (now_iso,),
@@ -1419,7 +1584,7 @@ class ArchiveWatcherService:
             return True, 999999.0
 
     def _process_one_item(self, cat: CatalogModel, item: dict[str, Any]) -> None:
-        if self._stop_event.is_set() or self._stop_requested:
+        if self._is_cancelled():
             return
         qid = int(item["id"])
         fpath = str(item["file_path"])
@@ -1483,6 +1648,8 @@ class ArchiveWatcherService:
                 "run_id": str(run_id) if run_id else None,
                 "source_id": sid,
                 "stage": "inspecting",
+                "chunks_expected": int(item.get("chunks_expected") or 0),
+                "chunks_written": int(item.get("chunks_written") or 0),
                 "started_at": now_iso,
             }
 
@@ -1508,6 +1675,7 @@ class ArchiveWatcherService:
                     wait_reason=None,
                 )
                 cat.update_archive_run(str(run_id), current_file=Path(fpath).name, current_stage="inspecting")
+            self._bump_progress()
         except Exception:
             with self._state_lock:
                 self._active_job_info = None
@@ -1522,6 +1690,13 @@ class ArchiveWatcherService:
             with self._state_lock:
                 if self._active_job_info is not None:
                     self._active_job_info["stage"] = st_name
+                    if c_exp is not None:
+                        self._active_job_info["chunks_expected"] = max(
+                            int(self._active_job_info.get("chunks_expected") or 0),
+                            int(c_exp),
+                        )
+                    if c_wr is not None:
+                        self._active_job_info["chunks_written"] = int(c_wr)
             now_m = time.monotonic()
             force = st_name in {"extract", "embed", "sqlite_commit", "qdrant_sync", "done"}
             if not force and (now_m - stage_throttle[0]) < 0.15:
@@ -1557,19 +1732,38 @@ class ArchiveWatcherService:
                     chunks_expected=int(c_exp or 0),
                     chunks_written=int(c_wr or 0),
                 )
-                run_patch: dict[str, Any] = {"current_file": Path(fpath).name, "current_stage": st_name}
+                agg = cat._conn.execute(
+                    "SELECT COALESCE(SUM(chunks_expected), 0) AS ce, COALESCE(SUM(chunks_written), 0) AS cw "
+                    "FROM archive_run_files WHERE run_id = ?",
+                    (str(run_id),),
+                ).fetchone()
+                run_patch: dict[str, Any] = {
+                    "current_file": Path(fpath).name,
+                    "current_stage": st_name,
+                    "chunks_expected": int(agg["ce"]) if agg else int(c_exp or 0),
+                    "chunks_written": int(agg["cw"]) if agg else int(c_wr or 0),
+                }
                 cat.update_archive_run(str(run_id), **run_patch)
+            self._bump_progress()
 
         ing = self._build_worker_ingestion(cat)
         try:
-            res = ing.ingest_file(
-                fpath,
-                use_remote_embeddings=True,
-                stage_callback=_on_stage,
-                source_id=sid,
-                require_vector_sync=self.require_vector_sync,
-                enqueue_deep_jobs=self.enqueue_deep_jobs,
-            )
+            ingest_kwargs: dict[str, Any] = {
+                "use_remote_embeddings": True,
+                "stage_callback": _on_stage,
+                "source_id": sid,
+                "require_vector_sync": self.require_vector_sync,
+                "enqueue_deep_jobs": self.enqueue_deep_jobs,
+            }
+            try:
+                ing_sig = inspect.signature(ing.ingest_file)
+                if "cancel_check" in ing_sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in ing_sig.parameters.values()
+                ):
+                    ingest_kwargs["cancel_check"] = self._is_pause_requested
+            except (TypeError, ValueError):
+                pass
+            res = ing.ingest_file(fpath, **ingest_kwargs)
             rec = res["record"]
             vec = res.get("vector") or {}
             doc_id = res.get("doc_id")
@@ -1682,6 +1876,57 @@ class ArchiveWatcherService:
                         deep_analysis_enqueued=int(run_now.get("deep_analysis_enqueued") or 0) + int(res["deep_enqueued"]),
                     )
                 self._maybe_finalize_run(cat, str(run_id))
+                if self._pause_event.is_set() and not (self._stop_event.is_set() or self._stop_requested):
+                    cur_run = cat.get_archive_run(str(run_id))
+                    if cur_run and cur_run.get("status") in {"discovering", "running"}:
+                        cat.update_archive_run(
+                            str(run_id),
+                            status="paused",
+                            current_stage="paused",
+                            current_file=None,
+                            eta_measured=False,
+                            eta_seconds=None,
+                            eta_note="Kullanıcı tarafından duraklatıldı",
+                            finished_at=None,
+                        )
+                        self._bump_progress()
+
+        except OperationPausedError:
+            pause_iso = datetime.now(timezone.utc).isoformat()
+            wait_msg = "Kullanıcı tarafından duraklatıldı; devam ettirildiğinde kaldığı yerden sürecek."
+            cat._conn.execute(
+                """
+                UPDATE archive_ingestion_queue
+                SET status = 'pending', stage = 'queued',
+                    wait_reason = ?, started_at = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (wait_msg, pause_iso, qid),
+            )
+            cat._conn.commit()
+            if run_id:
+                cat.upsert_archive_run_file(
+                    run_id=str(run_id),
+                    file_path=fpath,
+                    source_id=sid,
+                    outcome="pending",
+                    stage="queued",
+                    wait_reason=wait_msg,
+                )
+                cat.recalculate_archive_run_counters(str(run_id))
+                cur_run = cat.get_archive_run(str(run_id))
+                if cur_run and cur_run.get("status") in {"discovering", "running", "paused"}:
+                    cat.update_archive_run(
+                        str(run_id),
+                        status="paused",
+                        current_stage="paused",
+                        current_file=None,
+                        eta_measured=False,
+                        eta_seconds=None,
+                        eta_note="Kullanıcı tarafından duraklatıldı",
+                        finished_at=None,
+                    )
+            self._bump_progress()
 
         except Exception as exc:
             err_str = str(exc)
@@ -1746,6 +1991,11 @@ class ArchiveWatcherService:
         finally:
             with self._state_lock:
                 self._active_job_info = None
+                if self._pausing and not any(t.is_alive() for t in self._scan_threads.values()):
+                    self._pausing = False
+                    self._paused = True
+                    self._worker_status = "paused"
+            self._bump_progress()
 
     def _maybe_finalize_run(self, cat: CatalogModel, run_id: str) -> None:
         run = cat.recalculate_archive_run_counters(run_id)
@@ -1833,22 +2083,33 @@ class ArchiveWatcherService:
                             last_scan_at=now_iso,
                         )
         cat.update_archive_run(run_id, **patch)
+        self._bump_progress()
 
     def _worker_loop(self) -> None:
         cat, should_close = self._new_catalog()
         last_vec_cleanup_at = 0.0
         try:
             while not (self._stop_event.is_set() or self._stop_requested):
+                if self._pause_event.is_set() or self._pausing:
+                    with self._state_lock:
+                        if not self._active_job_info and not any(t.is_alive() for t in self._scan_threads.values()):
+                            if self._pausing or self._paused or self._pause_event.is_set():
+                                self._pausing = False
+                                self._paused = True
+                                self._worker_status = "paused"
+                    self._wake_event.wait(timeout=0.2)
+                    self._wake_event.clear()
+                    continue
                 try:
                     self._promote_stable_items(cat)
-                    if self._stop_event.is_set() or self._stop_requested:
-                        break
+                    if self._stop_event.is_set() or self._stop_requested or self._pause_event.is_set():
+                        continue
                     item = self._next_ready_queue_item(cat)
                     if item is not None:
                         self._process_one_item(cat, item)
                         continue
-                    if self._stop_event.is_set() or self._stop_requested:
-                        break
+                    if self._stop_event.is_set() or self._stop_requested or self._pause_event.is_set():
+                        continue
                     now_mono = time.monotonic()
                     if (now_mono - last_vec_cleanup_at) >= 0.35:
                         cleanup_res = self._run_vector_cleanup_pass(cat, due_only=True)
@@ -1885,55 +2146,17 @@ class ArchiveWatcherService:
                 cat.close()
 
     # -----------------------------------------------------------------------
-    # Arka Plan Tarama (Discovery -> Worker) ve Çevrimdışı Korumalı Uzlaştırma
+    # Arka Plan Tarama (Discovery -> Worker), Duraklatma/Devam ve Uzlaştırma
     # -----------------------------------------------------------------------
 
-    def start_background_scan(
+    def _start_discovery_worker(
         self,
-        directories: Optional[list[str | Path]] = None,
+        run_id: str,
+        roots: list[Path],
+        run_kind: str,
         *,
-        run_kind: str = "initial_scan",
         wait_for_discovery: bool = False,
     ) -> dict[str, Any]:
-        if run_kind not in RUN_KIND_LABELS:
-            run_kind = "initial_scan"
-        if self._stop_requested or self._stop_event.is_set() or self._worker_status == "stopping":
-            raise WorkerLockConflictError(
-                "Arşiv işçisi kapanıyor; yeni tarama veya indeksleme işi kabul edilmiyor.",
-                worker_state=self.get_worker_state(),
-            )
-        if not self.is_running:
-            st = self.start(run_startup_reconcile=False)
-            if st.get("lock_conflict") or not self.is_running:
-                raise WorkerLockConflictError(
-                    st.get("last_error")
-                    or "Başka bir süreç arşiv işçisi kilidini tutuyor; yeni tarama başlatılamaz.",
-                    worker_state=st,
-                )
-
-        if not directories:
-            roots = [Path(s["root_path"]) for s in self.sync_allowed_roots_to_sources(self.engine.catalog)]
-        else:
-            roots = [Path(d).expanduser().resolve() for d in directories]
-        for r in roots:
-            if not self.engine.security_policy.is_path_allowed(r):
-                raise PermissionError(f"Güvenlik politikası ihlali: '{r}' izin verilen kökler dışında.")
-
-        self.sync_allowed_roots_to_sources(self.engine.catalog)
-
-        prof = getattr(self.engine, "runtime_profile", {}) or {}
-        vs = getattr(self.engine, "vector_store", None)
-        run = self.engine.catalog.create_archive_run(
-            run_kind=run_kind,
-            source_id=self.engine.catalog.resolve_source_id_for_path(roots[0]) if len(roots) == 1 else None,
-            roots=[str(r) for r in roots],
-            vector_profile_name=prof.get("profile_name"),
-            vector_model=getattr(self.engine.ollama, "embedding_model", None),
-            vector_dim=vs.collection_dim() if (vs and vs.enabled) else None,
-            vector_digest=getattr(self.engine.ollama, "expected_model_digest", None),
-            status="discovering",
-        )
-        run_id = str(run["run_id"])
         discovery_done_evt = threading.Event()
 
         def _discover() -> None:
@@ -1944,9 +2167,11 @@ class ArchiveWatcherService:
             offline_errors: list[dict[str, str]] = []
             seen: set[str] = set()
             try:
-                cat.update_archive_run(run_id, status="discovering", current_stage="discovery")
+                cat.update_archive_run(run_id, status="discovering", current_stage="discovery", finished_at=None)
+                self._bump_progress()
+                last_walk_emit = [0.0]
                 for rt in roots:
-                    if self._stop_event.is_set() or self._stop_requested:
+                    if self._is_cancelled():
                         break
                     sid = cat.resolve_source_id_for_path(rt) or "default"
                     online, err = self._is_source_online(str(rt))
@@ -1960,8 +2185,27 @@ class ArchiveWatcherService:
                         })
                         continue
 
-                    files_map, root_walk_errors, _ = self._walk_root_safely(rt, protected=protected)
-                    if self._stop_event.is_set() or self._stop_requested:
+                    base_count = len(seen)
+
+                    def _on_walk_progress(walked_count: int, res_fp: str) -> None:
+                        now_m = time.monotonic()
+                        if walked_count == 1 or walked_count % 10 == 0 or (now_m - last_walk_emit[0]) >= 0.25:
+                            last_walk_emit[0] = now_m
+                            cat.update_archive_run(
+                                run_id,
+                                discovered_files=base_count + walked_count,
+                                current_file=Path(res_fp).name,
+                                current_stage="discovery",
+                            )
+                            self._bump_progress()
+
+                    files_map, root_walk_errors, _ = self._walk_root_safely(
+                        rt,
+                        protected=protected,
+                        on_progress=_on_walk_progress,
+                        cancel_check=self._is_cancelled,
+                    )
+                    if self._is_cancelled():
                         break
                     if root_walk_errors:
                         err_summary = f"Kısmi klasör/dosya erişim hatası ({len(root_walk_errors)} hata): {root_walk_errors[0]['path']} - {root_walk_errors[0]['error']}"
@@ -1978,6 +2222,7 @@ class ArchiveWatcherService:
                         discovered_paths.append((sid, res_fp, fsize, fmtime))
                         if len(discovered_paths) % 10 == 0:
                             cat.update_archive_run(run_id, discovered_files=len(discovered_paths))
+                            self._bump_progress()
 
                 if self._stop_event.is_set() or self._stop_requested:
                     cat.update_archive_run(
@@ -1987,6 +2232,22 @@ class ArchiveWatcherService:
                         error_message="Kapatma istendiği için keşif durduruldu; yeniden başlatmada toparlanacak.",
                         finished_at=datetime.now(timezone.utc).isoformat(),
                     )
+                    self._bump_progress()
+                    return
+
+                if self._pause_event.is_set():
+                    cat.update_archive_run(
+                        run_id,
+                        status="paused",
+                        discovery_complete=0,
+                        current_stage="paused",
+                        current_file=None,
+                        eta_measured=False,
+                        eta_seconds=None,
+                        eta_note="Kullanıcı tarafından duraklatıldı",
+                        finished_at=None,
+                    )
+                    self._bump_progress()
                     return
 
                 for we in [*offline_errors, *all_walk_errors]:
@@ -2002,8 +2263,17 @@ class ArchiveWatcherService:
                     )
 
                 total = len(discovered_paths)
-                for sid, fpath, fsize, fmtime in discovered_paths:
-                    if self._stop_event.is_set() or self._stop_requested:
+                if total > 0:
+                    cat.update_archive_run(
+                        run_id,
+                        total_files=total,
+                        discovered_files=total,
+                        current_stage="queuing",
+                    )
+                    self._bump_progress()
+                last_q_emit = [time.monotonic()]
+                for idx, (sid, fpath, fsize, fmtime) in enumerate(discovered_paths, start=1):
+                    if self._is_cancelled():
                         break
                     cat.upsert_archive_run_file(
                         run_id=run_id,
@@ -2024,6 +2294,41 @@ class ArchiveWatcherService:
                         observed_mtime_ns=fmtime,
                         run_id=run_id,
                     )
+                    now_m = time.monotonic()
+                    if idx == 1 or idx % 25 == 0 or (now_m - last_q_emit[0]) >= 0.25:
+                        last_q_emit[0] = now_m
+                        cat.update_archive_run(
+                            run_id,
+                            current_stage="queuing",
+                            current_file=f"({idx}/{total}) {Path(fpath).name}",
+                        )
+                        self._bump_progress()
+
+                if self._stop_event.is_set() or self._stop_requested:
+                    cat.update_archive_run(
+                        run_id,
+                        status="interrupted",
+                        current_stage="stopping",
+                        error_message="Kapatma istendiği için kuyruklama durduruldu; yeniden başlatmada toparlanacak.",
+                        finished_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                    self._bump_progress()
+                    return
+
+                if self._pause_event.is_set():
+                    cat.update_archive_run(
+                        run_id,
+                        status="paused",
+                        discovery_complete=0,
+                        current_stage="paused",
+                        current_file=None,
+                        eta_measured=False,
+                        eta_seconds=None,
+                        eta_note="Kullanıcı tarafından duraklatıldı",
+                        finished_at=None,
+                    )
+                    self._bump_progress()
+                    return
 
                 now_iso = datetime.now(timezone.utc).isoformat()
                 has_discovery_errors = bool(all_walk_errors or offline_errors)
@@ -2064,18 +2369,42 @@ class ArchiveWatcherService:
                             sid = cat.resolve_source_id_for_path(rt)
                             if sid:
                                 cat.update_archive_source_state(sid, last_scan_at=now_iso, last_success_scan_at=now_iso)
+                    self._bump_progress()
                 else:
                     run_patch: dict[str, Any] = {
-                        "status": "running",
+                        "status": "paused" if self._pause_event.is_set() else "running",
                         "discovery_complete": 1,
                         "discovered_files": total,
-                        "current_stage": "queued",
+                        "current_stage": "paused" if self._pause_event.is_set() else "queued",
                     }
                     if has_discovery_errors:
                         run_patch["error_message"] = (all_walk_errors or offline_errors)[0]["error"]
                     cat.update_archive_run(run_id, **run_patch)
                     cat.recalculate_archive_run_counters(run_id)
+                    self._bump_progress()
                     self._wake_event.set()
+            except OperationPausedError:
+                if self._stop_event.is_set() or self._stop_requested:
+                    cat.update_archive_run(
+                        run_id,
+                        status="interrupted",
+                        current_stage="stopping",
+                        error_message="Kapatma istendiği için keşif durduruldu; yeniden başlatmada toparlanacak.",
+                        finished_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                else:
+                    cat.update_archive_run(
+                        run_id,
+                        status="paused",
+                        discovery_complete=0,
+                        current_stage="paused",
+                        current_file=None,
+                        eta_measured=False,
+                        eta_seconds=None,
+                        eta_note="Kullanıcı tarafından duraklatıldı",
+                        finished_at=None,
+                    )
+                self._bump_progress()
             except Exception as exc:
                 cat.update_archive_run(
                     run_id,
@@ -2084,18 +2413,296 @@ class ArchiveWatcherService:
                     error_message=str(exc),
                     finished_at=datetime.now(timezone.utc).isoformat(),
                 )
+                self._bump_progress()
             finally:
+                with self._state_lock:
+                    cur = threading.current_thread()
+                    if self._scan_threads.get(run_id) is cur:
+                        self._scan_threads.pop(run_id, None)
+                    other_scans = any(
+                        t.is_alive() and t is not cur for t in self._scan_threads.values()
+                    )
+                    if self._pausing and self._active_job_info is None and not other_scans:
+                        self._pausing = False
+                        self._paused = True
+                        self._worker_status = "paused"
                 discovery_done_evt.set()
                 if should_close:
                     cat.close()
+                self._bump_progress()
                 self._maybe_finalize_stop(exiting_self=True)
 
         t = threading.Thread(target=_discover, name=f"iz-scan-{run_id}", daemon=True)
-        self._scan_threads[run_id] = t
+        with self._state_lock:
+            self._scan_threads[run_id] = t
         t.start()
         if wait_for_discovery:
             discovery_done_evt.wait(timeout=15.0)
-        return self.engine.catalog.get_archive_run(run_id) or run
+        return self.engine.catalog.get_archive_run(run_id) or {"run_id": run_id}
+
+    def pause(self, *, wait: bool = True, timeout: float = 2.5) -> dict[str, Any]:
+        """Devam eden arşiv tarama/vektörleme işlemlerini güvenli bir kesme noktasında duraklatır."""
+        if self._stop_requested or self._stop_event.is_set():
+            return self.get_worker_state()
+
+        with self._state_lock:
+            self._pause_event.set()
+            self._paused = True
+            self._scan_threads = {rid: t for rid, t in self._scan_threads.items() if t.is_alive()}
+            has_active = bool(self._active_job_info is not None or self._scan_threads)
+            self._pausing = has_active
+            self._worker_status = "pausing" if has_active else "paused"
+        self._wake_event.set()
+        self._bump_progress()
+
+        if wait and has_active:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while time.monotonic() < deadline:
+                with self._state_lock:
+                    self._scan_threads = {rid: t for rid, t in self._scan_threads.items() if t.is_alive()}
+                    still_busy = bool(self._active_job_info is not None or self._scan_threads)
+                if not still_busy:
+                    break
+                time.sleep(0.02)
+
+        cat, should_close = self._new_catalog()
+        try:
+            with self._state_lock:
+                self._scan_threads = {rid: t for rid, t in self._scan_threads.items() if t.is_alive()}
+                still_busy = bool(self._active_job_info is not None or self._scan_threads)
+                if not still_busy:
+                    self._pausing = False
+                    self._paused = True
+                    self._worker_status = "paused"
+
+            active_runs = cat._conn.execute(
+                "SELECT run_id FROM archive_runs WHERE status IN ('discovering', 'running')"
+            ).fetchall()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for ar in active_runs:
+                rid = str(ar["run_id"])
+                active_job_here = bool(
+                    self._active_job_info and str(self._active_job_info.get("run_id") or "") == rid
+                )
+                scan_alive_here = bool(self._scan_threads.get(rid) and self._scan_threads[rid].is_alive())
+                if active_job_here or scan_alive_here:
+                    continue
+                cat._conn.execute(
+                    """
+                    UPDATE archive_ingestion_queue
+                    SET status = 'pending', stage = 'queued',
+                        wait_reason = 'Kullanıcı tarafından duraklatıldı; devam ettirildiğinde kaldığı yerden sürecek.',
+                        started_at = NULL, updated_at = ?
+                    WHERE run_id = ? AND status = 'processing'
+                    """,
+                    (now_iso, rid),
+                )
+                cat._conn.execute(
+                    """
+                    UPDATE archive_run_files
+                    SET outcome = 'pending', stage = 'queued',
+                        wait_reason = 'Kullanıcı tarafından duraklatıldı.', updated_at = ?
+                    WHERE run_id = ? AND outcome = 'processing'
+                    """,
+                    (now_iso, rid),
+                )
+                cat._conn.commit()
+                cat.recalculate_archive_run_counters(rid)
+                cat.update_archive_run(
+                    rid,
+                    status="paused",
+                    current_stage="paused",
+                    current_file=None,
+                    eta_measured=False,
+                    eta_seconds=None,
+                    eta_note="Kullanıcı tarafından duraklatıldı",
+                    finished_at=None,
+                )
+            self._bump_progress()
+            return self.get_worker_state()
+        finally:
+            if should_close:
+                cat.close()
+
+    def resume(self) -> dict[str, Any]:
+        """Duraklatılmış arşiv tarama/vektörleme işlemlerini kaldığı yerden devam ettirir."""
+        if self._stop_requested or self._stop_event.is_set() or self._worker_status == "stopping":
+            raise WorkerLockConflictError(
+                "Arşiv işçisi kapanıyor; devam ettirme işlemi başlatılamaz.",
+                worker_state=self.get_worker_state(),
+            )
+        if not self.is_running:
+            st = self.start(run_startup_reconcile=False)
+            if st.get("lock_conflict") or not self.is_running:
+                raise WorkerLockConflictError(
+                    st.get("last_error")
+                    or "Başka bir süreç arşiv işçisi kilidini tutuyor; devam ettirme başlatılamaz.",
+                    worker_state=st,
+                )
+
+        with self._state_lock:
+            self._pause_event.clear()
+            self._paused = False
+            self._pausing = False
+            self._worker_status = "running"
+
+        cat, should_close = self._new_catalog()
+        resumed_runs: list[str] = []
+        try:
+            paused_rows = cat._conn.execute(
+                "SELECT run_id, run_kind, discovery_complete, roots_json FROM archive_runs WHERE status = 'paused' ORDER BY started_at"
+            ).fetchall()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for pr in paused_rows:
+                rid = str(pr["run_id"])
+                rkind = str(pr["run_kind"] or "initial_scan")
+                resumed_runs.append(rid)
+                if not int(pr["discovery_complete"] or 0):
+                    try:
+                        roots = [Path(rp).expanduser().resolve() for rp in json.loads(pr["roots_json"] or "[]")]
+                    except Exception:
+                        roots = []
+                    if not roots:
+                        roots = [Path(s["root_path"]) for s in self.sync_allowed_roots_to_sources(cat)]
+                    cat.update_archive_run(
+                        rid,
+                        status="discovering",
+                        current_stage="discovery",
+                        eta_note="Yeniden keşfediliyor...",
+                        finished_at=None,
+                    )
+                    self._start_discovery_worker(rid, roots, rkind, wait_for_discovery=False)
+                else:
+                    cat._conn.execute(
+                        """
+                        UPDATE archive_ingestion_queue
+                        SET status = 'pending', stage = 'queued',
+                            wait_reason = 'Kaldığı yerden devam ediliyor.',
+                            started_at = NULL, updated_at = ?
+                        WHERE run_id = ? AND status = 'processing'
+                        """,
+                        (now_iso, rid),
+                    )
+                    unresolved_files = cat._conn.execute(
+                        """
+                        SELECT file_path, source_id FROM archive_run_files
+                        WHERE run_id = ? AND outcome IN ('pending', 'retry_queued', 'processing')
+                        """,
+                        (rid,),
+                    ).fetchall()
+                    for uf in unresolved_files:
+                        fpath = str(uf["file_path"])
+                        sid = str(uf["source_id"] or cat.resolve_source_id_for_path(fpath) or "default")
+                        existing_q = cat._conn.execute(
+                            """
+                            SELECT id, status FROM archive_ingestion_queue
+                            WHERE run_id = ? AND file_path = ?
+                              AND status IN ('waiting_stable', 'pending', 'retry_wait', 'processing')
+                            LIMIT 1
+                            """,
+                            (rid, fpath),
+                        ).fetchone()
+                        if existing_q is None:
+                            try:
+                                st = Path(fpath).stat()
+                                fsize, fmtime = int(st.st_size), int(st.st_mtime_ns)
+                            except OSError:
+                                fsize, fmtime = -1, -1
+                            cat.enqueue_ingestion_item(
+                                source_id=sid,
+                                file_path=fpath,
+                                event_type="scan",
+                                reason=rkind,
+                                wait_reason="Kaldığı yerden devam etmek üzere kuyruğa alındı.",
+                                status="pending",
+                                stage="queued",
+                                observed_size=fsize,
+                                observed_mtime_ns=fmtime,
+                                run_id=rid,
+                            )
+                        cat.upsert_archive_run_file(
+                            run_id=rid,
+                            file_path=fpath,
+                            source_id=sid,
+                            outcome="pending",
+                            stage="queued",
+                            wait_reason="Kaldığı yerden devam etmek üzere sırada.",
+                        )
+                    cat._conn.commit()
+                    cat.update_archive_run(
+                        rid,
+                        status="running",
+                        current_stage="queued",
+                        eta_note="Devam ediliyor",
+                        finished_at=None,
+                    )
+                    self._maybe_finalize_run(cat, rid)
+            self._wake_event.set()
+            self._bump_progress()
+            return {**self.get_worker_state(), "resumed_runs": resumed_runs}
+        finally:
+            if should_close:
+                cat.close()
+
+    def start_background_scan(
+        self,
+        directories: Optional[list[str | Path]] = None,
+        *,
+        run_kind: str = "initial_scan",
+        wait_for_discovery: bool = False,
+    ) -> dict[str, Any]:
+        if run_kind not in RUN_KIND_LABELS:
+            run_kind = "initial_scan"
+        if self._stop_requested or self._stop_event.is_set() or self._worker_status == "stopping":
+            raise WorkerLockConflictError(
+                "Arşiv işçisi kapanıyor; yeni tarama veya indeksleme işi kabul edilmiyor.",
+                worker_state=self.get_worker_state(),
+            )
+        if not self.is_running:
+            st = self.start(run_startup_reconcile=False)
+            if st.get("lock_conflict") or not self.is_running:
+                raise WorkerLockConflictError(
+                    st.get("last_error")
+                    or "Başka bir süreç arşiv işçisi kilidini tutuyor; yeni tarama başlatılamaz.",
+                    worker_state=st,
+                )
+
+        with self._state_lock:
+            self._pause_event.clear()
+            self._paused = False
+            self._pausing = False
+            self._worker_status = "running"
+
+        if not directories:
+            roots = [Path(s["root_path"]) for s in self.sync_allowed_roots_to_sources(self.engine.catalog)]
+        else:
+            roots = [Path(d).expanduser().resolve() for d in directories]
+        for r in roots:
+            if not self.engine.security_policy.is_path_allowed(r):
+                raise PermissionError(f"Güvenlik politikası ihlali: '{r}' izin verilen kökler dışında.")
+
+        self.ensure_roots_registered(roots)
+
+        prof = getattr(self.engine, "runtime_profile", {}) or {}
+        vs = getattr(self.engine, "vector_store", None)
+        run = self.engine.catalog.create_archive_run(
+            run_kind=run_kind,
+            source_id=self.engine.catalog.resolve_source_id_for_path(roots[0]) if len(roots) == 1 else None,
+            roots=[str(r) for r in roots],
+            vector_profile_name=prof.get("profile_name"),
+            vector_model=getattr(self.engine.ollama, "embedding_model", None),
+            vector_dim=vs.collection_dim() if (vs and vs.enabled) else None,
+            vector_digest=getattr(self.engine.ollama, "expected_model_digest", None),
+            status="discovering",
+        )
+        run_id = str(run["run_id"])
+        self._bump_progress()
+        return self._start_discovery_worker(
+            run_id,
+            roots,
+            run_kind,
+            wait_for_discovery=wait_for_discovery,
+        )
 
     def reconcile_sources(
         self,

@@ -9,10 +9,12 @@ Görevleri:
 
 from __future__ import annotations
 
+import inspect
 import re
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from models.catalog_model import CatalogModel
+from models.ollama_model import OperationPausedError
 from models.schemas import (
     DocumentProfileCard,
     DocumentSection,
@@ -45,6 +47,16 @@ class DocumentProfileService:
         self.ollama = ollama
 
     @staticmethod
+    def _accepts_kwarg(fn: Any, kw: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+            return kw in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
     def format_section_card_text(card: SectionProfileCard) -> str:
         return (
             f"{card.section_title} {card.section_path} {card.summary} "
@@ -64,8 +76,11 @@ class DocumentProfileService:
         category: str,
         sections: list[DocumentSection],
         use_remote_embeddings: bool = True,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> dict[str, Any]:
         """Faz 009: Bölüm/belge özetleri ile Ollama gömmelerini SQLite kilidi dışında önceden hazırlar."""
+        if cancel_check is not None and cancel_check():
+            raise OperationPausedError("Hiyerarşik profil hazırlığı duraklatıldı.")
         if not sections:
             return {
                 "section_cards_meta": [],
@@ -79,6 +94,8 @@ class DocumentProfileService:
         sec_texts: list[str] = []
         sec_titles: list[str] = []
         for sec in sections:
+            if cancel_check is not None and cancel_check():
+                raise OperationPausedError("Hiyerarşik profil hazırlığı duraklatıldı.")
             summary = self._generate_section_summary(sec)
             concepts = self._extract_key_concepts(sec.content)
             amounts = RE_AMOUNT.findall(sec.content)
@@ -105,18 +122,17 @@ class DocumentProfileService:
         sec_embeddings: list[Optional[list[float]]] = [None] * len(sections)
         sec_emb_model: Optional[str] = None
         if self.ollama is not None and sec_texts:
+            if cancel_check is not None and cancel_check():
+                raise OperationPausedError("Bölüm vektörleme işlemi duraklatıldı.")
+            emb_kwargs: dict[str, Any] = {"use_remote_if_available": use_remote_embeddings}
             if is_eg2:
-                vecs, sec_emb_model = self.ollama.embed_texts(
-                    sec_texts,
-                    use_remote_if_available=use_remote_embeddings,
-                    input_role="document",
-                    titles=sec_titles,
-                )
-            else:
-                vecs, sec_emb_model = self.ollama.embed_texts(
-                    sec_texts,
-                    use_remote_if_available=use_remote_embeddings,
-                )
+                emb_kwargs["input_role"] = "document"
+                emb_kwargs["titles"] = sec_titles
+            if cancel_check is not None and self._accepts_kwarg(self.ollama.embed_texts, "cancel_check"):
+                emb_kwargs["cancel_check"] = cancel_check
+            vecs, sec_emb_model = self.ollama.embed_texts(sec_texts, **emb_kwargs)
+            if cancel_check is not None and cancel_check():
+                raise OperationPausedError("Bölüm vektörleme işlemi duraklatıldı.")
             sec_embeddings = list(vecs)
 
         doc_card_preview = self._generate_document_profile(
@@ -131,19 +147,18 @@ class DocumentProfileService:
         doc_emb: Optional[list[float]] = None
         doc_emb_model: Optional[str] = None
         if self.ollama is not None:
+            if cancel_check is not None and cancel_check():
+                raise OperationPausedError("Belge profili vektörleme işlemi duraklatıldı.")
             doc_card_text = self.format_document_card_text(doc_card_preview)[:2000]
+            doc_kwargs: dict[str, Any] = {"use_remote_if_available": use_remote_embeddings}
             if is_eg2:
-                doc_emb = self.ollama.embed_text(
-                    doc_card_text,
-                    use_remote_if_available=use_remote_embeddings,
-                    input_role="document",
-                    title=str(file_name),
-                )
-            else:
-                doc_emb = self.ollama.embed_text(
-                    doc_card_text,
-                    use_remote_if_available=use_remote_embeddings,
-                )
+                doc_kwargs["input_role"] = "document"
+                doc_kwargs["title"] = str(file_name)
+            if cancel_check is not None and self._accepts_kwarg(self.ollama.embed_text, "cancel_check"):
+                doc_kwargs["cancel_check"] = cancel_check
+            doc_emb = self.ollama.embed_text(doc_card_text, **doc_kwargs)
+            if cancel_check is not None and cancel_check():
+                raise OperationPausedError("Belge profili vektörleme işlemi duraklatıldı.")
             doc_emb_model = getattr(self.ollama, "last_embed_model_used", None) or sec_emb_model
 
         return {
@@ -189,7 +204,7 @@ class DocumentProfileService:
             SELECT id, section_id, char_start, char_end, text
             FROM chunks
             WHERE doc_id = ? AND version_id = ?
-            ORDER BY chunk_index ASC
+            ORDER BY chunk_index
             """,
             (doc_id, version_id),
         ).fetchall()

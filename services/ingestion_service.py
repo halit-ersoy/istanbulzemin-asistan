@@ -19,7 +19,7 @@ from models.schemas import (
     ProcessingJobRecord,
 )
 from models.filesystem_model import FilesystemModel
-from models.ollama_model import OllamaModel
+from models.ollama_model import OllamaModel, OperationPausedError
 from services.document_structure_service import DocumentStructureService
 from services.document_profile_service import DocumentProfileService
 
@@ -53,6 +53,16 @@ class IngestionService:
         self.build_profiles = build_profiles
         self.structural = structural
         self.vector_store = vector_store
+
+    @staticmethod
+    def _accepts_kwarg(fn: Any, kw: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+            return kw in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            return False
 
     def _collect_doc_points(
         self,
@@ -169,8 +179,11 @@ class IngestionService:
         progress_callback: Optional[Callable[[int, int], None]] = None,
         stage_as_inactive: bool = True,
         defer_catalog_writes: bool = False,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> dict[str, Any]:
         """Yeni sürüm noktalarını sürüme özel kimlikle hazırlar ve doğrular; eski sürümü hemen silmez."""
+        if cancel_check is not None and cancel_check():
+            raise OperationPausedError("Vektör hazırlığı kullanıcı tarafından duraklatıldı.")
         points = self._collect_doc_points(
             doc_id,
             version_id,
@@ -263,11 +276,17 @@ class IngestionService:
         if current_dim and current_dim not in dimensions and self.vector_store.total_points() > 0:
             raise RuntimeError("Vektör modeli/boyutu değişmiş; mevcut indeks korunuyor. Kontrollü yeniden vektör indeksleme gerekli.")
 
-        written = self.vector_store.upsert_points(
-            points,
-            batch_size=32,
-            progress_callback=progress_callback,
-        )
+        if cancel_check is not None and cancel_check():
+            raise OperationPausedError("Qdrant vektör yazımı kullanıcı tarafından duraklatıldı.")
+        upsert_kwargs: dict[str, Any] = {
+            "batch_size": 16 if cancel_check is not None else 32,
+            "progress_callback": progress_callback,
+        }
+        if cancel_check is not None and self._accepts_kwarg(self.vector_store.upsert_points, "cancel_check"):
+            upsert_kwargs["cancel_check"] = cancel_check
+        written = self.vector_store.upsert_points(points, **upsert_kwargs)
+        if cancel_check is not None and cancel_check():
+            raise OperationPausedError("Qdrant vektör yazımı kullanıcı tarafından duraklatıldı.")
         if written != len(points):
             raise RuntimeError(f"Vektör yazımı eksik: {written}/{len(points)}; yeniden tarama ile tekrar deneyin.")
         if hasattr(self.vector_store, "verify_doc_version_points"):
@@ -617,6 +636,7 @@ class IngestionService:
         require_vector_sync: bool = False,
         live_digest: Optional[str] = None,
         progress_callback: Optional[Callable[[int, int], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> dict[str, Any]:
         vec_info = self._stage_doc_to_vector_store(
             doc_id,
@@ -627,6 +647,7 @@ class IngestionService:
             live_digest=live_digest,
             progress_callback=progress_callback,
             stage_as_inactive=True,
+            cancel_check=cancel_check,
         )
         return self._publish_and_cleanup_vector_version(doc_id, version_id, vec_info)
 
@@ -678,6 +699,7 @@ class IngestionService:
         source_id: Optional[str] = None,
         require_vector_sync: bool = False,
         enqueue_deep_jobs: Optional[bool] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ):
         path = Path(path).resolve()
         if not self.policy.is_path_allowed(path):
@@ -690,8 +712,13 @@ class IngestionService:
                 except Exception:
                     pass
 
+        def _check_cancelled(msg: str = "Dosya işleme kullanıcı tarafından duraklatıldı.") -> None:
+            if cancel_check is not None and cancel_check():
+                raise OperationPausedError(msg)
+
         file_lock = _get_file_lock(self.catalog, path)
         with file_lock:
+            _check_cancelled()
             _emit("inspecting")
             record = record or self.filesystem.inspect_file(path, deep_check=False)
             old = self.catalog._conn.execute("SELECT * FROM documents WHERE file_path=?", (str(path),)).fetchone()
@@ -765,6 +792,7 @@ class IngestionService:
                                 },
                             )
                         else:
+                            _check_cancelled()
                             vec_info = self._sync_doc_to_vector_store(
                                 old['id'],
                                 version['id'],
@@ -772,8 +800,10 @@ class IngestionService:
                                 stored_mdl,
                                 require_vector_sync=require_vector_sync,
                                 progress_callback=lambda w, t: _emit("qdrant_sync", chunks_written=w, chunks_expected=t),
+                                cancel_check=cancel_check,
                             )
                     else:
+                        _check_cancelled()
                         _emit("qdrant_sync")
                         vec_info = self._sync_doc_to_vector_store(
                             old['id'],
@@ -782,6 +812,7 @@ class IngestionService:
                             stored_mdl,
                             require_vector_sync=require_vector_sync,
                             progress_callback=lambda w, t: _emit("qdrant_sync", chunks_written=w, chunks_expected=t),
+                            cancel_check=cancel_check,
                         )
                     _emit("done", vector_info=vec_info, changed=False)
                     return {'doc_id': old['id'], 'version_id': version['id'], 'changed': False, 'record': record, 'vector': vec_info}
@@ -791,6 +822,7 @@ class IngestionService:
                     if not candidate.extraction_strategy.startswith('docling_failed'):
                         cached_extraction = candidate
 
+            _check_cancelled()
             if old and record.health_status == FileHealthStatus.ACCESS_DENIED:
                 raise OSError(record.status_detail or "Kaynağa erişilemiyor")
             terminal = {FileHealthStatus.ACCESS_DENIED, FileHealthStatus.EMPTY, FileHealthStatus.UNSUPPORTED}
@@ -808,9 +840,11 @@ class IngestionService:
             if record.health_status in terminal:
                 extraction = ExtractionResult(str(path), record.health_status, record.status_detail)
             else:
+                _check_cancelled()
                 _emit("extract")
                 extraction = cached_extraction or (self.structure.extract_structured(path) if self.structural
                               else self.filesystem.extractor.extract(path))
+                _check_cancelled()
                 # A source changing during extraction must never commit under the old hash.
                 if self.filesystem.compute_sha256(path) != record.sha256:
                     raise OSError(f"Dosya işleme sırasında değişti; yeniden denenmeli: {path.name}")
@@ -825,27 +859,27 @@ class IngestionService:
                 from services.extraction_codec import link_heading_only_sections
                 link_heading_only_sections(extraction)
                 validate_extraction(extraction)
+            _check_cancelled()
             _emit("embed", chunks_expected=len(extraction.chunks), chunks_written=0)
             is_eg2 = bool(
                 hasattr(self.ollama, "is_embeddinggemma2_model")
                 and self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", ""))
             )
+            embed_kwargs: dict[str, Any] = {"use_remote_if_available": use_remote_embeddings}
             if is_eg2:
                 doc_titles = [
                     f"{record.name} - {c.section_title}".strip(" -") if c.section_title else record.name
                     for c in extraction.chunks
                 ]
-                vectors, emb_model_used = self.ollama.embed_texts(
-                    [c.text for c in extraction.chunks],
-                    use_remote_if_available=use_remote_embeddings,
-                    input_role="document",
-                    titles=doc_titles,
-                )
-            else:
-                vectors, emb_model_used = self.ollama.embed_texts(
-                    [c.text for c in extraction.chunks],
-                    use_remote_if_available=use_remote_embeddings,
-                )
+                embed_kwargs["input_role"] = "document"
+                embed_kwargs["titles"] = doc_titles
+            if cancel_check is not None and self._accepts_kwarg(self.ollama.embed_texts, "cancel_check"):
+                embed_kwargs["cancel_check"] = cancel_check
+            vectors, emb_model_used = self.ollama.embed_texts(
+                [c.text for c in extraction.chunks],
+                **embed_kwargs,
+            )
+            _check_cancelled()
             if extraction.chunks and record.health_status not in terminal:
                 if self.filesystem.compute_sha256(path) != record.sha256:
                     raise OSError(f"Dosya vektörleme sırasında değişti; eski içerik yazılmadı: {path.name}")
@@ -898,15 +932,20 @@ class IngestionService:
                     or "Qdrant vektör deposu erişilemiyor; mevcut sağlıklı sürüm korunuyor."
                 )
 
+            _check_cancelled()
             _emit("sqlite_commit", chunks_expected=len(extraction.chunks), chunks_written=0)
             precomputed_profiles: Optional[dict[str, Any]] = None
             if self.build_profiles and extraction.sections and hasattr(self.profiles, "prepare_hierarchy_payload"):
+                prep_kwargs: dict[str, Any] = {"use_remote_embeddings": use_remote_embeddings}
+                if cancel_check is not None and self._accepts_kwarg(self.profiles.prepare_hierarchy_payload, "cancel_check"):
+                    prep_kwargs["cancel_check"] = cancel_check
                 precomputed_profiles = self.profiles.prepare_hierarchy_payload(
                     record.name,
                     record.category.value,
                     extraction.sections,
-                    use_remote_embeddings=use_remote_embeddings,
+                    **prep_kwargs,
                 )
+            _check_cancelled()
             auto_deep = (
                 bool(enqueue_deep_jobs)
                 if enqueue_deep_jobs is not None
@@ -923,6 +962,7 @@ class IngestionService:
                 else:
                     staged_collection = getattr(self.vector_store, "collection_name", None)
             try:
+                _check_cancelled()
                 with self.catalog.atomic(label="ingest_stage_catalog"):
                     stage_info = self.catalog.stage_document_version(
                         record,
@@ -950,15 +990,10 @@ class IngestionService:
                             "use_remote_embeddings": use_remote_embeddings,
                             "version_id": committed_ver_id,
                         }
-                        if precomputed_profiles is not None:
-                            try:
-                                bsh_sig = inspect.signature(self.profiles.build_and_save_hierarchy)
-                                if "precomputed" in bsh_sig.parameters or any(
-                                    p.kind == inspect.Parameter.VAR_KEYWORD for p in bsh_sig.parameters.values()
-                                ):
-                                    bsh_kwargs["precomputed"] = precomputed_profiles
-                            except (TypeError, ValueError):
-                                pass
+                        if precomputed_profiles is not None and self._accepts_kwarg(
+                            self.profiles.build_and_save_hierarchy, "precomputed"
+                        ):
+                            bsh_kwargs["precomputed"] = precomputed_profiles
                         self.profiles.build_and_save_hierarchy(
                             doc_id,
                             extraction.sections,
@@ -987,6 +1022,7 @@ class IngestionService:
                         _emit("deep_enqueue")
                         deep_enqueued = self._enqueue_deep_analysis_if_needed(doc_id, committed_ver_id)
 
+                _check_cancelled()
                 _emit("qdrant_sync", chunks_expected=len(extraction.chunks), chunks_written=0)
                 vec_info = self._stage_doc_to_vector_store(
                     doc_id,
@@ -998,6 +1034,7 @@ class IngestionService:
                     progress_callback=lambda w, t: _emit("qdrant_sync", chunks_written=w, chunks_expected=t),
                     stage_as_inactive=True,
                     defer_catalog_writes=True,
+                    cancel_check=cancel_check,
                 )
 
                 with self.catalog.atomic(label="ingest_commit_version"):

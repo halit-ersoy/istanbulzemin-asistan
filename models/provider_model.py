@@ -263,7 +263,7 @@ class ProviderModel:
         self.gemini_backend = raw_backend
         self.gemini_model = (gemini_model or os.getenv("ISTANBULZEMIN_GEMINI_MODEL", "gemini-2.5-flash")).strip()
         self.agy_cli_path = agy_cli_path or os.getenv("ISTANBULZEMIN_AGY_PATH")
-        self.agy_model = (agy_model or os.getenv("ISTANBULZEMIN_AGY_MODEL", "gemini-3.8-flash-low")).strip()
+        self.agy_model = (agy_model or os.getenv("ISTANBULZEMIN_AGY_MODEL", "Gemini 4 Hydrogen (Low)")).strip()
         self.agy_timeout_sec = agy_timeout_sec
         self.last_cloud_backend: Optional[str] = None
         self.last_cloud_error: Optional[str] = None
@@ -278,6 +278,7 @@ class ProviderModel:
             raise ValueError("Yerel yanıt üretimi için bulut modeli seçilemez.")
         self.ollama_timeout_sec = ollama_timeout_sec
         self.think_enabled: Optional[bool] = None
+        self.ollama_device: str = (os.getenv("ISTANBULZEMIN_CHAT_DEVICE", "auto") or "auto").strip().lower()
         self.last_runtime_info: dict[str, Any] = {}
         self._ollama_multi_step_hint: bool = False
         self._model_ctx_cache: dict[str, int] = {}
@@ -421,8 +422,14 @@ class ProviderModel:
                 final_result = obj["result"]
 
         if proc.returncode != 0 or not final_result:
-            err_tail = " ".join((proc.stderr or "").split())[-140:]
-            self.last_cloud_error = f"Antigravity CLI çıkış={proc.returncode}" + (f" ({err_tail})" if err_tail else "")
+            stderr = (proc.stderr or "").strip()
+            if "invalid model selection" in stderr.lower():
+                self.last_cloud_error = f"Antigravity CLI seçili modeli desteklemiyor: {target_model}."
+            elif "database is locked" in stderr.lower():
+                self.last_cloud_error = "Antigravity CLI veritabanı şu anda meşgul. Biraz sonra yeniden deneyin."
+            else:
+                reason = stderr.splitlines()[0][:180] if stderr else ""
+                self.last_cloud_error = f"Antigravity CLI çıkış={proc.returncode}" + (f" ({reason})" if reason else "")
             return None
         if final_result.get("status") != "SUCCESS":
             self.last_cloud_error = str(final_result.get("error") or final_result.get("status"))
@@ -692,17 +699,23 @@ class ProviderModel:
             f"KULLANICI SORUSU: {clean_q}\n\nJSON:"
         )
 
+        from models.ollama_model import OllamaModel
+        llm_num_gpu = OllamaModel.device_to_num_gpu(getattr(self, "ollama_device", "auto"))
+        planner_options: dict[str, Any] = {
+            "temperature": 0.0,
+            "num_ctx": num_ctx,
+            "num_predict": stage1_predict,
+        }
+        if llm_num_gpu is not None:
+            planner_options["num_gpu"] = llm_num_gpu
+
         payload: dict[str, Any] = {
             "model": resolved_model,
             "prompt": analysis_prompt,
             "stream": False,
             "think": use_think if allow_think else False,
             "keep_alive": keep_alive,
-            "options": {
-                "temperature": 0.0,
-                "num_ctx": num_ctx,
-                "num_predict": stage1_predict,
-            },
+            "options": planner_options,
         }
         if not use_think:
             payload["format"] = "json"
@@ -754,7 +767,12 @@ class ProviderModel:
             return None
 
     @staticmethod
-    def _build_ollama_options(num_ctx: int, num_predict: int, use_think: bool) -> dict[str, Any]:
+    def _build_ollama_options(
+        num_ctx: int,
+        num_predict: int,
+        use_think: bool,
+        num_gpu: Optional[int] = None,
+    ) -> dict[str, Any]:
         """Yerel Ollama çağrıları için tekrar döngüsünü azaltan örnekleme ayarlarını üretir."""
         env_rep = os.getenv("ISTANBULZEMIN_OLLAMA_REPEAT_PENALTY", "").strip()
         try:
@@ -764,7 +782,7 @@ class ProviderModel:
         repeat_penalty = max(1.0, min(1.5, repeat_penalty))
 
         if use_think:
-            return {
+            opts: dict[str, Any] = {
                 "temperature": 0.55,
                 "top_p": 0.95,
                 "top_k": 20,
@@ -774,16 +792,20 @@ class ProviderModel:
                 "num_ctx": num_ctx,
                 "num_predict": num_predict,
             }
-        return {
-            "temperature": 0.15,
-            "top_p": 0.85,
-            "top_k": 20,
-            "repeat_penalty": repeat_penalty,
-            "repeat_last_n": 96,
-            "presence_penalty": 0.2,
-            "num_ctx": num_ctx,
-            "num_predict": num_predict,
-        }
+        else:
+            opts = {
+                "temperature": 0.15,
+                "top_p": 0.85,
+                "top_k": 20,
+                "repeat_penalty": repeat_penalty,
+                "repeat_last_n": 96,
+                "presence_penalty": 0.2,
+                "num_ctx": num_ctx,
+                "num_predict": num_predict,
+            }
+        if num_gpu is not None:
+            opts["num_gpu"] = int(num_gpu)
+        return opts
 
     @staticmethod
     def _detect_repetition_loop(text: str) -> Optional[str]:
@@ -829,6 +851,8 @@ class ProviderModel:
             think_override=think_override,
         )
         use_think = allow_think
+        from models.ollama_model import OllamaModel
+        llm_num_gpu = OllamaModel.device_to_num_gpu(getattr(self, "ollama_device", "auto"))
         url = f"{self.ollama_base_url}/api/generate"
         try:
             resp = httpx.post(
@@ -839,7 +863,7 @@ class ProviderModel:
                     "stream": False,
                     "think": use_think,
                     "keep_alive": keep_alive,
-                    "options": self._build_ollama_options(num_ctx, num_predict, use_think),
+                    "options": self._build_ollama_options(num_ctx, num_predict, use_think, num_gpu=llm_num_gpu),
                 },
                 timeout=httpx.Timeout(timeout_sec, connect=5.0),
                 trust_env=False,
@@ -893,6 +917,8 @@ class ProviderModel:
             think_override=think_override,
         )
         use_think = allow_think
+        from models.ollama_model import OllamaModel
+        llm_num_gpu = OllamaModel.device_to_num_gpu(getattr(self, "ollama_device", "auto"))
         yield {"type": "meta", "model": target_model, "num_ctx": num_ctx, "num_predict": num_predict, "think": use_think}
 
         url = f"{self.ollama_base_url}/api/generate"
@@ -920,7 +946,7 @@ class ProviderModel:
                     "stream": True,
                     "think": use_think,
                     "keep_alive": keep_alive,
-                    "options": self._build_ollama_options(num_ctx, num_predict, use_think),
+                    "options": self._build_ollama_options(num_ctx, num_predict, use_think, num_gpu=llm_num_gpu),
                 },
                 timeout=httpx.Timeout(timeout_sec, connect=5.0),
                 trust_env=False,

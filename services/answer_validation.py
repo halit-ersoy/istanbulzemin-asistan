@@ -370,39 +370,51 @@ def detect_entity_amount_mismatches(
                     number_owners.setdefault(n, set()).add(doc_entity_key)
 
             if ents and nums:
-                # If a single segment/row mentions multiple entities, pair each number with closest preceding entity
+                # If a single segment/row mentions multiple entities, align entities and numbers in the same span space
+                # and associate co-occurring entities within the same clause (after the preceding number).
                 if len(ents) == 1:
                     ek, el = ents[0]
                     for n in nums:
                         entity_numbers.setdefault(ek, set()).add(n)
                         number_owners.setdefault(n, set()).add(ek)
                 else:
-                    folded_seg = _fold_tr(s_clean)
-                    cleaned_for_spans = _fold_tr(_strip_structural_ordinals_and_dates(s_clean))
+                    cleaned_for_spans = _fold_tr(_strip_structural_ordinals_and_dates(_strip_written_dates(s_clean)))
                     ent_positions: list[tuple[int, str, str]] = []
                     for ek, el in ents:
-                        idx = folded_seg.find(ek)
-                        if idx != -1:
-                            ent_positions.append((idx, ek, el))
+                        pat = r"\b" + r"\s+".join(re.escape(part) for part in ek.split()) + r"\b"
+                        matched_ek = False
+                        for em in re.finditer(pat, cleaned_for_spans):
+                            ent_positions.append((em.start(), ek, el))
+                            matched_ek = True
+                        if not matched_ek:
+                            idx = cleaned_for_spans.find(ek)
+                            if idx != -1:
+                                ent_positions.append((idx, ek, el))
                     ent_positions.sort()
-                    paired_any = False
+                    num_spans: list[tuple[int, int, str]] = []
                     for nm in _UNIT_NUMBER_RE.finditer(cleaned_for_spans):
                         cn = _canonical_num(nm.group(1))
                         if not cn or cn not in nums:
                             continue
-                        pos = nm.start()
-                        chosen = None
-                        for ep, ek, el in ent_positions:
-                            if ep <= pos:
-                                chosen = (ek, el)
-                        if chosen:
-                            ek, el = chosen
+                        num_spans.append((nm.start(), nm.end(), cn))
+                    paired_any = False
+                    for pos, _n_end, cn in num_spans:
+                        ents_before = [(ep, ek, el) for ep, ek, el in ent_positions if ep <= pos]
+                        if not ents_before:
+                            continue
+                        last_ent_pos = ents_before[-1][0]
+                        prev_num_ends = [ne for _ns, ne, _ in num_spans if ne <= last_ent_pos]
+                        cutoff = max(prev_num_ends) if prev_num_ends else -1
+                        cluster_ents = [(ek, el) for ep, ek, el in ents_before if ep >= cutoff]
+                        if not cluster_ents:
+                            cluster_ents = [(ents_before[-1][1], ents_before[-1][2])]
+                        for ek, el in cluster_ents:
                             entity_numbers.setdefault(ek, set()).add(cn)
                             number_owners.setdefault(cn, set()).add(ek)
                             paired_any = True
                     if not paired_any:
                         for n in nums:
-                            pos = folded_seg.find(n)
+                            pos = cleaned_for_spans.find(n)
                             chosen = None
                             for ep, ek, el in ent_positions:
                                 if ep <= pos:
@@ -878,7 +890,32 @@ def detect_person_profile_attribution_errors(
                 fval_core = re.split(r"\s+—\s+|\[[^]]+]\(#source:", seg_full, maxsplit=1)[0].strip()
                 scope_info = _parse_claim_scope_from_text(seg_full, is_bordro=flabel_f.startswith("bordro"))
                 fval_core = re.sub(r"\([^)]*\)$", "", fval_core).strip() if flabel_f.startswith("bordro") else fval_core
-                if not fval_core or "belirsiz" in _fold_tr(seg_full) or "kullanici beyani" in _fold_tr(seg_full):
+                seg_fold = _fold_tr(seg_full)
+                core_fold = _fold_tr(fval_core)
+                if (
+                    not fval_core
+                    or "belirsiz" in seg_fold
+                    or "kullanici beyani" in seg_fold
+                    or (
+                        (
+                            _sentence_indicates_missing_info(core_fold)
+                            or any(
+                                mp in core_fold
+                                for mp in (
+                                    "bulunamadi",
+                                    "yer almiyor",
+                                    "yer almamaktadir",
+                                    "tespit edilemedi",
+                                    "bilinmiyor",
+                                    "mevcut degil",
+                                    "kaydi yok",
+                                    "yoktur",
+                                )
+                            )
+                        )
+                        and not re.search(r"\d{4,}", fval_core)
+                    )
+                ):
                     continue
 
                 rel_entries, scope_mismatch_reason = _filter_entries_by_claim_scope(
@@ -3302,7 +3339,7 @@ def _resolve_citation_location_passage(
                 SELECT sheet_name, cell_address, row_index, col_index, raw_value, column_header, cached_value
                 FROM cells
                 WHERE doc_id = ? AND version_id = ?
-                ORDER BY sheet_name ASC, row_index ASC, col_index ASC
+                ORDER BY sheet_name, row_index, col_index
                 """,
                 (doc_id, int(resolved_version_id)),
             ).fetchall()
@@ -3398,7 +3435,7 @@ def _resolve_citation_location_passage(
             SELECT text, section_id, section_title, page_number
             FROM chunks
             WHERE doc_id = ? AND version_id = ? AND page_number = ?
-            ORDER BY chunk_index ASC
+            ORDER BY chunk_index
             """,
             (doc_id, int(resolved_version_id), p_num),
         ).fetchall()
@@ -3428,7 +3465,7 @@ def _resolve_citation_location_passage(
             SELECT text, section_id, section_title, page_number
             FROM chunks
             WHERE doc_id = ? AND version_id = ?
-            ORDER BY chunk_index ASC
+            ORDER BY chunk_index
             """,
             (doc_id, int(resolved_version_id)),
         ).fetchall()
@@ -3463,7 +3500,7 @@ def _resolve_citation_location_passage(
             if row:
                 # L2 kartının bağlı olduğu bölüm parçalarını da birleştir
                 sec_chunks = catalog._conn.execute(
-                    "SELECT text FROM chunks WHERE doc_id = ? AND version_id = ? AND section_id = ? ORDER BY chunk_index ASC",
+                    "SELECT text FROM chunks WHERE doc_id = ? AND version_id = ? AND section_id = ? ORDER BY chunk_index",
                     (doc_id, int(resolved_version_id), row["section_id"]),
                 ).fetchall()
                 chunk_txt = "\n".join(str(r["text"] or "") for r in sec_chunks)

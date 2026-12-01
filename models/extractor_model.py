@@ -53,6 +53,9 @@ EXTENSION_CATEGORY_MAP: dict[str, FileCategory] = {
     ".jpg": FileCategory.IMAGE,
     ".jpeg": FileCategory.IMAGE,
     ".tiff": FileCategory.IMAGE,
+    ".tif": FileCategory.IMAGE,
+    ".bmp": FileCategory.IMAGE,
+    ".webp": FileCategory.IMAGE,
     ".dwg": FileCategory.CAD,
     ".dxf": FileCategory.CAD,
     ".zip": FileCategory.ARCHIVE,
@@ -61,6 +64,7 @@ EXTENSION_CATEGORY_MAP: dict[str, FileCategory] = {
 }
 
 SUPPORTED_EXTRACTION_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".csv", ".txt", ".md", ".json", ".log"}
+IMAGE_OCR_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp"}
 
 
 class ExtractorModel:

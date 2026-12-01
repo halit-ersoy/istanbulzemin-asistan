@@ -433,7 +433,7 @@ class QueryViewModel:
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
         mode = "cloud" if prefer_cloud else "local"
-        used_model = local_model or self.engine.provider.ollama_model
+        used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
         lock = self._get_session_lock(session_id)
         with (lock if lock is not None else nullcontext()):
             sid, _, prepared_ctx = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
@@ -467,7 +467,7 @@ class QueryViewModel:
         cancel_event: Optional[threading.Event] = None,
     ) -> Iterator[dict[str, Any]]:
         mode = "cloud" if prefer_cloud else "local"
-        used_model = local_model or self.engine.provider.ollama_model
+        used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
         clean_sid = (session_id or "").strip() or None
         if not clean_sid:
             kw: dict[str, Any] = {"question": question, "top_k": top_k, "prefer_cloud": prefer_cloud}
@@ -579,7 +579,7 @@ class QueryViewModel:
         archive_top_k: Optional[int] = None,
     ) -> dict[str, Any]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
-        used_model = local_model or self.engine.provider.ollama_model
+        used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
         lock = self._get_session_lock(session_id)
         with (lock if lock is not None else nullcontext()):
             sid, prior, prepared_ctx = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
@@ -621,7 +621,7 @@ class QueryViewModel:
         cancel_event: Optional[threading.Event] = None,
     ) -> Iterator[dict[str, Any]]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
-        used_model = local_model or self.engine.provider.ollama_model
+        used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
         clean_sid = (session_id or "").strip() or None
         if not clean_sid:
             stream_kw: dict[str, Any] = {
@@ -1044,7 +1044,7 @@ class QueryViewModel:
     ) -> dict[str, Any]:
         """Faz 5 — Soru Yönlendirme ve Akıllı Araştırma (Research Agent) MVVM fonksiyonu."""
         mode = "research_cloud" if prefer_cloud else "research"
-        used_model = local_model or self.engine.provider.ollama_model
+        used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
         lock = self._get_session_lock(session_id)
         with (lock if lock is not None else nullcontext()):
             sid, _, prepared_ctx = self._prepare_chat_turn(session_id, query, mode=mode, model_name=used_model)

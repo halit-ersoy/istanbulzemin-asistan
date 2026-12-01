@@ -1374,14 +1374,14 @@ class CatalogModel:
         sec_rows: list[dict[str, Any]] = [
             self._row_dict(r)
             for r in self._conn.execute(
-                "SELECT * FROM sections WHERE doc_id = ? AND version_id = ? ORDER BY char_start ASC, id ASC",
+                "SELECT * FROM sections WHERE doc_id = ? AND version_id = ? ORDER BY char_start, id",
                 (int(doc_id), ver_id),
             ).fetchall()
         ]
         chunk_rows: list[dict[str, Any]] = [
             self._row_dict(r)
             for r in self._conn.execute(
-                "SELECT * FROM chunks WHERE doc_id = ? AND version_id = ? ORDER BY chunk_index ASC",
+                "SELECT * FROM chunks WHERE doc_id = ? AND version_id = ? ORDER BY chunk_index",
                 (int(doc_id), ver_id),
             ).fetchall()
         ]
@@ -1517,9 +1517,17 @@ class CatalogModel:
         sections: list[dict[str, Any]] = canonical["sections"]
         spans: list[dict[str, Any]] = canonical["spans"]
         try:
-            safe_limit = max(200, min(24000, int(limit)))
+            safe_limit = max(200, min(36000, int(limit)))
         except (TypeError, ValueError):
             safe_limit = 8000
+
+        raw_cursor_str = str(cursor or "").strip()
+        row_cursor_offset = 0
+        if raw_cursor_str.startswith("row:"):
+            try:
+                row_cursor_offset = max(0, int(raw_cursor_str.split(":", 1)[1].strip()))
+            except ValueError:
+                row_cursor_offset = 0
 
         parsed_cursor = self._parse_cursor_offset(cursor)
         start_pos = max(0, int(offset)) if offset is not None else (parsed_cursor or 0)
@@ -1573,6 +1581,61 @@ class CatalogModel:
         # 2) Sorgu odaklı tam belge taraması (baş, orta ve 14.000 karakter sonrası son bölümler dahil)
         if query and str(query).strip() and total_chars > 0:
             q_str = str(query).strip()
+            if total_chars > 30000 and hasattr(self, "search_cells_rows"):
+                has_doc_cells = self._conn.execute(
+                    "SELECT 1 FROM cells WHERE doc_id = ? LIMIT 1",
+                    (int(doc_id),),
+                ).fetchone()
+                if has_doc_cells is not None:
+                    row_off = row_cursor_offset if raw_cursor_str.startswith("row:") else 0
+                    cell_page = self.search_cells_rows(
+                        q_str,
+                        limit=max(20, min(100, safe_limit // 180)),
+                        offset=row_off,
+                        doc_id=int(doc_id),
+                        version_id=canonical.get("version_id"),
+                    )
+                    matched_rows = cell_page.get("rows") or []
+                    if matched_rows:
+                        row_blocks: list[str] = []
+                        used_c = 0
+                        shown_n = 0
+                        for mr in matched_rows:
+                            r_txt = str(mr.get("text") or "").strip()
+                            if not r_txt:
+                                continue
+                            if row_blocks and used_c + len(r_txt) + 2 > safe_limit:
+                                break
+                            row_blocks.append(r_txt)
+                            used_c += len(r_txt) + 2
+                            shown_n += 1
+                        if row_blocks:
+                            text_out = "\n".join(row_blocks)
+                            tot_matched = int(cell_page.get("total_matched") or shown_n)
+                            has_more_cells = (row_off + shown_n) < tot_matched
+                            return {
+                                **{k: canonical[k] for k in ("doc_id", "file_name", "file_path", "version_id", "version_number", "sha256", "source_kind", "has_snapshot")},
+                                "found": True,
+                                "text": text_out,
+                                "content": text_out,
+                                "total_chars": total_chars,
+                                "char_start": 0,
+                                "char_end": len(text_out),
+                                "covered_chars": len(text_out),
+                                "coverage_ratio": round(len(text_out) / max(1, total_chars), 4),
+                                "covered_ranges": [[0, min(total_chars, len(text_out))]],
+                                "has_more": has_more_cells,
+                                "next_cursor": f"row:{row_off + shown_n}" if has_more_cells else None,
+                                "is_complete_document": not has_more_cells and tot_matched == shown_n and row_off == 0,
+                                "coverage_label": f"Tablo/Hücre sorgusu ({shown_n}/{tot_matched} eşleşen satır)",
+                                "section_id": None,
+                                "section_title": "Tablo/Hücre sorgusu",
+                                "page_start": None,
+                                "page_end": None,
+                                "page_number": None,
+                                "matched_ranges": [{"char_start": 0, "char_end": len(text_out), "page_number": None}],
+                            }
+
             norm_q = normalize_turkish(q_str.lower())
             q_stop = {
                 "nedir", "nelerdir", "nasil", "kac", "hangi", "bu", "bir", "ile",
@@ -1601,9 +1664,25 @@ class CatalogModel:
                 windows.append((pos, end))
                 pos = end
 
+            fast_token_pat: Optional[re.Pattern[str]] = None
+            if total_chars > 50000 and q_tokens:
+                tr_cls = {
+                    "c": "[cç]", "g": "[gğ]", "i": "[iİıI\u0307]",
+                    "o": "[oö]", "s": "[sş]", "u": "[uüû]", "a": "[aâ]",
+                }
+                pat_parts: list[str] = []
+                for tok in q_tokens:
+                    if not tok:
+                        continue
+                    pat_parts.append("".join(tr_cls.get(ch, re.escape(ch)) for ch in tok))
+                if pat_parts:
+                    fast_token_pat = re.compile("|".join(pat_parts), flags=re.IGNORECASE)
+
             scored_wins: list[tuple[float, int, int]] = []
             for w_start, w_end in windows:
                 w_txt = full_text[w_start:w_end]
+                if fast_token_pat is not None and not fast_token_pat.search(w_txt):
+                    continue
                 w_norm = normalize_turkish(w_txt.lower())
                 sc = 0.0
                 if norm_q and norm_q in w_norm:
@@ -1900,7 +1979,7 @@ class CatalogModel:
                     sha256 = ?, modified_at = ?, health_status = ?, confidentiality = ?,
                     status_detail = ?, page_or_sheet_count = ?, is_indexed = ?, indexed_at = ?,
                     source_id = COALESCE(?, source_id),
-                    searchable_version_id = CASE WHEN ? THEN searchable_version_id ELSE NULL END,
+                    searchable_version_id = CASE WHEN ? THEN searchable_version_id END,
                     vector_status = ?, vector_model = NULL, vector_dim = NULL, vector_digest = NULL,
                     vector_points_expected = ?, vector_points_written = 0, vector_verified_at = NULL, vector_error = NULL
                 WHERE id = ?
@@ -2352,7 +2431,7 @@ class CatalogModel:
                 status_detail = ?, page_or_sheet_count = ?, is_indexed = ?, indexed_at = ?,
                 is_deleted = 0,
                 source_id = COALESCE(?, source_id),
-                searchable_version_id = CASE WHEN ? THEN searchable_version_id ELSE NULL END,
+                searchable_version_id = CASE WHEN ? THEN searchable_version_id END,
                 vector_status = ?, vector_model = NULL, vector_dim = NULL, vector_digest = NULL,
                 vector_points_expected = ?, vector_points_written = 0, vector_verified_at = NULL, vector_error = NULL
             WHERE id = ?
@@ -2390,7 +2469,7 @@ class CatalogModel:
                 SELECT id, text, normalized_text, section_path, section_title
                 FROM chunks
                 WHERE doc_id = ? AND version_id = ?
-                ORDER BY chunk_index ASC
+                ORDER BY chunk_index
                 """,
                 (int(doc_id), int(version_id)),
             ).fetchall()
@@ -2613,7 +2692,7 @@ class CatalogModel:
                     JOIN documents d ON c.doc_id = d.id
                     WHERE chunks_fts MATCH ? AND d.is_indexed = 1 AND d.is_deleted = 0
                       AND {ver_sql}
-                    ORDER BY raw_bm25 ASC
+                    ORDER BY raw_bm25
                     LIMIT ?
                     """,
                     (expr, limit_n),
@@ -2680,7 +2759,7 @@ class CatalogModel:
                     JOIN documents d ON c.doc_id = d.id
                     WHERE c.doc_id = ? AND d.is_deleted = 0
                       AND {ver_sql}
-                    ORDER BY c.chunk_index ASC
+                    ORDER BY c.chunk_index
                     LIMIT 30
                     """,
                     (did,),
@@ -2803,7 +2882,7 @@ class CatalogModel:
         else:
             eff_vid = int(version_id)
         rows = self._conn.execute(
-            "SELECT * FROM sections WHERE doc_id = ? AND version_id = ? ORDER BY id ASC",
+            "SELECT * FROM sections WHERE doc_id = ? AND version_id = ? ORDER BY id",
             (int(doc_id), eff_vid),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -2897,7 +2976,7 @@ class CatalogModel:
         else:
             eff_vid = int(version_id)
         rows = self._conn.execute(
-            "SELECT * FROM chunks WHERE doc_id = ? AND section_id = ? AND version_id = ? ORDER BY chunk_index ASC",
+            "SELECT * FROM chunks WHERE doc_id = ? AND section_id = ? AND version_id = ? ORDER BY chunk_index",
             (int(doc_id), str(section_id), eff_vid),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -2916,7 +2995,7 @@ class CatalogModel:
                 SELECT cl.* FROM cells cl
                 JOIN documents d ON d.id = cl.doc_id
                 WHERE cl.doc_id = ? AND cl.sheet_name = ? AND d.is_deleted = 0 AND {ver_sql}
-                ORDER BY cl.row_index ASC, cl.col_index ASC
+                ORDER BY cl.row_index, cl.col_index
                 """,
                 (doc_id, sheet_name),
             ).fetchall()
@@ -2926,7 +3005,7 @@ class CatalogModel:
                 SELECT cl.* FROM cells cl
                 JOIN documents d ON d.id = cl.doc_id
                 WHERE cl.doc_id = ? AND d.is_deleted = 0 AND {ver_sql}
-                ORDER BY cl.sheet_name ASC, cl.row_index ASC, cl.col_index ASC
+                ORDER BY cl.sheet_name, cl.row_index, cl.col_index
                 """,
                 (doc_id,),
             ).fetchall()
@@ -3209,7 +3288,7 @@ class CatalogModel:
             SELECT p.* FROM document_profiles p
             JOIN documents d ON d.id = p.doc_id
             WHERE d.is_deleted = 0 AND {ver_sql}
-            ORDER BY p.id ASC
+            ORDER BY p.id
             """
         ).fetchall()
         deduped = self._dedupe_preferred_profile_rows(rows, ("doc_id", "version_id"))
@@ -3224,7 +3303,7 @@ class CatalogModel:
             SELECT p.* FROM section_profiles p
             JOIN documents d ON d.id = p.doc_id
             WHERE d.is_deleted = 0 AND {ver_sql}
-            ORDER BY p.id ASC
+            ORDER BY p.id
             """
         ).fetchall()
         deduped = self._dedupe_preferred_profile_rows(rows, ("doc_id", "version_id", "section_db_id"))
@@ -3377,7 +3456,7 @@ class CatalogModel:
             JOIN document_versions v ON v.id = p.version_id
             JOIN documents d ON d.id = p.doc_id
             WHERE v.is_active = 1 AND d.is_deleted = 0
-            ORDER BY p.id ASC
+            ORDER BY p.id
             """
         ).fetchall()
         return self._dedupe_preferred_profile_rows(rows, ("doc_id", "version_id"))
@@ -3391,7 +3470,7 @@ class CatalogModel:
             JOIN document_versions v ON v.id = p.version_id
             JOIN documents d ON d.id = p.doc_id
             WHERE v.is_active = 1 AND d.is_deleted = 0
-            ORDER BY p.id ASC
+            ORDER BY p.id
             """
         ).fetchall()
         return self._dedupe_preferred_profile_rows(rows, ("doc_id", "version_id", "section_db_id"))
@@ -3730,7 +3809,7 @@ class CatalogModel:
                     JOIN document_versions v ON v.id = p.version_id
                     JOIN documents d ON d.id = p.doc_id
                     WHERE v.is_active = 1 AND d.is_deleted = 0 AND p.id > ?
-                    ORDER BY p.id ASC
+                    ORDER BY p.id
                     LIMIT ?
                     """,
                     (last_id, safe_page),
@@ -3743,7 +3822,7 @@ class CatalogModel:
                     JOIN document_versions v ON v.id = p.version_id
                     JOIN documents d ON d.id = p.doc_id
                     WHERE v.is_active = 1 AND d.is_deleted = 0 AND p.id > ?
-                    ORDER BY p.id ASC
+                    ORDER BY p.id
                     LIMIT ?
                     """,
                     (last_id, safe_page),
@@ -3759,7 +3838,7 @@ class CatalogModel:
                     JOIN document_versions v ON v.id = c.version_id
                     JOIN documents d ON d.id = c.doc_id
                     WHERE v.is_active = 1 AND d.is_deleted = 0 AND d.is_indexed = 1 AND c.id > ?
-                    ORDER BY c.id ASC
+                    ORDER BY c.id
                     LIMIT ?
                     """,
                     (last_id, safe_page),
@@ -4085,7 +4164,7 @@ class CatalogModel:
                   )
               ))
               {type_clause}
-            ORDER BY doc_id ASC, CASE job_type WHEN 'section_profile' THEN 0 ELSE 1 END, id ASC
+            ORDER BY doc_id, CASE job_type WHEN 'section_profile' THEN 0 ELSE 1 END, id
             LIMIT ?
             """,
             tuple(params),
@@ -4153,16 +4232,16 @@ class CatalogModel:
                 SUM(CASE WHEN j.status = 'skipped' THEN 1 ELSE 0 END) AS skipped_jobs,
                 SUM(CASE WHEN j.job_type = 'section_profile' THEN 1 ELSE 0 END) AS total_sections,
                 SUM(CASE WHEN j.job_type = 'section_profile' AND j.status = 'completed' THEN 1 ELSE 0 END) AS completed_sections,
-                MAX(CASE WHEN j.job_type = 'document_profile' THEN j.status ELSE NULL END) AS doc_profile_status,
+                MAX(CASE WHEN j.job_type = 'document_profile' THEN j.status END) AS doc_profile_status,
                 MAX(CASE WHEN j.status = 'running' THEN j.id ELSE 0 END) AS running_job_id,
-                MAX(CASE WHEN j.status = 'failed' THEN j.error_message ELSE NULL END) AS last_error,
+                MAX(CASE WHEN j.status = 'failed' THEN j.error_message END) AS last_error,
                 MAX(COALESCE(j.completed_at, j.started_at)) AS last_activity_at
             FROM processing_jobs j
             JOIN document_versions v ON v.id = j.version_id
             JOIN documents d ON d.id = j.doc_id
             WHERE v.is_active = 1 AND d.is_deleted = 0 AND {idx_scope}
             GROUP BY d.id, d.file_name, d.file_path, d.category
-            ORDER BY d.id ASC
+            ORDER BY d.id
             """
         ).fetchall()
 
@@ -4286,7 +4365,7 @@ class CatalogModel:
             JOIN document_versions v ON v.id = p.version_id
             JOIN documents d ON d.id = p.doc_id
             WHERE v.is_active = 1 AND d.is_deleted = 0
-            ORDER BY p.id ASC
+            ORDER BY p.id
             """
         ).fetchall()
         sec_active = (
@@ -4302,7 +4381,7 @@ class CatalogModel:
             JOIN document_versions v ON v.id = p.version_id
             JOIN documents d ON d.id = p.doc_id
             WHERE v.is_active = 1 AND d.is_deleted = 0
-            ORDER BY p.id ASC
+            ORDER BY p.id
             """
         ).fetchall()
         doc_active = (
@@ -4605,7 +4684,7 @@ class CatalogModel:
         if chunk_ids:
             placeholders = ",".join("?" for _ in chunk_ids)
             c_rows = cur.execute(
-                f"SELECT id, chunk_index, page_number, char_start, char_end, section_id, section_path, text FROM chunks WHERE id IN ({placeholders}) ORDER BY chunk_index ASC",
+                f"SELECT id, chunk_index, page_number, char_start, char_end, section_id, section_path, text FROM chunks WHERE id IN ({placeholders}) ORDER BY chunk_index",
                 tuple(chunk_ids),
             ).fetchall()
             chunks_data = [self._row_dict(r) for r in c_rows]
@@ -4645,7 +4724,7 @@ class CatalogModel:
 
         doc_id = int(row["doc_id"])
         c_rows = cur.execute(
-            "SELECT id, chunk_index, page_number, char_start, char_end, section_id, section_path, text FROM chunks WHERE doc_id = ? AND version_id=? ORDER BY chunk_index ASC",
+            "SELECT id, chunk_index, page_number, char_start, char_end, section_id, section_path, text FROM chunks WHERE doc_id = ? AND version_id=? ORDER BY chunk_index",
             (doc_id, row["version_id"]),
         ).fetchall()
         chunks_data = [self._row_dict(r) for r in c_rows]
@@ -4872,7 +4951,7 @@ class CatalogModel:
             JOIN documents d1 ON dr.source_doc_id = d1.id
             LEFT JOIN documents d2 ON dr.target_doc_id = d2.id
             WHERE dr.relation_key = ?
-            ORDER BY dr.id ASC
+            ORDER BY dr.id
             """,
             (project_code,),
         ).fetchall()
@@ -4888,7 +4967,7 @@ class CatalogModel:
             JOIN documents d1 ON dr.source_doc_id = d1.id
             LEFT JOIN documents d2 ON dr.target_doc_id = d2.id
             WHERE dr.source_doc_id = ? OR dr.target_doc_id = ?
-            ORDER BY dr.id ASC
+            ORDER BY dr.id
             """,
             (doc_id, doc_id),
         ).fetchall()
@@ -4897,7 +4976,7 @@ class CatalogModel:
     def get_all_relations(self) -> list[dict[str, Any]]:
         """Tüm kayıtlı belge ilişkilerini çeker."""
         cur = self._conn.cursor()
-        rows = cur.execute("SELECT * FROM document_relations ORDER BY id ASC").fetchall()
+        rows = cur.execute("SELECT * FROM document_relations ORDER BY id").fetchall()
         return [dict(r) for r in rows]
 
     # =========================================================================
@@ -4925,7 +5004,7 @@ class CatalogModel:
                    ) AS active_version_number
             FROM documents d
             WHERE d.is_deleted = 0
-            ORDER BY d.id ASC
+            ORDER BY d.id
             """
         ).fetchall()
         status_labels = {
@@ -5174,7 +5253,7 @@ class CatalogModel:
         session["title_locked"] = bool(session.get("title_locked"))
         session.setdefault("title_source", "provisional")
         msg_rows = self._conn.execute(
-            "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
+            "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id",
             (sid,),
         ).fetchall()
         messages: list[dict[str, Any]] = []
@@ -5612,7 +5691,7 @@ class CatalogModel:
                        file_exports_json, interactive_cards_json, status, created_at
                 FROM chat_messages
                 WHERE session_id = ?
-                ORDER BY id ASC
+                ORDER BY id
                 """,
                 (sid,),
             ).fetchall()
@@ -5642,7 +5721,7 @@ class CatalogModel:
         if not sid:
             return []
         rows = self._conn.execute(
-            "SELECT * FROM official_document_drafts WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
+            "SELECT * FROM official_document_drafts WHERE session_id = ? ORDER BY created_at, rowid",
             (sid,),
         ).fetchall()
         return [self._draft_row_to_dict(r) for r in rows]
@@ -5653,7 +5732,7 @@ class CatalogModel:
         if not sid:
             return []
         rows = self._conn.execute(
-            "SELECT * FROM official_document_questions WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
+            "SELECT * FROM official_document_questions WHERE session_id = ? ORDER BY created_at, rowid",
             (sid,),
         ).fetchall()
         return [self._question_row_to_dict(r) for r in rows]
@@ -5678,7 +5757,7 @@ class CatalogModel:
 
     def list_organization_profiles(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT * FROM organization_profiles ORDER BY is_default DESC, id ASC"
+            "SELECT * FROM organization_profiles ORDER BY is_default DESC, id"
         ).fetchall()
         return [self._org_profile_row_to_dict(r) for r in rows]
 
@@ -6119,7 +6198,7 @@ class CatalogModel:
 
     def list_official_document_questions(self, document_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT * FROM official_document_questions WHERE document_id = ? ORDER BY created_at ASC, rowid ASC",
+            "SELECT * FROM official_document_questions WHERE document_id = ? ORDER BY created_at, rowid",
             (str(document_id),),
         ).fetchall()
         return [self._question_row_to_dict(r) for r in rows]
@@ -6234,7 +6313,7 @@ class CatalogModel:
             LEFT JOIN document_versions dv
               ON dv.doc_id = d.id AND dv.is_active = 1
             WHERE d.is_deleted = 0 AND d.id > ?
-            ORDER BY d.id ASC
+            ORDER BY d.id
             LIMIT ?
             """,
             (int(after_doc_id), safe_limit),
@@ -6255,7 +6334,7 @@ class CatalogModel:
                 """
                 SELECT * FROM chunks
                 WHERE doc_id = ? AND version_id = ? AND chunk_index > ?
-                ORDER BY chunk_index ASC, id ASC
+                ORDER BY chunk_index, id
                 LIMIT ?
                 """,
                 (int(doc_id), int(version_id), int(after_chunk_index), safe_limit),
@@ -6271,7 +6350,7 @@ class CatalogModel:
                     (c.version_id IS NULL AND COALESCE(d.vector_status, 'unmeasured') != 'activation_pending')
                     OR {ver_sql}
                   )
-                ORDER BY c.chunk_index ASC, c.id ASC
+                ORDER BY c.chunk_index, c.id
                 LIMIT ?
                 """,
                 (int(doc_id), int(after_chunk_index), safe_limit),
@@ -6292,7 +6371,7 @@ class CatalogModel:
                 """
                 SELECT * FROM cells
                 WHERE doc_id = ? AND (version_id = ? OR version_id IS NULL) AND id > ?
-                ORDER BY id ASC
+                ORDER BY id
                 LIMIT ?
                 """,
                 (int(doc_id), int(version_id), int(after_id), safe_limit),
@@ -6308,7 +6387,7 @@ class CatalogModel:
                     (cl.version_id IS NULL AND COALESCE(d.vector_status, 'unmeasured') != 'activation_pending')
                     OR {ver_sql}
                   )
-                ORDER BY cl.id ASC
+                ORDER BY cl.id
                 LIMIT ?
                 """,
                 (int(doc_id), int(after_id), safe_limit),
@@ -6449,7 +6528,7 @@ class CatalogModel:
             f"""
             SELECT * FROM cells
             WHERE doc_id = ? AND {ver_clause} AND sheet_name = ? AND row_index IN ({r_ph})
-            ORDER BY row_index ASC, col_index ASC
+            ORDER BY row_index, col_index
             """,
             (*base_params, *matched_rows),
         ).fetchall()
@@ -6485,7 +6564,7 @@ class CatalogModel:
             f"""
             SELECT * FROM cells
             WHERE doc_id = ? AND {ver_clause} AND sheet_name = ? AND row_index = ?
-            ORDER BY col_index ASC
+            ORDER BY col_index
             """,
             (*base_params, min_r),
         ).fetchall()
@@ -6556,7 +6635,7 @@ class CatalogModel:
                         OR {ver_sql}
                       )
                     GROUP BY c.doc_id
-                    ORDER BY best_bm25 ASC
+                    ORDER BY best_bm25
                     LIMIT ?
                     """,
                     (expr, safe_limit),
@@ -6691,6 +6770,166 @@ class CatalogModel:
             return {}
         return {int(r["doc_id"]): round(1.0 + min(5.0, float(r["hit_cnt"]) * 0.1), 4) for r in rows}
 
+    def search_cells_rows(
+        self,
+        query: str,
+        *,
+        limit: int = 30,
+        offset: int = 0,
+        doc_id: Optional[int] = None,
+        version_id: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Excel / tablo hücrelerinde Türkçe-normalizasyonlu FTS5 ile tam satır araması ve sayfalama yapar."""
+        nt = normalize_turkish(str(query or "").strip())
+        raw_tokens = [p for p in re.findall(r"[a-z0-9]+", nt) if len(p) >= 2]
+        clean_tokens = list(dict.fromkeys(raw_tokens))[:16]
+        if not clean_tokens:
+            return {"rows": [], "total_matched": 0, "has_more": False, "next_offset": None}
+
+        safe_limit = max(1, min(120, int(limit)))
+        safe_offset = max(0, int(offset))
+        fts_match = " OR ".join(f'"{tok}"*' for tok in clean_tokens)
+        ver_sql = self._searchable_version_sql("d", "cl")
+
+        where_parts = ["d.is_deleted = 0"]
+        filter_params: list[Any] = []
+        if doc_id is not None:
+            where_parts.append("cl.doc_id = ?")
+            filter_params.append(int(doc_id))
+        if version_id is not None:
+            where_parts.append("cl.version_id = ?")
+            filter_params.append(int(version_id))
+        else:
+            where_parts.append(
+                f"((cl.version_id IS NULL AND COALESCE(d.vector_status, 'unmeasured') != 'activation_pending') OR {ver_sql})"
+            )
+        where_sql = " AND ".join(where_parts)
+
+        token_hit_expr = " + ".join(
+            "(CASE WHEN MAX(CASE WHEN (hits.f_norm LIKE ?) THEN 1 ELSE 0 END) > 0 THEN 1 ELSE 0 END)"
+            for _ in clean_tokens
+        )
+        cte_limit_sql = "" if doc_id is not None else "LIMIT 80000"
+        sql = f"""
+            WITH hits AS MATERIALIZED (
+                SELECT rowid AS cid, (coalesce(norm_value, '') || ' ' || coalesce(norm_header, '')) AS f_norm
+                FROM cells_fts
+                WHERE cells_fts MATCH ?
+                {cte_limit_sql}
+            )
+            SELECT cl.doc_id,
+                   cl.version_id,
+                   d.file_name,
+                   d.file_path,
+                   cl.sheet_name,
+                   cl.row_index,
+                   COUNT(*) AS match_count,
+                   ({token_hit_expr}) AS token_hits
+            FROM hits
+            JOIN cells cl ON cl.id = hits.cid
+            JOIN documents d ON d.id = cl.doc_id
+            WHERE {where_sql}
+            GROUP BY cl.doc_id, COALESCE(cl.version_id, -1), cl.sheet_name, cl.row_index
+            ORDER BY token_hits DESC, match_count DESC, cl.doc_id, cl.row_index
+        """
+        params: tuple[Any, ...] = (
+            fts_match,
+            *[f"%{tok}%" for tok in clean_tokens],
+            *filter_params,
+        )
+        try:
+            all_groups = [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        except sqlite3.OperationalError:
+            return {"rows": [], "total_matched": 0, "has_more": False, "next_offset": None}
+
+        total_matched = len(all_groups)
+        page_groups = all_groups[safe_offset:safe_offset + safe_limit]
+        if not page_groups:
+            return {
+                "rows": [],
+                "total_matched": total_matched,
+                "has_more": False,
+                "next_offset": None,
+            }
+
+        by_doc_ver: dict[tuple[int, Optional[int]], set[int]] = {}
+        for g in page_groups:
+            did_g = int(g["doc_id"])
+            vid_g = int(g["version_id"]) if g.get("version_id") is not None else None
+            by_doc_ver.setdefault((did_g, vid_g), set()).add(int(g["row_index"]))
+
+        row_cells_map: dict[tuple[int, Optional[int], str, int], list[dict[str, Any]]] = {}
+        for (did_g, vid_g), r_indices in by_doc_ver.items():
+            r_list = sorted(r_indices)
+            r_ph = ",".join("?" for _ in r_list)
+            if vid_g is not None:
+                c_sql = (
+                    f"SELECT doc_id, version_id, sheet_name, row_index, col_index, cell_address, "
+                    f"column_header, raw_value, cached_value, data_type "
+                    f"FROM cells WHERE doc_id = ? AND version_id = ? AND row_index IN ({r_ph}) "
+                    f"ORDER BY sheet_name, row_index, col_index"
+                )
+                c_params: tuple[Any, ...] = (did_g, vid_g, *r_list)
+            else:
+                c_sql = (
+                    f"SELECT doc_id, version_id, sheet_name, row_index, col_index, cell_address, "
+                    f"column_header, raw_value, cached_value, data_type "
+                    f"FROM cells WHERE doc_id = ? AND version_id IS NULL AND row_index IN ({r_ph}) "
+                    f"ORDER BY sheet_name, row_index, col_index"
+                )
+                c_params = (did_g, *r_list)
+            for cr in self._conn.execute(c_sql, c_params).fetchall():
+                cd = dict(cr)
+                k = (int(cd["doc_id"]), vid_g, str(cd["sheet_name"]), int(cd["row_index"]))
+                row_cells_map.setdefault(k, []).append(cd)
+
+        out_rows: list[dict[str, Any]] = []
+        for g in page_groups:
+            did_g = int(g["doc_id"])
+            vid_g = int(g["version_id"]) if g.get("version_id") is not None else None
+            sh = str(g["sheet_name"])
+            ridx = int(g["row_index"])
+            cells = row_cells_map.get((did_g, vid_g, sh, ridx), [])
+            kv_parts: list[str] = []
+            clean_cells: list[dict[str, Any]] = []
+            for c in cells:
+                val = str(
+                    c.get("cached_value") if c.get("cached_value") not in (None, "") else (c.get("raw_value") or "")
+                ).strip()
+                if not val:
+                    continue
+                hdr = str(c.get("column_header") or c.get("cell_address") or f"Sütun_{c.get('col_index')}").strip()
+                kv_parts.append(f"{hdr}: {val}")
+                clean_cells.append({
+                    "cell_address": c.get("cell_address"),
+                    "column_header": c.get("column_header"),
+                    "raw_value": c.get("raw_value"),
+                    "cached_value": c.get("cached_value"),
+                    "col_index": c.get("col_index"),
+                })
+            row_txt = f"[Sayfa: {sh} | Satır: {ridx}] " + (" | ".join(kv_parts) if kv_parts else "(Boş satır)")
+            out_rows.append({
+                "doc_id": did_g,
+                "version_id": vid_g,
+                "file_name": str(g["file_name"]),
+                "file_path": str(g["file_path"]),
+                "sheet_name": sh,
+                "row_index": ridx,
+                "token_hits": int(g["token_hits"]),
+                "match_count": int(g["match_count"]),
+                "cells": clean_cells,
+                "text": row_txt,
+            })
+
+        next_off = safe_offset + len(out_rows)
+        has_more = next_off < total_matched
+        return {
+            "rows": out_rows,
+            "total_matched": total_matched,
+            "has_more": has_more,
+            "next_offset": next_off if has_more else None,
+        }
+
     def search_filename_doc_ids(
         self,
         tokens: Sequence[str],
@@ -6725,7 +6964,7 @@ class CatalogModel:
             FROM documents d
             WHERE d.is_deleted = 0
               AND {' AND '.join(conds)}
-            ORDER BY d.id ASC
+            ORDER BY d.id
             LIMIT ?
             """,
             tuple(params),
@@ -7007,7 +7246,7 @@ class CatalogModel:
                 """
                 SELECT * FROM bulk_document_queue
                 WHERE task_id = ? AND scan_status = ?
-                ORDER BY doc_id ASC
+                ORDER BY doc_id
                 """,
                 (str(task_id), str(scan_status)),
             ).fetchall()
@@ -7016,7 +7255,7 @@ class CatalogModel:
                 """
                 SELECT * FROM bulk_document_queue
                 WHERE task_id = ?
-                ORDER BY doc_id ASC
+                ORDER BY doc_id
                 """,
                 (str(task_id),),
             ).fetchall()
@@ -7089,7 +7328,7 @@ class CatalogModel:
 
     def list_bulk_entity_candidates(self, task_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT * FROM bulk_entity_candidates WHERE task_id = ? ORDER BY id ASC",
+            "SELECT * FROM bulk_entity_candidates WHERE task_id = ? ORDER BY id",
             (str(task_id),),
         ).fetchall()
         out: list[dict[str, Any]] = []
@@ -7206,7 +7445,7 @@ class CatalogModel:
                 """
                 SELECT * FROM bulk_evidence_records
                 WHERE task_id = ? AND candidate_key = ?
-                ORDER BY doc_id ASC, id ASC
+                ORDER BY doc_id, id
                 """,
                 (str(task_id), str(candidate_key)),
             ).fetchall()
@@ -7215,7 +7454,7 @@ class CatalogModel:
                 """
                 SELECT * FROM bulk_evidence_records
                 WHERE task_id = ?
-                ORDER BY doc_id ASC, id ASC
+                ORDER BY doc_id, id
                 """,
                 (str(task_id),),
             ).fetchall()
@@ -7403,7 +7642,7 @@ class CatalogModel:
 
     def list_archive_sources(self, active_only: bool = True) -> list[dict[str, Any]]:
         where = "WHERE is_active = 1" if active_only else ""
-        rows = self._conn.execute(f"SELECT * FROM archive_sources {where} ORDER BY created_at ASC, source_id ASC").fetchall()
+        rows = self._conn.execute(f"SELECT * FROM archive_sources {where} ORDER BY created_at, source_id").fetchall()
         return [dict(r) for r in rows]
 
     def record_document_vector_status(
@@ -7910,9 +8149,10 @@ class CatalogModel:
         ready = int(d.get("succeeded_files") or 0) + int(d.get("unchanged_files") or 0)
         d["completion_percent"] = round((processed / total) * 100, 1) if total > 0 else (100.0 if d["discovery_complete"] and d.get("status") in {"completed", "completed_with_errors"} else 0.0)
         d["success_percent"] = round((ready / total) * 100, 1) if total > 0 else 0.0
+        d["processed_success_percent"] = round((ready / processed) * 100, 1) if processed > 0 else 0.0
         if include_files:
             frows = self._conn.execute(
-                "SELECT * FROM archive_run_files WHERE run_id = ? ORDER BY id ASC",
+                "SELECT * FROM archive_run_files WHERE run_id = ? ORDER BY id",
                 (run_id,),
             ).fetchall()
             d["files"] = [self._row_dict(fr) for fr in frows]
@@ -7966,7 +8206,7 @@ class CatalogModel:
                 f"""
                 SELECT * FROM staged_vector_cleanups
                 WHERE status IN ('pending', 'failed') AND doc_id = ?{due_sql}
-                ORDER BY id ASC LIMIT ?
+                ORDER BY id LIMIT ?
                 """,
                 params,
             ).fetchall()
@@ -7976,7 +8216,7 @@ class CatalogModel:
                 f"""
                 SELECT * FROM staged_vector_cleanups
                 WHERE status IN ('pending', 'failed'){due_sql}
-                ORDER BY id ASC LIMIT ?
+                ORDER BY id LIMIT ?
                 """,
                 params,
             ).fetchall()
@@ -8388,7 +8628,6 @@ class CatalogModel:
                     next_retry_at = NULL,
                     activated_at = CASE
                         WHEN excluded.phase = 'cleanup' THEN COALESCE(vector_cleanup_jobs.activated_at, excluded.updated_at)
-                        ELSE NULL
                     END,
                     last_error = NULL,
                     updated_at = excluded.updated_at,
@@ -8417,7 +8656,7 @@ class CatalogModel:
                 f"""
                 SELECT * FROM vector_cleanup_jobs
                 WHERE status IN ('pending', 'failed') AND doc_id = ?{due_sql}
-                ORDER BY id ASC LIMIT ?
+                ORDER BY id LIMIT ?
                 """,
                 params,
             ).fetchall()
@@ -8427,7 +8666,7 @@ class CatalogModel:
                 f"""
                 SELECT * FROM vector_cleanup_jobs
                 WHERE status IN ('pending', 'failed'){due_sql}
-                ORDER BY id ASC LIMIT ?
+                ORDER BY id LIMIT ?
                 """,
                 params,
             ).fetchall()
@@ -8661,7 +8900,7 @@ class CatalogModel:
 
     def get_person_field_rows(self, task_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT * FROM person_field_table_rows WHERE task_id = ? ORDER BY row_index ASC",
+            "SELECT * FROM person_field_table_rows WHERE task_id = ? ORDER BY row_index",
             (task_id,),
         ).fetchall()
         out: list[dict[str, Any]] = []

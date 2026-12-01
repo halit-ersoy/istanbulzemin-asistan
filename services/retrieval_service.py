@@ -549,10 +549,22 @@ class RetrievalService:
             return []
 
         weights = level_weights or {1: 1.0, 2: 1.2, 3: 1.5}
-        if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
-            query_vector = self.ollama.embed_text(query, input_role="query")
+        priority_ctx = (
+            self.ollama.interactive_query_priority()
+            if hasattr(self.ollama, "interactive_query_priority")
+            else None
+        )
+        if priority_ctx is not None:
+            with priority_ctx:
+                if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
+                    query_vector = self.ollama.embed_text(query, input_role="query")
+                else:
+                    query_vector = self.ollama.embed_text(query)
         else:
-            query_vector = self.ollama.embed_text(query)
+            if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
+                query_vector = self.ollama.embed_text(query, input_role="query")
+            else:
+                query_vector = self.ollama.embed_text(query)
         query_model = self._infer_query_model(query_vector)
 
         status_snapshot: dict[str, Any] = {
@@ -565,7 +577,8 @@ class RetrievalService:
             "index_model": None,
             "index_dim": None,
         }
-        q_ok, _, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
+        q_ok, aligned_q_top, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
+        q_compat_tuple = (q_ok, aligned_q_top, q_stat)
         if q_stat.get("index_dim") is not None or q_stat.get("fallback_reason"):
             status_snapshot["index_model"] = q_stat.get("index_model")
             status_snapshot["index_dim"] = q_stat.get("index_dim")
@@ -585,7 +598,7 @@ class RetrievalService:
         # 1. Seviye: Belge Anlam Kartları (document_profiles)
         if include_level1:
             l1_results = self._search_level1_document_profiles(
-                query, query_vector, limit=top_k * 2, query_model=query_model
+                query, query_vector, limit=top_k * 2, query_model=query_model, q_compat=q_compat_tuple
             )
             self._fuse_level_results(
                 results=l1_results,
@@ -598,7 +611,7 @@ class RetrievalService:
         # 2. Seviye: Bölüm Anlam Kartları (section_profiles)
         if include_level2:
             l2_results = self._search_level2_section_profiles(
-                query, query_vector, limit=top_k * 2, query_model=query_model
+                query, query_vector, limit=top_k * 2, query_model=query_model, q_compat=q_compat_tuple
             )
             self._fuse_level_results(
                 results=l2_results,
@@ -616,6 +629,7 @@ class RetrievalService:
                 limit=top_k * 3,
                 query_model=query_model,
                 status_out=status_snapshot,
+                q_compat=q_compat_tuple,
             )
             self._fuse_level_results(
                 results=l3_results,
@@ -673,19 +687,24 @@ class RetrievalService:
         query_vector: list[float],
         limit: int = 10,
         query_model: Optional[str] = None,
+        q_compat: Optional[tuple[bool, list[float], dict[str, Any]]] = None,
     ) -> list[MultiLevelSearchResult]:
         """Seviye 1: Belge Anlam Kartlarında Lexical + Qdrant/Kayıtlı Vektör araması."""
         qdrant_scores: dict[int, float] = {}
         has_qdrant = (
             self.vector_store is not None
             and self.vector_store.enabled
+            and self.vector_store.total_points() > 0
             and self.vector_store.count_level_points(1) > 0
         )
         use_qdrant = False
         q_blocked_reason: Optional[str] = None
         aligned_q: list[float] = list(query_vector)
         if has_qdrant:
-            q_ok, aligned_q, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
+            if q_compat is not None:
+                q_ok, aligned_q, q_stat = q_compat[0], list(q_compat[1]), q_compat[2]
+            else:
+                q_ok, aligned_q, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
             q_blocked_reason = q_stat.get("fallback_reason")
             if q_ok:
                 use_qdrant = True
@@ -797,18 +816,23 @@ class RetrievalService:
         query_vector: list[float],
         limit: int = 15,
         query_model: Optional[str] = None,
+        q_compat: Optional[tuple[bool, list[float], dict[str, Any]]] = None,
     ) -> list[MultiLevelSearchResult]:
         """Seviye 2: Bölüm Anlam Kartlarında Lexical + Qdrant/Kayıtlı Vektör araması."""
         qdrant_scores: dict[int, float] = {}
         has_qdrant = (
             self.vector_store is not None
             and self.vector_store.enabled
+            and self.vector_store.total_points() > 0
             and self.vector_store.count_level_points(2) > 0
         )
         use_qdrant = False
         q_blocked_reason: Optional[str] = None
         if has_qdrant:
-            q_ok, aligned_q, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
+            if q_compat is not None:
+                q_ok, aligned_q, q_stat = q_compat[0], list(q_compat[1]), q_compat[2]
+            else:
+                q_ok, aligned_q, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
             q_blocked_reason = q_stat.get("fallback_reason")
             if q_ok:
                 use_qdrant = True
@@ -932,6 +956,7 @@ class RetrievalService:
         limit: int = 20,
         query_model: Optional[str] = None,
         status_out: Optional[dict[str, Any]] = None,
+        q_compat: Optional[tuple[bool, list[float], dict[str, Any]]] = None,
     ) -> list[MultiLevelSearchResult]:
         """Seviye 3: Ham Metin Parçaları (FTS5 + Qdrant/SQLite Vektör Hibrit RRF)."""
         fts_hits = self.catalog.search_fts5(query, top_k=limit)
@@ -940,6 +965,7 @@ class RetrievalService:
         has_qdrant = (
             self.vector_store is not None
             and self.vector_store.enabled
+            and self.vector_store.total_points() > 0
             and self.vector_store.count_level_points(3) > 0
         )
         use_qdrant = False
@@ -951,7 +977,10 @@ class RetrievalService:
         )
 
         if has_qdrant:
-            q_ok, aligned_q, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
+            if q_compat is not None:
+                q_ok, aligned_q, q_stat = q_compat[0], list(q_compat[1]), q_compat[2]
+            else:
+                q_ok, aligned_q, q_stat = self._check_qdrant_compatibility(query, query_vector, query_model=query_model)
             q_blocked_reason = q_stat.get("fallback_reason")
             if status_out is not None and not status_out.get("fallback_reason") and q_stat.get("fallback_reason"):
                 status_out["fallback_reason"] = q_stat.get("fallback_reason")

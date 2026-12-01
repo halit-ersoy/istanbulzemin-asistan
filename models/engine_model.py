@@ -523,14 +523,27 @@ class EngineModel:
 
     def search_vector(self, query: str, top_k: int = 10) -> list[SearchHit]:
         """Yoğun vektör (embedding) benzerliği ile Qdrant veya SQLite üzerinden anlamsal arama yapar."""
-        if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
-            q_vec = self.ollama.embed_text(query, input_role="query")
+        priority_ctx = (
+            self.ollama.interactive_query_priority()
+            if hasattr(self.ollama, "interactive_query_priority")
+            else None
+        )
+        if priority_ctx is not None:
+            with priority_ctx:
+                if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
+                    q_vec = self.ollama.embed_text(query, input_role="query")
+                else:
+                    q_vec = self.ollama.embed_text(query)
         else:
-            q_vec = self.ollama.embed_text(query)
+            if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
+                q_vec = self.ollama.embed_text(query, input_role="query")
+            else:
+                q_vec = self.ollama.embed_text(query)
         q_model = self.retrieval_service._infer_query_model(q_vec)
 
         has_qdrant = (
             self.vector_store.enabled
+            and self.vector_store.total_points() > 0
             and self.vector_store.count_level_points(3) > 0
         )
         if has_qdrant:
@@ -686,7 +699,7 @@ class EngineModel:
 
     def search_hybrid_rrf(self, query: str, top_k: int = 10, rrf_k: int = 60) -> list[SearchHit]:
         """FTS5 kesin kelime araması ile vektör aramasını RRF, belge kapsama yakınlığı ve çeşitlilik ile birleştirir."""
-        cand_k = max(35, top_k * 4)
+        cand_k = min(300, max(45, top_k * 3))
         fts_hits = self.catalog.search_fts5(query, top_k=cand_k)
         vec_hits = self.search_vector(query, top_k=cand_k)
 
@@ -997,7 +1010,7 @@ class EngineModel:
                     JOIN documents d ON c.doc_id = d.id
                     WHERE c.doc_id = ? AND d.is_deleted = 0
                       AND {searchable_sql}
-                    ORDER BY c.chunk_index ASC
+                    ORDER BY c.chunk_index
                     LIMIT 1
                     """,
                     (gd_id,),
@@ -1146,7 +1159,7 @@ class EngineModel:
                     JOIN documents d ON d.id = c.doc_id
                     WHERE c.doc_id = ? AND d.is_deleted = 0
                       AND c.version_id = ? AND {searchable_sql}
-                    ORDER BY c.chunk_index ASC
+                    ORDER BY c.chunk_index
                     LIMIT 61
                     """,
                     (hit.doc_id, int(hit.version_id)),
@@ -1158,7 +1171,7 @@ class EngineModel:
                     JOIN documents d ON d.id = c.doc_id
                     WHERE c.doc_id = ? AND d.is_deleted = 0
                       AND {searchable_sql}
-                    ORDER BY c.chunk_index ASC
+                    ORDER BY c.chunk_index
                     LIMIT 61
                     """,
                     (hit.doc_id,),
@@ -1185,7 +1198,7 @@ class EngineModel:
                         WHERE c.doc_id = ? AND d.is_deleted = 0
                           AND c.version_id = ? AND {searchable_sql}
                           AND c.chunk_index BETWEEN ? AND ?
-                        ORDER BY c.chunk_index ASC
+                        ORDER BY c.chunk_index
                         """,
                         (hit.doc_id, int(hit.version_id), max(0, hit.chunk_index - 2), hit.chunk_index + 8),
                     ).fetchall()
@@ -1197,7 +1210,7 @@ class EngineModel:
                         WHERE c.doc_id = ? AND d.is_deleted = 0
                           AND {searchable_sql}
                           AND c.chunk_index BETWEEN ? AND ?
-                        ORDER BY c.chunk_index ASC
+                        ORDER BY c.chunk_index
                         """,
                         (hit.doc_id, max(0, hit.chunk_index - 2), hit.chunk_index + 8),
                     ).fetchall()
@@ -1259,7 +1272,7 @@ class EngineModel:
                 FROM chunks c
                 JOIN documents d ON d.id = c.doc_id
                 WHERE c.doc_id = ? AND d.is_deleted = 0 AND {searchable_sql}
-                ORDER BY c.chunk_index ASC
+                ORDER BY c.chunk_index
                 LIMIT 1
                 """,
                 (int(tid),),

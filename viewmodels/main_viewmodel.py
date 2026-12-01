@@ -25,6 +25,7 @@ class MainViewModel:
         db_path: Path | str = ":memory:",
         allow_cloud_for_internal: bool = True,
         allow_cloud_for_confidential: bool = False,
+        allow_unrestricted_paths: bool = False,
         engine: Optional[EngineModel] = None,
         qdrant_path: Optional[Path | str] = None,
         collection_name: Optional[str] = None,
@@ -40,6 +41,7 @@ class MainViewModel:
                 allowed_roots=allowed_roots or [],
                 allow_cloud_for_internal=allow_cloud_for_internal,
                 allow_cloud_for_confidential=allow_cloud_for_confidential,
+                allow_unrestricted_paths=allow_unrestricted_paths,
             )
             self.engine = EngineModel(
                 security_policy=self.security_policy,
@@ -57,6 +59,8 @@ class MainViewModel:
         self.auth_vm = AuthViewModel(self.engine)
         self.jobs_vm = JobsViewModel(self.engine)
         self.archive_ops_vm = ArchiveOpsViewModel(self.engine)
+        from services.compute_service import ComputeService
+        self.compute_service = ComputeService(self.engine)
         if getattr(self.security_policy, "allowed_roots", None):
             try:
                 self.archive_ops_vm.sync_allowed_roots_to_sources()
@@ -90,6 +94,7 @@ class MainViewModel:
             pass
         self.engine.reload_runtime_profile(profile_path=profile_path, profile_name=profile_name)
         from viewmodels.source_viewmodel import SourceViewModel
+        from services.compute_service import ComputeService
         self.source_vm = SourceViewModel(self.engine)
         self.scan_vm = ScanViewModel(self.engine)
         self.query_vm = QueryViewModel(self.engine)
@@ -97,6 +102,7 @@ class MainViewModel:
         self.auth_vm = AuthViewModel(self.engine)
         self.jobs_vm = JobsViewModel(self.engine)
         self.archive_ops_vm = ArchiveOpsViewModel(self.engine)
+        self.compute_service = ComputeService(self.engine)
         if getattr(self.security_policy, "allowed_roots", None):
             try:
                 self.archive_ops_vm.sync_allowed_roots_to_sources()
@@ -105,6 +111,12 @@ class MainViewModel:
         if was_watching:
             self.archive_ops_vm.start_automation(run_startup_reconcile=True)
         return self.get_system_status()
+
+    def get_hardware_and_compute(self, *, refresh: bool = False) -> dict[str, Any]:
+        return self.compute_service.get_overview(refresh_hardware=refresh)
+
+    def update_compute_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        return self.compute_service.update_preferences(updates)
 
     def get_system_status(self) -> dict[str, Any]:
         catalog_stats = self.engine.catalog.get_catalog_stats()
@@ -184,6 +196,8 @@ class MainViewModel:
             ),
             "allow_cloud_for_internal": self.security_policy.allow_cloud_for_internal,
             "allow_cloud_for_confidential": self.security_policy.allow_cloud_for_confidential,
+            "allow_unrestricted_paths": bool(getattr(self.security_policy, "allow_unrestricted_paths", False)),
+            "compute": self.compute_service.preferences.to_dict(),
             "architecture": "MVVM",
             "allowed_roots": [str(p.resolve()) for p in self.security_policy.allowed_roots],
             "ollama_online": ollama_online,

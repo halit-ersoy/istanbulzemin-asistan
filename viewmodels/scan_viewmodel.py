@@ -27,7 +27,12 @@ class ScanViewModel:
         from services.archive_watcher_service import ArchiveWatcherService
 
         paths = [Path(p) for p in target_dirs]
-        ArchiveWatcherService(self.engine).sync_allowed_roots_to_sources(self.engine.catalog)
+        for p in paths:
+            if not self.engine.security_policy.is_path_allowed(p):
+                raise PermissionError(f"Güvenlik politikası ihlali: '{p}' izin verilen kökler dışında.")
+
+        watcher = ArchiveWatcherService(self.engine)
+        watcher.ensure_roots_registered(paths)
         run = self.engine.catalog.create_archive_run(
             run_kind="initial_scan",
             roots=[str(p.resolve()) for p in paths],
@@ -36,9 +41,31 @@ class ScanViewModel:
             status="running",
         )
         run_id = str(run["run_id"])
-        kwargs: dict[str, Any] = {}
-        if progress_callback is not None:
-            kwargs["progress_callback"] = progress_callback
+        started_mono = __import__("time").monotonic()
+
+        def _wrapped_progress(idx: int, total: int, record: Any) -> None:
+            elapsed = max(0.01, __import__("time").monotonic() - started_mono)
+            spd = round(idx / elapsed, 3) if idx > 0 else None
+            rem = max(0, int(total) - int(idx))
+            eta = round(rem / spd, 1) if (spd and spd > 0 and rem > 0) else (0.0 if rem == 0 else None)
+            self.engine.catalog.update_archive_run(
+                run_id,
+                discovery_complete=1,
+                discovered_files=int(total),
+                total_files=int(total),
+                processed_files=int(idx),
+                current_file=getattr(record, "file_name", None),
+                current_stage="done" if idx >= total else "extract",
+                speed_files_per_sec=spd,
+                eta_seconds=eta,
+                eta_measured=bool(spd),
+                eta_note=(f"~{int(eta)} sn" if eta is not None else "Ölçülüyor"),
+            )
+            watcher._bump_progress()
+            if progress_callback is not None:
+                progress_callback(idx, total, record)
+
+        kwargs: dict[str, Any] = {"progress_callback": _wrapped_progress}
         if not use_remote_embeddings:
             kwargs["use_remote_embeddings"] = False
         report = self.engine.scan_and_index(paths, **kwargs)
@@ -75,7 +102,7 @@ class ScanViewModel:
             failed_files=failed_total,
             current_stage="partial_access" if has_partial_walk else "done",
             eta_note=(
-                f"Eksik tarama ({len(walk_errors)} klasör/dosya erişim hatası); sağlam kayıtlar korundu"
+                f"Eksik tarama ({len(walk_errors)} klasör/dosya erişim hatası; sağlam kayıtlar korundu)"
                 if has_partial_walk
                 else "Tamamlandı"
             ),
@@ -100,6 +127,7 @@ class ScanViewModel:
                         last_success_scan_at=now_iso,
                         last_error=None,
                     )
+        watcher._bump_progress()
         return self.format_inventory_summary(report)
 
     @staticmethod

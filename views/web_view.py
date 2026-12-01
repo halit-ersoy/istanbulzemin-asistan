@@ -23,11 +23,29 @@ from viewmodels.main_viewmodel import MainViewModel
 
 class ScanRequest(BaseModel):
     directories: list[str] = Field(min_length=1, max_length=10)
+    ocr_device: Optional[str] = Field(default=None, max_length=16)
+    embedding_device: Optional[str] = Field(default=None, max_length=16)
+    pdf_backend: Optional[str] = Field(default=None, max_length=16)
 
 
 class ArchiveScanStartRequest(BaseModel):
     directories: Optional[list[str]] = Field(default=None, max_length=20)
     run_kind: str = Field(default="initial_scan", max_length=40)
+    ocr_device: Optional[str] = Field(default=None, max_length=16)
+    embedding_device: Optional[str] = Field(default=None, max_length=16)
+    pdf_backend: Optional[str] = Field(default=None, max_length=16)
+
+
+class ComputeUpdateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    ocr_device: Optional[str] = Field(default=None, max_length=16)
+    ocr_threads: Optional[int] = Field(default=None, ge=0, le=64)
+    pdf_backend: Optional[str] = Field(default=None, max_length=16)
+    embedding_device: Optional[str] = Field(default=None, max_length=16)
+    deep_analysis_device: Optional[str] = Field(default=None, max_length=16)
+    chat_device: Optional[str] = Field(default=None, max_length=16)
+    qdrant_mode: Optional[str] = Field(default=None, max_length=32)
+    qdrant_url: Optional[str] = Field(default=None, max_length=300)
 
 
 class ArchiveSourceRequest(BaseModel):
@@ -328,12 +346,14 @@ def _ndjson_streaming_response(
                         break
             except Exception as exc:
                 if not cancel_event.is_set():
+                    from models.catalog_model import is_sqlite_lock_error
+                    busy = is_sqlite_lock_error(exc)
                     err_line = (
                         json.dumps(
                             {
                                 "type": "error",
-                                "error_code": type(exc).__name__,
-                                "message": str(exc) or "Akış sırasında beklenmeyen bir hata oluştu.",
+                                "error_code": "database_busy" if busy else type(exc).__name__,
+                                "message": "Veritabanı şu anda meşgul. Biraz sonra yeniden deneyin." if busy else str(exc) or "Akış sırasında beklenmeyen bir hata oluştu.",
                             },
                             ensure_ascii=False,
                         )
@@ -519,8 +539,39 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    @app.get("/api/system/hardware")
+    def get_system_hardware(refresh: bool = False) -> dict[str, Any]:
+        return main_vm.get_hardware_and_compute(refresh=refresh)
+
+    @app.post("/api/system/hardware/scan")
+    def scan_system_hardware() -> dict[str, Any]:
+        return main_vm.get_hardware_and_compute(refresh=True)
+
+    @app.get("/api/system/compute")
+    def get_system_compute(refresh: bool = False) -> dict[str, Any]:
+        return main_vm.get_hardware_and_compute(refresh=refresh)
+
+    @app.put("/api/system/compute")
+    def update_system_compute(req: ComputeUpdateRequest) -> dict[str, Any]:
+        updates = req.model_dump(exclude_none=True)
+        try:
+            return main_vm.update_compute_settings(updates)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/scan")
     def scan_archive(req: ScanRequest) -> dict[str, Any]:
+        overrides = {
+            k: v
+            for k, v in {
+                "ocr_device": req.ocr_device,
+                "embedding_device": req.embedding_device,
+                "pdf_backend": req.pdf_backend,
+            }.items()
+            if v is not None
+        }
+        if overrides:
+            main_vm.update_compute_settings(overrides)
         try:
             return main_vm.scan_vm.run_archive_scan([Path(d) for d in req.directories])
         except PermissionError as exc:
@@ -530,12 +581,153 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
     def get_archive_operations() -> dict[str, Any]:
         return main_vm.archive_ops_vm.get_operations_overview()
 
+    @app.get("/api/live/progress/stream")
+    @app.get("/api/archive/operations/stream")
+    async def stream_live_progress(
+        request: Request,
+        max_events: Optional[int] = None,
+        doc_limit: int = 120,
+        doc_filter: Optional[str] = None,
+    ) -> StreamingResponse:
+        import time
+        from datetime import datetime, timezone
+
+        def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            watcher = getattr(getattr(main_vm, "archive_ops_vm", None), "watcher", None)
+            last_seq = -1
+            last_digest: Optional[str] = None
+            last_emit_at = 0.0
+            emitted = 0
+
+            while not cancel_event.is_set():
+                if max_events is not None and emitted >= max_events:
+                    break
+                try:
+                    archive_ops = main_vm.archive_ops_vm.get_operations_overview()
+                    jobs = main_vm.jobs_vm.get_queue_overview(doc_limit=doc_limit, doc_filter=doc_filter)
+                    catalog = main_vm.engine.catalog.get_catalog_stats()
+                except Exception as exc:
+                    yield {
+                        "type": "status",
+                        "generated_at": datetime.now(timezone.utc).isoformat(),
+                        "message": f"Durum okunurken geçici hata: {exc}",
+                    }
+                    emitted += 1
+                    if max_events is not None and emitted >= max_events:
+                        break
+                    cancel_event.wait(timeout=0.5)
+                    continue
+
+                active_run = archive_ops.get("active_run")
+                paused_run = archive_ops.get("paused_run")
+                worker_state = archive_ops.get("worker") or {}
+                sources = archive_ops.get("sources") or []
+                has_queued = any(
+                    int(s.get("pending_count") or 0) > 0 or int(s.get("processing_count") or 0) > 0
+                    for s in sources
+                )
+                any_active = (
+                    bool(active_run)
+                    or (has_queued and not bool(worker_state.get("is_paused")))
+                    or bool(worker_state.get("pause_requested"))
+                    or bool(jobs.get("is_running"))
+                    or bool(jobs.get("stop_requested"))
+                )
+                focus_run = archive_ops.get("focus_run") or {}
+                live_job = (jobs.get("live_status") or {}).get("current_job") or {}
+                seq_now = int(getattr(watcher, "_progress_seq", 0) or 0) if watcher is not None else 0
+                sig = json.dumps(
+                    {
+                        "seq": seq_now,
+                        "worker": [
+                            worker_state.get("status"),
+                            bool(worker_state.get("is_paused")),
+                            bool(worker_state.get("pause_requested")),
+                        ],
+                        "paused_run_id": paused_run.get("run_id") if isinstance(paused_run, dict) else None,
+                        "run": [
+                            focus_run.get("run_id"),
+                            focus_run.get("status"),
+                            focus_run.get("discovery_complete"),
+                            focus_run.get("discovered_files"),
+                            focus_run.get("processed_files"),
+                            focus_run.get("total_files"),
+                            focus_run.get("current_stage"),
+                            focus_run.get("current_file"),
+                            focus_run.get("chunks_written"),
+                            focus_run.get("chunks_expected"),
+                        ],
+                        "jobs": [
+                            jobs.get("is_running"),
+                            jobs.get("stop_requested"),
+                            jobs.get("completed_count"),
+                            jobs.get("pending_count"),
+                            jobs.get("failed_count"),
+                            live_job.get("id"),
+                            live_job.get("stage"),
+                            live_job.get("segment_index"),
+                            live_job.get("response_chars"),
+                            live_job.get("thinking_chars"),
+                        ],
+                        "cat": [
+                            catalog.get("total_documents"),
+                            catalog.get("indexed_documents"),
+                            catalog.get("active_chunks"),
+                        ],
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                now_m = time.monotonic()
+                should_emit = (
+                    emitted == 0
+                    or sig != last_digest
+                    or seq_now != last_seq
+                    or (any_active and (now_m - last_emit_at) >= 0.8)
+                    or ((now_m - last_emit_at) >= 5.0)
+                )
+                if should_emit:
+                    last_digest = sig
+                    last_seq = seq_now
+                    last_emit_at = now_m
+                    yield {
+                        "type": "progress",
+                        "generated_at": datetime.now(timezone.utc).isoformat(),
+                        "active": any_active,
+                        "archive_ops": archive_ops,
+                        "jobs": jobs,
+                        "catalog": catalog,
+                    }
+                    emitted += 1
+                    if max_events is not None and emitted >= max_events:
+                        break
+
+                wait_sec = 0.35 if any_active else 1.5
+                if watcher is not None:
+                    watcher.wait_for_progress(last_seq, timeout=wait_sec)
+                else:
+                    cancel_event.wait(timeout=wait_sec)
+
+        return _ndjson_streaming_response(_make_iter, request=request)
+
     @app.post("/api/archive/scans")
     def start_background_archive_scan(
         req: Optional[ArchiveScanStartRequest] = Body(default=None),
     ) -> Any:
         from services.archive_watcher_service import WorkerLockConflictError
 
+        if req is not None:
+            overrides = {
+                k: v
+                for k, v in {
+                    "ocr_device": req.ocr_device,
+                    "embedding_device": req.embedding_device,
+                    "pdf_backend": req.pdf_backend,
+                }.items()
+                if v is not None
+            }
+            if overrides:
+                main_vm.update_compute_settings(overrides)
         dirs = req.directories if (req and req.directories) else None
         kind = req.run_kind if req else "initial_scan"
         try:
@@ -552,6 +744,27 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.post("/api/archive/pause")
+    def pause_archive_operations() -> Any:
+        return main_vm.archive_ops_vm.pause_operations()
+
+    @app.post("/api/archive/resume")
+    def resume_archive_operations() -> Any:
+        from services.archive_watcher_service import WorkerLockConflictError
+
+        try:
+            return main_vm.archive_ops_vm.resume_operations()
+        except WorkerLockConflictError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "error": "worker_lock_conflict",
+                    "lock_conflict": True,
+                    "worker": exc.worker_state,
+                },
+            )
 
     @app.get("/api/archive/runs/{run_id}")
     def get_archive_run_detail(run_id: str) -> dict[str, Any]:

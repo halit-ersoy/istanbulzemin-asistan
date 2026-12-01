@@ -44,13 +44,23 @@ class SecurityPolicy:
     allowed_roots: list[Path] = field(default_factory=list)
     allow_cloud_for_internal: bool = True
     allow_cloud_for_confidential: bool = False
+    allow_unrestricted_paths: bool = False
     confidential_keywords: tuple[str, ...] = (
         "bordro", "maas", "maaş", "özlük", "ozluk", "tc_kimlik", "gizli", "kvkk"
     )
     max_file_size_mb: int = 500
 
     def is_path_allowed(self, target_path: Path | str) -> bool:
-        """Hedef yolun yalnızca izin verilen kök dizinler altında olduğunu doğrular."""
+        """Hedef yolun erişim politikasına uygun olduğunu doğrular."""
+        if self.allow_unrestricted_paths:
+            raw = str(target_path or "").strip()
+            if not raw:
+                return False
+            try:
+                Path(raw).expanduser().resolve()
+                return True
+            except OSError:
+                return False
         if not self.allowed_roots:
             return False
         try:

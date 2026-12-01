@@ -32,6 +32,7 @@ def get_default_vm(
     allow_confidential_cloud: Optional[bool] = None,
     gemini_backend: Optional[str] = None,
     profile: Optional[str] = None,
+    allow_unrestricted_paths: Optional[bool] = None,
 ) -> MainViewModel:
     project = Path(__file__).resolve().parents[1]
     from models.settings_model import archive_roots, resolve_runtime_profile
@@ -57,6 +58,11 @@ def get_default_vm(
         if allow_confidential_cloud is not None
         else os.getenv("ISTANBULZEMIN_ALLOW_CLOUD_CONFIDENTIAL", "1") == "1"
     )
+    unrestricted_paths_enabled = (
+        allow_unrestricted_paths
+        if allow_unrestricted_paths is not None
+        else os.getenv("ISTANBULZEMIN_UNRESTRICTED_PATHS", "1") == "1"
+    )
     vm = MainViewModel(
         allowed_roots=roots,
         db_path=resolved_db,
@@ -66,6 +72,7 @@ def get_default_vm(
         profile_name=effective_profile_name,
         allow_cloud_for_internal=cloud_enabled,
         allow_cloud_for_confidential=confidential_cloud_enabled,
+        allow_unrestricted_paths=unrestricted_paths_enabled,
     )
     if gemini_backend:
         vm.engine.provider.gemini_backend = gemini_backend

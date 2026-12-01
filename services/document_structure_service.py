@@ -32,7 +32,7 @@ except ImportError:
     _pymupdf_mod = None
 _pymupdf: Any = _pymupdf_mod
 
-from models.extractor_model import ExtractorModel
+from models.extractor_model import ExtractorModel, IMAGE_OCR_EXTENSIONS
 from models.schemas import (
     DocumentSection,
     ExcelSheetSchema,
@@ -109,6 +109,8 @@ class DocumentStructureService:
         chunk_overlap_chars: int = 120,
         pdf_backend: Optional[str] = None,
         docling_adapter=None,
+        ocr_device: Optional[str] = None,
+        ocr_threads: Optional[int] = None,
     ) -> None:
         import os
         import json
@@ -119,6 +121,8 @@ class DocumentStructureService:
             raise ValueError("Bilinmeyen PDF çıkarıcısı")
         self.pdf_backend = pdf_backend
         self.docling_adapter = docling_adapter
+        self.ocr_device = (ocr_device or os.environ.get("ISTANBULZEMIN_OCR_DEVICE") or config.get("ocr_device", "auto")).strip().lower()
+        self.ocr_threads = ocr_threads
         self.max_chunk_chars = max_chunk_chars
         self.chunk_overlap_chars = chunk_overlap_chars
         self.base_extractor = ExtractorModel(chunk_size=1400, chunk_overlap=200)
@@ -159,7 +163,7 @@ class DocumentStructureService:
         t0 = time.perf_counter()
         ext = file_path.suffix.lower()
 
-        if ext in {".docx", ".xlsx", ".pdf"}:
+        if ext in {".docx", ".xlsx", ".pdf"} or ext in IMAGE_OCR_EXTENSIONS:
             early = self._fast_file_precheck(file_path)
             if early is not None:
                 early.extraction_strategy = "structural_section_aware"
@@ -175,8 +179,10 @@ class DocumentStructureService:
                 res = self._parse_docx_structured(file_path, base_stub)
             elif ext == ".xlsx":
                 res = self._parse_xlsx_structured(file_path, base_stub)
-            else:
+            elif ext == ".pdf":
                 res = self._parse_pdf_structured_single_pass(file_path)
+            else:
+                res = self._parse_image_structured(file_path, base_stub)
         else:
             base_res = self.base_extractor.extract(file_path)
             if base_res.health_status not in (
@@ -642,6 +648,90 @@ class DocumentStructureService:
                 status_detail=f"PDF okuma hatası: {exc}",
             )
 
+    def _call_docling_convert(self, adapter: Any, file_path: Path, **kwargs: Any) -> dict[str, Any]:
+        import inspect
+        fn = getattr(adapter, "convert")
+        try:
+            params = inspect.signature(fn).parameters
+            if "device" in params and getattr(self, "ocr_device", None):
+                kwargs["device"] = self.ocr_device
+            if "num_threads" in params and getattr(self, "ocr_threads", None):
+                kwargs["num_threads"] = self.ocr_threads
+        except (TypeError, ValueError):
+            pass
+        return fn(file_path, **kwargs)
+
+    def _parse_image_structured(self, file_path: Path, base_res: ExtractionResult) -> ExtractionResult:
+        """Görsel dosyaları (.png, .jpg, .tiff, .bmp, .webp) yerel OCR ile ayrıştırır."""
+        from services.docling_adapter import DoclingAdapter
+        adapter = self.docling_adapter or DoclingAdapter(
+            device=getattr(self, "ocr_device", "auto"),
+            num_threads=getattr(self, "ocr_threads", None),
+        )
+        path_str = str(file_path)
+        try:
+            if hasattr(adapter, "convert_image"):
+                import inspect
+                fn = getattr(adapter, "convert_image")
+                kw: dict[str, Any] = {}
+                try:
+                    sig = inspect.signature(fn)
+                    if "device" in sig.parameters:
+                        kw["device"] = getattr(self, "ocr_device", "auto")
+                    if "num_threads" in sig.parameters and getattr(self, "ocr_threads", None):
+                        kw["num_threads"] = self.ocr_threads
+                except (TypeError, ValueError):
+                    pass
+                result = fn(file_path, **kw)
+            else:
+                result = self._call_docling_convert(adapter, file_path, needs_ocr=True, page_numbers=[1])
+
+            page_blocks = [(int(p), str(t or "")) for p, t in (result.get("pages") or [])]
+            has_text = any(t.strip() for _, t in page_blocks)
+            device_used = str(result.get("device_used") or getattr(self, "ocr_device", "cpu")).upper()
+
+            if has_text:
+                ocr_base = ExtractionResult(
+                    file_path=path_str,
+                    health_status=FileHealthStatus.PARTIAL_NEEDS_OCR,
+                    status_detail=f"Görsel OCR metni çıkarıldı ({device_used}).",
+                    page_or_sheet_count=1,
+                )
+                parsed = self._parse_text_or_markdown_structured(
+                    ocr_base,
+                    page_blocks=page_blocks,
+                    coalesce_micro_sections=True,
+                )
+                parsed.extraction_strategy = "docling_image_ocr"
+                doc_prov = result.get("document")
+                parsed.layout_provenance = dict(doc_prov) if isinstance(doc_prov, dict) else {}
+                parsed.quality_warnings.extend(result.get("errors", []))
+                parsed.quality_warnings.append("Görselden OCR metni otomatik çıkarıldı; görsel kaynakla doğrulama önerilir.")
+                return parsed
+
+            doc_prov = result.get("document")
+            empty_ocr = ExtractionResult(
+                file_path=path_str,
+                health_status=FileHealthStatus.PARTIAL_NEEDS_OCR,
+                status_detail=f"Görsel tarandı ({device_used}), ancak okunabilir metin tespit edilmedi.",
+                page_or_sheet_count=1,
+                extraction_strategy="docling_image_ocr",
+                layout_provenance=dict(doc_prov) if isinstance(doc_prov, dict) else {},
+            )
+            empty_ocr.quality_warnings.extend(result.get("errors", []))
+            empty_ocr.quality_warnings.append("Görselde OCR ile okunabilir metin tespit edilmedi.")
+            return empty_ocr
+        except Exception as exc:
+            err_res = ExtractionResult(
+                file_path=path_str,
+                health_status=FileHealthStatus.PARTIAL_NEEDS_OCR,
+                status_detail=f"Görsel OCR çalıştırılamadı: {exc}",
+                page_or_sheet_count=1,
+                extraction_strategy="docling_image_ocr_failed",
+            )
+            err_res.quality_warnings.append(str(exc))
+            return err_res
+
     def _parse_pdf_structured(
         self,
         file_path: Path,
@@ -654,14 +744,17 @@ class DocumentStructureService:
         missing_pages=[page for page,text in native_pages if not text.strip()]
         if self.pdf_backend == "docling" or (self.pdf_backend == "auto" and missing_pages):
             from services.docling_adapter import DoclingAdapter
-            adapter = self.docling_adapter or DoclingAdapter()
+            adapter = self.docling_adapter or DoclingAdapter(
+                device=getattr(self, "ocr_device", "auto"),
+                num_threads=getattr(self, "ocr_threads", None),
+            )
             try:
                 if self.pdf_backend == 'auto':
-                    result=adapter.convert(file_path,needs_ocr=True,page_numbers=missing_pages)
+                    result=self._call_docling_convert(adapter, file_path, needs_ocr=True, page_numbers=missing_pages)
                     recovered={int(page):text for page,text in result['pages']}
                     result['pages']=[(page,text if text.strip() else recovered.get(page,'')) for page,text in native_pages]
                 else:
-                    result=adapter.convert(file_path,needs_ocr=bool(missing_pages))
+                    result=self._call_docling_convert(adapter, file_path, needs_ocr=bool(missing_pages))
                 parsed = self._parse_text_or_markdown_structured(
                     base_res,
                     page_blocks=[(int(p), text) for p, text in result['pages']],

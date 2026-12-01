@@ -226,6 +226,7 @@ def build_app(
         profile_name=active_profile["profile_name"],
         allow_cloud_for_internal=os.getenv("ISTANBULZEMIN_ALLOW_CLOUD", "1") == "1",
         allow_cloud_for_confidential=os.getenv("ISTANBULZEMIN_ALLOW_CLOUD_CONFIDENTIAL", "1") == "1",
+        allow_unrestricted_paths=os.getenv("ISTANBULZEMIN_UNRESTRICTED_PATHS", "1") == "1",
     )
     if start_watcher:
         vm.start_archive_automation(run_startup_reconcile=True)

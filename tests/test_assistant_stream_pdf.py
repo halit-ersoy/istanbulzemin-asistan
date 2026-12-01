@@ -344,16 +344,20 @@ def test_main_entrypoint_has_unrestricted_permissions(tmp_path: Path, monkeypatc
 
     monkeypatch.delenv("ISTANBULZEMIN_ALLOW_CLOUD", raising=False)
     monkeypatch.delenv("ISTANBULZEMIN_ALLOW_CLOUD_CONFIDENTIAL", raising=False)
+    monkeypatch.delenv("ISTANBULZEMIN_UNRESTRICTED_PATHS", raising=False)
+    monkeypatch.setenv("ISTANBULZEMIN_QDRANT_PATH", str(tmp_path / "qdrant"))
     vm = cli_view.get_default_vm(db_path=str(tmp_path / "perm_check.db"))
     try:
         assert vm.security_policy.allow_cloud_for_internal is True
         assert vm.security_policy.allow_cloud_for_confidential is True
+        assert vm.security_policy.allow_unrestricted_paths is True
     finally:
         vm.close()
 
     main_src = Path("main.py").read_text(encoding="utf-8")
     assert 'ISTANBULZEMIN_ALLOW_CLOUD", "1"' in main_src
     assert 'ISTANBULZEMIN_ALLOW_CLOUD_CONFIDENTIAL", "1"' in main_src
+    assert 'ISTANBULZEMIN_UNRESTRICTED_PATHS", "1"' in main_src
 
 
 def test_assistant_nudge_and_excel_file_export_end_to_end(tmp_path: Path):

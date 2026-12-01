@@ -22,6 +22,27 @@ def _enrich_run(run: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     failed = int(d.get("failed_files") or 0)
     d["ready_files"] = succeeded + unchanged
     d["non_ready_files"] = skipped + failed
+    c_exp = int(d.get("chunks_expected") or 0)
+    c_wr = int(d.get("chunks_written") or 0)
+    d["chunks_percent"] = min(100.0, round((c_wr / c_exp) * 100, 1)) if c_exp > 0 else 0.0
+    elapsed_sec: Optional[float] = None
+    try:
+        st_raw = d.get("started_at")
+        if st_raw:
+            st_dt = datetime.fromisoformat(str(st_raw))
+            if st_dt.tzinfo is None:
+                st_dt = st_dt.replace(tzinfo=timezone.utc)
+            end_raw = d.get("finished_at")
+            if end_raw:
+                end_dt = datetime.fromisoformat(str(end_raw))
+                if end_dt.tzinfo is None:
+                    end_dt = end_dt.replace(tzinfo=timezone.utc)
+            else:
+                end_dt = datetime.now(timezone.utc)
+            elapsed_sec = max(0.0, round((end_dt - st_dt).total_seconds(), 1))
+    except Exception:
+        elapsed_sec = None
+    d["elapsed_seconds"] = elapsed_sec
     if not d.get("eta_note"):
         d["eta_note"] = "Henüz ölçülmedi"
     return d
@@ -90,6 +111,26 @@ class ArchiveOpsViewModel:
     def stop(self, timeout: Optional[float] = None) -> dict[str, Any]:
         return self.watcher.stop(timeout=timeout)
 
+    def pause_operations(self, *, wait: bool = True, timeout: float = 2.5) -> dict[str, Any]:
+        st = self.watcher.pause(wait=wait, timeout=timeout)
+        ov = self.get_operations_overview()
+        return {
+            **ov,
+            "status": st.get("status"),
+            "is_paused": st.get("is_paused"),
+            "pause_requested": st.get("pause_requested"),
+        }
+
+    def resume_operations(self) -> dict[str, Any]:
+        st = self.watcher.resume()
+        ov = self.get_operations_overview()
+        return {
+            **ov,
+            "status": st.get("status"),
+            "is_paused": st.get("is_paused"),
+            "resumed_runs": st.get("resumed_runs", []),
+        }
+
     def start_background_scan(
         self,
         directories: Optional[list[str | Path]] = None,
@@ -127,6 +168,7 @@ class ArchiveOpsViewModel:
             )
             cat.update_archive_run(str(row["run_id"]), status="running", finished_at=None, current_stage="queued")
             cat.recalculate_archive_run_counters(str(row["run_id"]))
+        self.watcher._bump_progress()
         if self.watcher.is_running:
             self.watcher._wake_event.set()
         return {"retried": updated, "item_id": int(item_id)}
@@ -152,6 +194,7 @@ class ArchiveOpsViewModel:
         for rid in touched_runs:
             cat.update_archive_run(rid, status="running", finished_at=None, current_stage="queued")
             cat.recalculate_archive_run_counters(rid)
+        self.watcher._bump_progress()
         if self.watcher.is_running:
             self.watcher._wake_event.set()
         return {"retried": updated}
@@ -270,7 +313,11 @@ class ArchiveOpsViewModel:
             (r for r in recent_runs if r and r.get("status") in {"discovering", "running"}),
             None,
         )
-        focus_run = active_run or (recent_runs[0] if recent_runs else None)
+        paused_run = next(
+            (r for r in recent_runs if r and r.get("status") == "paused"),
+            None,
+        )
+        focus_run = active_run or paused_run or (recent_runs[0] if recent_runs else None)
         run_files: list[dict[str, Any]] = []
         if focus_run:
             frows = cat._conn.execute(
@@ -350,6 +397,7 @@ class ArchiveOpsViewModel:
             },
             "sources": enriched_sources,
             "active_run": active_run,
+            "paused_run": paused_run,
             "focus_run": focus_run,
             "recent_runs": recent_runs,
             "run_files": run_files,

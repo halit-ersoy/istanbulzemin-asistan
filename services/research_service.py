@@ -125,7 +125,7 @@ class ResearchService:
             if not has_cells:
                 strategy = ResearchStrategy.SECTION_DEEP_READ
                 plan.strategy = strategy
-        model_label = self.provider.gemini_model if plan.prefer_cloud else self.provider.ollama_model
+        model_label = self.provider.cloud_readiness()["model"] if plan.prefer_cloud else self.provider.ollama_model
         resumed_completed: dict[str, dict[str, Any]] = {}
         if resume_task_id:
             resume_info = self.task_registry.prepare_resume(resume_task_id)
@@ -720,7 +720,7 @@ class ResearchService:
                 JOIN documents d ON d.id = c.doc_id
                 WHERE c.doc_id = ? AND d.is_deleted = 0
                   AND c.version_id = ?
-                ORDER BY c.chunk_index ASC
+                ORDER BY c.chunk_index
                 LIMIT ?
                 """,
                 (int(doc_id), int(eff_vid), fetch_limit),
@@ -738,7 +738,7 @@ class ResearchService:
                 JOIN documents d ON d.id = c.doc_id
                 WHERE c.doc_id = ? AND d.is_deleted = 0
                   AND {searchable_sql}
-                ORDER BY c.chunk_index ASC
+                ORDER BY c.chunk_index
                 LIMIT ?
                 """,
                 (int(doc_id), fetch_limit),

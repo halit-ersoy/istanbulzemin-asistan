@@ -20,17 +20,19 @@ import json
 import math
 import os
 import threading
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 from urllib.parse import urlparse
 
 from qdrant_client import QdrantClient, models
 
-from models.ollama_model import OllamaModel
+from models.ollama_model import OllamaModel, OperationPausedError
 
 _REGISTRY_LOCK = threading.RLock()
-_LOCAL_CLIENT_REGISTRY: dict[str, tuple[QdrantClient, int]] = {}
+_LOCAL_CLIENT_REGISTRY: dict[str, tuple[QdrantClient, int, threading.RLock]] = {}
+_CLIENT_WRITE_GEN: dict[int, int] = {}
 
 
 def _is_safe_qdrant_url(url: str) -> bool:
@@ -73,16 +75,42 @@ class VectorStoreService:
         self.storage_path: Optional[Path] = Path(qdrant_path).resolve() if qdrant_path else None
         self._shared_registry_key: Optional[str] = None
         self._client: Optional[QdrantClient] = None
+        self._client_lock: threading.RLock = threading.RLock()
         self.enabled: bool = False
         self.mode: str = "unavailable"
         self.error_detail: Optional[str] = None
         self._closed: bool = False
         self._collection_meta: dict[str, dict[str, Any]] = {}
+        self._cache_gen: int = -1
+        self._cached_total_points: dict[str, int] = {}
+        self._cached_level_counts: dict[tuple[str, int, bool], int] = {}
+        self._cached_col_dim: dict[str, Optional[int]] = {}
 
         self._connect()
         if self.enabled:
             self._load_collection_metadata()
             self._discover_active_collection()
+
+    def _sync_cache_gen(self) -> None:
+        if self._client is None:
+            return
+        cur_gen = _CLIENT_WRITE_GEN.get(id(self._client), 0)
+        if self._cache_gen != cur_gen:
+            self._cached_total_points.clear()
+            self._cached_level_counts.clear()
+            self._cached_col_dim.clear()
+            self._cache_gen = cur_gen
+
+    def _invalidate_count_cache(self, *, clear_dim: bool = False) -> None:
+        self._cached_total_points.clear()
+        self._cached_level_counts.clear()
+        if clear_dim:
+            self._cached_col_dim.clear()
+        if self._client is not None:
+            cid = id(self._client)
+            new_gen = _CLIENT_WRITE_GEN.get(cid, 0) + 1
+            _CLIENT_WRITE_GEN[cid] = new_gen
+            self._cache_gen = new_gen
 
     def _metadata_file(self) -> Optional[Path]:
         if self.storage_path is None:
@@ -121,6 +149,7 @@ class VectorStoreService:
                 client = QdrantClient(url=self.qdrant_url, timeout=10)
                 client.get_collections()
                 self._client = client
+                self._client_lock = threading.RLock()
                 self.enabled = True
                 self.mode = "remote"
             except Exception as exc:
@@ -132,6 +161,7 @@ class VectorStoreService:
         if self.db_path == ":memory:" and self.storage_path is None:
             try:
                 self._client = QdrantClient(location=":memory:")
+                self._client_lock = threading.RLock()
                 self.enabled = True
                 self.mode = "memory"
             except Exception as exc:
@@ -148,9 +178,10 @@ class VectorStoreService:
         with _REGISTRY_LOCK:
             existing = _LOCAL_CLIENT_REGISTRY.get(key)
             if existing is not None:
-                client, count = existing
-                _LOCAL_CLIENT_REGISTRY[key] = (client, count + 1)
+                client, count, lock = existing
+                _LOCAL_CLIENT_REGISTRY[key] = (client, count + 1, lock)
                 self._client = client
+                self._client_lock = lock
                 self._shared_registry_key = key
                 self.enabled = True
                 self.mode = "embedded"
@@ -158,8 +189,10 @@ class VectorStoreService:
 
             try:
                 client = QdrantClient(path=key)
-                _LOCAL_CLIENT_REGISTRY[key] = (client, 1)
+                lock = threading.RLock()
+                _LOCAL_CLIENT_REGISTRY[key] = (client, 1, lock)
                 self._client = client
+                self._client_lock = lock
                 self._shared_registry_key = key
                 self.enabled = True
                 self.mode = "embedded"
@@ -172,30 +205,36 @@ class VectorStoreService:
         if not self.enabled or self._client is None:
             return
         try:
-            cols = [
-                c.name for c in self._client.get_collections().collections
-                if c.name == self.collection_base or c.name.startswith(f"{self.collection_base}_d")
-            ]
-            if not cols:
-                return
-            if self.expected_embedding_model:
+            with self._client_lock:
+                cols = [
+                    c.name for c in self._client.get_collections().collections
+                    if c.name == self.collection_base or c.name.startswith(f"{self.collection_base}_d")
+                ]
+                if not cols:
+                    return
+                if self.expected_embedding_model:
+                    for name in cols:
+                        meta_mdl = (self._collection_meta.get(name) or {}).get("embedding_model")
+                        if meta_mdl and OllamaModel.embedding_models_match(meta_mdl, self.expected_embedding_model):
+                            self.collection_name = name
+                            return
+                non_empty: list[tuple[int, str]] = []
                 for name in cols:
-                    meta_mdl = (self._collection_meta.get(name) or {}).get("embedding_model")
-                    if meta_mdl and OllamaModel.embedding_models_match(meta_mdl, self.expected_embedding_model):
-                        self.collection_name = name
-                        return
-            non_empty: list[tuple[int, str]] = []
-            for name in cols:
-                cnt = int(self._client.count(name, exact=True).count)
-                if cnt > 0:
-                    non_empty.append((cnt, name))
-            if non_empty:
-                # Prefer non-512 dense collections over legacy hash if both exist
-                dense = [item for item in non_empty if not item[1].endswith("_d512")]
-                chosen = (dense[-1] if dense else non_empty[-1])[1]
-                self.collection_name = chosen
-            else:
-                self.collection_name = cols[-1]
+                    try:
+                        info = self._client.get_collection(name)
+                        pts_cnt = getattr(info, "points_count", None)
+                        cnt = int(pts_cnt) if pts_cnt is not None else int(self._client.count(name, exact=True).count)
+                    except Exception:
+                        cnt = int(self._client.count(name, exact=True).count)
+                    if cnt > 0:
+                        non_empty.append((cnt, name))
+                if non_empty:
+                    # Prefer non-512 dense collections over legacy hash if both exist
+                    dense = [item for item in non_empty if not item[1].endswith("_d512")]
+                    chosen = (dense[-1] if dense else non_empty[-1])[1]
+                    self.collection_name = chosen
+                else:
+                    self.collection_name = cols[-1]
         except Exception:
             pass
 
@@ -209,7 +248,8 @@ class VectorStoreService:
         if not self.enabled or self._client is None:
             return False
         try:
-            return bool(self._client.collection_exists(self.collection_name))
+            with self._client_lock:
+                return bool(self._client.collection_exists(self.collection_name))
         except Exception:
             return False
 
@@ -217,13 +257,20 @@ class VectorStoreService:
         if not self.enabled or self._client is None:
             return None
         try:
-            if not self._client.collection_exists(self.collection_name):
+            with self._client_lock:
+                self._sync_cache_gen()
+                col = self.collection_name
+                if col in self._cached_col_dim:
+                    return self._cached_col_dim[col]
+                if not self._client.collection_exists(col):
+                    return None
+                info = self._client.get_collection(col)
+                vectors = info.config.params.vectors
+                if isinstance(vectors, models.VectorParams):
+                    dim = int(vectors.size)
+                    self._cached_col_dim[col] = dim
+                    return dim
                 return None
-            info = self._client.get_collection(self.collection_name)
-            vectors = info.config.params.vectors
-            if isinstance(vectors, models.VectorParams):
-                return int(vectors.size)
-            return None
         except Exception:
             return None
 
@@ -235,27 +282,28 @@ class VectorStoreService:
         if not self.enabled or self._client is None:
             return None
         try:
-            if not self._client.collection_exists(col):
-                return None
-            points, _ = self._client.scroll(
-                collection_name=col,
-                limit=5,
-                with_payload=True,
-                with_vectors=False,
-            )
-            found_models = {
-                str(pt.payload.get("embedding_model")).strip()
-                for pt in (points or [])
-                if getattr(pt, "payload", None)
-                and pt.payload.get("embedding_model")
-                and str(pt.payload.get("embedding_model")).strip() != "stored"
-            }
-            if len(found_models) == 1:
-                mdl = next(iter(found_models))
-                self._collection_meta.setdefault(col, {})["embedding_model"] = mdl
-                return mdl
-            if len(found_models) > 1:
-                return f"mixed:{','.join(sorted(found_models))}"
+            with self._client_lock:
+                if not self._client.collection_exists(col):
+                    return None
+                points, _ = self._client.scroll(
+                    collection_name=col,
+                    limit=5,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                found_models = {
+                    str(pt.payload.get("embedding_model")).strip()
+                    for pt in (points or [])
+                    if getattr(pt, "payload", None)
+                    and pt.payload.get("embedding_model")
+                    and str(pt.payload.get("embedding_model")).strip() != "stored"
+                }
+                if len(found_models) == 1:
+                    mdl = next(iter(found_models))
+                    self._collection_meta.setdefault(col, {})["embedding_model"] = mdl
+                    return mdl
+                if len(found_models) > 1:
+                    return f"mixed:{','.join(sorted(found_models))}"
         except Exception:
             return None
         return None
@@ -366,42 +414,48 @@ class VectorStoreService:
             return
 
         target_name = self._target_collection_name(vector_dim)
-        if not self._client.collection_exists(target_name):
-            return
-        existing_count = int(self._client.count(target_name, exact=True).count)
-        if existing_count <= 0:
-            return
+        with self._client_lock:
+            if not self._client.collection_exists(target_name):
+                return
+            try:
+                t_info = self._client.get_collection(target_name)
+                pts_c = getattr(t_info, "points_count", None)
+                existing_count = int(pts_c) if pts_c is not None else int(self._client.count(target_name, exact=True).count)
+            except Exception:
+                existing_count = int(self._client.count(target_name, exact=True).count)
+            if existing_count <= 0:
+                return
 
-        bound_model = self.collection_embedding_model(target_name)
-        if bound_model and clean_in:
-            if not OllamaModel.embedding_models_match(bound_model, clean_in):
+            bound_model = self.collection_embedding_model(target_name)
+            if bound_model and clean_in:
+                if not OllamaModel.embedding_models_match(bound_model, clean_in):
+                    raise RuntimeError(
+                        f"Qdrant koleksiyonu ({target_name}, boyut={vector_dim}) '{bound_model}' modeline bağlı; "
+                        f"'{clean_in}' vektörleri yazılamaz."
+                    )
+            elif bound_model is None and clean_in and OllamaModel.is_embeddinggemma2_model(clean_in):
                 raise RuntimeError(
-                    f"Qdrant koleksiyonu ({target_name}, boyut={vector_dim}) '{bound_model}' modeline bağlı; "
-                    f"'{clean_in}' vektörleri yazılamaz."
+                    f"Etiketsiz mevcut Qdrant koleksiyonuna ({target_name}, boyut={vector_dim}) "
+                    f"'{clean_in}' vektörleri yazılamaz; ayrı aday koleksiyon kullanın."
                 )
-        elif bound_model is None and clean_in and OllamaModel.is_embeddinggemma2_model(clean_in):
-            raise RuntimeError(
-                f"Etiketsiz mevcut Qdrant koleksiyonuna ({target_name}, boyut={vector_dim}) "
-                f"'{clean_in}' vektörleri yazılamaz; ayrı aday koleksiyon kullanın."
-            )
 
-        bound_digest = self.collection_model_digest(target_name)
-        if bound_digest and not is_hash_in:
-            if clean_in_digest and bound_digest != clean_in_digest:
-                raise RuntimeError(
-                    f"Qdrant koleksiyonu ({target_name}) model ağırlık özeti (digest) uyuşmuyor: "
-                    f"indeks_digest='{bound_digest}', canlı_model_digest='{clean_in_digest}'. Yazma durduruldu."
-                )
-            if clean_exp_digest and bound_digest != clean_exp_digest:
-                raise RuntimeError(
-                    f"Qdrant koleksiyonu ({target_name}) model ağırlık özeti (digest) profille uyuşmuyor: "
-                    f"indeks_digest='{bound_digest}', beklenen_profil_digest='{clean_exp_digest}'. Yazma durduruldu."
-                )
-            if clean_cat_digest and bound_digest != clean_cat_digest:
-                raise RuntimeError(
-                    f"Qdrant koleksiyonu ({target_name}) ve SQLite katalog model ağırlık özeti (digest) uyuşmuyor: "
-                    f"qdrant_digest='{bound_digest}', katalog_digest='{clean_cat_digest}'. Yazma durduruldu."
-                )
+            bound_digest = self.collection_model_digest(target_name)
+            if bound_digest and not is_hash_in:
+                if clean_in_digest and bound_digest != clean_in_digest:
+                    raise RuntimeError(
+                        f"Qdrant koleksiyonu ({target_name}) model ağırlık özeti (digest) uyuşmuyor: "
+                        f"indeks_digest='{bound_digest}', canlı_model_digest='{clean_in_digest}'. Yazma durduruldu."
+                    )
+                if clean_exp_digest and bound_digest != clean_exp_digest:
+                    raise RuntimeError(
+                        f"Qdrant koleksiyonu ({target_name}) model ağırlık özeti (digest) profille uyuşmuyor: "
+                        f"indeks_digest='{bound_digest}', beklenen_profil_digest='{clean_exp_digest}'. Yazma durduruldu."
+                    )
+                if clean_cat_digest and bound_digest != clean_cat_digest:
+                    raise RuntimeError(
+                        f"Qdrant koleksiyonu ({target_name}) ve SQLite katalog model ağırlık özeti (digest) uyuşmuyor: "
+                        f"qdrant_digest='{bound_digest}', katalog_digest='{clean_cat_digest}'. Yazma durduruldu."
+                    )
 
     def _target_collection_name(self, vector_dim: int) -> str:
         if self.collection_base.endswith(f"_d{vector_dim}"):
@@ -413,13 +467,28 @@ class VectorStoreService:
             return self._target_collection_name(int(vector_dim))
         return self.collection_name
 
-    def total_points(self) -> int:
+    def total_points(self, *, exact: bool = False) -> int:
         if not self.enabled or self._client is None:
             return 0
         try:
-            if not self._client.collection_exists(self.collection_name):
-                return 0
-            return int(self._client.count(self.collection_name, exact=True).count)
+            with self._client_lock:
+                self._sync_cache_gen()
+                col = self.collection_name
+                if not exact and col in self._cached_total_points:
+                    return self._cached_total_points[col]
+                if not self._client.collection_exists(col):
+                    self._cached_total_points[col] = 0
+                    return 0
+                if not exact:
+                    info = self._client.get_collection(col)
+                    pts_cnt = getattr(info, "points_count", None)
+                    if pts_cnt is not None:
+                        cnt = int(pts_cnt)
+                        self._cached_total_points[col] = cnt
+                        return cnt
+                cnt = int(self._client.count(col, exact=True).count)
+                self._cached_total_points[col] = cnt
+                return cnt
         except Exception:
             return 0
 
@@ -427,18 +496,30 @@ class VectorStoreService:
         if not self.enabled or self._client is None:
             return 0
         try:
-            if not self._client.collection_exists(self.collection_name):
-                return 0
-            must: list[models.Condition] = [models.FieldCondition(key="level", match=models.MatchValue(value=level))]
-            if active_only:
-                must.append(models.FieldCondition(key="is_active", match=models.MatchValue(value=True)))
-            return int(
-                self._client.count(
-                    self.collection_name,
-                    count_filter=models.Filter(must=must),
-                    exact=True,
-                ).count
-            )
+            with self._client_lock:
+                self._sync_cache_gen()
+                col = self.collection_name
+                cache_key = (col, int(level), bool(active_only))
+                if cache_key in self._cached_level_counts:
+                    return self._cached_level_counts[cache_key]
+                if not self._client.collection_exists(col):
+                    self._cached_level_counts[cache_key] = 0
+                    return 0
+                if self.total_points() <= 0:
+                    self._cached_level_counts[cache_key] = 0
+                    return 0
+                must: list[models.Condition] = [models.FieldCondition(key="level", match=models.MatchValue(value=level))]
+                if active_only:
+                    must.append(models.FieldCondition(key="is_active", match=models.MatchValue(value=True)))
+                cnt = int(
+                    self._client.count(
+                        col,
+                        count_filter=models.Filter(must=must),
+                        exact=True,
+                    ).count
+                )
+                self._cached_level_counts[cache_key] = cnt
+                return cnt
         except Exception:
             return 0
 
@@ -453,38 +534,70 @@ class VectorStoreService:
     ) -> bool:
         if not self.enabled or self._client is None or vector_dim <= 0:
             return False
-        self.validate_model_compatibility(
-            incoming_model=embedding_model,
-            vector_dim=vector_dim,
-            require_dense=False,
-            allow_recreate=recreate,
-        )
-        try:
-            target_name = self._target_collection_name(vector_dim)
-            if recreate:
-                for col in self._client.get_collections().collections:
-                    if col.name == self.collection_base or col.name.startswith(f"{self.collection_base}_d"):
-                        self._client.delete(
-                            collection_name=col.name,
-                            points_selector=models.FilterSelector(filter=models.Filter()),
-                        )
-                        self._collection_meta.pop(col.name, None)
+        with self._client_lock:
+            self.validate_model_compatibility(
+                incoming_model=embedding_model,
+                vector_dim=vector_dim,
+                require_dense=False,
+                allow_recreate=recreate,
+            )
+            try:
+                target_name = self._target_collection_name(vector_dim)
+                if recreate:
+                    for col in self._client.get_collections().collections:
+                        if col.name == self.collection_base or col.name.startswith(f"{self.collection_base}_d"):
+                            self._client.delete(
+                                collection_name=col.name,
+                                points_selector=models.FilterSelector(filter=models.Filter()),
+                            )
+                            self._collection_meta.pop(col.name, None)
+                    self._invalidate_count_cache(clear_dim=True)
 
-            if self._client.collection_exists(target_name):
+                if self._client.collection_exists(target_name):
+                    self.collection_name = target_name
+                    if embedding_model and embedding_model != "stored":
+                        formats = OllamaModel.embedding_input_formats(embedding_model)
+                        existing_meta = self._collection_meta.get(target_name) or {}
+                        effective_digest = (
+                            model_digest
+                            or existing_meta.get("model_digest")
+                            or self.expected_model_digest
+                        )
+                        self._save_collection_metadata(
+                            target_name,
+                            {
+                                "embedding_model": embedding_model,
+                                "normalized_model": OllamaModel.normalize_embedding_model_name(embedding_model),
+                                "model_digest": effective_digest,
+                                "vector_dim": vector_dim,
+                                "query_format": query_format or formats["query"],
+                                "document_format": document_format or formats["document"],
+                            },
+                        )
+                    return True
+
+                current_dim = self.collection_dim()
+                if current_dim is not None and current_dim != vector_dim and self.total_points() > 0 and not recreate:
+                    return False
+
+                self._client.create_collection(
+                    collection_name=target_name,
+                    vectors_config=models.VectorParams(
+                        size=vector_dim,
+                        distance=models.Distance.COSINE,
+                    ),
+                )
                 self.collection_name = target_name
-                if embedding_model and embedding_model != "stored":
-                    formats = OllamaModel.embedding_input_formats(embedding_model)
-                    existing_meta = self._collection_meta.get(target_name) or {}
-                    effective_digest = (
-                        model_digest
-                        or existing_meta.get("model_digest")
-                        or self.expected_model_digest
-                    )
+                self._invalidate_count_cache(clear_dim=True)
+                mdl_to_store = embedding_model if (embedding_model and embedding_model != "stored") else self.expected_embedding_model
+                if mdl_to_store:
+                    formats = OllamaModel.embedding_input_formats(mdl_to_store)
+                    effective_digest = model_digest or self.expected_model_digest
                     self._save_collection_metadata(
                         target_name,
                         {
-                            "embedding_model": embedding_model,
-                            "normalized_model": OllamaModel.normalize_embedding_model_name(embedding_model),
+                            "embedding_model": mdl_to_store,
+                            "normalized_model": OllamaModel.normalize_embedding_model_name(mdl_to_store),
                             "model_digest": effective_digest,
                             "vector_dim": vector_dim,
                             "query_format": query_format or formats["query"],
@@ -492,40 +605,11 @@ class VectorStoreService:
                         },
                     )
                 return True
-
-            current_dim = self.collection_dim()
-            if current_dim is not None and current_dim != vector_dim and self.total_points() > 0 and not recreate:
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                self.error_detail = f"Koleksiyon hazırlanamadı: {exc}"
                 return False
-
-            self._client.create_collection(
-                collection_name=target_name,
-                vectors_config=models.VectorParams(
-                    size=vector_dim,
-                    distance=models.Distance.COSINE,
-                ),
-            )
-            self.collection_name = target_name
-            mdl_to_store = embedding_model if (embedding_model and embedding_model != "stored") else self.expected_embedding_model
-            if mdl_to_store:
-                formats = OllamaModel.embedding_input_formats(mdl_to_store)
-                effective_digest = model_digest or self.expected_model_digest
-                self._save_collection_metadata(
-                    target_name,
-                    {
-                        "embedding_model": mdl_to_store,
-                        "normalized_model": OllamaModel.normalize_embedding_model_name(mdl_to_store),
-                        "model_digest": effective_digest,
-                        "vector_dim": vector_dim,
-                        "query_format": query_format or formats["query"],
-                        "document_format": document_format or formats["document"],
-                    },
-                )
-            return True
-        except RuntimeError:
-            raise
-        except Exception as exc:
-            self.error_detail = f"Koleksiyon hazırlanamadı: {exc}"
-            return False
 
     def recreate_collection(
         self,
@@ -546,10 +630,13 @@ class VectorStoreService:
         recreate_on_dim_mismatch: bool = False,
         batch_size: int = 128,
         progress_callback: Optional[Any] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> int:
         """Verilen noktaları (Seviye 1/2/3) Qdrant koleksiyonuna yazar."""
         if not self.enabled or self._client is None or not items:
             return 0
+        if cancel_check is not None and cancel_check():
+            raise OperationPausedError("Vektör yazımı kullanıcı tarafından duraklatıldı.")
 
         valid_items: list[dict[str, Any]] = []
         target_dim: Optional[int] = None
@@ -576,23 +663,27 @@ class VectorStoreService:
                 raise RuntimeError(f"Tek toplu yazım içinde modeller karıştırılamaz: {sorted(incoming_models)}")
         incoming_model = next(iter(incoming_models), None)
 
+        if cancel_check is not None and cancel_check():
+            raise OperationPausedError("Vektör yazımı kullanıcı tarafından duraklatıldı.")
+
         target_col_name = self._target_collection_name(target_dim)
-        already_verified = (
-            getattr(self, "_verified_collection_key", None)
-            == (target_col_name, target_dim, OllamaModel.normalize_embedding_model_name(incoming_model))
-        )
-        if not already_verified:
-            if not self.ensure_collection(target_dim, recreate=False, embedding_model=incoming_model):
-                if recreate_on_dim_mismatch:
-                    if not self.ensure_collection(target_dim, recreate=True, embedding_model=incoming_model):
-                        return 0
-                else:
-                    return 0
-            self._verified_collection_key = (
-                self.collection_name,
-                target_dim,
-                OllamaModel.normalize_embedding_model_name(incoming_model),
+        with self._client_lock:
+            already_verified = (
+                getattr(self, "_verified_collection_key", None)
+                == (target_col_name, target_dim, OllamaModel.normalize_embedding_model_name(incoming_model))
             )
+            if not already_verified:
+                if not self.ensure_collection(target_dim, recreate=False, embedding_model=incoming_model):
+                    if recreate_on_dim_mismatch:
+                        if not self.ensure_collection(target_dim, recreate=True, embedding_model=incoming_model):
+                            return 0
+                    else:
+                        return 0
+                self._verified_collection_key = (
+                    self.collection_name,
+                    target_dim,
+                    OllamaModel.normalize_embedding_model_name(incoming_model),
+                )
 
         points: list[models.PointStruct] = []
         for item in valid_items:
@@ -625,15 +716,25 @@ class VectorStoreService:
         written = 0
         safe_batch = max(1, batch_size)
         total_points = len(points)
-        for start in range(0, total_points, safe_batch):
-            batch = points[start:start + safe_batch]
-            self._client.upsert(collection_name=self.collection_name, points=batch)
-            written += len(batch)
-            if progress_callback is not None:
-                try:
-                    progress_callback(written, total_points)
-                except Exception:
-                    pass
+        try:
+            for start in range(0, total_points, safe_batch):
+                if cancel_check is not None and cancel_check():
+                    raise OperationPausedError("Vektör yazımı kullanıcı tarafından duraklatıldı.")
+                batch = points[start:start + safe_batch]
+                with self._client_lock:
+                    self._client.upsert(collection_name=self.collection_name, points=batch)
+                written += len(batch)
+                if progress_callback is not None:
+                    try:
+                        progress_callback(written, total_points)
+                    except Exception:
+                        pass
+                if start + safe_batch < total_points and (cancel_check is not None or total_points > safe_batch):
+                    time.sleep(0.002)
+        finally:
+            if written > 0:
+                with self._client_lock:
+                    self._invalidate_count_cache()
         return written
 
     def count_doc_version_points(
@@ -648,23 +749,24 @@ class VectorStoreService:
         if not self.enabled or self._client is None:
             return 0
         try:
-            if not self._client.collection_exists(col):
-                return 0
-            must: list[models.Condition] = [
-                models.FieldCondition(key="doc_id", match=models.MatchValue(value=int(doc_id))),
-                models.FieldCondition(key="version_id", match=models.MatchValue(value=int(version_id))),
-            ]
-            if active_only is not None:
-                must.append(
-                    models.FieldCondition(key="is_active", match=models.MatchValue(value=bool(active_only)))
+            with self._client_lock:
+                if not self._client.collection_exists(col):
+                    return 0
+                must: list[models.Condition] = [
+                    models.FieldCondition(key="doc_id", match=models.MatchValue(value=int(doc_id))),
+                    models.FieldCondition(key="version_id", match=models.MatchValue(value=int(version_id))),
+                ]
+                if active_only is not None:
+                    must.append(
+                        models.FieldCondition(key="is_active", match=models.MatchValue(value=bool(active_only)))
+                    )
+                return int(
+                    self._client.count(
+                        col,
+                        count_filter=models.Filter(must=must),
+                        exact=True,
+                    ).count
                 )
-            return int(
-                self._client.count(
-                    col,
-                    count_filter=models.Filter(must=must),
-                    exact=True,
-                ).count
-            )
         except Exception:
             return 0
 
@@ -685,32 +787,34 @@ class VectorStoreService:
         """Yeni sürüm noktalarını aktif edip doğrular; eski sürümleri SQLite yayını tamamlanana kadar sorgulanabilir bırakır."""
         if expected_count is not None and int(expected_count) <= 0:
             return
-        if not self.enabled or self._client is None or not self.collection_exists():
-            raise RuntimeError(
-                getattr(self, "error_detail", None)
-                or "Qdrant vektör deposu erişilemiyor; yeni sürüm etkinleştirilemedi."
-            )
-        self._client.set_payload(
-            collection_name=self.collection_name,
-            payload={"is_active": True},
-            points=models.FilterSelector(
-                filter=models.Filter(
-                    must=[
-                        models.FieldCondition(key="doc_id", match=models.MatchValue(value=int(doc_id))),
-                        models.FieldCondition(key="version_id", match=models.MatchValue(value=int(version_id))),
-                    ]
+        with self._client_lock:
+            if not self.enabled or self._client is None or not self.collection_exists():
+                raise RuntimeError(
+                    getattr(self, "error_detail", None)
+                    or "Qdrant vektör deposu erişilemiyor; yeni sürüm etkinleştirilemedi."
                 )
-            ),
-        )
-        total_pts = self.count_doc_version_points(doc_id, version_id)
-        active_pts = self.count_doc_version_points(doc_id, version_id, active_only=True)
-        req_count = int(expected_count) if (expected_count is not None and int(expected_count) > 0) else total_pts
-        if (expected_count is not None and int(expected_count) > 0 and active_pts < req_count) or (
-            total_pts > 0 and active_pts < total_pts
-        ):
-            raise RuntimeError(
-                f"Yeni vektör sürümü Qdrant'ta etkinleştirilemedi ({active_pts}/{max(req_count, total_pts)} etkin nokta)."
+            self._client.set_payload(
+                collection_name=self.collection_name,
+                payload={"is_active": True},
+                points=models.FilterSelector(
+                    filter=models.Filter(
+                        must=[
+                            models.FieldCondition(key="doc_id", match=models.MatchValue(value=int(doc_id))),
+                            models.FieldCondition(key="version_id", match=models.MatchValue(value=int(version_id))),
+                        ]
+                    )
+                ),
             )
+            self._invalidate_count_cache()
+            total_pts = self.count_doc_version_points(doc_id, version_id)
+            active_pts = self.count_doc_version_points(doc_id, version_id, active_only=True)
+            req_count = int(expected_count) if (expected_count is not None and int(expected_count) > 0) else total_pts
+            if (expected_count is not None and int(expected_count) > 0 and active_pts < req_count) or (
+                total_pts > 0 and active_pts < total_pts
+            ):
+                raise RuntimeError(
+                    f"Yeni vektör sürümü Qdrant'ta etkinleştirilemedi ({active_pts}/{max(req_count, total_pts)} etkin nokta)."
+                )
 
     def delete_doc_version(
         self,
@@ -722,19 +826,6 @@ class VectorStoreService:
         if not self.enabled or self._client is None:
             return False
         clean_col = str(collection_name or "").strip()
-        target_cols: list[str] = []
-        if clean_col:
-            target_cols.append(clean_col)
-        else:
-            if self.collection_name:
-                target_cols.append(self.collection_name)
-            try:
-                for col_obj in self._client.get_collections().collections:
-                    cname = str(col_obj.name)
-                    if (cname == self.collection_base or cname.startswith(f"{self.collection_base}_d")) and cname not in target_cols:
-                        target_cols.append(cname)
-            except Exception:
-                pass
         selector = models.FilterSelector(
             filter=models.Filter(
                 must=[
@@ -743,68 +834,98 @@ class VectorStoreService:
                 ]
             )
         )
-        for col in target_cols:
-            if not self._client.collection_exists(col):
-                continue
-            self._client.delete(
-                collection_name=col,
-                points_selector=selector,
-            )
+        with self._client_lock:
+            target_cols: list[str] = []
+            if clean_col:
+                target_cols.append(clean_col)
+            else:
+                if self.collection_name:
+                    target_cols.append(self.collection_name)
+                try:
+                    for col_obj in self._client.get_collections().collections:
+                        cname = str(col_obj.name)
+                        if (cname == self.collection_base or cname.startswith(f"{self.collection_base}_d")) and cname not in target_cols:
+                            target_cols.append(cname)
+                except Exception:
+                    pass
+            deleted_any = False
+            for col in target_cols:
+                if not self._client.collection_exists(col):
+                    continue
+                self._client.delete(
+                    collection_name=col,
+                    points_selector=selector,
+                )
+                deleted_any = True
+            if deleted_any:
+                self._invalidate_count_cache()
         return True
 
     def delete_by_doc(self, doc_id: int) -> None:
-        if not self.enabled or self._client is None or not self.collection_exists():
+        if not self.enabled or self._client is None:
             return
         try:
-            self._client.delete(
-                collection_name=self.collection_name,
-                points_selector=models.FilterSelector(
-                    filter=models.Filter(
-                        must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=int(doc_id)))]
-                    )
-                ),
-            )
+            with self._client_lock:
+                if not self.collection_exists():
+                    return
+                self._client.delete(
+                    collection_name=self.collection_name,
+                    points_selector=models.FilterSelector(
+                        filter=models.Filter(
+                            must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=int(doc_id)))]
+                        )
+                    ),
+                )
+                self._invalidate_count_cache()
         except Exception:
             pass
 
     def delete_obsolete_doc_versions(self, doc_id: int, version_id: int) -> None:
         """Retain the newly written version; propagate failures for retry."""
-        if not self.enabled or self._client is None or not self.collection_exists():
+        if not self.enabled or self._client is None:
             return
-        self._client.delete(
-            collection_name=self.collection_name,
-            points_selector=models.FilterSelector(filter=models.Filter(
-                must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=int(doc_id)))],
-                must_not=[models.FieldCondition(key="version_id", match=models.MatchValue(value=int(version_id)))],
-            )),
-        )
+        with self._client_lock:
+            if not self.collection_exists():
+                return
+            self._client.delete(
+                collection_name=self.collection_name,
+                points_selector=models.FilterSelector(filter=models.Filter(
+                    must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=int(doc_id)))],
+                    must_not=[models.FieldCondition(key="version_id", match=models.MatchValue(value=int(version_id)))],
+                )),
+            )
+            self._invalidate_count_cache()
 
     def delete_level_records(self, level: int, record_ids: list[int], version_id: Optional[int] = None) -> None:
-        if not self.enabled or self._client is None or not record_ids or not self.collection_exists():
+        if not self.enabled or self._client is None or not record_ids:
             return
         try:
-            if version_id is not None:
-                ids: list[int | str | uuid.UUID] = []
-                ids.extend(self.point_id(level, int(rid), version_id=int(version_id)) for rid in record_ids)
-                self._client.delete(
-                    collection_name=self.collection_name,
-                    points_selector=models.PointIdsList(points=ids),
-                )
-            else:
-                self._client.delete(
-                    collection_name=self.collection_name,
-                    points_selector=models.FilterSelector(
-                        filter=models.Filter(
-                            must=[
-                                models.FieldCondition(key="level", match=models.MatchValue(value=int(level))),
-                                models.FieldCondition(
-                                    key="record_id",
-                                    match=models.MatchAny(any=[int(rid) for rid in record_ids]),
-                                ),
-                            ]
-                        )
-                    ),
-                )
+            with self._client_lock:
+                if not self.collection_exists():
+                    return
+                if version_id is not None:
+                    ids: list[int | str | uuid.UUID] = []
+                    ids.extend(self.point_id(level, int(rid), version_id=int(version_id)) for rid in record_ids)
+                    self._client.delete(
+                        collection_name=self.collection_name,
+                        points_selector=models.PointIdsList(points=ids),
+                    )
+                else:
+                    self._client.delete(
+                        collection_name=self.collection_name,
+                        points_selector=models.FilterSelector(
+                            filter=models.Filter(
+                                must=[
+                                    models.FieldCondition(key="level", match=models.MatchValue(value=int(level))),
+                                    models.FieldCondition(
+                                        key="record_id",
+                                        match=models.MatchAny(any=[int(rid) for rid in record_ids]),
+                                    ),
+                                ]
+                            )
+                        ),
+                    )
+                self._invalidate_count_cache()
         except Exception:
             pass
 
@@ -818,11 +939,6 @@ class VectorStoreService:
         exclude_doc_versions: Optional[Sequence[tuple[int, int]]] = None,
     ) -> list[dict[str, Any]]:
         if not self.enabled or self._client is None or not query_vector or limit <= 0:
-            return []
-        if not self.collection_exists():
-            return []
-        col_dim = self.collection_dim()
-        if col_dim != len(query_vector):
             return []
 
         must: list[models.Condition] = [
@@ -858,14 +974,20 @@ class VectorStoreService:
         q_vec_vals: list[float] = []
         q_vec_vals.extend(float(x) for x in query_vector)
         try:
-            response = self._client.query_points(
-                collection_name=self.collection_name,
-                query=q_vec_vals,
-                query_filter=q_filter,
-                limit=limit,
-                with_payload=True,
-                score_threshold=min_score if min_score > 0.0 else None,
-            )
+            with self._client_lock:
+                if not self.collection_exists():
+                    return []
+                col_dim = self.collection_dim()
+                if col_dim != len(query_vector):
+                    return []
+                response = self._client.query_points(
+                    collection_name=self.collection_name,
+                    query=q_vec_vals,
+                    query_filter=q_filter,
+                    limit=limit,
+                    with_payload=True,
+                    score_threshold=min_score if min_score > 0.0 else None,
+                )
         except Exception:
             return []
 
@@ -1020,10 +1142,12 @@ class VectorStoreService:
 
         if not candidates:
             if force_recreate and self.collection_exists():
-                self._client.delete(
-                    collection_name=self.collection_name,
-                    points_selector=models.FilterSelector(filter=models.Filter()),
-                )
+                with self._client_lock:
+                    self._client.delete(
+                        collection_name=self.collection_name,
+                        points_selector=models.FilterSelector(filter=models.Filter()),
+                    )
+                    self._invalidate_count_cache()
             return {"synced": 0, "skipped": 0, "vector_dim": self.collection_dim(), "enabled": True}
 
         target_dim = max(dim_counts.items(), key=lambda item: item[1])[0]
@@ -1074,18 +1198,20 @@ class VectorStoreService:
             with _REGISTRY_LOCK:
                 entry = _LOCAL_CLIENT_REGISTRY.get(self._shared_registry_key)
                 if entry is not None:
-                    client, count = entry
+                    client, count, lock = entry
                     if count <= 1:
                         _LOCAL_CLIENT_REGISTRY.pop(self._shared_registry_key, None)
                         try:
-                            client.close()
+                            with lock:
+                                client.close()
                         except Exception:
                             pass
                     else:
-                        _LOCAL_CLIENT_REGISTRY[self._shared_registry_key] = (client, count - 1)
+                        _LOCAL_CLIENT_REGISTRY[self._shared_registry_key] = (client, count - 1, lock)
         elif self._client is not None:
             try:
-                self._client.close()
+                with self._client_lock:
+                    self._client.close()
             except Exception:
                 pass
         self._client = None

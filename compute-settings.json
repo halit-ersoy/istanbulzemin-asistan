@@ -1,0 +1,10 @@
+{
+  "ocr_device": "auto",
+  "ocr_threads": 16,
+  "pdf_backend": "auto",
+  "embedding_device": "auto",
+  "deep_analysis_device": "auto",
+  "chat_device": "auto",
+  "qdrant_mode": "embedded_cpu",
+  "qdrant_url": ""
+}

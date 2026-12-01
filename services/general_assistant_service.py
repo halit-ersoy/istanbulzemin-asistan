@@ -63,6 +63,83 @@ from services.task_registry_service import TaskRegistryService
 from services.web_search_service import WebSearchService
 
 
+def _clean_conflict_excerpt_text(raw_text: Any, limit: int = 220) -> str:
+    txt = str(raw_text or "").replace("\u00a0", " ").replace("\u202f", " ")
+    cleaned = re.sub(
+        r"(?:\[(?:Bölüm|Bolum|Çalışma Sayfası|Calisma Sayfasi|Tablo Sütunları|Tablo Sutunlari)\s*:[^\]]*\]\s*)+",
+        " ",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        cleaned = re.sub(r"\s+", " ", txt).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned[:limit].rsplit(" ", 1)[0].strip()
+    if len(cut) < limit // 2:
+        cut = cleaned[:limit].strip()
+    return f"{cut}…"
+
+
+def _select_conflict_evidence_entries(
+    evidence_entries: list[dict[str, Any]],
+    conflict_items: list[str],
+    unsupported_numbers: list[str],
+    max_items: int = 3,
+) -> list[dict[str, Any]]:
+    pool = [e for e in (evidence_entries or []) if not e.get("is_delegated_summary")]
+    if not pool:
+        pool = list(evidence_entries or [])
+    if not pool:
+        return []
+
+    focus_phrases: list[str] = []
+    for item in conflict_items or []:
+        for q in re.findall(r"'([^']{2,80})'", str(item)):
+            nq = normalize_turkish(q).strip()
+            if nq:
+                focus_phrases.append(nq)
+                digits_only = re.sub(r"[.,\s]+", "", nq)
+                if digits_only.isdigit() and len(digits_only) >= 2:
+                    focus_phrases.append(digits_only)
+    for num in unsupported_numbers or []:
+        nn = normalize_turkish(str(num)).strip()
+        if nn:
+            focus_phrases.append(nn)
+            digits_only = re.sub(r"[.,\s]+", "", nn)
+            if digits_only.isdigit() and len(digits_only) >= 2:
+                focus_phrases.append(digits_only)
+
+    seen_fp: set[str] = set()
+    uniq_focus: list[str] = []
+    for fp in focus_phrases:
+        if fp not in seen_fp:
+            seen_fp.add(fp)
+            uniq_focus.append(fp)
+
+    if uniq_focus:
+        scored: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, entry in enumerate(pool):
+            hay = normalize_turkish(
+                f"{entry.get('file_name') or ''} {entry.get('text') or entry.get('content') or entry.get('snippet') or ''}".replace(
+                    "\u00a0", " "
+                )
+            )
+            hay_compact = re.sub(r"(?<=\d)[.,](?=\d{3}\b)", "", hay)
+            score = 0
+            for fp in uniq_focus:
+                if fp in hay or fp in hay_compact:
+                    score += 3 if " " in fp or len(fp) >= 4 else 1
+            if score > 0:
+                scored.append((score, -idx, entry))
+        if scored:
+            scored.sort(reverse=True)
+            return [e for _s, _i, e in scored[:max_items]]
+
+    return pool[: min(max_items, 2)]
+
+
 class GeneralAssistantService:
     """Otonom araç çağrılı (Python, Web Arama, Arşiv) akışlı asistan servisi."""
 
@@ -159,12 +236,14 @@ class GeneralAssistantService:
         if conn is None:
             return False
         try:
+            ver_sql = self.engine.catalog._searchable_version_sql("d", "c")
             rows = conn.execute(
-                """
+                f"""
                 SELECT c.text
                 FROM chunks c
-                JOIN document_versions dv ON dv.id = c.version_id AND dv.is_active = 1
-                WHERE c.doc_id = ?
+                JOIN documents d ON d.id = c.doc_id
+                WHERE c.doc_id = ? AND d.is_deleted = 0 AND {ver_sql}
+                ORDER BY c.chunk_index
                 LIMIT 40
                 """,
                 (int(doc_id),),
@@ -172,7 +251,37 @@ class GeneralAssistantService:
             full_norm = initial_blob + "\n" + "\n".join(
                 normalize_turkish(str(r["text"] or "").lower()) for r in rows
             )
-            return all(t in full_norm for t in tokens)
+            if all(t in full_norm for t in tokens):
+                return True
+            if len(rows) >= 40:
+                more_rows = conn.execute(
+                    f"""
+                    SELECT c.text
+                    FROM chunks c
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE c.doc_id = ? AND d.is_deleted = 0 AND {ver_sql}
+                    ORDER BY c.chunk_index
+                    LIMIT -1 OFFSET 40
+                    """,
+                    (int(doc_id),),
+                ).fetchall()
+                if more_rows:
+                    full_norm += "\n" + "\n".join(
+                        normalize_turkish(str(r["text"] or "").lower()) for r in more_rows
+                    )
+                    if all(t in full_norm for t in tokens):
+                        return True
+            if hasattr(self.engine.catalog, "search_cells_rows"):
+                missing = [t for t in tokens if t not in full_norm]
+                if missing:
+                    c_res = self.engine.catalog.search_cells_rows(
+                        " ".join(tokens), limit=20, doc_id=int(doc_id)
+                    )
+                    for cr in c_res.get("rows") or []:
+                        full_norm += "\n" + normalize_turkish(str(cr.get("text") or "").lower())
+                    if all(t in full_norm for t in tokens):
+                        return True
+            return False
         except Exception:
             return False
 
@@ -194,6 +303,14 @@ class GeneralAssistantService:
             "nerede", "nedir", "nelerdir", "hakkinda", "tarihce", "tarihcesi",
             "acilis", "yili", "hangi", "yil", "acildi", "var", "konumu", "adresi",
             "arsiv", "arsivde", "rapor", "raporu", "raporumuzda", "kactir", "ne",
+            "kimdir", "kim", "kimin", "kime", "kimi", "bilgi", "bilgisi", "bilgileri",
+            "bilgilerini", "tckn", "kimlik", "numara", "numarasi", "telefon", "telefonu",
+            "iletisim", "adres", "eposta", "mail", "maas", "ucret", "bordro", "sgk",
+            "sicil", "gorev", "gorevi", "unvan", "unvani", "tarih", "tarihi", "belge",
+            "belgesi", "belgeler", "dosya", "dosyasi", "bul", "getir", "goster", "ver",
+            "verir", "misin", "musun", "listele", "ozetle", "acikla", "istanbulzemin",
+            "kurum", "sirket", "firma", "calisani", "personel", "kisi", "kisinin",
+            "olan", "ile", "veya", "icin", "tum", "butun", "detay", "detayli",
         }
         q_tokens = [
             t for t in re.findall(r"[a-z0-9]{3,}", normalize_turkish((query or "").lower()))
@@ -275,12 +392,32 @@ class GeneralAssistantService:
             if not all(ct in blob for ct in ref_tokens):
                 continue
             qual_found = ""
+            q_norm_full = normalize_turkish((query or "").lower())
+            is_person_attr_query = bool(
+                re.search(
+                    r"\b(?:kimdir|kim|tckn|tc\s+kimlik|kimlik|telefon|iletisim|maas|ucret|bordro|sgk|sicil|gorev|unvan|eposta)\b",
+                    q_norm_full,
+                )
+            )
             m_loc = re.search(
                 r"(?:İlçe|ilçe|Şehir|şehir|Bölge|bölge|Semt|semt|Konum|konum)\s*:\s*([A-ZÇĞİÖŞÜ][a-zçğıöşü]+)",
                 snip,
             )
-            if m_loc:
-                qual_found = m_loc.group(1).strip()
+            if m_loc and not is_person_attr_query:
+                # Kişi/şirket belgelerindeki adres/proje satırlarının yanlış adaş sayılmaması için
+                # İlçe/Konum etiketinin aynı satırda olmasını ve kişi/özlük satırı olmamasını iste
+                loc_line_start = snip.rfind("\n", 0, m_loc.start()) + 1
+                loc_line_end = snip.find("\n", m_loc.end())
+                loc_line = snip[loc_line_start:(loc_line_end if loc_line_end >= 0 else len(snip))]
+                loc_line_norm = normalize_turkish(loc_line.lower())
+                is_person_row = bool(
+                    re.search(
+                        r"\b(?:ad\s*soyad|adi\s*soyadi|tckn|tc\s*kimlik|kimlik\s*no|telefon|sicil|gorev|unvan|personel)\b",
+                        loc_line_norm,
+                    )
+                )
+                if not is_person_row and all(ct in loc_line_norm for ct in ref_tokens):
+                    qual_found = m_loc.group(1).strip()
             if not qual_found:
                 m_pre = re.search(
                     rf"\b([A-ZÇĞİÖŞÜ][a-zçğıöşü]+)\s+(?:İlçesi\s+|ilçesi\s+)?{core_esc}\b",
@@ -291,8 +428,11 @@ class GeneralAssistantService:
                     qual_found = m_pre.group(1).strip()
             if not qual_found and "_" in fn:
                 fn_parts = [p for p in Path(fn).stem.split("_") if p]
-                if fn_parts and normalize_turkish(fn_parts[0].lower()) not in ref_tokens:
-                    qual_found = fn_parts[0].capitalize()
+                if len(fn_parts) >= 2:
+                    lead_norm = normalize_turkish(fn_parts[0].lower())
+                    rest_norm = [normalize_turkish(p.lower()) for p in fn_parts[1:]]
+                    if lead_norm not in ref_tokens and all(rt in rest_norm for rt in ref_tokens):
+                        qual_found = fn_parts[0].capitalize()
             q_key = normalize_turkish(qual_found.lower())
             if q_key and q_key not in cand_map:
                 ent_full = f"{qual_found} {core_ref}".strip()
@@ -1028,6 +1168,7 @@ class GeneralAssistantService:
         conversation_history: Optional[list[dict[str, str]]] = None,
         prepared_context: Optional[Any] = None,
         pending_disambiguation: Optional[dict[str, Any]] = None,
+        final_synthesis_only: bool = False,
     ) -> str:
         """Seçili modele kullanıcının özgün mesajını, sohbet bağlamını ve yalnızca izin/uygunluk temelli araç sözleşmelerini iletir."""
         today_str = time.strftime("%d/%m/%Y")
@@ -1040,16 +1181,18 @@ class GeneralAssistantService:
         if allow_archive_search:
             tools_doc.extend(
                 [
-                    '- `search_archive` — Kurum arşivinde arama yapar. Sonuçta `next_offset` varsa aynı `query` ve `offset` ile sürdür. '
+                    '- `search_archive` — Kurum arşivinde anlamsal + tam kelime araması yapar (`top_k`: 1–100 arası, varsayılan 24; `per_doc`: belge başına kesit sayısı 1–10; `offset`: sayfalama). '
+                    'Sonuçta `next_offset` varsa veya aradığın bilgi (ör. T.C. Kimlik No, telefon, tutar) henüz görünmüyorsa `offset`, daha yüksek `top_k`/`per_doc` veya alternatif anahtar kelimelerle (ör. yalnız soyad, `"kimlik"`, `"iletişim"`) yeni arama yaparak daha fazla kaynak iste. '
                     'İsteğe bağlı `qualifier` ve `core_entity` parametreleriyle adaş belgeleri ayıklayabilirsin. '
-                    'Çağrı: `{"tool": "search_archive", "args": {"query": "aranacak ifade", "top_k": 10}}`',
-                    '- `read_archive_document` — Belgenin tamamını veya bir bölümünü okur (`doc_id` veya `file_name`, `offset`/`limit`/`cursor`/`query`). '
-                    'Çağrı: `{"tool": "read_archive_document", "args": {"doc_id": 1, "offset": 0, "limit": 8000}}`',
-                    '- `research_person_profiles` — Bir veya birden fazla kişi hakkında tüm arşiv belgelerinden doğrulanmış profil, TCKN, bordro/ücret ve çalışma tablosu çıkarır. '
-                    'Çok kişili listelerde veya önceki kişi profili biçiminde devam isteklerinde bunu seç. '
-                    'Çağrı: `{"tool": "research_person_profiles", "args": {"persons": ["Ad Soyad"], "output_format": "profile"}}`',
+                    'Çağrı: `{"tool": "search_archive", "args": {"query": "aranacak ifade", "top_k": 24, "per_doc": 2}}`',
+                    '- `search_archive_tables` — Excel / CSV / tablo satırlarında ve sütun başlıklarında doğrudan hücre araması yapar (isim, TCKN, bordro, fiş, telefon, tarih, plaka vb.). '
+                    'Sonuçta `next_offset` varsa `offset` ile sonraki satırları isteyebilirsin; istersen `doc_id` ile belirli bir dosyaya daraltabilirsin. '
+                    'Çağrı: `{"tool": "search_archive_tables", "args": {"query": "aranacak ifade", "limit": 30, "offset": 0}}`',
+                    '- `read_archive_document` — Aday bir belgenin tamamını veya ilgili bölümlerini okur (`doc_id` veya `file_name`, `offset`, `limit`: en fazla `36000`, `cursor`, `query`). '
+                    'Kişi veya kayıt ayrıntısı özet kesitte yoksa `query` ile (ör. `"T.C."`, `"kimlik"`, kişi adı) ya da `offset`/`next_cursor` ile belgeyi okumaya devam et. '
+                    'Çağrı: `{"tool": "read_archive_document", "args": {"doc_id": 1, "offset": 0, "limit": 12000}}`',
                     '- `run_bulk_archive_research` — Tüm arşivden toplu envanter/uyum taraması yapıp Excel tablosu üretir '
-                    '(Yalnız toplu Excel envanter/uyum taramalarında kullan; tekil proje özeti, teknik değer veya normal soru için bunu çağırma, `search_archive` seç). '
+                    '(Yalnız toplu Excel envanter/uyum taramalarında kullan; kişi profili, tekil proje özeti, teknik değer veya normal soru için ASLA bunu çağırma, `search_archive` / `search_archive_tables` / `read_archive_document` ile kendin araştır). '
                     'Çağrı: `{"tool": "run_bulk_archive_research", "args": {"question": "konu/kriter"}}`',
                 ]
             )
@@ -1083,18 +1226,20 @@ class GeneralAssistantService:
         )
 
         rules_lines = [
-            '- İsteğin amacını, hedeflerini, alt sorularını, kullanılacak araçları ve sorguları kendin belirle.',
+            '- Tüm araştırmayı, sorgu stratejisini, belge okuma kararlarını ve nihai yanıtı BIZZAT sen yönet.',
             '- Tek veya çoklu araç gerektiğinde SADECE geçerli JSON (`{"tool": "...", "args": {...}}` veya `[{"tool": "...", "args": {...}}, ...]`) ya da `<run_python>...</run_python>` döndür; etrafına açıklama yazma. İstersen JSON içine `"subgoals": [...]` özetini ekleyebilirsin.',
+            '- Kişi, kurum veya kayıt sorularında tek bir aramayla yetinme: ilk sonuçlarda istenen alan (ör. T.C. Kimlik No, telefon, görev, ücret, tarih) eksikse `search_archive` (`offset`, daha geniş `top_k`/`per_doc`, farklı/tamamlayıcı sorgular), `search_archive_tables` ve aday belgelerde `read_archive_document` (`query` veya `offset`/`next_cursor` ile) kullanarak ek kaynak talep et ve çapraz doğrula.',
             '- İstek birden fazla bağımsız alt soru/hedef içeriyorsa (ör. saat + arşiv/web sorusu, kurumsal kod + kamusal bilgi, veya iki farklı müze) ilk adımda her hedef için gereken araçları aynı JSON dizisinde çağır veya araç sonucu geldikten sonra henüz sorgulanmamış hedef için sıradaki aracı çağır; aracı çalıştırmadan hiçbir hedef için "bulunamadı/bilinmiyor" deme.',
             '- Kullanıcı açıkça "yalnız arşivden bak" veya "internete çıkma" dediyse asla `web_search` çağırma. Kurumsal kayıtlar (teklif, proje, bordro, çalışan, iç kodlar) yalnız arşivden aranır.',
-            '- Araç sonuçları gelmeden veya araç çalıştırmadan kesin bilgi/dosya üretildi/kurumsal kayıt iddia etme. Kanıt eksikse, belgede sadece envanter/kayıt tarihi olup açılış yılı yoksa ya da sonuç ilgisizse uydurma; neyin bulunamadığını veya `"bilinmiyor"` olduğunu açıkça söyle. Belgede sorulan niceliğin doğrudan değeri veya açık karşılığı (ör. X = değer) varsa ek türetme katsayısı arayıp "bulunamadı" deme.',
+            '- Araç sonuçları gelmeden veya araç çalıştırmadan kesin bilgi/dosya üretildi/kurumsal kayıt iddia etme. Farklı kişilerin veya farklı belgelerin kimlik/numara/tutar verilerini asla birbirine karıştırma. Kanıt eksikse uydurma; ek aramaya rağmen bulunamayan alanı açıkça "belgelerde bulunamadı" olarak belirt.',
             '- Belgede `has_more=True` ve `next_cursor` varsa tamamını okumuş gibi davranma.',
-            '- Tüm adımlar tamamlandığında nihai yanıtı düz Türkçe Markdown olarak yaz (```markdown bloğuna alma); hangi bilginin hangi kaynağa (Arşiv / Web / Sistem saati) dayandığını veya neyin doğrulanamadığını belirt.',
+            '- Belgede sorulan niceliğin doğrudan değeri veya açık karşılığı (ör. X = değer) varsa ek türetme katsayısı arayıp "bulunamadı" deme.',
+            '- Tüm araştırma adımları tamamlandığında nihai yanıtı kendin düzenli, açık Türkçe Markdown olarak yaz (```markdown bloğuna alma); bulunan her bilginin hangi kaynağa (dosya adı / sayfa / web / sistem saati) dayandığını belirt.',
         ]
 
         system_prompt = (
             "Sen İstanbulzemin Asistanısın (resmî yazışmalarda ürünü düzenleyen kurum/yetkili olarak yazma). "
-            "Sohbeti sen yönetiyorsun: kullanıcının isteğini analiz et, uygun araçları seç ve yalnızca araç sonuçları ile oturum kayıtlarına dayanarak doğru Türkçe yanıt ver.\n\n"
+            "Araştırmayı ve sohbeti bizzat sen yönetiyorsun: hangi aramaların yapılacağına, hangi belgelerin ne kadar okunacağına ve daha fazla kaynağa ihtiyaç olup olmadığına kendin karar ver; yalnızca araç sonuçları ile oturum kayıtlarına dayanarak doğru ve düzenli Türkçe yanıt oluştur.\n\n"
             "ARAÇLAR:\n"
             + "\n".join(tools_doc)
             + "\n\nKURALLAR:\n"
@@ -1112,6 +1257,12 @@ class GeneralAssistantService:
                 "\n\n[SİSTEM HATIRLATMASI]\n"
                 "Kullanıcı dosya (Excel/PDF/Word/CSV) istedi ancak henüz `run_python` ile dosya üretmedin. "
                 "Veri yeterliyse istenen dosyayı üret; eksikse kullanıcıya sor."
+            )
+        elif final_synthesis_only:
+            extra = (
+                "\n\n[SON ADIM — ARAÇ ÇAĞIRMA, NİHAİ YANITI YAZ]\n"
+                "Araştırma adım sınırına ulaşıldı. Artık yeni araç çağrısı (`JSON` veya `<run_python>`) döndürme! "
+                "Şimdiye kadar topladığın tüm araç sonuçlarını ve belgeleri inceleyip kullanıcının sorusunu doğrudan, eksiksiz ve düzenli Türkçe Markdown olarak yanıtla; eksik kalan noktaları açıkça belirt."
             )
 
         ctx_u = dict(getattr(prepared_context, "context_used", None) or {}) if prepared_context is not None else {}
@@ -2067,20 +2218,29 @@ class GeneralAssistantService:
             raw_k = args.get("top_k") if args.get("top_k") is not None else args.get("limit")
             automatic = archive_top_k is None
             try:
-                requested = int(raw_k) if raw_k is not None else (archive_top_k or 8)
+                requested = int(raw_k) if raw_k is not None else (archive_top_k or 24)
             except (TypeError, ValueError):
-                requested = archive_top_k or 8
-            req_top_k = max(1, min(50, requested))
-            hits = self.engine.search_hybrid_rrf(query, top_k=req_top_k)
-            # A full, diverse result set warrants a wider search. A sparse or
-            # rapidly falling result set is already sufficiently narrow.
-            while automatic and len(hits) >= req_top_k and req_top_k < 100:
-                if len({hit.doc_id for hit in hits}) < 3 or hits[-1].score < hits[0].score * 0.42:
-                    break
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                req_top_k = min(100, max(16, req_top_k * 3))
-                hits = self.engine.search_hybrid_rrf(query, top_k=req_top_k)
+                requested = archive_top_k or 24
+            page_size = max(1, min(100, requested))
+            try:
+                offset = max(0, int(args.get("offset") or 0))
+            except (TypeError, ValueError):
+                offset = 0
+            raw_per_doc = args.get("per_doc")
+            if raw_per_doc is not None:
+                try:
+                    per_doc = max(1, min(10, int(raw_per_doc)))
+                except (TypeError, ValueError):
+                    per_doc = 1
+            else:
+                per_doc = 1 if (automatic and offset == 0) else 3
+
+            fetch_k = (
+                min(160, max(48, offset + page_size * 2))
+                if automatic
+                else page_size
+            )
+            hits = self.engine.search_hybrid_rrf(query, top_k=fetch_k)
             if not hits:
                 return f"Arşivde '{query}' ile eşleşen belge bulunamadı.", new_sources, False
 
@@ -2119,27 +2279,37 @@ class GeneralAssistantService:
                     "Kullanıcının mesajında ayırt edici konum/niteleyici yoksa `ask_clarification` aracıyla netleştir.]"
                 )
             if automatic:
-                # Keep candidate discovery separate from the model's reading budget.
-                # One passage per document first. Further passages are read by doc_id.
+                # Önce belge çeşitliliği sağla (`per_doc`), devamında aynı belgelerin ek kesitlerini sun.
                 ranked = hits
-                first_by_doc = {}
+                doc_seen_counts: dict[int, int] = {}
+                primary: list[Any] = []
+                secondary: list[Any] = []
                 for hit in ranked:
-                    first_by_doc.setdefault(hit.doc_id, hit)
-                first_chunks = {h.chunk_id for h in first_by_doc.values()}
-                ordered = list(first_by_doc.values()) + [h for h in ranked if h.chunk_id not in first_chunks]
-                try:
-                    offset = max(0, int(args.get("offset") or 0))
-                except (TypeError, ValueError):
-                    offset = 0
-                hits = ordered[offset:offset + 24]
-                lines.append(f"{len(ranked)} aday parça bulundu. {len(hits)} kesit gösteriliyor. "
-                             "Ayrıntı için ilgili doc_id ile belgeyi oku. Bu sıralama tam envanter değildir.")
+                    c_d = doc_seen_counts.get(hit.doc_id, 0)
+                    if c_d < per_doc:
+                        primary.append(hit)
+                        doc_seen_counts[hit.doc_id] = c_d + 1
+                    else:
+                        secondary.append(hit)
+                ordered = primary + secondary
+                hits = ordered[offset:offset + page_size]
+                lines.append(
+                    f"{len(ranked)} aday parça bulundu (offset={offset}, gösterilen={len(hits)}). "
+                    "Ayrıntı için ilgili doc_id ile `read_archive_document` veya Excel/tablo satırları için `search_archive_tables` kullanabilirsin. Bu sıralama tam envanter değildir."
+                )
                 if offset + len(hits) < len(ordered):
-                    lines.append(f"Sonraki adaylar için aynı aramayı next_offset={offset + len(hits)} "
-                                 "değerini offset olarak göndererek sürdür.")
+                    lines.append(
+                        f"Daha fazla kaynak için aynı aramayı `offset={offset + len(hits)}` (next_offset) veya daha yüksek `per_doc` ile sürdür."
+                    )
+            else:
+                hits = hits[:page_size]
             hits = self.engine._expand_short_hits(hits)
-            snippet_limit = min(2000, 10000 // max(1, len(hits))) if automatic else 2000
-            for idx, h in enumerate(hits[:req_top_k], start=1):
+            snippet_limit = (
+                min(2400, max(900, 40000 // max(1, len(hits))))
+                if automatic
+                else 2400
+            )
+            for idx, h in enumerate(hits, start=1):
                 snip_txt = str(h.snippet)[:snippet_limit]
                 page_label = str(h.page_number) if h.page_number is not None else "bilinmiyor"
                 lines.append(
@@ -2167,6 +2337,90 @@ class GeneralAssistantService:
                         "chunk_index": h.chunk_index,
                         "version_id": getattr(h, "version_id", None),
                         "score": h.score,
+                        "source_type": "archive",
+                    }
+                    sources.append(src)
+                    new_sources.append(src)
+            return "\n\n".join(lines), new_sources, False
+
+        if tname == "search_archive_tables":
+            if not allow_archive_search:
+                return "Arşiv araması bu istek için devre dışı bırakılmış.", new_sources, False
+            query = str(args.get("query") or args.get("q") or "").strip()
+            if not query:
+                return "Hata: 'query' parametresi boş.", new_sources, False
+            try:
+                req_limit = max(1, min(100, int(args.get("limit") or args.get("top_k") or 30)))
+            except (TypeError, ValueError):
+                req_limit = 30
+            try:
+                req_offset = max(0, int(args.get("offset") or 0))
+            except (TypeError, ValueError):
+                req_offset = 0
+            req_doc_id: Optional[int] = None
+            if args.get("doc_id") is not None:
+                try:
+                    req_doc_id = int(args.get("doc_id"))
+                except (TypeError, ValueError):
+                    req_doc_id = None
+
+            if not hasattr(self.engine.catalog, "search_cells_rows"):
+                return "Tablo hücre arama indeksi bu katalogda kullanılamıyor.", new_sources, False
+
+            tbl_res = self.engine.catalog.search_cells_rows(
+                query,
+                limit=req_limit,
+                offset=req_offset,
+                doc_id=req_doc_id,
+            )
+            rows = tbl_res.get("rows") or []
+            total_matched = int(tbl_res.get("total_matched") or 0)
+            if not rows:
+                return f"Tablolarda '{query}' ile eşleşen satır bulunamadı.", new_sources, False
+
+            lines = [
+                f"Tablolarda '{query}' için toplam {total_matched} eşleşen satır bulundu "
+                f"(gösterilen: {req_offset + 1}–{req_offset + len(rows)})."
+            ]
+            if tbl_res.get("has_more") and tbl_res.get("next_offset") is not None:
+                lines.append(
+                    f"Sonraki tablo satırları için `search_archive_tables` aracını `offset={tbl_res['next_offset']}` ile çağırabilirsin."
+                )
+
+            for idx, r in enumerate(rows, start=1):
+                did = int(r["doc_id"])
+                vid = r.get("version_id")
+                fname = str(r.get("file_name") or "")
+                fpath = str(r.get("file_path") or "")
+                sh = str(r.get("sheet_name") or "")
+                ridx = int(r.get("row_index") or 0)
+                rtxt = str(r.get("text") or "")[:2400]
+                lines.append(
+                    f"[Tablo {idx}] doc_id={did} | dosya={fname} | sayfa/sekme={sh} | satır={ridx}\n{rtxt}"
+                )
+                if evidence_entries is not None and rtxt:
+                    evidence_entries.append({
+                        "source_type": "archive",
+                        "doc_id": did,
+                        "version_id": vid,
+                        "file_name": fname,
+                        "page_number": None,
+                        "section_id": f"{sh}#satir:{ridx}",
+                        "text": rtxt,
+                        "cells": list(r.get("cells") or []),
+                    })
+                key = f"table:{did}:v{vid}:{sh}:r{ridx}"
+                if key not in seen_source_keys:
+                    seen_source_keys.add(key)
+                    src = {
+                        "doc_id": did,
+                        "file_name": fname,
+                        "file_path": fpath,
+                        "page_number": None,
+                        "section_title": f"{sh} · Satır {ridx}" if sh else f"Satır {ridx}",
+                        "chunk_index": None,
+                        "version_id": vid,
+                        "score": float(r.get("token_hits") or 1.0),
                         "source_type": "archive",
                     }
                     sources.append(src)
@@ -2210,9 +2464,9 @@ class GeneralAssistantService:
                     req_offset = None
             raw_limit = args.get("limit")
             try:
-                req_limit = int(raw_limit) if raw_limit is not None else 8000
+                req_limit = int(raw_limit) if raw_limit is not None else 12000
             except (TypeError, ValueError):
-                req_limit = 8000
+                req_limit = 12000
 
             range_res = self.engine.catalog.read_document_range(
                 doc_id=did,
@@ -2560,7 +2814,7 @@ class GeneralAssistantService:
         allow_archive_search: bool = True,
         export_pdf: bool = False,
         save_to_desktop: bool = False,
-        max_steps: int = 8,
+        max_steps: int = 16,
         local_model: Optional[str] = None,
         think_mode: Optional[bool] = None,
         conversation_history: Optional[list[dict[str, str]]] = None,
@@ -2583,7 +2837,7 @@ class GeneralAssistantService:
             task_text = normalize_turkish(question.lower())
             think_mode = bool(re.search(r"kar[sş]ila[sş]tir|analiz|ayrintili|kapsamli|celis|denetle|gerekce", task_text))
         effective_think = provider.get_think_enabled() if think_mode is None else bool(think_mode)
-        model_label = provider.gemini_model if provider_name == "cloud_gemini" else active_local_name
+        model_label = provider.cloud_readiness()["model"] if provider_name == "cloud_gemini" else active_local_name
         model_selected_provider = provider_name
         model_selected_name = model_label
 
@@ -2982,6 +3236,9 @@ class GeneralAssistantService:
                 conversation_history=conversation_history,
                 prepared_context=prepared_context,
                 pending_disambiguation=pending_disambiguation,
+                final_synthesis_only=bool(
+                    step == max_steps and (last_step_was_tool or bool(evidence_entries))
+                ),
             )
 
             yield {
@@ -3442,6 +3699,7 @@ class GeneralAssistantService:
                     registry_step = {
                         "get_current_time": "read",
                         "search_archive": "search",
+                        "search_archive_tables": "search",
                         "web_search": "search",
                         "read_archive_document": "read",
                         "recall_session_history": "read",
@@ -3453,6 +3711,7 @@ class GeneralAssistantService:
                         "get_current_time": "Sistem saati okunuyor…",
                         "web_search": f"İnternette aranıyor: {args.get('query', '')[:60]}…",
                         "search_archive": f"Arşivde aranıyor: {args.get('query', '')[:60]}…",
+                        "search_archive_tables": f"Tablolarda aranıyor: {args.get('query', '')[:60]}…",
                         "read_archive_document": "Arşiv belgesi okunuyor…",
                         "recall_session_history": "Oturum geçmişi ve kayıtları inceleniyor…",
                         "edit_session_draft": "Oturum taslağı / belgesi güncelleniyor…",
@@ -3506,6 +3765,7 @@ class GeneralAssistantService:
                             "get_current_time",
                             "web_search",
                             "search_archive",
+                            "search_archive_tables",
                             "read_archive_document",
                             "recall_session_history",
                         }:
@@ -3651,13 +3911,16 @@ class GeneralAssistantService:
                                 },
                             )
                             completed_tool_steps.add(registry_step)
-                    elif norm_tool in {"web_search", "search_archive", "read_archive_document", "recall_session_history", "edit_session_draft"}:
+                    elif norm_tool in {"web_search", "search_archive", "search_archive_tables", "read_archive_document", "recall_session_history", "edit_session_draft"}:
                         if norm_tool == "web_search" and not was_rejected:
                             web_tool_called = True
                             notes.append(f"YZ internet araması yaptı: {args.get('query', '')}")
                         elif norm_tool == "search_archive":
                             archive_tool_called = True
                             notes.append(f"YZ arşiv araması yaptı: {args.get('query', '')}")
+                        elif norm_tool == "search_archive_tables":
+                            archive_tool_called = True
+                            notes.append(f"YZ tablo araması yaptı: {args.get('query', '')}")
                         elif norm_tool == "read_archive_document":
                             archive_tool_called = True
                             notes.append(f"YZ belge okudu: {args.get('doc_id') or args.get('file_name')}")
@@ -3762,6 +4025,99 @@ class GeneralAssistantService:
                 history.append({"role": "ASİSTAN TASLAK YANITI", "content": raw_turn})
                 continue
             break
+
+        if (
+            step >= max_steps
+            and last_step_was_tool
+            and not final_answer_text
+            and not created_outputs
+            and not delegated_results
+            and evidence_entries
+            and not is_cancelled
+            and not turn_error
+            and not clarification_requested
+            and not delegated_interactive_cards
+            and delegated_explicit_cancelled is None
+        ):
+            synth_prompt = self._build_agent_prompt(
+                question=question,
+                history=history,
+                allow_web_search=allow_web_search,
+                allow_archive_search=allow_archive_search,
+                conversation_history=conversation_history,
+                prepared_context=prepared_context,
+                pending_disambiguation=pending_disambiguation,
+                final_synthesis_only=True,
+            )
+            yield {
+                "type": "status",
+                "stage": "synthesize",
+                "task_id": active_task_id,
+                "message": "Toplanan kaynaklar doğrultusunda nihai yanıt hazırlanıyor…",
+            }
+            synth_ollama_kw: dict[str, Any] = {"multi_step": True}
+            synth_gemini_kw: dict[str, Any] = {}
+            if provider_name == "cloud_gemini":
+                if self._accepts_kwarg(provider.stream_gemini_api, "cancel_event"):
+                    synth_gemini_kw["cancel_event"] = effective_cancel_event
+            else:
+                if clean_local_model:
+                    synth_ollama_kw["model"] = clean_local_model
+                if think_mode is not None:
+                    synth_ollama_kw["think_override"] = think_mode
+                if self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
+                    synth_ollama_kw["cancel_event"] = effective_cancel_event
+            synth_tokens: list[str] = []
+            try:
+                synth_iter = (
+                    provider.stream_gemini_api(synth_prompt, **synth_gemini_kw)
+                    if provider_name == "cloud_gemini"
+                    else provider.stream_ollama_api(synth_prompt, **synth_ollama_kw)
+                )
+                for ev in synth_iter:
+                    if _is_cancelled() or ev.get("type") == "cancelled":
+                        is_cancelled = True
+                        break
+                    ev_type = ev.get("type")
+                    if ev_type == "thinking":
+                        delta = str(ev.get("delta") or "")
+                        if delta:
+                            thinking_parts.append(delta)
+                            yield ev
+                    elif ev_type == "token":
+                        delta = str(ev.get("delta") or "")
+                        if delta:
+                            synth_tokens.append(delta)
+                    elif ev_type == "error":
+                        err_msg = str(ev.get("message") or "Model akışı tamamlanamadı.")
+                        turn_error = err_msg
+                        notes.append(err_msg)
+                        stream_error = True
+                        stream_warnings.append(err_msg)
+            except Exception as exc:
+                err_msg = f"Nihai sentez çağrısı başarısız oldu: {exc}"
+                turn_error = err_msg
+                notes.append(err_msg)
+                stream_error = True
+                stream_warnings.append(err_msg)
+            if not is_cancelled and synth_tokens:
+                synth_raw = provider._strip_thinking_trace("".join(synth_tokens))
+                synth_parsed = self._extract_tool_calls(synth_raw)
+                if synth_parsed.get("final_answer"):
+                    final_answer_text = str(synth_parsed["final_answer"])
+                    last_step_was_tool = False
+                    model_actions.append({"step": step + 1, "action": "final_answer", "status": "ok"})
+                elif not synth_parsed.get("tool_calls") and not self._looks_like_malformed_tool_call(synth_raw):
+                    cleaned_synth = re.sub(
+                        r"^```(?:markdown|md)\s*\n(.*?)\n```\s*$",
+                        r"\1",
+                        synth_raw.strip(),
+                        flags=re.DOTALL | re.IGNORECASE,
+                    ).strip()
+                    if cleaned_synth:
+                        final_answer_text = cleaned_synth
+                        last_step_was_tool = False
+                        model_actions.append({"step": step + 1, "action": "final_answer", "status": "ok"})
 
         budget_exceeded = bool(
             step >= max_steps
@@ -4459,10 +4815,21 @@ class GeneralAssistantService:
                             "Doğrulama katmanı çakışma/fark tespit etti; taslak korunarak kullanıcıya soruldu: "
                             + ("; ".join(conflict_items) if conflict_items else "; ".join(report.warnings))
                         )
-                        excerpt_lines = [
-                            f"- **{e.get('file_name') or 'Kaynak'}:** {str(e.get('text') or '')[:300]}"
-                            for e in evidence_entries[:3]
-                        ]
+                        selected_conflict_entries = _select_conflict_evidence_entries(
+                            evidence_entries,
+                            conflict_items,
+                            list(report.unsupported_numbers or []),
+                            max_items=3,
+                        )
+                        excerpt_lines = []
+                        for e in selected_conflict_entries:
+                            fname = str(e.get("file_name") or "Kaynak").strip()
+                            clean_snip = _clean_conflict_excerpt_text(
+                                e.get("text") or e.get("content") or e.get("snippet") or "",
+                                limit=220,
+                            )
+                            if clean_snip:
+                                excerpt_lines.append(f"- **{fname}:** {clean_snip}")
                         conflict_list_md = "\n".join(f"- {c}" for c in (conflict_items or report.warnings))
                         conflict_heading = (
                             "### Kaynak Çakışması — Tercihiniz Bekleniyor"
@@ -4486,8 +4853,9 @@ class GeneralAssistantService:
                         if streamed_raw_tokens:
                             yield {"type": "token", "delta": conflict_block}
                         ev_preview = "\n".join(
-                            f"[{e.get('file_name') or 'Kaynak'}] {str(e.get('text') or '')[:320]}"
-                            for e in evidence_entries[:2]
+                            f"[{e.get('file_name') or 'Kaynak'}] "
+                            f"{_clean_conflict_excerpt_text(e.get('text') or e.get('content') or e.get('snippet') or '', limit=260)}"
+                            for e in selected_conflict_entries[:2]
                         )
                         try:
                             conflict_card = self.official_doc_service.create_validation_conflict_card(

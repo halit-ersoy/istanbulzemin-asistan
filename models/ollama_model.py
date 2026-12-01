@@ -36,6 +36,10 @@ class LocalModelCancelled(RuntimeError):
     """Active generation aborted by cooperative stop signal."""
 
 
+class OperationPausedError(InterruptedError):
+    """Arşiv işlemi veya embedding akışı kullanıcı isteğiyle duraklatıldı."""
+
+
 class OllamaModel:
     """Yerel Ollama sunucusuyla iletişim ve çevrimdışı yedek (fallback) embedding katmanı."""
 
@@ -61,6 +65,8 @@ class OllamaModel:
         self.vector_dim = vector_dim
         self.timeout_sec = timeout_sec
         self.deep_think_enabled: bool = False
+        self.embedding_device: str = (os.getenv("ISTANBULZEMIN_EMBEDDING_DEVICE", "auto") or "auto").strip().lower()
+        self.llm_device: str = (os.getenv("ISTANBULZEMIN_DEEP_ANALYSIS_DEVICE", "auto") or "auto").strip().lower()
         self.expected_model_digest: Optional[str] = (
             str(expected_model_digest).strip() if expected_model_digest and str(expected_model_digest).strip() else None
         )
@@ -75,6 +81,17 @@ class OllamaModel:
         self._model_ctx_cache: dict[str, int] = {}
         self._stop_check_local = threading.local()
         self._stream_progress_local = threading.local()
+        self._interactive_cond = threading.Condition()
+        self._interactive_query_depth: int = 0
+
+    @staticmethod
+    def device_to_num_gpu(device: Optional[str]) -> Optional[int]:
+        clean = str(device or "auto").strip().lower()
+        if clean == "cpu":
+            return 0
+        if clean in {"gpu", "cuda"}:
+            return 999
+        return None
 
     @contextmanager
     def bind_stop_check(self, stop_fn: Optional[Callable[[], bool]]):
@@ -93,6 +110,18 @@ class OllamaModel:
             yield
         finally:
             self._stream_progress_local.fn = prev
+
+    @contextmanager
+    def interactive_query_priority(self) -> Iterator[None]:
+        """Kaynak araştırması ve sohbet sorgularının arka plan vektörleme ile çakışmadan öncelik almasını sağlar."""
+        with self._interactive_cond:
+            self._interactive_query_depth += 1
+        try:
+            yield
+        finally:
+            with self._interactive_cond:
+                self._interactive_query_depth = max(0, self._interactive_query_depth - 1)
+                self._interactive_cond.notify_all()
 
     @staticmethod
     def is_embeddinggemma2_model(model_name: Optional[str]) -> bool:
@@ -561,26 +590,63 @@ class OllamaModel:
         batch_size: int = 64,
         input_role: str = "document",
         titles: Optional[Sequence[Optional[str]]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> tuple[list[list[float]], str]:
         """Metin listesi için toplu yoğun vektör üretir; model yoksa deterministik hash yedeğine düşer."""
         if not texts:
             return [], "none"
 
+        def _check_pause() -> None:
+            if cancel_check is not None and cancel_check():
+                raise OperationPausedError("Arşiv işlemi kullanıcı tarafından duraklatıldı.")
+
+        def _yield_for_interactive_query() -> None:
+            _check_pause()
+            if cancel_check is None:
+                return
+            cond = getattr(self, "_interactive_cond", None)
+            if cond is None:
+                return
+            if getattr(self, "_interactive_query_depth", 0) <= 0:
+                return
+            with cond:
+                deadline = time.monotonic() + 2.5
+                while getattr(self, "_interactive_query_depth", 0) > 0:
+                    _check_pause()
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    cond.wait(timeout=min(0.15, rem))
+
+        _check_pause()
+
         if use_remote_if_available and self.is_available():
             try:
                 all_vectors: list[list[float]] = []
                 safe_batch = max(1, batch_size)
+                if cancel_check is not None:
+                    safe_batch = min(safe_batch, 8)
                 expected_dim: Optional[int] = None
                 keep_alive = os.getenv("ISTANBULZEMIN_OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
                 prepared_inputs = self.format_embedding_inputs(texts, input_role=input_role, titles=titles)
+                emb_num_gpu = self.device_to_num_gpu(getattr(self, "embedding_device", "auto"))
+
                 def _embed_chunk(chunk_items: list[str]) -> list[list[float]]:
                     nonlocal expected_dim
                     last_err: Optional[Exception] = None
                     for attempt in range(2):
+                        _check_pause()
                         try:
+                            embed_payload: dict[str, Any] = {
+                                "model": self.embedding_model,
+                                "input": chunk_items,
+                                "keep_alive": keep_alive,
+                            }
+                            if emb_num_gpu is not None:
+                                embed_payload["options"] = {"num_gpu": emb_num_gpu}
                             resp = httpx.post(
                                 f"{self.base_url}/api/embed",
-                                json={"model": self.embedding_model, "input": chunk_items, "keep_alive": keep_alive},
+                                json=embed_payload,
                                 timeout=httpx.Timeout(self.timeout_sec, connect=5.0),
                                 trust_env=False,
                             )
@@ -603,9 +669,17 @@ class OllamaModel:
                             if resp.status_code == 404 and "model" not in resp.text.lower():
                                 out_vecs: list[list[float]] = []
                                 for item in chunk_items:
+                                    _check_pause()
+                                    single_payload: dict[str, Any] = {
+                                        "model": self.embedding_model,
+                                        "prompt": item,
+                                        "keep_alive": keep_alive,
+                                    }
+                                    if emb_num_gpu is not None:
+                                        single_payload["options"] = {"num_gpu": emb_num_gpu}
                                     single = httpx.post(
                                         f"{self.base_url}/api/embeddings",
-                                        json={"model": self.embedding_model, "prompt": item, "keep_alive": keep_alive},
+                                        json=single_payload,
                                         timeout=httpx.Timeout(self.timeout_sec, connect=5.0),
                                         trust_env=False,
                                     )
@@ -619,6 +693,8 @@ class OllamaModel:
                                     out_vecs.append(float_vec)
                                 return out_vecs
                             last_err = ValueError(f"Ollama embed HTTP {resp.status_code}: {resp.text[:200]}")
+                        except OperationPausedError:
+                            raise
                         except Exception as exc:
                             last_err = exc
                     if len(chunk_items) > 16:
@@ -627,23 +703,29 @@ class OllamaModel:
                     if len(chunk_items) > 1:
                         out_vecs = []
                         for single_item in chunk_items:
+                            _check_pause()
                             out_vecs.extend(_embed_chunk([single_item]))
                         return out_vecs
                     raise last_err or ValueError("Ollama embed başarısız.")
 
                 for start in range(0, len(prepared_inputs), safe_batch):
+                    _yield_for_interactive_query()
                     chunk = prepared_inputs[start:start + safe_batch]
                     all_vectors.extend(_embed_chunk(chunk))
 
+                _check_pause()
                 if len(all_vectors) == len(texts):
                     self.last_embedding_dim = len(all_vectors[0]) if all_vectors else None
                     self.last_embed_model_used = self.embedding_model
                     self.last_embed_model_digest = self.get_live_embedding_digest()
                     self.last_embed_used_fallback = False
                     return all_vectors, self.embedding_model
+            except OperationPausedError:
+                raise
             except Exception:
                 pass
 
+        _check_pause()
         fallback_label = f"deterministic-hash-{self.vector_dim}"
         self.last_embed_model_used = fallback_label
         self.last_embed_model_digest = None
@@ -659,6 +741,7 @@ class OllamaModel:
         use_remote_if_available: bool = True,
         input_role: str = "document",
         title: Optional[str] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> list[float]:
         """Metin için yoğun vektör üretir; Ollama/embedding modeli kapalıysa deterministik n-gram hashing vektörü döner."""
         if self.is_embeddinggemma2_model(self.embedding_model):
@@ -668,9 +751,15 @@ class OllamaModel:
                 batch_size=1,
                 input_role=input_role,
                 titles=[title] if title is not None else None,
+                cancel_check=cancel_check,
             )
         else:
-            vectors, model_used = self.embed_texts([text], use_remote_if_available=use_remote_if_available, batch_size=1)
+            vectors, model_used = self.embed_texts(
+                [text],
+                use_remote_if_available=use_remote_if_available,
+                batch_size=1,
+                cancel_check=cancel_check,
+            )
         self.last_embed_model_used = model_used
         self.last_embed_used_fallback = str(model_used or "").startswith("deterministic-hash-")
         return vectors[0]
@@ -1146,6 +1235,16 @@ class OllamaModel:
             stream_progress_fn = getattr(self._stream_progress_local, "fn", None)
             if stop_fn is not None and stop_fn():
                 raise LocalModelCancelled("Analiz durduruldu; tamamlanan parçalar korundu.")
+            llm_options: dict[str, Any] = {
+                "temperature": 0.35 if use_think else 0,
+                "repeat_penalty": 1.12,
+                "repeat_last_n": 128,
+                "num_ctx": num_ctx,
+                "num_predict": num_predict,
+            }
+            llm_num_gpu = self.device_to_num_gpu(getattr(self, "llm_device", "auto"))
+            if llm_num_gpu is not None:
+                llm_options["num_gpu"] = llm_num_gpu
             payload = {
                 "model": self.llm_model,
                 "prompt": prompt,
@@ -1154,13 +1253,7 @@ class OllamaModel:
                 "stream": False,
                 "think": use_think,
                 "keep_alive": keep_alive,
-                "options": {
-                    "temperature": 0.35 if use_think else 0,
-                    "repeat_penalty": 1.12,
-                    "repeat_last_n": 128,
-                    "num_ctx": num_ctx,
-                    "num_predict": num_predict,
-                },
+                "options": llm_options,
             }
             if stop_fn is not None and httpx.post is _ORIGINAL_HTTPX_POST:
                 stream_payload = dict(payload, stream=True)
