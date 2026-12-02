@@ -920,28 +920,46 @@ class ProviderModel:
         self.last_cloud_error = "Antigravity CLI boş yanıt döndü."
         return None
 
-    def _dispatch_gemini(self, prompt: str, api_key: Optional[str] = None) -> Optional[str]:
+    def _dispatch_gemini(
+        self,
+        prompt: str,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> Optional[str]:
         """Yapılandırılan arka uca göre Gemini REST API veya Antigravity CLI çağrısını yönlendirir."""
         self.last_cloud_backend = None
         key = api_key or self.gemini_api_key or os.getenv("GEMINI_API_KEY")
+        clean_model = str(model or "").strip() or None
+
+        if clean_model:
+            low_m = clean_model.lower()
+            if low_m.startswith("gemini-") and key and self.gemini_backend != "antigravity_cli":
+                return self._call_gemini_rest(prompt, key=key, model=clean_model)
+            if (low_m.startswith("gemini ") or "(" in clean_model) and self.gemini_backend != "rest":
+                return self._call_antigravity_cli(prompt, model=clean_model)
 
         if self.gemini_backend == "rest":
             if not key:
                 self.last_cloud_error = "GEMINI_API_KEY tanımlı değil."
                 return None
-            return self._call_gemini_rest(prompt, key=key)
+            return self._call_gemini_rest(prompt, key=key, model=clean_model)
 
         if self.gemini_backend == "antigravity_cli":
-            return self._call_antigravity_cli(prompt)
+            return self._call_antigravity_cli(prompt, model=clean_model)
 
         # auto: REST API anahtarı varsa önce REST API; yoksa Antigravity CLI
         if key:
-            return self._call_gemini_rest(prompt, key=key)
-        return self._call_antigravity_cli(prompt)
+            return self._call_gemini_rest(prompt, key=key, model=clean_model)
+        return self._call_antigravity_cli(prompt, model=clean_model)
 
-    def call_gemini_api(self, prompt: str, api_key: Optional[str] = None) -> Optional[str]:
+    def call_gemini_api(
+        self,
+        prompt: str,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> Optional[str]:
         """Google Gemini cevabı üretir (GEMINI_API_KEY REST API veya Antigravity CLI `agy.exe`)."""
-        return self._dispatch_gemini(prompt, api_key=api_key)
+        return self._dispatch_gemini(prompt, api_key=api_key, model=model)
 
     @staticmethod
     def _strip_thinking_trace(text: str) -> str:

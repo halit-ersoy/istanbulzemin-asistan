@@ -111,6 +111,7 @@ const titles = {
  'archive-ops':['Arşiv işlemleri','Arşiv işlemleri','Yeni ve güncellenen belgelerin durumunu izleyin.'],
  jobs:['Derin analiz','Derin analiz','Belgelerin hazırlanmasını başlatın veya ilerlemeyi takip edin.'],
  analytics:['Veri analizi','Veri analizi','Hesaplamaları seçtiğiniz çalışma sayfası ve sütunla sınırlandırın.'],
+ mail:['E-posta Asistanı','Otomatik E-posta Asistanı','Gelen mailleri belge arşivi ve yazışma belleğiyle yanıtlayın veya otomatik modda çalıştırın.'],
  hardware:['Donanım ve birimler','Donanım taraması ve işlem birimleri','Sistem kaynaklarını tarayın ve her işlem için CPU veya GPU birimini ayrı ayrı seçin.'],
  security:['Erişim ve gizlilik','Erişim ve gizlilik','Arşiv sınırları, yerel işleme ve bulut aktarım politikasını inceleyin.'],
  quality:['Kalite ve yedekleme','Kalite ve yedekleme','Doğrulama durumunu takip edin ve katalog yedeği oluşturun.']
@@ -771,6 +772,7 @@ function syncLocalModelUI(info={}){
  const thinkStatus=$('overview-think-status');
  if(thinkStatus)thinkStatus.textContent='Göreve göre';
  syncJobsModelUI(info,false);
+ if(typeof syncMailModelSelectors==='function')syncMailModelSelectors();
  if($('model-manager-dialog')?.open)renderInstalledModelsList();
 }
 function syncJobsModelUI(info={}, isJobsEndpoint=false){
@@ -1029,22 +1031,50 @@ async function refreshLocalModelsList(){
  renderInstalledModelsList();
  return data;
 }
-async function openModelManager(){
+function setMailModelSettingsFeedback(message, isError=false){
+ const el=$('mail-model-settings-feedback');
+ if(!el)return;
+ if(!message){el.hidden=true;el.textContent='';el.classList.remove('is-error');return;}
+ el.hidden=false;
+ el.textContent=message;
+ el.classList.toggle('is-error',Boolean(isError));
+}
+async function loadMailDraftModelPreference(){
+ if(!canAccessArchive())return '';
+ const res=await api('/api/mail/model');
+ mailState.defaultDraftModel=String(res?.default_draft_model||'');
+ if(typeof syncMailModelSelectors==='function')syncMailModelSelectors();
+ return mailState.defaultDraftModel;
+}
+async function openModelManager(options={}){
  if(!canAccessArchive()){
   openAuthDialog('Model yönetimi ve bulut ayarları için giriş yapın.');
   return;
  }
  const dlg=$('model-manager-dialog');
  if(!dlg)return;
- if(!dlg.open)dlg.showModal();
+ if(!dlg.open){
+  dlg.showModal();
+  dlg.querySelector('.management-content').scrollTop=0;
+ }
  setCloudFeedback('');
+ setMailModelSettingsFeedback('');
  renderCloudManagerState(state.cloudInfo||{});
  renderInstalledModelsList();
+ if(typeof syncMailModelSelectors==='function')syncMailModelSelectors();
+ const mailCard=$('mail-model-settings-card');
+ if(mailCard)mailCard.classList.toggle('is-highlighted',options?.focusSection==='mail-draft-model');
  try{
   await Promise.all([
    refreshLocalModelsList(),
-   refreshCloudModelsSettings({probe:true})
+   refreshCloudModelsSettings({probe:true}),
+   loadMailDraftModelPreference().catch(()=>null)
   ]);
+  if(options?.focusSection==='mail-draft-model'){
+   const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+   mailCard?.scrollIntoView({behavior:reduced?'instant':'smooth',block:'center'});
+   $('mail-draft-model-select')?.focus({preventScroll:true});
+  }
  }catch(err){notice(err.message,true);}
 }
 function closeModelManager(){
@@ -1189,7 +1219,7 @@ async function api(path, body, method){
  }
  return data;
 }
-const ARCHIVE_GATED_VIEWS=new Set(['overview','archive','archive-ops','jobs','analytics','hardware','security','quality']);
+const ARCHIVE_GATED_VIEWS=new Set(['overview','archive','archive-ops','jobs','analytics','mail','hardware','security','quality']);
 function isAuthenticatedUser(){
  return Boolean(!state.auth?.auth_enforced||state.auth?.authenticated);
 }
@@ -1281,7 +1311,10 @@ function openProfileDialog(){
  if(newPw)newPw.value='';
  if(confPw)confPw.value='';
  setInlineFeedback($('profile-pw-feedback'),'');
- if(!dlg.open)dlg.showModal();
+ if(!dlg.open){
+  $('profile-password-details').open=false;
+  dlg.showModal();
+ }
 }
 function closeProfileDialog(){
  const dlg=$('profile-dialog');
@@ -1312,10 +1345,11 @@ function applyPermissionUI(){
  if(topAvatar){topAvatar.textContent=initials;topAvatar.hidden=!isAuth;}
  if(topIcon)topIcon.toggleAttribute('hidden',isAuth);
 
- const accTitle=$('settings-account-title'),accSub=$('settings-account-sub'),accAdminBtn=$('settings-admin-btn');
+ const accTitle=$('settings-account-title'),accSub=$('settings-account-sub'),accAdminBtn=$('settings-admin-btn'),accAdminOauthBtn=$('settings-admin-oauth-btn');
  if(accTitle)accTitle.textContent=isAuth?'Hesabım ve Şifre':'Oturum Aç';
  if(accSub)accSub.textContent=isAuth?`${user.full_name||user.email} (${roleLabel})`:'Anonim · Yalnız Sohbet';
  if(accAdminBtn)accAdminBtn.hidden=!adminOk;
+ if(accAdminOauthBtn)accAdminOauthBtn.hidden=!adminOk;
 
  document.querySelectorAll('[data-view], [data-go]').forEach(el=>{
   const target=el.dataset.view||el.dataset.go;
@@ -1330,6 +1364,17 @@ function applyPermissionUI(){
   if(!archiveOk)mmBtn.title='Model yönetimi için giriş yapın';
   else mmBtn.removeAttribute('title');
  }
+ const mmMailBtn=$('settings-mail-model-btn');
+ if(mmMailBtn){
+  mmMailBtn.classList.toggle('is-locked',!archiveOk);
+  if(!archiveOk)mmMailBtn.title='E-posta yanıt modeli seçimi için giriş yapın';
+  else mmMailBtn.removeAttribute('title');
+ }
+ if(!archiveOk&&$('settings-mail-model-sub')){
+  $('settings-mail-model-sub').textContent='Giriş gerektirir';
+ }else if(typeof syncMailModelSelectors==='function'&&typeof mailState!=='undefined'){
+  syncMailModelSelectors();
+ }
  document.querySelectorAll('.model-picker-manage-btn').forEach(btn=>{
   btn.classList.toggle('is-locked',!archiveOk);
  });
@@ -1337,6 +1382,12 @@ function applyPermissionUI(){
  if(connEl&&!archiveOk){
   connEl.textContent='Anonim Mod';
   connEl.dataset.state='connected';
+ }
+ if(typeof renderGoogleOAuthConfig==='function'&&typeof mailState!=='undefined'){
+  renderGoogleOAuthConfig(mailState.googleOAuth);
+ }
+ if(typeof updateMailProviderFields==='function'){
+  updateMailProviderFields();
  }
 }
 async function loadAuthState(){
@@ -1396,6 +1447,7 @@ async function switchAccountCleanly({forceView='research'}={}){
  state.attachedFiles=[];
  state.adminUsers=[];
  state.adminChats=[];
+ if(typeof resetMailAssistantState==='function')resetMailAssistantState();
  setInspectionMode(null);
  renderComposerAttachments();
  startNewChat({focus:false});
@@ -1489,13 +1541,22 @@ async function handleLogoutClick(){
  }
 }
 function switchAdminTab(tabName){
- const isChats=tabName==='chats';
- const usersBtn=$('admin-tab-users-btn'),chatsBtn=$('admin-tab-chats-btn');
- const usersPanel=$('admin-panel-users'),chatsPanel=$('admin-panel-chats');
- if(usersBtn){usersBtn.classList.toggle('is-active',!isChats);usersBtn.setAttribute('aria-selected',String(!isChats));}
- if(chatsBtn){chatsBtn.classList.toggle('is-active',isChats);chatsBtn.setAttribute('aria-selected',String(isChats));}
- if(usersPanel)usersPanel.hidden=isChats;
- if(chatsPanel)chatsPanel.hidden=!isChats;
+ const valid=['users','chats','oauth'].includes(tabName)?tabName:'users';
+ const map={
+  users:{btn:$('admin-tab-users-btn'),panel:$('admin-panel-users')},
+  chats:{btn:$('admin-tab-chats-btn'),panel:$('admin-panel-chats')},
+  oauth:{btn:$('admin-tab-oauth-btn'),panel:$('admin-panel-oauth')}
+ };
+ Object.entries(map).forEach(([key,pair])=>{
+  const isAct=key===valid;
+  if(pair.btn){
+   pair.btn.classList.toggle('is-active',isAct);
+   pair.btn.setAttribute('aria-selected',String(isAct));
+   pair.btn.tabIndex=isAct?0:-1;
+  }
+  if(pair.panel)pair.panel.hidden=!isAct;
+ });
+ $('admin-dialog').querySelector('.management-content').scrollTop=0;
 }
 function syncAdminChatUserFilter(){
  const sel=$('admin-chats-user-filter');
@@ -1716,6 +1777,13 @@ async function loadAdminChats(){
  renderAdminChatsList();
  return state.adminChats;
 }
+async function loadAdminOAuthConfig(){
+ if(!isAdminUser())return null;
+ const cfg=await api('/api/mail/google/oauth/config');
+ mailState.googleOAuth=cfg;
+ renderGoogleOAuthConfig(cfg);
+ return cfg;
+}
 async function openAdminDialog(tab='users'){
  if(!isAdminUser()){
   openAuthDialog('Yönetici paneli yalnızca yönetici yetkisiyle açılabilir.');
@@ -1730,10 +1798,15 @@ async function openAdminDialog(tab='users'){
  if(!dlg)return;
  switchAdminTab(tab);
  setInlineFeedback($('admin-user-feedback'),'');
+ setInlineFeedback($('mail-google-admin-feedback'),'');
  if(!dlg.open)dlg.showModal();
  await loadAdminUsers().catch(err=>notice(err.message,true));
  if(tab==='chats'){
   await loadAdminChats().catch(err=>notice(err.message,true));
+ }else if(tab==='oauth'){
+  await loadAdminOAuthConfig().catch(err=>setInlineFeedback($('mail-google-admin-feedback'),err.message,'error'));
+ }else{
+  loadAdminOAuthConfig().catch(()=>{});
  }
 }
 async function openAdminInspectChat(sessionId){
@@ -1779,13 +1852,38 @@ async function bootstrapApp(){
   dismissAppSplash();
  }
 }
-function show(view){if(!titles[view])view='research';if(ARCHIVE_GATED_VIEWS.has(view)&&!canAccessArchive()){openAuthDialog('Belge ve arşiv bölümüne erişmek için giriş yapın.');if(document.body.dataset.screen!=='research')show('research');return;}document.body.dataset.screen=view;document.querySelectorAll('[data-panel]').forEach(x=>x.hidden=x.dataset.panel!==view);document.querySelectorAll('[data-view]').forEach(x=>{const active=x.dataset.view===view;x.classList.toggle('active',active);if(active)x.setAttribute('aria-current','page');else x.removeAttribute('aria-current');});const [crumb,title,description]=titles[view];$('breadcrumb').textContent=crumb;$('page-title').textContent=title;$('page-description').textContent=description;location.hash=view;renderLiveActivityBanner();if(view==='archive-ops'&&typeof refreshArchiveOperations==='function'){refreshArchiveOperations().catch(()=>{});}if(view==='jobs'&&typeof refreshJobs==='function'){refreshJobs().catch(()=>{});refreshJobsModelPreview().catch(()=>{});}if(view==='hardware'&&typeof refreshHardwareAndCompute==='function'){refreshHardwareAndCompute(false).catch(()=>{});}}
+function show(view){if(!titles[view])view='research';if(ARCHIVE_GATED_VIEWS.has(view)&&!canAccessArchive()){openAuthDialog('Belge ve arşiv bölümüne erişmek için giriş yapın.');if(document.body.dataset.screen!=='research')show('research');return;}document.body.dataset.screen=view;document.querySelectorAll('[data-panel]').forEach(x=>x.hidden=x.dataset.panel!==view);document.querySelectorAll('[data-view]').forEach(x=>{const active=x.dataset.view===view;x.classList.toggle('active',active);if(active)x.setAttribute('aria-current','page');else x.removeAttribute('aria-current');});const [crumb,title,description]=titles[view];$('breadcrumb').textContent=crumb;$('page-title').textContent=title;$('page-description').textContent=description;location.hash=view;renderLiveActivityBanner();if(view==='archive-ops'&&typeof refreshArchiveOperations==='function'){refreshArchiveOperations().catch(()=>{});}if(view==='jobs'&&typeof refreshJobs==='function'){refreshJobs().catch(()=>{});refreshJobsModelPreview().catch(()=>{});}if(view==='hardware'&&typeof refreshHardwareAndCompute==='function'){refreshHardwareAndCompute(false).catch(()=>{});}if(view==='mail')refreshMailFromControls();}
 const health={healthy:'Sağlıklı',partial_ocr:'OCR gerekli',empty:'Boş',corrupted:'Bozuk',encrypted:'Şifreli',unsupported:'Desteklenmiyor',access_denied:'Erişim yok'};
 const confidentiality={internal:'Kurum içi',public:'Açık',confidential:'Gizli'};
 function cell(text){const td=document.createElement('td');td.textContent=text;return td;}
 function docRow(doc){const row=document.createElement('tr');const name=cell('');const title=document.createElement('span');title.textContent=doc.file_name;const open=document.createElement('button');open.type='button';open.className='text-button';open.append(title);open.addEventListener('click',()=>openSource(doc.id));const symbol=document.createElement('span');symbol.className='doc-symbol';symbol.setAttribute('aria-hidden','true');symbol.textContent=String(doc.extension||doc.category||'DOC').replace('.','').toUpperCase().slice(0,4);const group=document.createElement('div');group.className='doc-name';group.append(symbol,open);name.append(group);const detail=document.createElement('small');const isActPending=Boolean(doc.activation_pending||doc.vector_status==='activation_pending');const idxLabel=isActPending?(doc.searchable_version_id?'Etkinleştirme bekleniyor (önceki sürüm aranabilir)':'Etkinleştirme bekleniyor'):(doc.is_indexed?'İndeksli':'İndekslenmedi');detail.textContent=`#${doc.id} · ${idxLabel}`;name.append(detail);name.title=doc.file_path;row.append(name,cell(String(doc.category).toUpperCase()),cell(number(Math.round(doc.size_bytes/1024))+' KB'));for(const [value,label,style] of [[doc.health_status,health[doc.health_status]||doc.health_status,doc.health_status==='healthy'?'ok':'warn'],[doc.confidentiality,confidentiality[doc.confidentiality]||doc.confidentiality,doc.confidentiality==='confidential'?'secret':'']]){const td=cell('');const badge=document.createElement('span');badge.className='badge '+style;badge.textContent=label;td.append(badge);if(value===doc.health_status)td.title=doc.status_detail||'';row.append(td);}return row;}
-function renderRows(target,docs){target.replaceChildren();if(!docs.length){const row=document.createElement('tr');const td=cell('Gösterilecek belge bulunamadı.');td.colSpan=5;row.append(td);target.append(row);}else docs.forEach(d=>target.append(docRow(d)));}
-function renderDocuments(){const query=$('doc-filter').value.toLocaleLowerCase('tr-TR');const docs=state.documents.filter(d=>(d.file_name||'').toLocaleLowerCase('tr-TR').includes(query)&&(!$('problem-only').checked||d.health_status!=='healthy'));const max=Math.max(0,Math.ceil(docs.length/25)-1);state.page=Math.min(state.page,max);renderRows($('all-docs'),docs.slice(state.page*25,(state.page+1)*25));renderRows($('recent-docs'),state.documents.slice(-5).reverse());$('doc-count').textContent=`${number(docs.length)} belge · Sayfa ${state.page+1} / ${max+1}`;$('prev-page').disabled=state.page===0;$('next-page').disabled=state.page>=max;}
+function renderRows(target,docs,emptyMessage='Gösterilecek belge bulunamadı.'){
+ target.replaceChildren();
+ if(!docs.length){
+  const row=document.createElement('tr');
+  const td=cell(emptyMessage);
+  td.colSpan=5;
+  row.append(td);
+  target.append(row);
+ }else docs.forEach(d=>target.append(docRow(d)));
+}
+function renderDocuments(){
+ const query=$('doc-filter').value.trim().toLocaleLowerCase('tr-TR');
+ const problemOnly=$('problem-only').checked;
+ const docs=state.documents.filter(d=>(d.file_name||'').toLocaleLowerCase('tr-TR').includes(query)&&(!problemOnly||d.health_status!=='healthy'));
+ const pageCount=Math.max(1,Math.ceil(docs.length/25));
+ state.page=Math.min(state.page,pageCount-1);
+ const emptyMessage=query||problemOnly?'Bu filtreye uyan belge bulunamadı.':'Arşivde henüz belge yok. Bir klasör tarayarak belge ekleyebilirsiniz.';
+ renderRows($('all-docs'),docs.slice(state.page*25,(state.page+1)*25),emptyMessage);
+ renderRows($('recent-docs'),state.documents.slice(-5).reverse());
+ const count=$('doc-count');
+ const countLabel=number(docs.length)+' belge';
+ if(count.textContent!==countLabel)count.textContent=countLabel;
+ $('archive-page-count').textContent='Sayfa '+(state.page+1)+' / '+pageCount;
+ $('archive-pagination').hidden=pageCount===1;
+ $('prev-page').disabled=state.page===0;
+ $('next-page').disabled=state.page===pageCount-1;
+}
 
 const liveBannerState={opsData:null,jobsData:null,targetView:'archive-ops'};
 const liveStreamState={connected:false,abortController:null,retryMs:1000,reconnectTimer:null,lastDocSyncAt:0,lastDocKey:''};
@@ -2345,7 +2443,7 @@ function syncScanComputeSelects(compute){
  if(embSel&&compute.embedding_device)embSel.value=compute.embedding_device;
  if(pdfSel&&compute.pdf_backend)pdfSel.value=compute.pdf_backend;
 }
-async function refresh(){if(state.busy)return;state.busy=true;const refreshBtn=$('refresh');refreshBtn.disabled=true;const connEl=$('connection');try{const [status,docs]=await Promise.all([api('/api/status'),api('/api/archive/documents')]);state.documents=docs;document.querySelectorAll('[data-stat]').forEach(el=>el.textContent=number(status.catalog[el.dataset.stat]));$('ollama-status').textContent=status.ollama_online?`Bağlı (${status.research_model||'yerel'})`:'Çevrimdışı';syncLocalModelUI(status);syncScanComputeSelects(status.compute);const cp=status.cloud_provider||{};const backendNames={antigravity_cli:'Komut Satırı',gemini_rest_api:'Doğrudan API',none:'Hazır değil'};const cpLabel=backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';const fullUnrestricted=Boolean(status.allow_cloud_for_confidential&&status.allow_cloud_for_internal);const permScope=fullUnrestricted?'Tam yetkili (Gizlilik kısıtı yok)':(status.allow_cloud_for_confidential?'Tam izinli (Kurum içi + Gizli)':'Kurum içi izinli');$('cloud-policy-detail').textContent=fullUnrestricted?'Gizlilik kısıtlaması kapalı: Yerel ve bulut modeller arşivdeki tüm belge, tablo ve içerikleri eksiksiz işleyebilir.':status.allow_cloud_for_internal?'Kurum içi içerik için bulut aktarımı açık. Gizli belgeler ve tespit edilen kişisel veriler yerel modele yönlendirilir.':'Kurum içi ve gizli içerik için bulut aktarımı kapalı. Açık belgeler, seçtiğiniz yönteme göre bulutta işlenebilir.';$('cloud-status').textContent=status.allow_cloud_for_internal?(cp.ready?`${cpLabel} · ${permScope}`:`${permScope} · Sağlayıcı yok`):(cp.ready?`Kapalı (${cpLabel} hazır)`:'Kapalı (yalnız yerel)');const searchBackendEl=$('search-backend');if(searchBackendEl)searchBackendEl.textContent=status.vector_backend||'Yerel Arama Dizini';const vv=status.vector_verification||null;const vectorNoteEl=$('vector-note');if(vectorNoteEl)vectorNoteEl.textContent=(vv&&vv.status_code==='activation_pending')?`${vv.status_label||'Etkinleştirme bekleniyor'} · ${status.embedding_model||'vektör'} sürümü arka planda otomatik yeniden denenecek.`:((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) aktif · Vektörleştirme: ${status.embedding_model||'bilinmiyor'} (${status.embedding_ready?'hazır':'yedek özet'})`:'Vektör deposu devre dışı; yerel arama dizini kullanılıyor.');const qdrantPilotEl=$('qdrant-pilot-status');if(qdrantPilotEl)qdrantPilotEl.textContent=(vv&&vv.status_code==='activation_pending')?(vv.status_label||'Etkinleştirme bekleniyor'):((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) + ${status.embedding_model||'vektörleştirme'} aktif`:'Vektör deposu bekleniyor');const relCountEl=$('relations-count');if(relCountEl)relCountEl.textContent=number(status.catalog.total_relations);const allowedRootsEl=$('allowed-roots');allowedRootsEl.replaceChildren();for(const path of status.allowed_roots){const li=document.createElement('li');li.textContent=path;allowedRootsEl.append(li);}const unrestrictedPaths=Boolean(status.allow_unrestricted_paths);const rootsNoteEl=$('allowed-roots-note');if(rootsNoteEl)rootsNoteEl.textContent=unrestrictedPaths?'Tam erişim etkin: Seçtiğiniz tüm yerel ve ağ klasörleri taranabilir; taranan klasörler otomatik izleme listesine eklenir.':'Arşiv taraması bu klasörlerle sınırlıdır.';const scanNoteEl=$('scan-path-note');if(scanNoteEl)scanNoteEl.textContent=unrestrictedPaths?'Seçtiğiniz tüm yerel klasörler ve ağ yolları taranabilir. Tarama arka planda sürer; ilerlemeyi bu ekrandan veya Arşiv işlemleri sekmesinden canlı izleyebilirsiniz.':'Yalnızca yapılandırmada izin verilen kökler taranabilir. Tarama arka planda sürer ve Arşiv işlemleri ekranından canlı izlenir.';const analysisDocEl=$('analysis-doc');const selected=analysisDocEl.value;analysisDocEl.replaceChildren(new Option('Belge seçin',''));docs.filter(d=>d.category==='excel').forEach(d=>analysisDocEl.append(new Option(`${d.file_name} (#${d.id})`,String(d.id))));analysisDocEl.value=selected;if(analysisDocEl.value)await loadAnalyticsTables(analysisDocEl.value);renderDocuments();await refreshJobs();connEl.textContent='Sistem bağlı';connEl.dataset.state='connected';$('updated-at').textContent='Son güncelleme '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});}catch(error){connEl.textContent='Bağlantı hatası';connEl.dataset.state='error';notice(error.message,true);}finally{state.busy=false;refreshBtn.disabled=false;}}
+async function refresh(){if(state.busy)return;state.busy=true;const refreshBtn=$('refresh');refreshBtn.disabled=true;const connEl=$('connection');try{const [status,docs]=await Promise.all([api('/api/status'),api('/api/archive/documents')]);state.documents=docs;document.querySelectorAll('[data-stat]').forEach(el=>el.textContent=number(status.catalog[el.dataset.stat]));$('ollama-status').textContent=status.ollama_online?`Bağlı (${status.research_model||'yerel'})`:'Çevrimdışı';syncLocalModelUI(status);syncScanComputeSelects(status.compute);const cp=status.cloud_provider||{};const backendNames={antigravity_cli:'Komut Satırı',gemini_rest_api:'Doğrudan API',none:'Hazır değil'};const cpLabel=backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';const fullUnrestricted=Boolean(status.allow_cloud_for_confidential&&status.allow_cloud_for_internal);const permScope=fullUnrestricted?'Tam yetkili (Gizlilik kısıtı yok)':(status.allow_cloud_for_confidential?'Tam izinli (Kurum içi + Gizli)':'Kurum içi izinli');$('cloud-policy-detail').textContent=fullUnrestricted?'Gizlilik kısıtlaması kapalı: Yerel ve bulut modeller arşivdeki tüm belge, tablo ve içerikleri eksiksiz işleyebilir.':status.allow_cloud_for_internal?'Kurum içi içerik için bulut aktarımı açık. Gizli belgeler ve tespit edilen kişisel veriler yerel modele yönlendirilir.':'Kurum içi ve gizli içerik için bulut aktarımı kapalı. Açık belgeler, seçtiğiniz yönteme göre bulutta işlenebilir.';$('cloud-status').textContent=status.allow_cloud_for_internal?(cp.ready?`${cpLabel} · ${permScope}`:`${permScope} · Sağlayıcı yok`):(cp.ready?`Kapalı (${cpLabel} hazır)`:'Kapalı (yalnız yerel)');const searchBackendEl=$('search-backend');if(searchBackendEl)searchBackendEl.textContent=status.vector_backend||'Yerel Arama Dizini';const vv=status.vector_verification||null;const vectorNoteEl=$('vector-note');if(vectorNoteEl)vectorNoteEl.textContent=(vv&&vv.status_code==='activation_pending')?`${vv.status_label||'Etkinleştirme bekleniyor'} · ${status.embedding_model||'vektör'} sürümü arka planda otomatik yeniden denenecek.`:((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) aktif · Vektörleştirme: ${status.embedding_model||'bilinmiyor'} (${status.embedding_ready?'hazır':'yedek özet'})`:'Vektör deposu devre dışı; yerel arama dizini kullanılıyor.');const qdrantPilotEl=$('qdrant-pilot-status');if(qdrantPilotEl)qdrantPilotEl.textContent=(vv&&vv.status_code==='activation_pending')?(vv.status_label||'Etkinleştirme bekleniyor'):((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) + ${status.embedding_model||'vektörleştirme'} aktif`:'Vektör deposu bekleniyor');const relCountEl=$('relations-count');if(relCountEl)relCountEl.textContent=number(status.catalog.total_relations);const allowedRootsEl=$('allowed-roots');allowedRootsEl.replaceChildren();for(const path of status.allowed_roots){const li=document.createElement('li');li.textContent=path;allowedRootsEl.append(li);}const unrestrictedPaths=Boolean(status.allow_unrestricted_paths);const rootsNoteEl=$('allowed-roots-note');if(rootsNoteEl)rootsNoteEl.textContent=unrestrictedPaths?'Tam erişim etkin: Seçtiğiniz tüm yerel ve ağ klasörleri taranabilir; taranan klasörler otomatik izleme listesine eklenir.':'Arşiv taraması bu klasörlerle sınırlıdır.';const scanNoteEl=$('scan-path-note');if(scanNoteEl)scanNoteEl.textContent=unrestrictedPaths?'Seçtiğiniz tüm yerel klasörler ve ağ yolları taranabilir. Tarama arka planda sürer; ilerlemeyi bu ekrandan veya Arşiv işlemleri sekmesinden canlı izleyebilirsiniz.':'Yalnızca yapılandırmada izin verilen kökler taranabilir. Tarama arka planda sürer ve Arşiv işlemleri ekranından canlı izlenir.';const analysisDocEl=$('analysis-doc');const selected=analysisDocEl.value;analysisDocEl.replaceChildren(new Option('Belge seçin',''));docs.filter(d=>d.category==='excel').forEach(d=>analysisDocEl.append(new Option(`${d.file_name} (#${d.id})`,String(d.id))));analysisDocEl.value=selected;if(analysisDocEl.value)await loadAnalyticsTables(analysisDocEl.value);renderDocuments();await Promise.all([refreshJobs(),loadMailDraftModelPreference().catch(()=>null)]);connEl.textContent='Sistem bağlı';connEl.dataset.state='connected';$('updated-at').textContent='Son güncelleme '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});}catch(error){connEl.textContent='Bağlantı hatası';connEl.dataset.state='error';notice(error.message,true);}finally{state.busy=false;refreshBtn.disabled=false;}}
 function renderSources(sources){$('studio-sources').hidden=!sources.length;$('source-count').textContent=String(sources.length);const sourcesEl=$('sources');sourcesEl.replaceChildren();if(!sources.length){sourcesEl.textContent='Bu yanıt için kaynak bulunamadı.';return;}sources.forEach((s,i)=>{const item=document.createElement('div');item.className='source-item';const title=document.createElement('strong');const kind=s.source_type==='web'?'[Web] ':'[Arşiv] ';title.textContent=`${i+1}. ${kind}${s.file_name||s.title||'Kaynak'}`;const location=document.createElement('p');location.textContent=[s.page_number?`Sayfa ${s.page_number}`:'',s.section_title||s.title||'',s.cell_address?`Hücre ${s.cell_address}`:'',s.chunk_index!=null?`Parça ${s.chunk_index}`:'',s.version_id!=null?`Sürüm #${s.version_id}`:'',s.sha256?`SHA ${String(s.sha256).slice(0,8)}`:''].filter(Boolean).join(' · ')||'Konum bilgisi verilmedi';const path=document.createElement('p');path.textContent=s.file_path||s.url||'';item.append(title,location,path);if(s.doc_id){const open=document.createElement('button');open.type='button';open.className='text-button';open.textContent='Kaynağı incele ↗';open.addEventListener('click',()=>openSource(s.doc_id,s.version_id!=null?s.version_id:null));item.append(open);}else if(s.url&&/^https?:\/\//i.test(s.url)){const link=document.createElement('a');link.className='text-button';link.href=s.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Web sayfasını aç ↗';item.append(link);}sourcesEl.append(item);});}
  async function streamNdjson(path,body,onEvent,{signal=null,firstEventTimeoutMs=45000,idleTimeoutMs=240000}={}){
   const internalController=new AbortController();
@@ -4342,24 +4440,29 @@ async function runForm(event,action){event.preventDefault();const button=event.t
   closeAllChatSessionMenus();
   const wm=$('workspace-menu');
   if(wm&&wm.open)wm.close();
+  if(canAccessArchive()&&typeof loadMailDraftModelPreference==='function'){
+   loadMailDraftModelPreference().catch(()=>{});
+  }
   const sheet=$('settings-sheet');
   if(sheet&&!sheet.open)sheet.showModal();
  };
  const openSettingsBtn=$('open-settings-sheet-btn'),topbarSettingsBtn=$('topbar-settings-btn');
- const sidebarProfileBtn=$('sidebar-profile-btn'),settingsAccountBtn=$('settings-account-btn'),settingsAdminBtn=$('settings-admin-btn');
+ const sidebarProfileBtn=$('sidebar-profile-btn'),settingsAccountBtn=$('settings-account-btn'),settingsAdminBtn=$('settings-admin-btn'),settingsAdminOauthBtn=$('settings-admin-oauth-btn'),settingsMailModelBtn=$('settings-mail-model-btn');
  const openAccountTrigger=()=>{if(isAuthenticatedUser())openProfileDialog();else openAuthDialog();};
  if(openSettingsBtn)openSettingsBtn.addEventListener('click',openSettingsSheet);
  if(topbarSettingsBtn)topbarSettingsBtn.addEventListener('click',openAccountTrigger);
  const settingsSheet=$('settings-sheet'),settingsClose=$('settings-sheet-close'),themeToggleBtn=$('theme-toggle-btn');
  if(settingsClose)settingsClose.addEventListener('click',()=>{if(settingsSheet&&settingsSheet.open)settingsSheet.close();});
  if(settingsSheet)settingsSheet.addEventListener('click',event=>{
-  if(event.target===settingsSheet||event.target.closest('[data-view], [data-open-model-manager], #install-app, #settings-account-btn, #settings-admin-btn')){
+  if(event.target===settingsSheet||event.target.closest('[data-view], [data-open-model-manager], #install-app, #settings-account-btn, #settings-admin-btn, #settings-admin-oauth-btn, #settings-mail-model-btn')){
    settingsSheet.close();
   }
  });
  if(sidebarProfileBtn)sidebarProfileBtn.addEventListener('click',openAccountTrigger);
  if(settingsAccountBtn)settingsAccountBtn.addEventListener('click',openAccountTrigger);
  if(settingsAdminBtn)settingsAdminBtn.addEventListener('click',()=>{openAdminDialog('users').catch(()=>{});});
+ if(settingsAdminOauthBtn)settingsAdminOauthBtn.addEventListener('click',()=>{openAdminDialog('oauth').catch(()=>{});});
+ if(settingsMailModelBtn)settingsMailModelBtn.addEventListener('click',()=>{openModelManager({focusSection:'mail-draft-model'}).catch(()=>{});});
  const inspectionExitBtn=$('chat-inspection-exit-btn');
  if(inspectionExitBtn)inspectionExitBtn.addEventListener('click',async()=>{
   setInspectionMode(null);
@@ -4374,12 +4477,28 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  if(profileOpenAdminBtn)profileOpenAdminBtn.addEventListener('click',()=>{openAdminDialog('users').catch(()=>{});});
  if(profilePwForm)profilePwForm.addEventListener('submit',handleProfilePasswordSubmit);
  if(profileLogoutBtn)profileLogoutBtn.addEventListener('click',handleLogoutClick);
- const adminCloseBtn=$('admin-close-btn'),adminTabUsers=$('admin-tab-users-btn'),adminTabChats=$('admin-tab-chats-btn');
+ const adminCloseBtn=$('admin-close-btn'),adminTabUsers=$('admin-tab-users-btn'),adminTabChats=$('admin-tab-chats-btn'),adminTabOauth=$('admin-tab-oauth-btn');
  const adminCreateForm=$('admin-create-user-form'),adminUsersRefresh=$('admin-users-refresh-btn');
  const adminChatsSearch=$('admin-chats-search'),adminChatsFilter=$('admin-chats-user-filter'),adminChatsRefresh=$('admin-chats-refresh-btn');
  if(adminCloseBtn)adminCloseBtn.addEventListener('click',()=>{const d=$('admin-dialog');if(d&&d.open)d.close();});
+ $('admin-dialog').querySelector('.admin-tabs').addEventListener('keydown',event=>{
+  const tabs=Array.from(event.currentTarget.querySelectorAll('[role="tab"]'));
+  const index=tabs.indexOf(event.target);
+  if(index<0)return;
+  const target={
+   ArrowLeft:(index+tabs.length-1)%tabs.length,
+   ArrowRight:(index+1)%tabs.length,
+   Home:0,
+   End:tabs.length-1
+  }[event.key];
+  if(target===undefined)return;
+  event.preventDefault();
+  tabs[target].click();
+  tabs[target].focus();
+ });
  if(adminTabUsers)adminTabUsers.addEventListener('click',()=>{switchAdminTab('users');loadAdminUsers().catch(()=>{});});
  if(adminTabChats)adminTabChats.addEventListener('click',()=>{switchAdminTab('chats');loadAdminChats().catch(()=>{});});
+ if(adminTabOauth)adminTabOauth.addEventListener('click',()=>{switchAdminTab('oauth');loadAdminOAuthConfig().catch(err=>setInlineFeedback($('mail-google-admin-feedback'),err.message,'error'));});
  if(adminCreateForm)adminCreateForm.addEventListener('submit',handleAdminCreateUserSubmit);
  if(adminUsersRefresh)adminUsersRefresh.addEventListener('click',()=>{loadAdminUsers().catch(err=>notice(err.message,true));});
  let adminChatSearchTimer=null;
@@ -4601,8 +4720,7 @@ function renderArchiveLiveCard(data){
  const inflightEl=$('archive-live-inflight');
  const pauseBtn=$('archive-live-pause-btn'),resumeBtn=$('archive-live-resume-btn');
  const rKind=run.run_kind_label||run.run_kind||'Tarama';
- const rStat=isPausing?'Duraklatılıyor':(isPaused?'Duraklatıldı':(opsRunStatusLabels[run.status]||run.status||'Sürüyor'));
- if(titleEl)titleEl.textContent=`${rKind} · ${rStat}`;
+ if(titleEl)titleEl.textContent=rKind;
  if(badgeEl){
   badgeEl.textContent=isPausing?'DURAKLATILIYOR':(isPaused?'DURAKLATILDI':'CANLI');
   badgeEl.className='tag '+((isPausing||isPaused)?'is-paused':'is-active');
@@ -4616,9 +4734,11 @@ function renderArchiveLiveCard(data){
   resumeBtn.disabled=false;
  }
  const elPart=run.elapsed_seconds!=null?`Geçen süre: ${formatDurationTr(run.elapsed_seconds)}`:'';
- const etaPart=isPaused?'Duraklatıldı · Devam ettirildiğinde kaldığı yerden sürer':(run.eta_measured&&run.eta_seconds!=null?`Kalan: ${formatDurationTr(run.eta_seconds)}`:(run.eta_note||'Ölçülüyor'));
+ const etaPart=isPaused?'':(run.eta_measured&&run.eta_seconds!=null?`Kalan: ${formatDurationTr(run.eta_seconds)}`:(run.eta_note||'Ölçülüyor'));
  const spdPart=!isPaused&&run.speed_files_per_sec?`Hız: ${run.speed_files_per_sec} dosya/sn`:'';
  if(metaEl)metaEl.textContent=[elPart,spdPart,etaPart].filter(Boolean).join(' · ');
+ const breakdown=$('archive-live-breakdown');
+ breakdown.hidden=!run.discovery_complete;
  if(!run.discovery_complete){
   if(bar){
    if(isPaused){bar.value=0;}else{bar.removeAttribute('value');}
@@ -4630,8 +4750,9 @@ function renderArchiveLiveCard(data){
    const readyCnt=Number(run.succeeded_files||0)+Number(run.unchanged_files||0);
    const skipCnt=Number(run.skipped_files||0),failCnt=Number(run.failed_files||0);
    if(bar)bar.value=pct;
-   if(fileLbl)fileLbl.textContent=`${number(run.processed_files||0)} / ${number(run.total_files||0)} dosya (${number(readyCnt)} hazır · ${number(skipCnt)} atlanan · ${number(failCnt)} hatalı)`;
-   if(pctEl)pctEl.textContent=`%${pct}`;
+   if(fileLbl)fileLbl.textContent=number(run.processed_files||0)+' / '+number(run.total_files||0)+' dosya incelendi';
+   breakdown.textContent=number(readyCnt)+' hazır · '+number(skipCnt)+' atlanan · '+number(failCnt)+' hatalı';
+   if(pctEl)pctEl.textContent='%'+number(pct);
   }
   const cExp=Number(run.chunks_expected||0),cWr=Number(run.chunks_written||0);
   if(vecWrap){
@@ -4647,7 +4768,7 @@ function renderArchiveLiveCard(data){
    if(isPausing){
     inflightEl.textContent=run.current_file?`Duraklatılıyor (${run.current_file})… Güvenli noktada bekletilecek.`:'Arşiv işlemi güvenli noktada duraklatılıyor…';
    }else if(isPaused){
-    inflightEl.textContent='Arşiv işlemi duraklatıldı. Bu sırada kaynak araştırmasına ve sohbete devam edebilirsiniz.';
+    inflightEl.textContent='Tarama kaldığı yerden devam eder. Bu sırada arşivde araştırma yapabilirsiniz.';
    }else{
     inflightEl.textContent=run.current_file?`Şu an: ${run.current_file} · Aşama: ${opsStageLabels[run.current_stage]||run.current_stage||'—'}`:'Kuyruk işleniyor…';
    }
@@ -4713,14 +4834,16 @@ function renderArchiveLiveCard(data){
    if(opsSubDeepDetail)opsSubDeepDetail.textContent=`Model: ${deep.deep_model||'—'} · Bekleyen: ${number(deep.pending_count)} · Tamamlanan: ${number(deep.completed_count)} · Hatalı: ${number(deep.failed_count)}`;
 
    const run=data.focus_run||null;
-   const runTitle=$('ops-run-title'),runSub=$('ops-run-subtitle'),kindBadge=$('ops-run-kind-badge');
+   const runTitle=$('ops-run-title'),runSub=$('ops-run-subtitle');
    const fileLbl=$('ops-run-file-label'),pctLbl=$('ops-run-pct-label'),prog=$('ops-run-progress');
    const vecWrap=$('ops-vec-progress-wrap'),vecLbl=$('ops-vec-progress-label'),vecPct=$('ops-vec-progress-pct'),vecProg=$('ops-vec-progress');
    const counters=$('ops-run-counters'),inflightEl=$('ops-run-inflight');
+   const progressWrap=$('ops-run-progress-wrap'),readyLabel=$('ops-run-ready-label');
+   progressWrap.hidden=!run;
+   readyLabel.hidden=!run?.discovery_complete;
    if(!run){
-    if(runTitle)runTitle.textContent='Etkin ve Son Çalışma';
+    if(runTitle)runTitle.textContent='Tarama durumu';
     if(runSub)runSub.textContent='Henüz kayıtlı tarama veya otomatik güncelleme çalışması yok.';
-    if(kindBadge)kindBadge.textContent='—';
     if(prog){prog.value=0;}
     if(fileLbl)fileLbl.textContent='Dosya ilerlemesi';
     if(pctLbl)pctLbl.textContent='—';
@@ -4731,13 +4854,12 @@ function renderArchiveLiveCard(data){
     const runIsPaused=Boolean(run.status==='paused'||(isWorkerPaused&&!['completed','completed_with_errors','failed','interrupted'].includes(String(run.status||''))));
     const rKind=run.run_kind_label||run.run_kind||'Tarama';
     const rStat=isWorkerPausing&&!runIsPaused?'Duraklatılıyor':(opsRunStatusLabels[run.status]||run.status||'—');
-    if(runTitle)runTitle.textContent=`${rKind} · ${rStat}`;
+    if(runTitle)runTitle.textContent=badge?.textContent===rStat?rKind:`${rKind} · ${rStat}`;
     const elapsedPart=run.elapsed_seconds!=null?` · Geçen süre: ${formatDurationTr(run.elapsed_seconds)}`:'';
-    const etaPart=runIsPaused?'Duraklatıldı · Devam ettirildiğinde kaldığı yerden sürer':(run.eta_measured&&run.eta_seconds!=null?`Tahmini kalan süre: ${formatDurationTr(run.eta_seconds)}`:(run.eta_note||'Henüz ölçülmedi'));
+    const etaPart=runIsPaused?'':(run.eta_measured&&run.eta_seconds!=null?`Tahmini kalan süre: ${formatDurationTr(run.eta_seconds)}`:(run.eta_note||'Henüz ölçülmedi'));
     const speedPart=!runIsPaused&&run.speed_files_per_sec?` · Hız: ${run.speed_files_per_sec} dosya/sn`:'';
     const latePart=run.late_added_files?` · Tarama sırasında yeni eklenen: ${number(run.late_added_files)}`:'';
-    if(runSub)runSub.textContent=`Başlangıç: ${formatShortTime(run.started_at)||'—'}${elapsedPart} · ${etaPart}${speedPart}${latePart}`;
-    if(kindBadge){kindBadge.textContent=rKind;kindBadge.className='tag '+(run.status==='completed'?'ok':((runIsPaused||isWorkerPausing)?'is-paused':((run.status==='failed'||run.status==='interrupted'||run.status==='completed_with_errors')?'warn':'')));}
+    if(runSub)runSub.textContent=`Başlangıç: ${formatShortTime(run.started_at)||'—'}${elapsedPart}${etaPart?' · '+etaPart:''}${speedPart}${latePart}`;
     if(!run.discovery_complete){
      if(prog){
       if(runIsPaused){prog.value=0;}else{prog.removeAttribute('value');}
@@ -4748,7 +4870,8 @@ function renderArchiveLiveCard(data){
      if(prog)prog.value=Number(run.completion_percent||0);
      if(fileLbl)fileLbl.textContent=`${number(run.processed_files)} / ${number(run.total_files)} dosya incelendi`;
      const procSucc=run.processed_success_percent!=null?run.processed_success_percent:run.success_percent;
-     if(pctLbl)pctLbl.textContent=`Tamamlama %${run.completion_percent||0} · Genel hazır %${run.success_percent||0} (İşlenenlerde %${procSucc||0} · Atlanan: ${number(run.skipped_files||0)} · Hatalı: ${number(run.failed_files||0)})`;
+     if(pctLbl)pctLbl.textContent='%'+number(run.completion_percent||0);
+     readyLabel.textContent='Tüm dosyalarda hazır: %'+number(run.success_percent||0)+' · İncelenen dosyalarda hazır: %'+number(procSucc||0);
     }
     const cExp=Number(run.chunks_expected||0),cWr=Number(run.chunks_written||0);
     if(vecWrap){
@@ -4780,7 +4903,7 @@ function renderArchiveLiveCard(data){
      if(isWorkerPausing&&!runIsPaused){
       inflightEl.textContent=run.current_file?`Duraklatılıyor (${run.current_file})… Güvenli noktada duraklatılacak.`:'Arşiv işlemi güvenli noktada duraklatılıyor…';
      }else if(runIsPaused){
-      inflightEl.textContent='Arşiv işlemi duraklatıldı. Devam ettirebilir veya bu sırada kaynak araştırması yapabilirsiniz.';
+      inflightEl.textContent='Tarama kaldığı yerden devam eder. Bu sırada arşivde araştırma yapabilirsiniz.';
      }else if(run.current_file){
       inflightEl.textContent=`Şu an: ${run.current_file} · Aşama: ${opsStageLabels[run.current_stage]||run.current_stage||'—'}`;
      }else if(run.error_message){
@@ -5565,4 +5688,1472 @@ document.querySelector('[data-panel="research"]').addEventListener('click', even
  if (!query.value.trim()) query.value = starter.dataset.draft;
  query.focus();
  query.setSelectionRange(query.value.length, query.value.length);
+});
+
+/* ============================================================================
+   E-posta Asistanı Ön Yüz Denetleyicisi
+   ============================================================================ */
+const mailState = {
+ activeTab: 'drafts',
+ overview: null,
+ accounts: [],
+ drafts: [],
+ messages: [],
+ searchResults: null,
+ googleOAuth: null,
+ defaultDraftModel: '',
+ activeOAuthFlow: null,
+ busy: false
+};
+
+function formatMailModelLabel(value) {
+ const val = String(value || '').trim();
+ if (!val) return 'Otomatik (Bulut → Yerel)';
+ if (val === '@cloud') {
+  const cp = state.cloudInfo || {};
+  const activeCloud = cp.active_backend === 'gemini_rest_api'
+   ? (cp.gemini_model || cp.model || 'Gemini')
+   : (cp.agy_model || cp.model || 'Gemini');
+  return `Bulut · Etkin (${activeCloud})`;
+ }
+ if (val.startsWith('cloud:')) return `Bulut · ${val.slice(6)}`;
+ if (val.startsWith('local:')) return `Yerel · ${val.slice(6)}`;
+ return val;
+}
+
+function populateMailModelSelect(sel, { emptyLabel = 'Otomatik (Bulut → Yerel)', selectedValue = '' } = {}) {
+ if (!sel) return;
+ const prevVal = selectedValue !== undefined && selectedValue !== null ? String(selectedValue) : String(sel.value || '');
+ sel.replaceChildren();
+ sel.append(new Option(emptyLabel, ''));
+
+ const cp = state.cloudInfo || {};
+ const cloudReady = Boolean(cp.ready);
+ if (cloudReady || prevVal === '@cloud' || prevVal.startsWith('cloud:')) {
+  const cloudGroup = document.createElement('optgroup');
+  cloudGroup.label = 'Bulut Modelleri (Gemini)';
+  const activeCloudModel = cp.active_backend === 'gemini_rest_api'
+   ? (cp.gemini_model || cp.model || 'gemini-2.5-flash')
+   : (cp.agy_model || cp.model || 'Gemini 4 Hydrogen (Low)');
+  cloudGroup.append(new Option(`Bulut · Etkin (${activeCloudModel})`, '@cloud'));
+
+  const cloudCandidates = [];
+  const addCandidate = name => {
+   const clean = String(name || '').trim();
+   if (clean && !cloudCandidates.includes(clean)) cloudCandidates.push(clean);
+  };
+  const wantRest = Boolean(cp.rest_api_configured || cp.active_backend === 'gemini_rest_api' || (prevVal.startsWith('cloud:gemini-') && cp.rest_api_configured !== false));
+  const wantAgy = Boolean(cp.antigravity_cli_available || cp.active_backend === 'antigravity_cli' || (prevVal.startsWith('cloud:Gemini ') && cp.antigravity_cli_available !== false));
+  if (wantRest) {
+   addCandidate(cp.gemini_model);
+   ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'].forEach(addCandidate);
+   Array.from($('cloud-gemini-models-list')?.options || []).forEach(o => addCandidate(o.value));
+  }
+  if (wantAgy || !wantRest) {
+   addCandidate(cp.agy_model);
+   ['Gemini 4 Hydrogen (Low)', 'Gemini 4 Neon (Low)', 'Gemini 4 Carbon (High)'].forEach(addCandidate);
+   Array.from($('cloud-agy-models-list')?.options || []).forEach(o => addCandidate(o.value));
+  }
+  cloudCandidates.forEach(name => {
+   cloudGroup.append(new Option(`Bulut · ${name}`, `cloud:${name}`));
+  });
+  sel.append(cloudGroup);
+ }
+
+ const locals = [...(Array.isArray(state.localModels) ? state.localModels : [])];
+ if (state.activeModel && !locals.some(m => m.name === state.activeModel)) {
+  locals.unshift({ name: state.activeModel });
+ }
+ if (locals.length) {
+  const localGroup = document.createElement('optgroup');
+  localGroup.label = 'Yerel Modeller (Ollama · Gizli belgeler için güvenli)';
+  locals.forEach(m => {
+   const opt = new Option(`Yerel · ${formatModelOption(m)}`, `local:${m.name}`);
+   const meta = formatModelMeta(m);
+   if (meta) opt.title = meta;
+   localGroup.append(opt);
+  });
+  sel.append(localGroup);
+ }
+
+ if (prevVal && !Array.from(sel.options).some(o => o.value === prevVal)) {
+  sel.append(new Option(formatMailModelLabel(prevVal), prevVal));
+ }
+ sel.value = Array.from(sel.options).some(o => o.value === prevVal) ? prevVal : '';
+}
+
+function syncMailModelSelectors() {
+ const curChoice = String(mailState.defaultDraftModel || '').trim();
+ const draftSel = $('mail-draft-model-select');
+ if (draftSel) {
+  populateMailModelSelect(draftSel, {
+   emptyLabel: 'Otomatik (Bulut → Yerel)',
+   selectedValue: curChoice
+  });
+ }
+ const label = formatMailModelLabel(curChoice);
+ const subEl = $('settings-mail-model-sub');
+ if (subEl) {
+  subEl.textContent = canAccessArchive() ? label : 'Giriş gerektirir';
+ }
+ const badgeEl = $('mail-model-settings-badge');
+ if (badgeEl) {
+  if (!curChoice) {
+   badgeEl.textContent = 'Otomatik';
+   badgeEl.className = 'tag';
+  } else if (curChoice === '@cloud' || curChoice.startsWith('cloud:')) {
+   badgeEl.textContent = label;
+   badgeEl.className = 'tag is-active';
+  } else {
+   badgeEl.textContent = label;
+   badgeEl.className = 'tag ok';
+  }
+ }
+}
+
+function stopActiveGoogleOAuthFlow() {
+ const cur = mailState.activeOAuthFlow;
+ if (!cur) return;
+ mailState.activeOAuthFlow = null;
+ if (cur.pollTimer) clearInterval(cur.pollTimer);
+ if (cur.onMessage) window.removeEventListener('message', cur.onMessage);
+ if (cur.bc) {
+  try { cur.bc.close(); } catch {}
+ }
+}
+
+function renderGoogleOAuthConfig(cfg) {
+ const pill = $('mail-google-status-pill');
+ const adminPill = $('mail-google-admin-status-pill');
+ const settingsSub = $('settings-admin-oauth-sub');
+ const uriEl = $('mail-google-redirect-uri');
+ const shortcutRow = $('mail-google-admin-shortcut-row');
+ const adminCid = $('mail-google-admin-client-id');
+ const adminCsec = $('mail-google-admin-client-secret');
+ const adminClear = $('mail-google-admin-clear-btn');
+
+ const adminOk = isAdminUser() || Boolean(state.auth?.permissions?.can_manage_users);
+ const isReady = Boolean(cfg && cfg.configured);
+ const fallbackUri = `${window.location.origin}/api/mail/google/oauth/callback`;
+ if (uriEl) uriEl.textContent = (cfg && cfg.recommended_redirect_uri) || fallbackUri;
+
+ if (pill) {
+  if (isReady) {
+   pill.textContent = 'Hazır';
+   pill.className = 'mail-badge is-sent';
+  } else {
+   pill.textContent = 'Yönetici Kurulumu Bekliyor';
+   pill.className = 'mail-badge is-pending';
+  }
+ }
+
+ if (adminPill) {
+  if (isReady) {
+   const srcLbl = cfg.source === 'env' ? 'Ortam Değişkeni' : 'Kurumsal Kimlik';
+   adminPill.textContent = `Hazır · ${srcLbl}`;
+   adminPill.className = 'mail-badge is-sent';
+  } else {
+   adminPill.textContent = 'Kurulum Bekleniyor';
+   adminPill.className = 'mail-badge is-pending';
+  }
+ }
+
+ if (settingsSub) {
+  settingsSub.textContent = isReady
+   ? `Yalnızca Yönetici · Yapılandırıldı (${(cfg && cfg.client_id_masked) || 'OAuth2'})`
+   : 'Yalnızca Yönetici · OAuth2 Client ID & Secret';
+ }
+
+ if (shortcutRow) shortcutRow.hidden = !adminOk;
+ if (adminCid) {
+  adminCid.placeholder = (isReady && cfg.client_id_masked)
+   ? `Kayıtlı (${cfg.client_id_masked}) — yeni Client ID yazabilirsiniz`
+   : '123456-abc.apps.googleusercontent.com';
+ }
+ if (adminCsec) {
+  adminCsec.placeholder = isReady
+   ? 'Mevcut Client Secret bilgisini korumak için boş bırakın'
+   : 'GOCSPX-...';
+ }
+ if (adminClear) {
+  adminClear.hidden = !(adminOk && isReady && cfg.source === 'admin');
+ }
+}
+
+function resetMailAssistantState() {
+ stopActiveGoogleOAuthFlow();
+ mailState.activeTab = 'drafts';
+ mailState.overview = null;
+ mailState.accounts = [];
+ mailState.drafts = [];
+ mailState.messages = [];
+ mailState.searchResults = null;
+ mailState.googleOAuth = null;
+ mailState.defaultDraftModel = '';
+ mailState.busy = false;
+ renderMailOverview({ account_count: 0, total_messages: 0, vectorized_messages: 0, pending_drafts: 0, auto_sent_count: 0 });
+ populateMailAccountSelectFilters([]);
+ if ($('mail-draft-model-select')) $('mail-draft-model-select').value = '';
+ setMailModelSettingsFeedback('');
+ syncMailModelSelectors();
+ if ($('mail-drafts-list')) $('mail-drafts-list').replaceChildren();
+ if ($('mail-messages-list')) $('mail-messages-list').replaceChildren();
+ if ($('mail-accounts-list')) $('mail-accounts-list').replaceChildren();
+ if ($('mail-memory-query')) $('mail-memory-query').value = '';
+ if ($('mail-memory-clear-btn')) $('mail-memory-clear-btn').hidden = true;
+ $('mail-history-folder-filter').hidden = false;
+ $('mail-history-folder-filter').selectedIndex = 0;
+ $('mail-drafts-status-filter').selectedIndex = 0;
+ if ($('mail-google-login-hint')) $('mail-google-login-hint').value = '';
+ $('mail-google-mode').selectedIndex = 0;
+ $('mail-google-options').open = false;
+ $('mail-google-auto-warning').hidden = true;
+ if ($('mail-google-admin-client-id')) $('mail-google-admin-client-id').value = '';
+ if ($('mail-google-admin-client-secret')) $('mail-google-admin-client-secret').value = '';
+ if ($('mail-google-popup-fallback')) $('mail-google-popup-fallback').hidden = true;
+ setInlineFeedback($('mail-google-feedback'), '');
+ setInlineFeedback($('mail-google-admin-feedback'), '');
+ setInlineFeedback($('mail-global-feedback'), '');
+ renderGoogleOAuthConfig(null);
+ resetMailAccountForm();
+ switchMailTab('drafts');
+}
+
+const mailProviderLabels = {
+ gmail_app: 'Gmail (Uygulama Şifresi)',
+ google_workspace_oauth: 'Google Workspace / Gmail',
+ imap_smtp: 'Özel posta sunucusu'
+};
+
+const mailTriageLabels = {
+ new: 'Yeni',
+ historical: 'Geçmiş Bellek',
+ sent_archive: 'Gönderilen Arşiv',
+ skipped_noreply: 'Otomatik / Yanıtsız',
+ skipped_no_reply_needed: 'Yanıt Gerekmiyor',
+ draft_created: 'Taslak Hazır',
+ replied: 'Yanıtlandı',
+ auto_replied: 'Otomatik Yanıtlandı',
+ ignored: 'Reddedildi',
+ error: 'Hata'
+};
+
+const mailDraftStatusLabels = {
+ pending_approval: 'Onay Bekliyor',
+ approved_sent: 'Onaylandı ve Gönderildi',
+ auto_sent: 'Otomatik Gönderildi',
+ failed: 'Gönderim Hatası'
+};
+
+const mailUrgencyLabels = {
+ high: 'Yüksek Öncelik',
+ normal: 'Normal Öncelik',
+ low: 'Düşük Öncelik'
+};
+
+function switchMailTab(tabName) {
+ const valid = ['drafts', 'history', 'accounts'].includes(tabName) ? tabName : 'drafts';
+ mailState.activeTab = valid;
+ const map = {
+  drafts: { btn: $('mail-tab-drafts-btn'), panel: $('mail-panel-drafts') },
+  history: { btn: $('mail-tab-history-btn'), panel: $('mail-panel-history') },
+  accounts: { btn: $('mail-tab-accounts-btn'), panel: $('mail-panel-accounts') }
+ };
+ Object.entries(map).forEach(([key, pair]) => {
+  const isAct = key === valid;
+  if (pair.btn) {
+   pair.btn.classList.toggle('is-active', isAct);
+   pair.btn.tabIndex = isAct ? 0 : -1;
+   pair.btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+  }
+  if (pair.panel) pair.panel.hidden = !isAct;
+ });
+}
+
+function updateMailProviderFields() {
+ const provSel = $('mail-acc-provider');
+ const oauthOpt = $('mail-acc-provider-oauth-opt');
+ const adminOk = isAdminUser() || Boolean(state.auth?.permissions?.can_manage_users);
+ const editingExisting = Boolean(($('mail-acc-id')?.value || '').trim());
+ let prov = provSel?.value || 'gmail_app';
+ const allowOauthOpt = adminOk || (editingExisting && prov === 'google_workspace_oauth');
+ if (oauthOpt) oauthOpt.hidden = !allowOauthOpt;
+ if (!allowOauthOpt && prov === 'google_workspace_oauth' && provSel) {
+  provSel.value = 'gmail_app';
+  prov = 'gmail_app';
+ }
+ const pwGrp = $('mail-acc-password-group');
+ const imapGrp = $('mail-acc-imap-group');
+ const oauthGrp = $('mail-acc-oauth-group');
+ const modeSel = $('mail-acc-mode');
+ const autoWarn = $('mail-acc-auto-warning');
+ if (pwGrp) pwGrp.hidden = prov === 'google_workspace_oauth';
+ if (imapGrp) imapGrp.hidden = prov !== 'imap_smtp';
+ if (oauthGrp) oauthGrp.hidden = !adminOk || prov !== 'google_workspace_oauth';
+ if (autoWarn && modeSel) autoWarn.hidden = modeSel.value !== 'auto_reply';
+}
+
+function resetMailAccountForm() {
+ const form = $('mail-account-form');
+ if (form) form.reset();
+ const idEl = $('mail-acc-id');
+ if (idEl) idEl.value = '';
+ const titleEl = $('mail-account-form-title');
+ if (titleEl) titleEl.textContent = 'Hesap bilgileri';
+ $('mail-manual-summary').textContent = 'Elle bağla';
+ $('mail-manual-connect').open = false;
+ $('mail-account-sync-options').open = false;
+ const resetBtn = $('mail-account-reset-btn');
+ if (resetBtn) resetBtn.hidden = true;
+ const saveBtn = $('mail-account-save-btn');
+ if (saveBtn) saveBtn.textContent = 'Hesabı Kaydet';
+ const pwEl = $('mail-acc-password');
+ if (pwEl) pwEl.placeholder = 'Gmail 16 haneli uygulama şifresi veya IMAP parolası';
+ setInlineFeedback($('mail-account-feedback'), '');
+ updateMailProviderFields();
+}
+
+function populateMailAccountSelectFilters(accounts) {
+ const selectors = [$('mail-drafts-account-filter'), $('mail-history-account-filter')];
+ selectors.forEach(sel => {
+  if (!sel) return;
+  const curVal = sel.value;
+  sel.replaceChildren();
+  const allOpt = document.createElement('option');
+  allOpt.value = '';
+  allOpt.textContent = 'Tüm hesaplar';
+  sel.append(allOpt);
+  accounts.forEach(acc => {
+   const opt = document.createElement('option');
+   opt.value = acc.id;
+   opt.textContent = acc.display_name ? `${acc.display_name} (${acc.email_address})` : acc.email_address;
+   sel.append(opt);
+  });
+  if (accounts.some(a => a.id === curVal)) sel.value = curVal;
+ });
+}
+
+function renderMailOverview(ov) {
+ if (!ov) return;
+ const setTxt = (id, v) => { const el = $(id); if (el) el.textContent = number(v || 0); };
+ setTxt('mail-kpi-accounts', ov.account_count);
+ setTxt('mail-kpi-messages', ov.total_messages);
+ setTxt('mail-kpi-pending', ov.pending_drafts);
+ const hasAccounts = Number(ov.account_count) > 0;
+ $('mail-setup-btn').hidden = hasAccounts;
+ $('mail-sync-all-btn').hidden = !hasAccounts;
+ const pill = $('mail-tab-pending-pill');
+ if (pill) {
+  const pend = Number(ov.pending_drafts || 0);
+  pill.textContent = number(pend);
+  pill.hidden = pend <= 0;
+ }
+}
+
+function makeMailBadge(text, variantClass = '') {
+ const sp = document.createElement('span');
+ sp.className = 'mail-badge' + (variantClass ? ' ' + variantClass : '');
+ sp.textContent = text;
+ return sp;
+}
+
+function makeMailDisclosure(label, className) {
+ const details = document.createElement('details');
+ details.className = className;
+ const summary = document.createElement('summary');
+ summary.textContent = label;
+ details.append(summary);
+ return details;
+}
+
+function renderMailEmpty(host, title, message, offerSetup = false) {
+ const empty = document.createElement('div');
+ empty.className = 'mail-empty';
+ const icon = document.querySelector('[data-panel="mail"] .mail-hero-icon')?.cloneNode(true);
+ if (icon) empty.append(icon);
+ const heading = document.createElement('strong');
+ heading.textContent = title;
+ const text = document.createElement('p');
+ text.textContent = message;
+ empty.append(heading, text);
+ if (offerSetup) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'button secondary';
+  button.textContent = 'Hesap bağla';
+  button.addEventListener('click', () => goToMailTab('accounts'));
+  empty.append(button);
+ }
+ host.append(empty);
+}
+
+function goToMailTab(tab) {
+ switchMailTab(tab);
+ $('mail-tab-' + tab + '-btn')?.focus();
+}
+
+function renderMailDrafts(drafts) {
+ const host = $('mail-drafts-list');
+ if (!host) return;
+ const expanded = new Set(Array.from(host.querySelectorAll('details[open][data-draft]'), row => row.dataset.draft));
+ host.replaceChildren();
+ if (!Array.isArray(drafts) || !drafts.length) {
+  if (mailState.accounts.length) {
+   renderMailEmpty(host, 'Bu seçimde taslak yok', 'Başka bir durum seçebilir veya yeni iletiler için hesaplarınızı tarayabilirsiniz.');
+  } else {
+   renderMailEmpty(host, 'İlk hesabınızı bağlayın', 'Yazışmalarınız tarandığında asistanın hazırladığı yanıtlar burada görünür.', true);
+  }
+  return;
+ }
+
+ drafts.forEach(d => {
+  const card = document.createElement('details');
+  card.className = 'mail-item mail-draft-card';
+  card.dataset.draft = d.id;
+  card.open = expanded.has(String(d.id));
+
+  const head = document.createElement('summary');
+  head.className = 'mail-card-head';
+  const content = document.createElement('div');
+  content.className = 'mail-card-content';
+
+  const titleGroup = document.createElement('div');
+  titleGroup.className = 'mail-card-title-group';
+  const titleRow = document.createElement('div');
+  titleRow.className = 'mail-card-title-row';
+  const subjStrong = document.createElement('strong');
+  subjStrong.textContent = d.subject || '(Konusuz)';
+  titleRow.append(subjStrong);
+  const subMeta = document.createElement('span');
+  subMeta.className = 'admin-row-sub';
+  const accLbl = d.account_email ? `Hesap: ${d.account_email}` : '';
+  const timeLbl = d.updated_at ? formatShortTime(d.updated_at) : '';
+  const mdlLbl = d.model_used ? `Model: ${d.model_used}` : '';
+  subMeta.textContent = [accLbl, `Alıcı: ${d.recipient_email}`, mdlLbl, timeLbl].filter(Boolean).join(' · ');
+  titleGroup.append(titleRow, subMeta);
+
+  const badges = document.createElement('div');
+  badges.className = 'mail-badges-row';
+  const stClass = d.status === 'pending_approval' ? 'is-pending' : (d.status === 'auto_sent' ? 'is-auto' : (d.status === 'failed' ? 'is-danger' : 'is-sent'));
+  const statusBadge = makeMailBadge(mailDraftStatusLabels[d.status] || d.status, stClass);
+  badges.append(statusBadge);
+  if (d.urgency === 'high') badges.append(makeMailBadge(mailUrgencyLabels.high, 'is-pending'));
+  const preview = document.createElement('span');
+  preview.className = 'mail-preview';
+  preview.textContent = (d.body_text || '').trim().replace(/\s+/g, ' ');
+  if (preview.textContent) titleGroup.append(preview);
+  head.append(titleGroup, badges);
+  card.append(head, content);
+
+  const context = makeMailDisclosure('Gelen ileti ve asistanın kaynakları', 'mail-options mail-context');
+  const modelInfo = document.createElement('p');
+  modelInfo.className = 'muted small';
+  modelInfo.textContent = [
+   d.urgency && (mailUrgencyLabels[d.urgency] || d.urgency),
+   'Güven %' + Math.round(Number(d.confidence || 0) * 100),
+   d.model_used
+  ].filter(Boolean).join(' · ');
+  context.append(modelInfo);
+
+  if (d.source_message && (d.source_message.subject || d.source_message.body_text)) {
+   const origBox = document.createElement('div');
+   origBox.className = 'mail-orig-box';
+   const origMeta = document.createElement('div');
+   origMeta.className = 'mail-orig-meta';
+   const fromStr = d.source_message.sender_name
+    ? `${d.source_message.sender_name} <${d.source_message.sender_email}>`
+    : (d.source_message.sender_email || 'Bilinmeyen gönderici');
+   origMeta.textContent = `Gelen E-posta · ${fromStr} · ${d.source_message.subject || ''}`;
+   const origBody = document.createElement('div');
+   origBody.className = 'mail-orig-body';
+   origBody.textContent = d.source_message.body_text || d.source_message.snippet || '';
+   origBox.append(origMeta, origBody);
+   context.append(origBox);
+  }
+
+  if (d.reasoning) {
+   const reasonBox = document.createElement('div');
+   reasonBox.className = 'mail-reason-box';
+   const rLbl = document.createElement('strong');
+   rLbl.textContent = 'Asistan Kararı: ';
+   reasonBox.append(rLbl, document.createTextNode(d.reasoning));
+   context.append(reasonBox);
+  }
+
+  if (Array.isArray(d.sources) && d.sources.length) {
+   const srcRow = document.createElement('div');
+   srcRow.className = 'mail-sources-row';
+   d.sources.forEach(s => {
+    const chip = document.createElement('span');
+    chip.className = 'mail-source-chip';
+    if (s.kind === 'archive') {
+     const pg = s.page_number ? ` s.${s.page_number}` : '';
+     chip.textContent = `Arşiv: ${s.title}${pg}`;
+    } else {
+     const dir = s.folder_role === 'sent' ? 'Gönderilen Mail' : 'Gelen Mail';
+     chip.textContent = `${dir}: ${s.title || s.sender_email || ''}`;
+    }
+    chip.title = s.snippet || '';
+    srcRow.append(chip);
+   });
+   context.append(srcRow);
+  }
+
+  if (d.error_message) {
+   const errBox = document.createElement('div');
+   errBox.className = 'auth-feedback is-error';
+   errBox.textContent = `Gönderim hatası: ${d.error_message}`;
+   content.append(errBox);
+  }
+
+  const editable = d.status === 'pending_approval' || d.status === 'failed';
+  if (editable) {
+   const editor = document.createElement('div');
+   editor.className = 'mail-draft-editor';
+
+   const fields = document.createElement('div');
+   fields.className = 'mail-draft-fields';
+
+   const toWrap = document.createElement('div');
+   const toLbl = document.createElement('label');
+   toLbl.textContent = 'Alıcı';
+   const toInput = document.createElement('input');
+   toInput.id = 'mail-draft-' + d.id + '-toInput';
+   toLbl.htmlFor = toInput.id;
+   toInput.type = 'email';
+   toInput.value = d.recipient_email || '';
+   toWrap.append(toLbl, toInput);
+
+   const ccWrap = document.createElement('div');
+   const ccLbl = document.createElement('label');
+   ccLbl.textContent = 'Bilgi (CC, virgülle ayırın)';
+   const ccInput = document.createElement('input');
+   ccInput.id = 'mail-draft-' + d.id + '-ccInput';
+   ccLbl.htmlFor = ccInput.id;
+   ccInput.type = 'text';
+   ccInput.placeholder = 'istege.bagli@istanbulzemin.com';
+   ccInput.value = Array.isArray(d.cc_emails) ? d.cc_emails.join(', ') : '';
+   ccWrap.append(ccLbl, ccInput);
+
+   const subjWrap = document.createElement('div');
+   subjWrap.className = 'mail-draft-subject-wrap';
+   const subjLbl = document.createElement('label');
+   subjLbl.textContent = 'Konu';
+   const subjInput = document.createElement('input');
+   subjInput.id = 'mail-draft-' + d.id + '-subjInput';
+   subjLbl.htmlFor = subjInput.id;
+   subjInput.type = 'text';
+   subjInput.value = d.subject || '';
+   subjWrap.append(subjLbl, subjInput);
+
+   fields.append(toWrap, ccWrap, subjWrap);
+   editor.append(fields);
+
+   const bodyLbl = document.createElement('label');
+   bodyLbl.textContent = 'Yanıt';
+   const bodyArea = document.createElement('textarea');
+   bodyArea.id = 'mail-draft-' + d.id + '-bodyArea';
+   bodyLbl.htmlFor = bodyArea.id;
+   bodyArea.className = 'mail-draft-textarea';
+   bodyArea.value = d.body_text || '';
+   const bodyField = document.createElement('div');
+   bodyField.append(bodyLbl, bodyArea);
+   editor.append(bodyField);
+
+   const cardFeedback = document.createElement('div');
+   cardFeedback.className = 'auth-feedback';
+   cardFeedback.setAttribute('role', 'status');
+   cardFeedback.setAttribute('aria-live', 'polite');
+   cardFeedback.hidden = true;
+   editor.append(cardFeedback);
+
+   const actionsRow = document.createElement('div');
+   actionsRow.className = 'mail-draft-actions';
+
+   const leftActs = document.createElement('div');
+   leftActs.className = 'mail-draft-actions-left';
+   const approveBtn = document.createElement('button');
+   approveBtn.type = 'button';
+   approveBtn.className = 'button mail-primary';
+   approveBtn.textContent = d.status === 'failed' ? 'Yeniden gönder' : 'Onayla ve gönder';
+   const saveBtn = document.createElement('button');
+   saveBtn.type = 'button';
+   saveBtn.className = 'button secondary small-cta';
+   saveBtn.textContent = 'Değişiklikleri kaydet';
+   const regenBtn = document.createElement('button');
+   regenBtn.type = 'button';
+   regenBtn.className = 'button secondary small-cta';
+   regenBtn.textContent = 'Taslağı yeniden üret';
+   leftActs.append(approveBtn, saveBtn);
+   if (d.source_message_id) leftActs.append(regenBtn);
+
+   const rightActs = document.createElement('div');
+   rightActs.className = 'mail-draft-actions-right';
+   const rejectBtn = document.createElement('button');
+   rejectBtn.type = 'button';
+   rejectBtn.className = 'button secondary danger-ghost small-cta';
+   rejectBtn.textContent = 'Taslağı sil';
+   rightActs.append(rejectBtn);
+
+   actionsRow.append(leftActs, rightActs);
+   editor.append(actionsRow);
+
+   const parseCc = () => String(ccInput.value || '').split(/[,;]+/).map(x => x.trim()).filter(Boolean);
+   const setCardBusy = busy => {
+    approveBtn.disabled = busy;
+    saveBtn.disabled = busy;
+    rejectBtn.disabled = busy;
+    regenBtn.disabled = busy;
+   };
+
+   saveBtn.addEventListener('click', async () => {
+    setInlineFeedback(cardFeedback, '');
+    setCardBusy(true);
+    try {
+     await api(`/api/mail/drafts/${encodeURIComponent(d.id)}`, {
+      recipient_email: toInput.value.trim(),
+      cc_emails: parseCc(),
+      subject: subjInput.value.trim(),
+      body_text: bodyArea.value
+     }, 'PUT');
+     notice('');
+     setInlineFeedback($('mail-global-feedback'), 'Taslak güncellendi.', 'ok');
+     await refreshMailAssistant();
+    } catch (err) {
+     const errMsg = err.message || 'Taslak kaydedilemedi.';
+     setInlineFeedback(cardFeedback, errMsg, 'error');
+     setInlineFeedback($('mail-global-feedback'), errMsg, 'error');
+     notice(errMsg, true);
+    } finally {
+     setCardBusy(false);
+    }
+   });
+
+   regenBtn.addEventListener('click', async () => {
+    setInlineFeedback(cardFeedback, '');
+    setCardBusy(true);
+    regenBtn.textContent = 'Üretiliyor…';
+    try {
+     const selectedModel = mailState.defaultDraftModel || $('mail-draft-model-select')?.value || '';
+     const res = await api(`/api/mail/messages/${encodeURIComponent(d.source_message_id)}/draft`, {
+      draft_model: selectedModel
+     });
+     notice('');
+     if (['draft_created', 'existing_draft', 'auto_sent'].includes(res.action)) {
+      const sent = res.action === 'auto_sent';
+      setInlineFeedback(
+       $('mail-global-feedback'),
+       sent ? 'Yanıt ayarlardaki modelle üretildi ve otomatik gönderildi.' : 'Taslak ayarlardaki modelle yeniden üretildi.',
+       'ok'
+      );
+     } else {
+      setInlineFeedback($('mail-global-feedback'), res.reason || 'İleti ayarlardaki modelle yeniden değerlendirildi.', 'ok');
+     }
+     await refreshMailAssistant();
+    } catch (err) {
+     const errMsg = err.message || 'Taslak yeniden üretilemedi.';
+     setInlineFeedback(cardFeedback, errMsg, 'error');
+     setInlineFeedback($('mail-global-feedback'), errMsg, 'error');
+     notice(errMsg, true);
+     setCardBusy(false);
+     regenBtn.textContent = 'Taslağı yeniden üret';
+    }
+   });
+
+   approveBtn.addEventListener('click', async () => {
+    setInlineFeedback(cardFeedback, '');
+    setCardBusy(true);
+    approveBtn.textContent = 'Gönderiliyor…';
+    try {
+     const targetRecip = toInput.value.trim() || d.recipient_email || '';
+     await api(`/api/mail/drafts/${encodeURIComponent(d.id)}/approve`, {
+      recipient_email: toInput.value.trim(),
+      cc_emails: parseCc(),
+      subject: subjInput.value.trim(),
+      body_text: bodyArea.value
+     });
+     notice('');
+     const globalFb = $('mail-global-feedback');
+     setInlineFeedback(globalFb, `Yanıt onaylandı ve ${targetRecip} adresine başarıyla gönderildi.`, 'ok');
+     globalFb?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+     await refreshMailAssistant();
+    } catch (err) {
+     const errMsg = err.message || 'E-posta gönderilemedi.';
+     setInlineFeedback(cardFeedback, errMsg, 'error');
+     setInlineFeedback($('mail-global-feedback'), errMsg, 'error');
+     notice(errMsg, true);
+     statusBadge.textContent = mailDraftStatusLabels.failed || 'Gönderim Hatası';
+     statusBadge.className = 'mail-badge is-danger';
+     setCardBusy(false);
+     approveBtn.textContent = 'Yeniden gönder';
+    }
+   });
+
+   rejectBtn.addEventListener('click', async () => {
+    setInlineFeedback(cardFeedback, '');
+    setCardBusy(true);
+    try {
+     await api(`/api/mail/drafts/${encodeURIComponent(d.id)}`, null, 'DELETE');
+     notice('');
+     setInlineFeedback($('mail-global-feedback'), 'Taslak reddedildi ve silindi.', 'ok');
+     await refreshMailAssistant();
+    } catch (err) {
+     const errMsg = err.message || 'Taslak silinemedi.';
+     setInlineFeedback(cardFeedback, errMsg, 'error');
+     setInlineFeedback($('mail-global-feedback'), errMsg, 'error');
+     notice(errMsg, true);
+     setCardBusy(false);
+    }
+   });
+
+   content.append(editor);
+  } else {
+   const sentBody = document.createElement('div');
+   sentBody.className = 'mail-orig-body';
+   sentBody.textContent = d.body_text || '';
+   content.append(sentBody);
+  }
+
+  content.append(context);
+  host.append(card);
+ });
+}
+
+function renderMailMessages(messages, isSearchMode = false) {
+ const host = $('mail-messages-list');
+ if (!host) return;
+ host.replaceChildren();
+ if (!Array.isArray(messages) || !messages.length) {
+  if (isSearchMode) {
+   renderMailEmpty(host, 'Eşleşen e-posta yok', 'Farklı bir konu, kişi veya anahtar kelimeyle tekrar deneyin.');
+  } else if (!mailState.accounts.length) {
+   renderMailEmpty(host, 'İlk hesabınızı bağlayın', 'Taranan gelen ve gönderilen e-postalar burada görünür.', true);
+  } else {
+   renderMailEmpty(host, 'Bu seçimde e-posta yok', 'Filtreleri değiştirebilir veya hesaplarınızı tarayabilirsiniz.');
+  }
+  return;
+ }
+
+ messages.forEach(m => {
+  const card = document.createElement('details');
+  card.className = 'mail-item mail-message-card';
+
+  const head = document.createElement('summary');
+  head.className = 'mail-card-head';
+  const content = document.createElement('div');
+  content.className = 'mail-card-content';
+
+  const tg = document.createElement('div');
+  tg.className = 'mail-card-title-group';
+  const tr = document.createElement('div');
+  tr.className = 'mail-card-title-row';
+  const subj = document.createElement('strong');
+  subj.textContent = m.subject || '(Konusuz)';
+  tr.append(subj);
+  const sub = document.createElement('span');
+  sub.className = 'admin-row-sub';
+  const who = m.sender_name ? `${m.sender_name} <${m.sender_email}>` : (m.sender_email || '');
+  const when = m.sent_at ? formatShortTime(m.sent_at) : '';
+  sub.textContent = [who, m.account_email, when].filter(Boolean).join(' · ');
+  tg.append(tr, sub);
+
+  const badges = document.createElement('div');
+  badges.className = 'mail-badges-row';
+  badges.append(makeMailBadge(m.folder_role === 'sent' ? 'Gönderilen' : 'Gelen', m.folder_role === 'sent' ? 'is-auto' : ''));
+  if (m.triage_status) {
+   const stCls = m.triage_status === 'draft_created' ? 'is-pending' : (['replied', 'auto_replied'].includes(m.triage_status) ? 'is-sent' : '');
+   badges.append(makeMailBadge(mailTriageLabels[m.triage_status] || m.triage_status, stCls));
+  }
+  head.append(tg, badges);
+  card.append(head, content);
+  if (Array.isArray(m.match_reasons) && m.match_reasons.length) {
+   const reasons = document.createElement('p');
+   reasons.className = 'muted small';
+   reasons.textContent = 'Eşleşme: ' + m.match_reasons.join(' · ');
+   content.append(reasons);
+  }
+
+  if (m.body_text || m.snippet) {
+   const preview = document.createElement('span');
+   preview.className = 'mail-preview';
+   preview.textContent = (m.snippet || m.body_text).trim().replace(/\s+/g, ' ');
+   tg.append(preview);
+   const body = document.createElement('div');
+   body.className = 'mail-orig-body';
+   body.textContent = m.body_text || m.snippet || '';
+   content.append(body);
+  }
+
+  if (m.triage_reason) {
+   const rNote = document.createElement('p');
+   rNote.className = 'muted small';
+   rNote.textContent = `Not: ${m.triage_reason}`;
+   content.append(rNote);
+  }
+
+  if (m.folder_role === 'inbox' && m.id) {
+   const foot = document.createElement('div');
+   foot.className = 'mail-account-actions';
+   const genBtn = document.createElement('button');
+   genBtn.type = 'button';
+   genBtn.className = 'button secondary small-cta';
+   genBtn.textContent = 'Yanıt taslağı oluştur';
+   genBtn.addEventListener('click', async () => {
+    genBtn.disabled = true;
+    genBtn.textContent = 'Taslak hazırlanıyor…';
+    try {
+     const selectedModel = mailState.defaultDraftModel || $('mail-draft-model-select')?.value || '';
+     const res = await api(`/api/mail/messages/${encodeURIComponent(m.id)}/draft`, { draft_model: selectedModel });
+     if (['draft_created', 'existing_draft', 'auto_sent'].includes(res.action)) {
+      const sent = res.action === 'auto_sent';
+      $('mail-drafts-status-filter').value = sent ? 'auto_sent' : 'pending_approval';
+      $('mail-drafts-account-filter').value = '';
+      setInlineFeedback($('mail-global-feedback'), sent ? 'Yanıt otomatik gönderildi.' : 'Yanıt taslağı incelemeye hazır.', 'ok');
+      goToMailTab('drafts');
+     } else {
+      setInlineFeedback($('mail-global-feedback'), res.reason || 'Bu ileti için yanıt gerekmediği belirlendi.', 'ok');
+     }
+     await refreshMailAssistant();
+    } catch (err) {
+     setInlineFeedback($('mail-global-feedback'), err.message || 'Taslak üretilemedi.', 'error');
+    } finally {
+     genBtn.disabled = false;
+     genBtn.textContent = 'Yanıt taslağı oluştur';
+    }
+   });
+   foot.append(genBtn);
+   content.append(foot);
+  }
+
+  host.append(card);
+ });
+}
+
+function renderMailAccounts(accounts) {
+ const host = $('mail-accounts-list');
+ if (!host) return;
+ host.replaceChildren();
+ if (!Array.isArray(accounts) || !accounts.length) {
+  renderMailEmpty(host, 'Henüz bağlı hesap yok', 'Başlamak için Google hesabınızla giriş yapın veya hesabınızı elle bağlayın.');
+  return;
+ }
+
+ accounts.forEach(acc => {
+  const card = document.createElement('article');
+  card.className = 'mail-item mail-account-card';
+
+  const head = document.createElement('div');
+  head.className = 'mail-card-head';
+
+  const tg = document.createElement('div');
+  tg.className = 'mail-card-title-group';
+  const tr = document.createElement('div');
+  tr.className = 'mail-card-title-row';
+  const nameStrong = document.createElement('strong');
+  nameStrong.textContent = acc.display_name ? `${acc.display_name} <${acc.email_address}>` : acc.email_address;
+  tr.append(nameStrong);
+  const sub = document.createElement('span');
+  sub.className = 'admin-row-sub';
+  sub.textContent = acc.last_sync_message || (acc.last_sync_at ? `Son tarama: ${formatShortTime(acc.last_sync_at)}` : 'Henüz geçmiş taraması yapılmadı');
+  tg.append(tr, sub);
+
+  const badges = document.createElement('div');
+  badges.className = 'mail-badges-row';
+  badges.append(makeMailBadge(mailProviderLabels[acc.provider_type] || acc.provider_type));
+  const isAuto = acc.automation_mode === 'auto_reply';
+  badges.append(makeMailBadge(isAuto ? 'Otomatik gönderim' : 'Onaylı gönderim', isAuto ? 'is-auto' : 'is-pending'));
+  badges.append(makeMailBadge(acc.enabled ? 'Etkin' : 'Duraklatıldı', acc.enabled ? 'is-sent' : ''));
+  if (acc.draft_model) badges.append(makeMailBadge(formatMailModelLabel(acc.draft_model)));
+  head.append(tg, badges);
+  card.append(head);
+
+  const st = acc.stats || {};
+  const statsRow = document.createElement('div');
+  statsRow.className = 'mail-account-stats';
+  statsRow.textContent = `Toplam ${number(st.total_messages || 0)} ileti · ${number(st.inbox_messages || 0)} gelen · ${number(st.sent_messages || 0)} gönderilen · ${number(st.pending_drafts || 0)} bekleyen taslak`;
+  card.append(statsRow);
+
+  if (acc.last_error) {
+   const errNote = document.createElement('div');
+   errNote.className = 'auth-feedback is-error';
+   errNote.textContent = `Son hata: ${acc.last_error}`;
+   card.append(errNote);
+  }
+
+  const acts = document.createElement('div');
+  acts.className = 'mail-account-actions';
+
+  const syncBtn = document.createElement('button');
+  syncBtn.type = 'button';
+  syncBtn.className = 'button secondary small-cta';
+  syncBtn.textContent = 'Hesabı tara';
+
+  const procBtn = document.createElement('button');
+  procBtn.type = 'button';
+  procBtn.className = 'button secondary small-cta';
+  procBtn.textContent = 'Yeni iletileri değerlendir';
+
+  const testBtn = document.createElement('button');
+  testBtn.type = 'button';
+  testBtn.className = 'button secondary small-cta';
+  testBtn.textContent = 'Bağlantıyı test et';
+
+  const modeBtn = document.createElement('button');
+  modeBtn.type = 'button';
+  modeBtn.className = 'button secondary small-cta';
+  modeBtn.textContent = isAuto ? 'Onayımla gönder' : 'Otomatik gönder';
+
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.className = 'button secondary small-cta';
+  editBtn.textContent = 'Düzenle';
+
+  const delBtn = document.createElement('button');
+  delBtn.type = 'button';
+  delBtn.className = 'button secondary danger-ghost small-cta';
+  delBtn.textContent = 'Sil';
+
+  syncBtn.addEventListener('click', async () => {
+   syncBtn.disabled = true;
+   syncBtn.textContent = 'Taranıyor…';
+   try {
+    const res = await api(`/api/mail/accounts/${encodeURIComponent(acc.id)}/sync`, { process_new: true });
+    setInlineFeedback($('mail-global-feedback'), res.message || 'E-posta geçmişi tarandı ve vektörlendi.', 'ok');
+    await refreshMailAssistant();
+   } catch (err) {
+    setInlineFeedback($('mail-global-feedback'), err.message || 'Tarama başarısız.', 'error');
+   } finally {
+    syncBtn.disabled = false;
+    syncBtn.textContent = 'Hesabı tara';
+   }
+  });
+
+  procBtn.addEventListener('click', async () => {
+   procBtn.disabled = true;
+   procBtn.textContent = 'İnceleniyor…';
+   try {
+    const res = await api(`/api/mail/accounts/${encodeURIComponent(acc.id)}/process`, {});
+    setInlineFeedback(
+     $('mail-global-feedback'),
+     `${res.checked || 0} ileti kontrol edildi · ${res.draft_created || 0} taslak, ${res.auto_sent || 0} otomatik yanıt, ${res.skipped || 0} atlandı.`,
+     'ok'
+    );
+    await refreshMailAssistant();
+   } catch (err) {
+    setInlineFeedback($('mail-global-feedback'), err.message || 'Değerlendirme başarısız.', 'error');
+   } finally {
+    procBtn.disabled = false;
+    procBtn.textContent = 'Yeni iletileri değerlendir';
+   }
+  });
+
+  testBtn.addEventListener('click', async () => {
+   testBtn.disabled = true;
+   testBtn.textContent = 'Test ediliyor…';
+   try {
+    const res = await api(`/api/mail/accounts/${encodeURIComponent(acc.id)}/test`, {});
+    setInlineFeedback($('mail-global-feedback'), res.message || 'Bağlantı başarılı.', 'ok');
+   } catch (err) {
+    setInlineFeedback($('mail-global-feedback'), err.message || 'Bağlantı testi başarısız.', 'error');
+   } finally {
+    testBtn.disabled = false;
+    testBtn.textContent = 'Bağlantıyı test et';
+   }
+  });
+
+  modeBtn.addEventListener('click', async () => {
+   modeBtn.disabled = true;
+   try {
+    const nextMode = isAuto ? 'draft_approval' : 'auto_reply';
+    await api('/api/mail/accounts', {
+     id: acc.id,
+     email_address: acc.email_address,
+     display_name: acc.display_name,
+     provider_type: acc.provider_type,
+     automation_mode: nextMode,
+     enabled: acc.enabled,
+     poll_interval_sec: acc.poll_interval_sec,
+     sync_limit: acc.sync_limit
+    });
+    setInlineFeedback(
+     $('mail-global-feedback'),
+     nextMode === 'auto_reply'
+      ? `${acc.email_address} için Tam Yetki (otomatik yanıt) etkinleştirildi.`
+      : `${acc.email_address} için Taslak Onayı moduna geçildi.`,
+     'ok'
+    );
+    await refreshMailAssistant();
+   } catch (err) {
+    setInlineFeedback($('mail-global-feedback'), err.message || 'Mod değiştirilemedi.', 'error');
+   } finally {
+    modeBtn.disabled = false;
+   }
+  });
+
+  editBtn.addEventListener('click', () => {
+   const cfg = acc.config || {};
+   syncMailModelSelectors();
+   if ($('mail-acc-id')) $('mail-acc-id').value = acc.id;
+   if ($('mail-acc-provider')) $('mail-acc-provider').value = acc.provider_type || 'imap_smtp';
+   if ($('mail-acc-email')) $('mail-acc-email').value = acc.email_address || '';
+   if ($('mail-acc-display-name')) $('mail-acc-display-name').value = acc.display_name || '';
+   if ($('mail-acc-mode')) $('mail-acc-mode').value = acc.automation_mode || 'draft_approval';
+   if ($('mail-acc-username')) $('mail-acc-username').value = cfg.username || '';
+   if ($('mail-acc-imap-host')) $('mail-acc-imap-host').value = cfg.imap_host || '';
+   if ($('mail-acc-imap-port')) $('mail-acc-imap-port').value = String(cfg.imap_port || 993);
+   if ($('mail-acc-imap-security')) $('mail-acc-imap-security').value = cfg.imap_security || 'ssl';
+   if ($('mail-acc-smtp-host')) $('mail-acc-smtp-host').value = cfg.smtp_host || '';
+   if ($('mail-acc-smtp-port')) $('mail-acc-smtp-port').value = String(cfg.smtp_port || 465);
+   if ($('mail-acc-smtp-security')) $('mail-acc-smtp-security').value = cfg.smtp_security || 'ssl';
+   if ($('mail-acc-sync-limit')) $('mail-acc-sync-limit').value = String(acc.sync_limit || 500);
+   if ($('mail-acc-poll-interval')) $('mail-acc-poll-interval').value = String(acc.poll_interval_sec || 120);
+   if ($('mail-acc-enabled')) $('mail-acc-enabled').checked = Boolean(acc.enabled);
+   if ($('mail-acc-password')) {
+    $('mail-acc-password').value = '';
+    $('mail-acc-password').placeholder = 'Mevcut parolayı korumak için boş bırakın';
+   }
+   if ($('mail-account-form-title')) $('mail-account-form-title').textContent = `Hesabı Düzenle: ${acc.email_address}`;
+   if ($('mail-account-reset-btn')) $('mail-account-reset-btn').hidden = false;
+   if ($('mail-account-save-btn')) $('mail-account-save-btn').textContent = 'Değişiklikleri kaydet';
+   updateMailProviderFields();
+   $('mail-manual-connect').open = true;
+   $('mail-manual-summary').textContent = 'Hesabı düzenle';
+   $('mail-acc-provider')?.focus();
+  });
+
+  delBtn.addEventListener('click', async () => {
+   delBtn.disabled = true;
+   try {
+    await api(`/api/mail/accounts/${encodeURIComponent(acc.id)}`, null, 'DELETE');
+    setInlineFeedback($('mail-global-feedback'), `${acc.email_address} hesabı ve ilişkili taslaklar silindi.`, 'ok');
+    await refreshMailAssistant();
+   } catch (err) {
+    setInlineFeedback($('mail-global-feedback'), err.message || 'Hesap silinemedi.', 'error');
+    delBtn.disabled = false;
+   }
+  });
+
+  acts.append(syncBtn, editBtn);
+  const more = makeMailDisclosure('Diğer işlemler', 'mail-options mail-account-more');
+  const secondary = document.createElement('div');
+  secondary.className = 'mail-account-actions';
+  secondary.append(procBtn, testBtn, modeBtn, delBtn);
+  const archiveStats = document.createElement('p');
+  archiveStats.className = 'mail-account-stats';
+  archiveStats.textContent = 'Aramaya hazırlanan ileti: ' + number(st.vectorized_messages || 0);
+  more.append(secondary, archiveStats);
+  card.append(acts, more);
+  host.append(card);
+ });
+}
+
+async function refreshMailAssistant() {
+ if (!canAccessArchive()) return;
+ const stFilter = $('mail-drafts-status-filter')?.value || 'pending_approval';
+ const drAcc = $('mail-drafts-account-filter')?.value || '';
+ const hiAcc = $('mail-history-account-filter')?.value || '';
+ const hiFolder = $('mail-history-folder-filter')?.value || 'all';
+
+ const draftQs = new URLSearchParams({ status: stFilter });
+ if (drAcc) draftQs.set('account_id', drAcc);
+ const msgQs = new URLSearchParams({ folder_role: hiFolder, limit: '80' });
+ if (hiAcc) msgQs.set('account_id', hiAcc);
+
+ const [overview, accounts, drafts, messages, googleCfg] = await Promise.all([
+  api('/api/mail/overview'),
+  api('/api/mail/accounts'),
+  api('/api/mail/drafts?' + draftQs.toString()),
+  mailState.searchResults ? Promise.resolve(mailState.searchResults) : api('/api/mail/messages?' + msgQs.toString()),
+  api('/api/mail/google/oauth/config').catch(() => null)
+ ]);
+
+ mailState.overview = overview;
+ mailState.defaultDraftModel = String(overview?.default_draft_model || '');
+ mailState.accounts = Array.isArray(accounts) ? accounts : [];
+ mailState.drafts = Array.isArray(drafts) ? drafts : [];
+ if (!mailState.searchResults) mailState.messages = Array.isArray(messages) ? messages : [];
+ if (googleCfg) mailState.googleOAuth = googleCfg;
+
+ renderMailOverview(mailState.overview);
+ syncMailModelSelectors();
+ renderGoogleOAuthConfig(mailState.googleOAuth);
+ populateMailAccountSelectFilters(mailState.accounts);
+ renderMailAccounts(mailState.accounts);
+ renderMailDrafts(mailState.drafts);
+ renderMailMessages(mailState.searchResults || mailState.messages, Boolean(mailState.searchResults));
+}
+
+const mailTabs = Array.from(document.querySelectorAll('[data-mail-tab]'));
+mailTabs.forEach((tab, index) => {
+ tab.addEventListener('click', () => switchMailTab(tab.dataset.mailTab));
+ tab.addEventListener('keydown', event => {
+  const target = {
+   ArrowLeft: (index + mailTabs.length - 1) % mailTabs.length,
+   ArrowRight: (index + 1) % mailTabs.length,
+   Home: 0,
+   End: mailTabs.length - 1
+  }[event.key];
+  if (target === undefined) return;
+  event.preventDefault();
+  goToMailTab(mailTabs[target].dataset.mailTab);
+ });
+});
+$('mail-setup-btn')?.addEventListener('click', () => goToMailTab('accounts'));
+$('mail-google-mode')?.addEventListener('change', event => {
+ $('mail-google-auto-warning').hidden = event.target.value !== 'auto_reply';
+});
+$('mail-refresh-btn')?.addEventListener('click', () => {
+ setInlineFeedback($('mail-global-feedback'), '');
+ refreshMailAssistant().catch(err => setInlineFeedback($('mail-global-feedback'), err.message, 'error'));
+});
+$('mail-sync-all-btn')?.addEventListener('click', async () => {
+ const btn = $('mail-sync-all-btn');
+ if (!mailState.accounts.length) {
+  switchMailTab('accounts');
+  setInlineFeedback($('mail-global-feedback'), 'Önce en az bir e-posta hesabı bağlayın.', 'error');
+  return;
+ }
+ if (btn) { btn.disabled = true; btn.textContent = 'Taranıyor…'; }
+ try {
+  let totalSynced = 0;
+  for (const acc of mailState.accounts) {
+   const res = await api(`/api/mail/accounts/${encodeURIComponent(acc.id)}/sync`, { process_new: true });
+   totalSynced += Number(res.synced_count || 0);
+  }
+  setInlineFeedback($('mail-global-feedback'), `Tüm hesaplar tarandı (${number(totalSynced)} yeni ileti işlendi).`, 'ok');
+  await refreshMailAssistant();
+ } catch (err) {
+  setInlineFeedback($('mail-global-feedback'), err.message || 'Hesap taraması başarısız.', 'error');
+ } finally {
+  if (btn) { btn.disabled = false; btn.textContent = 'Tüm hesapları tara'; }
+ }
+});
+function refreshMailFromControls() {
+ refreshMailAssistant().catch(err => setInlineFeedback($('mail-global-feedback'), err.message, 'error'));
+}
+
+function clearMailSearch() {
+ $('mail-memory-query').value = '';
+ $('mail-memory-clear-btn').hidden = true;
+ $('mail-history-folder-filter').hidden = false;
+ mailState.searchResults = null;
+ refreshMailFromControls();
+}
+
+$('mail-draft-model-select')?.addEventListener('change', async event => {
+ const sel = event.currentTarget;
+ const nextModel = sel.value || '';
+ sel.disabled = true;
+ setMailModelSettingsFeedback('');
+ try {
+  const res = await api('/api/mail/model', { draft_model: nextModel, apply_to_accounts: true });
+  mailState.defaultDraftModel = String(res.default_draft_model || nextModel || '');
+  syncMailModelSelectors();
+  const lbl = formatMailModelLabel(mailState.defaultDraftModel);
+  const okMsg = `E-posta yanıt modeli güncellendi: ${lbl}`;
+  setMailModelSettingsFeedback(okMsg, false);
+  setInlineFeedback($('mail-global-feedback'), okMsg, 'ok');
+  notice(okMsg);
+  if (document.body.dataset.screen === 'mail') {
+   await refreshMailAssistant().catch(() => {});
+  }
+ } catch (err) {
+  const errMsg = err.message || 'E-posta yanıt modeli güncellenemedi.';
+  setMailModelSettingsFeedback(errMsg, true);
+  setInlineFeedback($('mail-global-feedback'), errMsg, 'error');
+  notice(errMsg, true);
+  sel.value = mailState.defaultDraftModel || '';
+ } finally {
+  sel.disabled = false;
+ }
+});
+$('mail-drafts-status-filter')?.addEventListener('change', refreshMailFromControls);
+$('mail-drafts-account-filter')?.addEventListener('change', refreshMailFromControls);
+$('mail-history-account-filter')?.addEventListener('change', () => {
+ if (mailState.searchResults) $('mail-memory-search-form').requestSubmit();
+ else refreshMailFromControls();
+});
+$('mail-history-folder-filter')?.addEventListener('change', refreshMailFromControls);
+
+$('mail-memory-search-form')?.addEventListener('submit', async event => {
+ event.preventDefault();
+ const q = ($('mail-memory-query')?.value || '').trim();
+ const acc = $('mail-history-account-filter')?.value || null;
+ if (!q) {
+  clearMailSearch();
+  return;
+ }
+ const btn = $('mail-memory-search-btn');
+ if (btn) btn.disabled = true;
+ try {
+  const hits = await api('/api/mail/search', { query: q, account_id: acc || null, top_k: 15 });
+  mailState.searchResults = Array.isArray(hits) ? hits : [];
+  $('mail-memory-clear-btn').hidden = false;
+  $('mail-history-folder-filter').hidden = true;
+  renderMailMessages(mailState.searchResults, true);
+ } catch (err) {
+  setInlineFeedback($('mail-global-feedback'), err.message || 'Bellekte arama yapılamadı.', 'error');
+ } finally {
+  if (btn) btn.disabled = false;
+ }
+});
+$('mail-memory-clear-btn')?.addEventListener('click', clearMailSearch);
+
+$('mail-acc-provider')?.addEventListener('change', updateMailProviderFields);
+$('mail-acc-mode')?.addEventListener('change', updateMailProviderFields);
+$('mail-account-reset-btn')?.addEventListener('click', resetMailAccountForm);
+
+$('mail-account-sync-options')?.addEventListener('invalid', event => {
+ event.currentTarget.open = true;
+}, true);
+
+$('mail-account-form')?.addEventListener('submit', async event => {
+ event.preventDefault();
+ const fb = $('mail-account-feedback');
+ const btn = $('mail-account-save-btn');
+ setInlineFeedback(fb, '');
+ const prov = $('mail-acc-provider')?.value || 'gmail_app';
+ const accId = ($('mail-acc-id')?.value || '').trim() || undefined;
+ const payload = {
+  id: accId,
+  provider_type: prov,
+  email_address: ($('mail-acc-email')?.value || '').trim(),
+  display_name: ($('mail-acc-display-name')?.value || '').trim(),
+  automation_mode: $('mail-acc-mode')?.value || 'draft_approval',
+  enabled: Boolean($('mail-acc-enabled')?.checked),
+  sync_limit: Number($('mail-acc-sync-limit')?.value || 500),
+  poll_interval_sec: Number($('mail-acc-poll-interval')?.value || 120)
+ };
+ if (!accId && mailState.defaultDraftModel) {
+  payload.draft_model = mailState.defaultDraftModel;
+ }
+ if (prov !== 'google_workspace_oauth') {
+  const pw = $('mail-acc-password')?.value || '';
+  const usr = ($('mail-acc-username')?.value || '').trim();
+  if (pw) payload.password = pw;
+  if (usr) payload.username = usr;
+ }
+ if (prov === 'imap_smtp') {
+  payload.imap_host = ($('mail-acc-imap-host')?.value || '').trim();
+  payload.imap_port = Number($('mail-acc-imap-port')?.value || 993);
+  payload.imap_security = $('mail-acc-imap-security')?.value || 'ssl';
+  payload.smtp_host = ($('mail-acc-smtp-host')?.value || '').trim();
+  payload.smtp_port = Number($('mail-acc-smtp-port')?.value || 465);
+  payload.smtp_security = $('mail-acc-smtp-security')?.value || 'ssl';
+ }
+ if (prov === 'google_workspace_oauth') {
+  const cid = ($('mail-acc-oauth-client-id')?.value || '').trim();
+  const csec = ($('mail-acc-oauth-client-secret')?.value || '').trim();
+  const rtok = ($('mail-acc-oauth-refresh-token')?.value || '').trim();
+  if (cid) payload.oauth_client_id = cid;
+  if (csec) payload.oauth_client_secret = csec;
+  if (rtok) payload.oauth_refresh_token = rtok;
+ }
+ if (btn) btn.disabled = true;
+ try {
+  await api('/api/mail/accounts', payload);
+  resetMailAccountForm();
+  setInlineFeedback($('mail-global-feedback'), 'E-posta hesabı kaydedildi.', 'ok');
+  $('mail-tab-accounts-btn')?.focus();
+  await refreshMailAssistant();
+ } catch (err) {
+  setInlineFeedback(fb, err.message || 'Hesap kaydedilemedi.', 'error');
+ } finally {
+  if (btn) btn.disabled = false;
+ }
+});
+updateMailProviderFields();
+renderGoogleOAuthConfig(null);
+
+$('mail-google-open-settings-btn')?.addEventListener('click', () => {
+ openAdminDialog('oauth').catch(() => {});
+});
+
+$('mail-google-copy-redirect-btn')?.addEventListener('click', async () => {
+ const txt = ($('mail-google-redirect-uri')?.textContent || '').trim();
+ const fb = $('mail-google-admin-feedback');
+ if (!txt) return;
+ try {
+  await navigator.clipboard.writeText(txt);
+  setInlineFeedback(fb, 'Yönlendirme adresi panoya kopyalandı.', 'ok');
+ } catch {
+  setInlineFeedback(fb, 'Kopyalanamadı; adresi seçip Ctrl+C ile kopyalayabilirsiniz.', 'error');
+ }
+});
+
+$('mail-google-admin-form')?.addEventListener('submit', async event => {
+ event.preventDefault();
+ const fb = $('mail-google-admin-feedback');
+ const btn = $('mail-google-admin-save-btn');
+ const cid = ($('mail-google-admin-client-id')?.value || '').trim();
+ const csec = ($('mail-google-admin-client-secret')?.value || '').trim();
+ setInlineFeedback(fb, '');
+ if (!cid) {
+  setInlineFeedback(fb, 'Kurumsal Client ID gereklidir.', 'error');
+  return;
+ }
+ if (btn) btn.disabled = true;
+ try {
+  const payload = { client_id: cid };
+  if (csec) payload.client_secret = csec;
+  const cfg = await api('/api/mail/google/oauth/config', payload);
+  mailState.googleOAuth = cfg;
+  if ($('mail-google-admin-client-secret')) $('mail-google-admin-client-secret').value = '';
+  renderGoogleOAuthConfig(cfg);
+  setInlineFeedback(fb, 'Kurumsal Google Workspace OAuth2 kimliği kaydedildi. Tüm kullanıcılar artık tek tıkla bağlanabilir.', 'ok');
+ } catch (err) {
+  setInlineFeedback(fb, err.message || 'Kurumsal kimlik kaydedilemedi.', 'error');
+ } finally {
+  if (btn) btn.disabled = false;
+ }
+});
+
+$('mail-google-admin-clear-btn')?.addEventListener('click', async () => {
+ if (!window.confirm('Kayıtlı kurumsal Google Workspace OAuth2 kimliğini kaldırmak istiyor musunuz?')) return;
+ const fb = $('mail-google-admin-feedback');
+ const btn = $('mail-google-admin-clear-btn');
+ if (btn) btn.disabled = true;
+ try {
+  const cfg = await api('/api/mail/google/oauth/config', null, 'DELETE');
+  mailState.googleOAuth = cfg;
+  if ($('mail-google-admin-client-id')) $('mail-google-admin-client-id').value = '';
+  if ($('mail-google-admin-client-secret')) $('mail-google-admin-client-secret').value = '';
+  renderGoogleOAuthConfig(cfg);
+  setInlineFeedback(fb, 'Kurumsal Google Workspace OAuth2 kimliği kaldırıldı.', 'ok');
+ } catch (err) {
+  setInlineFeedback(fb, err.message || 'Kurumsal kimlik kaldırılamadı.', 'error');
+ } finally {
+  if (btn) btn.disabled = false;
+ }
+});
+
+$('mail-google-connect-btn')?.addEventListener('click', async () => {
+ const btn = $('mail-google-connect-btn');
+ const fb = $('mail-google-feedback');
+ const fallbackBox = $('mail-google-popup-fallback');
+ const fallbackLink = $('mail-google-fallback-link');
+ setInlineFeedback(fb, '');
+ if (fallbackBox) fallbackBox.hidden = true;
+
+ const hasGlobal = Boolean(mailState.googleOAuth && mailState.googleOAuth.configured);
+ if (!hasGlobal) {
+  if (isAdminUser() || Boolean(state.auth?.permissions?.can_manage_users)) {
+   setInlineFeedback(fb, 'Önce Ayarlar → Google Mail Entegrasyonu bölümünden kurumsal Google Client ID ve Client Secret bilgisini kaydedin.', 'error');
+  } else {
+   setInlineFeedback(fb, 'Kurumsal Google bağlantısı henüz yöneticiniz tarafından etkinleştirilmemiş. Yöneticinizden Ayarlar → Google Mail Entegrasyonu kurulumunu yapmasını isteyin.', 'error');
+  }
+  return;
+ }
+
+ const w = 540, h = 680;
+ const left = Math.max(40, Math.round((window.screenX || 0) + ((window.outerWidth || 1000) - w) / 2));
+ const top = Math.max(40, Math.round((window.screenY || 0) + ((window.outerHeight || 800) - h) / 2));
+ let popup = null;
+ try {
+  popup = window.open('about:blank', 'iz_google_mail_oauth', `popup=yes,width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`);
+ } catch {
+  popup = null;
+ }
+
+ if (btn) btn.disabled = true;
+ stopActiveGoogleOAuthFlow();
+
+ try {
+  const payload = {
+   automation_mode: $('mail-google-mode')?.value || 'draft_approval',
+   login_hint: ($('mail-google-login-hint')?.value || '').trim(),
+   draft_model: mailState.defaultDraftModel || '',
+   sync_limit: Number($('mail-acc-sync-limit')?.value || 500),
+   poll_interval_sec: Number($('mail-acc-poll-interval')?.value || 120)
+  };
+
+  const startRes = await api('/api/mail/google/oauth/start', payload);
+  const flowId = startRes.flow_id;
+  const authUrl = startRes.auth_url;
+
+  if (popup && !popup.closed) {
+   popup.location.href = authUrl;
+   setInlineFeedback(fb, 'Google oturum açma penceresi açıldı; izin verdikten sonra hesabınız otomatik bağlanacak…', 'ok');
+  } else {
+   if (fallbackLink) fallbackLink.href = authUrl;
+   if (fallbackBox) fallbackBox.hidden = false;
+   setInlineFeedback(fb, 'Açılır pencere engellendi; aşağıdaki "Google Giriş Sayfasını Aç" düğmesini kullanabilirsiniz.', 'error');
+  }
+
+  let settled = false;
+  let closeGraceTicks = 0;
+  const finish = async (ok, email, msg) => {
+   if (settled) return;
+   settled = true;
+   stopActiveGoogleOAuthFlow();
+   if (btn) btn.disabled = false;
+   if (fallbackBox) fallbackBox.hidden = true;
+   if (ok) {
+    const label = email ? `${email} Google hesabı bağlandı!` : 'Google hesabı başarıyla bağlandı!';
+    setInlineFeedback(fb, msg || label, 'ok');
+    setInlineFeedback($('mail-global-feedback'), `${label} Geçmiş taramasını başlatabilirsiniz.`, 'ok');
+    await refreshMailAssistant().catch(() => {});
+   } else {
+    setInlineFeedback(fb, msg || 'Google bağlantısı tamamlanamadı.', 'error');
+   }
+  };
+
+  const handlePayload = data => {
+   if (!data || data.type !== 'iz_mail_oauth_done') return;
+   if (data.flowId && data.flowId !== flowId) return;
+   finish(data.status === 'ok', data.email || '', data.message || '');
+  };
+
+  const onMessage = event => {
+   if (event.origin !== window.location.origin) return;
+   handlePayload(event.data);
+  };
+  window.addEventListener('message', onMessage);
+
+  let bc = null;
+  try {
+   if (typeof BroadcastChannel === 'function') {
+    bc = new BroadcastChannel('iz_mail_oauth');
+    bc.onmessage = ev => handlePayload(ev.data);
+   }
+  } catch {
+   bc = null;
+  }
+
+  let ticks = 0;
+  const pollTimer = setInterval(async () => {
+   if (settled) return;
+   ticks += 1;
+   if (ticks > 300) {
+    finish(false, '', 'Google OAuth2 bağlantısı zaman aşımına uğradı.');
+    return;
+   }
+   try {
+    const st = await api(`/api/mail/google/oauth/status/${encodeURIComponent(flowId)}`);
+    if (st.status === 'completed') {
+     const em = (st.account && st.account.email_address) || '';
+     finish(true, em, em ? `${em} hesabı bağlandı.` : '');
+     return;
+    }
+    if (st.status === 'error') {
+     finish(false, '', st.error || 'Google yetkilendirmesi başarısız oldu.');
+     return;
+    }
+   } catch {}
+   if (popup && popup.closed) {
+    closeGraceTicks += 1;
+    if (closeGraceTicks >= 2) {
+     finish(false, '', 'Google oturum penceresi bağlantı tamamlanmadan kapatıldı.');
+    }
+   }
+  }, 1200);
+
+  mailState.activeOAuthFlow = { flowId, pollTimer, bc, onMessage, popup };
+ } catch (err) {
+  if (popup && !popup.closed) {
+   try { popup.close(); } catch {}
+  }
+  if (btn) btn.disabled = false;
+  setInlineFeedback(fb, err.message || 'Google oturum akışı başlatılamadı.', 'error');
+ }
 });

@@ -530,6 +530,7 @@ class CatalogModel:
         self.ensure_default_index_version()
         self._ensure_profile_search_indexes()
         self._ensure_cells_search_index()
+        self._ensure_mail_search_index()
 
     def _migrate_phase012(self):
         """Additive migration. Retain all available old content and IDs."""
@@ -1182,6 +1183,99 @@ class CatalogModel:
                 UNIQUE(doc_id, version_id, collection_name)
             );
             CREATE INDEX IF NOT EXISTS idx_staged_vec_cleanup_status ON staged_vector_cleanups(status, next_retry_at, updated_at);
+
+            CREATE TABLE IF NOT EXISTS email_accounts (
+                id TEXT PRIMARY KEY,
+                owner_user_id TEXT NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
+                email_address TEXT NOT NULL,
+                provider_type TEXT NOT NULL DEFAULT 'imap_smtp',
+                automation_mode TEXT NOT NULL DEFAULT 'draft_approval',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                poll_interval_sec INTEGER NOT NULL DEFAULT 120,
+                sync_limit INTEGER NOT NULL DEFAULT 500,
+                config_json TEXT NOT NULL DEFAULT '{}',
+                encrypted_credentials TEXT NOT NULL DEFAULT '',
+                last_sync_at TEXT,
+                last_sync_status TEXT NOT NULL DEFAULT 'idle',
+                last_sync_message TEXT NOT NULL DEFAULT '',
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(owner_user_id, email_address)
+            );
+            CREATE INDEX IF NOT EXISTS idx_email_accounts_owner ON email_accounts(owner_user_id, updated_at);
+
+            CREATE TABLE IF NOT EXISTS email_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL REFERENCES email_accounts(id) ON DELETE CASCADE,
+                owner_user_id TEXT NOT NULL,
+                folder_role TEXT NOT NULL,
+                folder_name TEXT NOT NULL DEFAULT '',
+                external_uid TEXT NOT NULL,
+                message_id_header TEXT NOT NULL DEFAULT '',
+                in_reply_to TEXT NOT NULL DEFAULT '',
+                references_header TEXT NOT NULL DEFAULT '',
+                thread_key TEXT NOT NULL DEFAULT '',
+                sender_name TEXT NOT NULL DEFAULT '',
+                sender_email TEXT NOT NULL DEFAULT '',
+                recipient_emails_json TEXT NOT NULL DEFAULT '[]',
+                cc_emails_json TEXT NOT NULL DEFAULT '[]',
+                subject TEXT NOT NULL DEFAULT '',
+                normalized_subject TEXT NOT NULL DEFAULT '',
+                body_text TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                headers_json TEXT NOT NULL DEFAULT '{}',
+                sent_at TEXT NOT NULL DEFAULT '',
+                sent_at_ts REAL NOT NULL DEFAULT 0.0,
+                is_noreply INTEGER NOT NULL DEFAULT 0,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                is_replied INTEGER NOT NULL DEFAULT 0,
+                needs_reply INTEGER,
+                triage_status TEXT NOT NULL DEFAULT 'new',
+                triage_reason TEXT NOT NULL DEFAULT '',
+                vector_synced INTEGER NOT NULL DEFAULT 0,
+                embedding_model TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE(account_id, folder_role, external_uid)
+            );
+            CREATE INDEX IF NOT EXISTS idx_email_msgs_owner_account ON email_messages(owner_user_id, account_id, sent_at_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_email_msgs_thread ON email_messages(owner_user_id, thread_key, sent_at_ts ASC);
+            CREATE INDEX IF NOT EXISTS idx_email_msgs_sender ON email_messages(owner_user_id, sender_email, sent_at_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_email_msgs_triage ON email_messages(account_id, folder_role, triage_status, sent_at_ts DESC);
+
+            CREATE TABLE IF NOT EXISTS email_drafts (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES email_accounts(id) ON DELETE CASCADE,
+                owner_user_id TEXT NOT NULL,
+                source_message_id INTEGER NOT NULL REFERENCES email_messages(id) ON DELETE CASCADE,
+                recipient_email TEXT NOT NULL,
+                cc_emails_json TEXT NOT NULL DEFAULT '[]',
+                subject TEXT NOT NULL,
+                body_text TEXT NOT NULL,
+                reasoning TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.0,
+                urgency TEXT NOT NULL DEFAULT 'normal',
+                sources_json TEXT NOT NULL DEFAULT '[]',
+                model_used TEXT NOT NULL DEFAULT '',
+                provider_used TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending_approval',
+                error_message TEXT,
+                sent_message_id TEXT,
+                sent_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_email_drafts_owner_status ON email_drafts(owner_user_id, status, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_email_drafts_source ON email_drafts(source_message_id);
+
+            CREATE TABLE IF NOT EXISTS mail_oauth_apps (
+                provider TEXT PRIMARY KEY,
+                encrypted_config TEXT NOT NULL DEFAULT '',
+                updated_by TEXT,
+                updated_at TEXT NOT NULL
+            );
         """)
         vc_cols = {
             r[1]
@@ -1195,6 +1289,32 @@ class CatalogModel:
         ):
             if col_name not in vc_cols:
                 self._conn.execute(f"ALTER TABLE vector_cleanup_jobs ADD COLUMN {col_name} {col_def}")
+        self._conn.commit()
+
+    def _ensure_mail_search_index(self) -> None:
+        """E-posta geçmişi için Türkçe normalizasyonlu FTS5 arama tablosunu ve kullanıcı mail tercihlerini oluşturur."""
+        self._conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS email_messages_fts
+            USING fts5(
+                msg_id UNINDEXED,
+                account_id UNINDEXED,
+                owner_user_id UNINDEXED,
+                folder_role UNINDEXED,
+                normalized_text,
+                tokenize='unicode61'
+            );
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mail_user_preferences (
+                owner_user_id TEXT PRIMARY KEY,
+                default_draft_model TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
         self._conn.commit()
 
     def _resolve_active_catalog(self) -> "CatalogModel":

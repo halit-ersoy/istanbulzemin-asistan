@@ -1,0 +1,337 @@
+"""İstanbulzemin AI — E-posta Asistanı ViewModel ve Arka Plan İzleme İşçisi."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any, Optional, Sequence
+
+from services.mail_assistant_service import MailAssistantService
+
+
+class MailViewModel:
+    """E-posta bağlantıları, geçmiş tarama/vektörleme, taslak onayı ve otomatik yanıtlama koordinatörü."""
+
+    def __init__(self, engine: Any, *, service: Optional[MailAssistantService] = None) -> None:
+        self.engine = engine
+        self.service = service or MailAssistantService(engine)
+        self._op_lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._worker_thread: Optional[threading.Thread] = None
+        self._closed = False
+
+    def get_overview(self, owner_user_id: str) -> dict[str, Any]:
+        ov = self.service.get_overview(owner_user_id)
+        ov["worker_running"] = bool(self._worker_thread and self._worker_thread.is_alive())
+        return ov
+
+    def get_draft_model_preference(self, owner_user_id: str) -> str:
+        return self.service.get_default_draft_model(owner_user_id)
+
+    def set_draft_model_preference(
+        self,
+        owner_user_id: str,
+        draft_model: str,
+        *,
+        account_id: Optional[str] = None,
+        apply_to_accounts: bool = True,
+    ) -> dict[str, Any]:
+        return self.service.set_draft_model_preference(
+            owner_user_id,
+            draft_model,
+            account_id=account_id,
+            apply_to_accounts=apply_to_accounts,
+        )
+
+    def list_accounts(self, owner_user_id: str) -> list[dict[str, Any]]:
+        return self.service.list_accounts(owner_user_id)
+
+    def save_account(self, owner_user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        acc = self.service.save_account(owner_user_id, payload)
+        if acc.get("enabled") and not os.getenv("PYTEST_CURRENT_TEST") and not self._closed:
+            self.start_worker()
+        return acc
+
+    def delete_account(self, account_id: str, owner_user_id: str) -> bool:
+        return self.service.delete_account(account_id, owner_user_id)
+
+    def test_account_connection(self, account_id: str, owner_user_id: str) -> dict[str, Any]:
+        return self.service.test_account_connection(account_id, owner_user_id)
+
+    def get_google_oauth_app_status(self) -> dict[str, Any]:
+        return self.service.get_google_oauth_app_status()
+
+    def save_google_oauth_app(
+        self,
+        *,
+        client_id: str,
+        client_secret: Optional[str] = None,
+        updated_by: str = "",
+    ) -> dict[str, Any]:
+        return self.service.save_google_oauth_app(
+            client_id=client_id,
+            client_secret=client_secret,
+            updated_by=updated_by,
+        )
+
+    def delete_google_oauth_app(self) -> dict[str, Any]:
+        return self.service.delete_google_oauth_app()
+
+    def start_google_oauth_flow(
+        self,
+        owner_user_id: str,
+        *,
+        redirect_uri: str,
+        automation_mode: str = "draft_approval",
+        sync_limit: int = 500,
+        poll_interval_sec: int = 120,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        login_hint: str = "",
+        draft_model: Optional[str] = None,
+    ) -> dict[str, Any]:
+        return self.service.start_google_oauth_flow(
+            owner_user_id,
+            redirect_uri=redirect_uri,
+            automation_mode=automation_mode,
+            sync_limit=sync_limit,
+            poll_interval_sec=poll_interval_sec,
+            client_id=client_id,
+            client_secret=client_secret,
+            login_hint=login_hint,
+            draft_model=draft_model,
+        )
+
+    def complete_google_oauth_callback(
+        self,
+        *,
+        state: str,
+        code: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> dict[str, Any]:
+        res = self.service.complete_google_oauth_callback(state=state, code=code, error=error)
+        acc = res.get("account")
+        if res.get("ok") and acc and acc.get("enabled") and not os.getenv("PYTEST_CURRENT_TEST") and not self._closed:
+            self.start_worker()
+        return res
+
+    def get_google_oauth_flow_status(self, flow_id: str, owner_user_id: str) -> dict[str, Any]:
+        return self.service.get_google_oauth_flow_status(flow_id, owner_user_id)
+
+    def sync_account(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        limit_per_folder: Optional[int] = None,
+        process_new: bool = True,
+        lookback_days: int = 14,
+    ) -> dict[str, Any]:
+        with self._op_lock:
+            return self.service.sync_account_history(
+                account_id,
+                owner_user_id,
+                limit_per_folder=limit_per_folder,
+                process_new=process_new,
+                lookback_days=lookback_days,
+            )
+
+    def process_account(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        lookback_days: int = 14,
+        max_messages: int = 20,
+    ) -> dict[str, Any]:
+        with self._op_lock:
+            return self.service.process_account_inbox(
+                account_id,
+                owner_user_id,
+                lookback_days=lookback_days,
+                max_messages=max_messages,
+            )
+
+    def list_messages(
+        self,
+        owner_user_id: str,
+        *,
+        account_id: Optional[str] = None,
+        folder_role: Optional[str] = None,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        return self.service.list_messages(
+            owner_user_id,
+            account_id=account_id,
+            folder_role=folder_role,
+            limit=limit,
+        )
+
+    def generate_draft_for_message(
+        self,
+        account_id: str,
+        message_id: int,
+        owner_user_id: str,
+        *,
+        force: bool = True,
+        draft_model: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._op_lock:
+            return self.service.evaluate_and_draft_message(
+                account_id,
+                message_id,
+                owner_user_id,
+                force=force,
+                draft_model=draft_model,
+            )
+
+    def search_memory(
+        self,
+        owner_user_id: str,
+        query: str,
+        *,
+        account_id: Optional[str] = None,
+        top_k: int = 10,
+    ) -> list[dict[str, Any]]:
+        return self.service.search_mail_memory(
+            owner_user_id,
+            query,
+            account_id=account_id,
+            top_k=top_k,
+        )
+
+    def list_drafts(
+        self,
+        owner_user_id: str,
+        *,
+        status: Optional[str] = "pending_approval",
+        account_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        return self.service.list_drafts(
+            owner_user_id,
+            status=status,
+            account_id=account_id,
+            limit=limit,
+        )
+
+    def update_draft(
+        self,
+        draft_id: str,
+        owner_user_id: str,
+        *,
+        recipient_email: Optional[str] = None,
+        cc_emails: Optional[Sequence[str]] = None,
+        subject: Optional[str] = None,
+        body_text: Optional[str] = None,
+    ) -> dict[str, Any]:
+        return self.service.update_draft(
+            draft_id,
+            owner_user_id,
+            recipient_email=recipient_email,
+            cc_emails=cc_emails,
+            subject=subject,
+            body_text=body_text,
+        )
+
+    def approve_draft(
+        self,
+        draft_id: str,
+        owner_user_id: str,
+        *,
+        recipient_email: Optional[str] = None,
+        cc_emails: Optional[Sequence[str]] = None,
+        subject: Optional[str] = None,
+        body_text: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._op_lock:
+            return self.service.approve_and_send_draft(
+                draft_id,
+                owner_user_id,
+                recipient_email=recipient_email,
+                cc_emails=cc_emails,
+                subject=subject,
+                body_text=body_text,
+            )
+
+    def reject_draft(self, draft_id: str, owner_user_id: str) -> dict[str, Any]:
+        return self.service.reject_and_delete_draft(draft_id, owner_user_id)
+
+    # ------------------------------------------------------------------
+    # Arka Plan Otomatik Mail İzleme İşçisi
+    # ------------------------------------------------------------------
+
+    def run_poll_cycle_once(self) -> int:
+        if self._closed or getattr(self.engine.catalog, "_is_closed", False):
+            return 0
+        try:
+            rows = self.engine.catalog._conn.execute(
+                "SELECT id, owner_user_id, poll_interval_sec, last_sync_at FROM email_accounts WHERE enabled = 1"
+            ).fetchall()
+        except Exception:
+            return 0
+
+        synced = 0
+        now_ts = time.time()
+        for r in rows:
+            if self._stop_event.is_set() or self._closed or getattr(self.engine.catalog, "_is_closed", False):
+                break
+            interval = max(30, int(r["poll_interval_sec"] or 120))
+            last_sync_iso = r["last_sync_at"]
+            due = True
+            if last_sync_iso:
+                try:
+                    last_dt = datetime.fromisoformat(str(last_sync_iso))
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    due = (now_ts - last_dt.timestamp()) >= interval
+                except Exception:
+                    due = True
+            if not due:
+                continue
+            try:
+                with self._op_lock:
+                    if not self._closed and not getattr(self.engine.catalog, "_is_closed", False):
+                        self.service.sync_account_history(
+                            str(r["id"]),
+                            str(r["owner_user_id"]),
+                            limit_per_folder=120,
+                            process_new=True,
+                        )
+                        synced += 1
+            except Exception:
+                continue
+        return synced
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.wait(timeout=15.0):
+            if self._closed or getattr(self.engine.catalog, "_is_closed", False):
+                break
+            try:
+                self.run_poll_cycle_once()
+            except Exception:
+                continue
+
+    def start_worker(self) -> bool:
+        if self._closed:
+            return False
+        if self._worker_thread and self._worker_thread.is_alive():
+            return False
+        self._stop_event.clear()
+        t = threading.Thread(target=self._worker_loop, name="MailSyncWorker", daemon=True)
+        t.start()
+        self._worker_thread = t
+        return True
+
+    def stop_worker(self) -> None:
+        self._stop_event.set()
+        t = self._worker_thread
+        if t and t.is_alive():
+            t.join(timeout=2.0)
+        self._worker_thread = None
+
+    def close(self) -> None:
+        self._closed = True
+        self.stop_worker()

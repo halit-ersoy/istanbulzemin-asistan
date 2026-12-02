@@ -65,6 +65,8 @@ class MainViewModel:
             pass
         self.jobs_vm = JobsViewModel(self.engine)
         self.archive_ops_vm = ArchiveOpsViewModel(self.engine)
+        from viewmodels.mail_viewmodel import MailViewModel
+        self.mail_vm = MailViewModel(self.engine)
         from services.compute_service import ComputeService
         self.compute_service = ComputeService(self.engine)
         if getattr(self.security_policy, "allowed_roots", None):
@@ -98,8 +100,14 @@ class MainViewModel:
             self.jobs_vm.close()
         except Exception:
             pass
+        try:
+            if getattr(self, "mail_vm", None) is not None:
+                self.mail_vm.close()
+        except Exception:
+            pass
         self.engine.reload_runtime_profile(profile_path=profile_path, profile_name=profile_name)
         from viewmodels.source_viewmodel import SourceViewModel
+        from viewmodels.mail_viewmodel import MailViewModel
         from services.auth_service import AuthService
         from services.compute_service import ComputeService
         self.source_vm = SourceViewModel(self.engine)
@@ -114,6 +122,7 @@ class MainViewModel:
             pass
         self.jobs_vm = JobsViewModel(self.engine)
         self.archive_ops_vm = ArchiveOpsViewModel(self.engine)
+        self.mail_vm = MailViewModel(self.engine)
         self.compute_service = ComputeService(self.engine)
         if getattr(self.security_policy, "allowed_roots", None):
             try:
@@ -357,6 +366,11 @@ class MainViewModel:
         try:
             if getattr(self, "archive_ops_vm", None) is not None:
                 self.archive_ops_vm.stop()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "mail_vm", None) is not None:
+                self.mail_vm.close()
         except Exception:
             pass
         self.jobs_vm.close()

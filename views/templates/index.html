@@ -12,22 +12,56 @@
   <button type="button" class="nav-item" data-view="archive"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>Belgelerim</span></button>
   <button type="button" class="nav-item" data-view="archive-ops"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg><span>Arşiv işlemleri</span></button>
   <button type="button" class="nav-item" data-view="analytics"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-4 4 3 5-6"/></svg><span>Tablo hesaplama</span></button>
+  <button type="button" class="nav-item" data-view="mail"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/></svg><span>E-posta Asistanı</span></button>
 </nav>
 <details class="rail-history" open><summary><span>Tümü</span></summary><div id="chat-filter-wrap" class="chat-filter-wrap"><label class="sr-only" for="chat-filter">Sohbetlerde ara</label><input id="chat-filter" class="chat-filter-input" type="search" placeholder="Sohbetlerde ara…"></div><div id="chat-sessions-list" class="chat-sessions-list" aria-label="Kayıtlı sohbetler"><p class="muted small">Sohbetler yükleniyor…</p></div></details>
 <div class="sidebar-footer-bar"><button type="button" id="sidebar-profile-btn" class="sidebar-user-chip" aria-label="Profil ve oturum"><span id="sidebar-avatar-circle" class="sidebar-avatar is-anon" aria-hidden="true"><span id="sidebar-avatar-text" hidden>İZ</span><svg id="sidebar-avatar-icon" class="avatar-default-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12a4 4 0 1 0-4-4 4 4 0 0 0 4 4Zm0 2c-3.87 0-7 2.02-7 4.5V20h14v-1.5c0-2.48-3.13-4.5-7-4.5Z"/></svg></span><span class="sidebar-user-meta"><strong id="sidebar-user-name">Giriş Yap</strong><small id="sidebar-user-sub">Anonim</small><small id="sidebar-model-badge" class="sr-only">Hazır</small></span></button><button type="button" id="open-settings-sheet-btn" class="icon-btn sidebar-gear-btn" aria-label="Ayarlar ve yönetim" title="Ayarlar ve Yönetim"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button></div>
 </aside></dialog>
-<dialog id="settings-sheet" class="settings-sheet" aria-labelledby="settings-sheet-title"><div class="settings-sheet-card"><div class="settings-sheet-handle" aria-hidden="true"></div><div class="settings-sheet-head"><h2 id="settings-sheet-title">Ayarlar ve Yönetim</h2><button type="button" id="settings-sheet-close" class="icon-btn" aria-label="Ayarları kapat"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div><div class="settings-sheet-list">
-  <button type="button" id="settings-account-btn" class="settings-row-btn settings-account-row"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span class="settings-row-label"><span id="settings-account-title">Oturum Aç</span><small id="settings-account-sub">Anonim · Yalnız Sohbet</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
-  <button type="button" id="settings-admin-btn" class="settings-row-btn settings-admin-row" hidden><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span class="settings-row-label">Yönetici Paneli<small>Kullanıcılar ve Tüm Sohbetler</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
-  <button type="button" id="open-model-manager-btn" class="settings-row-btn" data-open-model-manager><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z"/></svg><span class="settings-row-label">Modelleri Yönet<small id="settings-model-sub">Bulut ve Yerel Modeller</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
-  <button type="button" class="settings-row-btn nav-item" data-view="overview"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l3 2"/></svg><span class="settings-row-label">Genel bakış</span></button>
-  <button type="button" class="settings-row-btn nav-item" data-view="jobs"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg><span class="settings-row-label">Derin analiz</span></button>
-  <button type="button" class="settings-row-btn nav-item" data-view="hardware"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg><span class="settings-row-label">Donanım ve birimler</span></button>
-  <button type="button" class="settings-row-btn nav-item" data-view="security"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span class="settings-row-label">Erişim ve gizlilik</span></button>
-  <button type="button" class="settings-row-btn nav-item" data-view="quality"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span class="settings-row-label">Kalite ve yedekleme</span></button>
-  <button type="button" id="theme-toggle-btn" class="settings-row-btn"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg><span class="settings-row-label">Tema<small id="theme-current-label">Saf Siyah</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
-  <button type="button" id="install-app" class="settings-row-btn" hidden><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg><span class="settings-row-label">Uygulamayı yükle</span></button>
-</div></div></dialog>
+<dialog id="settings-sheet" class="settings-sheet" aria-labelledby="settings-sheet-title">
+  <div class="settings-sheet-card">
+    <header class="settings-sheet-head">
+      <div class="settings-sheet-handle" aria-hidden="true"></div>
+      <div class="settings-sheet-title-row">
+        <h2 id="settings-sheet-title">Ayarlar ve Yönetim</h2>
+        <button type="button" id="settings-sheet-close" class="icon-btn" aria-label="Ayarları kapat"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+      </div>
+    </header>
+    <div class="settings-sheet-content">
+      <section class="settings-group" aria-labelledby="settings-personal-title">
+        <h3 id="settings-personal-title">Hesap ve görünüm</h3>
+        <div class="settings-sheet-list">
+          <button type="button" id="settings-account-btn" class="settings-row-btn settings-account-row"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span class="settings-row-label"><span id="settings-account-title">Oturum Aç</span><small id="settings-account-sub">Anonim · Yalnız Sohbet</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
+          <button type="button" id="theme-toggle-btn" class="settings-row-btn"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg><span class="settings-row-label">Tema<small id="theme-current-label">Saf Siyah</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
+          <button type="button" id="install-app" class="settings-row-btn" hidden><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg><span class="settings-row-label">Uygulamayı yükle</span></button>
+        </div>
+      </section>
+      <section class="settings-group" aria-labelledby="settings-models-title">
+        <h3 id="settings-models-title">Modeller</h3>
+        <div class="settings-sheet-list">
+          <button type="button" id="open-model-manager-btn" class="settings-row-btn" data-open-model-manager><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z"/></svg><span class="settings-row-label">Modelleri Yönet<small id="settings-model-sub">Bulut ve Yerel Modeller</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
+          <button type="button" id="settings-mail-model-btn" class="settings-row-btn"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><polyline points="22,6 12,13 2,6"/></svg><span class="settings-row-label">E-posta Yanıt Modeli<small id="settings-mail-model-sub">Otomatik (Bulut → Yerel)</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
+        </div>
+      </section>
+      <details class="settings-disclosure">
+        <summary>Sistem araçları</summary>
+        <div class="settings-sheet-list">
+          <button type="button" class="settings-row-btn nav-item" data-view="overview"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l3 2"/></svg><span class="settings-row-label">Genel bakış</span></button>
+          <button type="button" class="settings-row-btn nav-item" data-view="jobs"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg><span class="settings-row-label">Derin analiz</span></button>
+          <button type="button" class="settings-row-btn nav-item" data-view="hardware"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg><span class="settings-row-label">Donanım ve birimler</span></button>
+          <button type="button" class="settings-row-btn nav-item" data-view="security"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span class="settings-row-label">Erişim ve gizlilik</span></button>
+          <button type="button" class="settings-row-btn nav-item" data-view="quality"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span class="settings-row-label">Kalite ve yedekleme</span></button>
+        </div>
+      </details>
+      <details class="settings-disclosure settings-admin-tools">
+        <summary>Yönetim</summary>
+        <div class="settings-sheet-list">
+          <button type="button" id="settings-admin-btn" class="settings-row-btn settings-admin-row" hidden><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span class="settings-row-label">Yönetici Paneli<small>Kullanıcılar ve Tüm Sohbetler</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
+          <button type="button" id="settings-admin-oauth-btn" class="settings-row-btn settings-admin-row" hidden><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/></svg><span class="settings-row-label">Google Mail Entegrasyonu<small id="settings-admin-oauth-sub">Yalnızca Yönetici · OAuth2 Client ID &amp; Secret</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
+        </div>
+      </details>
+    </div>
+  </div>
+</dialog>
 <div class="workspace">
 <header class="topbar"><div class="workspace-identity"><button type="button" id="workspace-menu-open" aria-label="Sohbetleri ve araçları aç" aria-haspopup="dialog" aria-controls="workspace-menu"><i aria-hidden="true"></i></button><div class="studio-model"><label class="sr-only" for="local-model-select">Model</label><div class="studio-model-row"><select id="local-model-select" class="sr-only-select" aria-hidden="true" tabindex="-1"><option value="">Varsayılan yerel model</option></select><button type="button" id="studio-model-trigger" class="studio-model-trigger" aria-haspopup="true" aria-expanded="false" aria-controls="model-picker-popover"><span id="studio-model-brand" class="studio-model-brand">Asistan</span><span id="studio-model-variant" class="studio-model-variant">Yükleniyor</span><svg class="studio-chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button></div><div id="model-picker-popover" class="model-picker-popover" role="dialog" aria-label="Model ve düşünme düzeyi seçimi" hidden><div id="model-picker-list" class="model-picker-list"></div><div id="thinking-flyout" class="thinking-flyout" role="menu" hidden></div><div class="model-picker-footer"><button type="button" class="model-picker-manage-btn" data-open-model-manager>Modelleri Yönet ve Bulut Ayarları →</button></div></div></div><strong id="breadcrumb">Sohbet</strong></div><div class="topbar-right"><button type="button" id="topbar-live-progress" class="topbar-live-pill" hidden title="Devam eden işlem ayrıntısını gör"><span class="topbar-live-fill" id="topbar-live-fill" aria-hidden="true"></span><span class="live-dot" aria-hidden="true"></span><span class="topbar-live-label" id="topbar-live-label">İşlem</span><strong class="topbar-live-pct" id="topbar-live-pct">%0</strong></button><span id="today-label" class="today-label"></span><span class="status-pill" id="connection">Bağlanıyor</span><button type="button" id="topbar-settings-btn" class="topbar-avatar-btn is-anon" aria-label="Hesap ve oturum" title="Giriş yapın"><span class="topbar-avatar-inner" aria-hidden="true"><span id="topbar-avatar-text" hidden>İZ</span><svg id="topbar-avatar-icon" class="avatar-default-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12a4 4 0 1 0-4-4 4 4 0 0 0 4 4Zm0 2c-3.87 0-7 2.02-7 4.5V20h14v-1.5c0-2.48-3.13-4.5-7-4.5Z"/></svg></span></button></div></header>
 <main id="content">
@@ -57,52 +91,149 @@
 </section>
 <section data-panel="research"><div id="chat-drop-overlay" class="chat-drop-overlay" hidden aria-hidden="true"><div class="chat-drop-card"><svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg><strong>Dosyaları buraya bırakın</strong><span>Herhangi bir dosya türünü sohbete ekleyebilirsiniz</span></div></div><div class="studio-canvas"><article class="composer-card studio-conversation"><div class="chat-bar" aria-hidden="true"><div class="chat-bar-info"><h2 id="active-chat-title">Yeni sohbet</h2><span id="active-chat-meta" class="muted small"></span></div><div class="chat-bar-actions"><button type="button" id="rename-chat-btn" class="text-button" hidden>Başlığı düzenle</button></div></div><div id="chat-inspection-banner" class="chat-inspection-banner" hidden><div class="chat-inspection-info"><strong id="chat-inspection-title">Yönetici İnceleme Modu (Salt Okunur)</strong><small id="chat-inspection-meta"></small></div><button type="button" id="chat-inspection-exit-btn" class="button secondary small-cta">Kendi Sohbetlerime Dön</button></div><div id="chat-thread" class="chat-thread"><div id="answer" class="answer" aria-live="polite"><div class="empty-state"><div class="prism-star" aria-hidden="true"><i></i></div><h3>Nereden başlayalım?</h3></div></div></div><form id="query-form" class="chat-composer"><div id="composer-attachments" class="composer-attachments" hidden></div><label class="sr-only" for="query">Mesajınız</label><textarea id="query" rows="1" placeholder="Bir soru sorun..." maxlength="12000"></textarea><div class="studio-controls"><div id="composer-attach-wrap" class="composer-attach-wrap"><input id="chat-file-input" type="file" multiple hidden><div id="composer-attach-popover" class="composer-attach-popover" role="menu" aria-label="Dosya ve araç ekle" hidden><button type="button" id="attach-files-btn" class="composer-pop-item" role="menuitem"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><span>Dosyalar</span></button><div class="composer-popover-sep" role="separator"></div><button type="button" class="composer-pop-item" data-go="archive" role="menuitem"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>Arşiv belgeleri</span></button><button type="button" class="composer-pop-item" data-go="analytics" role="menuitem"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-4 4 3 5-6"/></svg><span>Tablo hesaplama</span></button></div><button type="button" id="composer-attach-trigger" class="composer-plus-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="composer-attach-popover" title="Dosya ekle veya araç aç" aria-label="Dosya ekle veya araç aç"><svg class="plus-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button></div><label class="chat-think-switch" title="Destekleyen yerel modellerde düşünme modunu kullan"><input id="chat-think-toggle" type="checkbox" role="switch"><span class="chat-think-track" aria-hidden="true"></span><span>Düşünme</span></label><div class="composer-submit-group"><button class="button primary-cta composer-send-btn" type="submit" id="query-submit-btn" aria-label="Gönder" title="Gönder (Enter)" aria-disabled="true" tabindex="-1"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg></button><button class="button secondary danger-ghost composer-stop-btn" type="button" id="query-cancel-btn" aria-label="Durdur" title="Durdur" hidden><span class="stop-square" aria-hidden="true"></span></button></div></div></form></article>
 <details id="studio-sources" class="studio-sources" hidden><summary>Başvurulan kaynaklar <span id="source-count">0</span></summary><div id="sources" class="source-list"></div></details></div></section>
-<section data-panel="archive" hidden><article class="card"><div class="card-heading"><h2>Arşiv Durumu</h2></div><form id="scan-form"><label for="scan-path">Yerel klasör veya ağ yolu</label><div class="inline-form"><input id="scan-path" placeholder="C:\Arsiv, D:\Desktop\Documents veya \\sunucu\arsiv" required><button class="button" type="submit">Tara ve indeksle</button></div><details class="advanced-settings"><summary>Gelişmiş tarama ayarları</summary><div class="scan-compute-bar"><div><label for="scan-ocr-device">Tarama / Metin tanıma birimi</label><select id="scan-ocr-device"><option value="auto">Otomatik</option><option value="cpu">İşlemci</option><option value="gpu">Ekran Kartı</option></select></div><div><label for="scan-embedding-device">Vektörleştirme birimi</label><select id="scan-embedding-device"><option value="auto">Otomatik</option><option value="gpu">Ekran Kartı</option><option value="cpu">İşlemci</option></select></div><div><label for="scan-pdf-backend">PDF işleme yöntemi</label><select id="scan-pdf-backend"><option value="auto">Akıllı Otomatik</option><option value="native">Yalnız İşlemci (Hızlı)</option><option value="docling">Tam Belge Çözümleme + Metin Tanıma</option></select></div><div class="scan-compute-actions"><button type="button" class="button secondary small-cta" id="scan-open-hardware-btn" data-go="hardware">Donanım ve tüm birimler →</button></div></div></details><p class="muted small" id="scan-path-note">Seçtiğiniz tüm yerel klasörler ve ağ yolları taranabilir. Resimler dahil tüm desteklenen dosyalar arka planda taranır ve ilerleme canlı izlenir.</p></form><div id="scan-result" class="result-text" aria-live="polite"></div><div id="archive-live-card" class="archive-live-card" hidden><div class="ops-progress-head"><strong id="archive-live-title">Tarama sürüyor</strong><div class="archive-live-actions"><span class="tag is-active" id="archive-live-badge">CANLI</span><button type="button" class="button secondary small-cta" id="archive-live-pause-btn" hidden>Duraklat</button><button type="button" class="button small-cta" id="archive-live-resume-btn" hidden>Devam ettir</button></div></div><p class="muted small" id="archive-live-meta"></p><div class="ops-progress-block"><div class="ops-progress-head"><span id="archive-live-file-label">Dosya ilerlemesi</span><strong id="archive-live-pct">0%</strong></div><progress id="archive-live-progress" value="0" max="100" aria-label="Tarama ilerlemesi"></progress></div><div class="ops-progress-block" id="archive-live-vec-wrap" hidden><div class="ops-progress-head"><span id="archive-live-vec-label">Vektör yazımı</span><strong id="archive-live-vec-pct">0%</strong></div><progress id="archive-live-vec-progress" value="0" max="100" aria-label="Tarama vektör ilerlemesi"></progress></div><p class="muted small" id="archive-live-inflight"></p></div></article><article class="card"><div class="card-heading"><h2>Belge kataloğu</h2><div class="filters"><label class="sr-only" for="doc-filter">Belge adı ara</label><input id="doc-filter" type="search" placeholder="Belge adıyla filtrele"><label class="check"><input id="problem-only" type="checkbox"> Sorunlu dosyalar</label></div></div><div class="table-wrap"><table><thead><tr><th>Belge adı</th><th>Tür</th><th>Boyut</th><th>Durum</th><th>Gizlilik</th></tr></thead><tbody id="all-docs"></tbody></table></div><div class="pagination"><span id="doc-count"></span><div><button class="button secondary" id="prev-page">← Önceki</button><button class="button secondary" id="next-page">Sonraki →</button></div></div></article></section>
-<section data-panel="archive-ops" hidden>
-  <article class="card">
-    <div class="card-heading">
-      <div><h2>Arşiv İşlemleri ve Otomatik İzleme</h2><p class="muted small">Tarama, dosya güncellemesi, vektör yazımı ve kuyruk durumunu tek yerden izleyin.</p></div>
-      <div class="ops-head-meta"><span class="muted small" id="ops-refresh-meta">Henüz ölçülmedi</span> <span class="tag" id="ops-worker-state">Kontrol ediliyor</span></div>
+<section data-panel="archive" aria-label="Belge arşivi" hidden>
+  <section id="archive-live-card" class="archive-run archive-library-live" aria-label="Arşiv Durumu" hidden>
+    <header class="archive-run-header">
+      <div>
+        <h2 id="archive-live-title">Tarama sürüyor</h2>
+        <p class="muted small" id="archive-live-meta"></p>
+      </div>
+      <div class="archive-live-actions">
+        <span class="tag is-active" id="archive-live-badge">CANLI</span>
+        <button type="button" class="button secondary small-cta" id="archive-live-pause-btn" hidden>Duraklat</button>
+        <button type="button" class="button small-cta" id="archive-live-resume-btn" hidden>Devam ettir</button>
+      </div>
+    </header>
+    <div class="archive-run-progress">
+      <div class="ops-progress-block">
+        <div class="ops-progress-head"><span id="archive-live-file-label">Dosya ilerlemesi</span><strong id="archive-live-pct">0%</strong></div>
+        <progress id="archive-live-progress" value="0" max="100" aria-label="Tarama ilerlemesi"></progress>
+        <p id="archive-live-breakdown" class="muted small" hidden></p>
+      </div>
+      <div class="ops-progress-block" id="archive-live-vec-wrap" hidden>
+        <div class="ops-progress-head"><span id="archive-live-vec-label">Vektör yazımı</span><strong id="archive-live-vec-pct">0%</strong></div>
+        <progress id="archive-live-vec-progress" value="0" max="100" aria-label="Tarama vektör ilerlemesi"></progress>
+      </div>
     </div>
-    <div class="ops-actions-bar">
-      <button type="button" class="button" id="ops-start-scan-btn">Tüm kaynakları tara</button>
+    <p class="muted small" id="archive-live-inflight"></p>
+  </section>
+
+  <details class="archive-ops-disclosure archive-library-add">
+    <summary><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6m-3-3h6"/></svg> Klasör tara ve arşive ekle</summary>
+    <form id="scan-form">
+      <label for="scan-path">Yerel klasör veya ağ yolu</label>
+      <div class="inline-form">
+        <input id="scan-path" placeholder="C:\Arsiv veya \\sunucu\arsiv" aria-describedby="scan-path-note" required>
+        <button class="button archive-scan-submit" type="submit">Taramayı başlat</button>
+      </div>
+      <p class="muted small" id="scan-path-note">Tarama arka planda yapılır. İlerlemeyi Arşiv İşlemleri ekranında izleyebilirsiniz.</p>
+      <details class="archive-ops-disclosure archive-library-advanced">
+        <summary>Gelişmiş tarama ayarları</summary>
+          <div class="scan-compute-bar">
+            <div><label for="scan-ocr-device">Tarama / Metin tanıma birimi</label><select id="scan-ocr-device"><option value="auto">Otomatik</option><option value="cpu">İşlemci</option><option value="gpu">Ekran Kartı</option></select></div>
+            <div><label for="scan-embedding-device">Vektörleştirme birimi</label><select id="scan-embedding-device"><option value="auto">Otomatik</option><option value="gpu">Ekran Kartı</option><option value="cpu">İşlemci</option></select></div>
+            <div><label for="scan-pdf-backend">PDF işleme yöntemi</label><select id="scan-pdf-backend"><option value="auto">Akıllı Otomatik</option><option value="native">Yalnız İşlemci (Hızlı)</option><option value="docling">Tam Belge Çözümleme + Metin Tanıma</option></select></div>
+            <div class="scan-compute-actions"><button type="button" class="button secondary small-cta" id="scan-open-hardware-btn" data-go="hardware">Donanım ve tüm birimler →</button></div></div>
+      </details>
+    </form>
+    <div id="scan-result" class="result-text" aria-live="polite"></div>
+  </details>
+
+  <section class="archive-library" aria-labelledby="archive-library-title">
+    <header class="archive-library-head">
+      <div>
+        <h2 id="archive-library-title">Belge kataloğu</h2>
+        <p id="doc-count" class="muted small" role="status">Belgeler yükleniyor…</p>
+      </div>
+      <div class="archive-library-filters">
+        <label class="archive-library-search">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
+          <span class="sr-only">Belge adıyla ara</span>
+          <input id="doc-filter" type="search" placeholder="Belge adıyla ara">
+        </label>
+        <label class="check archive-library-check"><input id="problem-only" type="checkbox"> Sorunlu dosyalar</label>
+      </div>
+    </header>
+    <div class="table-wrap" role="region" tabindex="0" aria-labelledby="archive-library-title">
+      <table>
+        <thead><tr><th scope="col">Belge adı</th><th scope="col">Tür</th><th scope="col">Boyut</th><th scope="col">Durum</th><th scope="col">Gizlilik</th></tr></thead>
+        <tbody id="all-docs"></tbody>
+      </table>
+    </div>
+    <nav id="archive-pagination" class="pagination" aria-label="Katalog sayfaları" hidden>
+      <span id="archive-page-count"></span>
+      <div>
+        <button type="button" class="button secondary" id="prev-page">← Önceki</button>
+        <button type="button" class="button secondary" id="next-page">Sonraki →</button>
+      </div>
+    </nav>
+  </section>
+</section>
+<section data-panel="archive-ops" aria-labelledby="page-title" hidden>
+  <article class="archive-run" id="ops-run-card" aria-labelledby="ops-run-title">
+    <header class="archive-run-header">
+      <div>
+        <h2 id="ops-run-title">Tarama durumu</h2>
+        <p class="muted small" id="ops-run-subtitle">Çalışma durumu yükleniyor…</p>
+      </div>
+      <div class="archive-run-status">
+        <span class="tag" id="ops-worker-state">Kontrol ediliyor</span>
+        <span class="muted small" id="ops-refresh-meta">Henüz ölçülmedi</span>
+      </div>
+    </header>
+
+    <div id="ops-run-progress-wrap" class="archive-run-progress" hidden>
+      <div class="ops-progress-block">
+        <div class="ops-progress-head">
+          <span id="ops-run-file-label">Dosya ilerlemesi</span>
+          <strong id="ops-run-pct-label">—</strong>
+        </div>
+        <progress id="ops-run-progress" max="100" aria-label="Dosya işlem ilerlemesi"></progress>
+      </div>
+      <div class="ops-progress-block" id="ops-vec-progress-wrap" hidden>
+        <div class="ops-progress-head"><span id="ops-vec-progress-label">Vektör yazımı</span><strong id="ops-vec-progress-pct">0%</strong></div>
+        <progress id="ops-vec-progress" value="0" max="100" aria-label="Vektör yazım ilerlemesi"></progress>
+      </div>
+      <div class="job-stats" id="ops-run-counters"></div>
+      <p id="ops-run-ready-label" class="archive-run-footnote muted small" hidden></p>
+    </div>
+
+    <p class="muted small" id="ops-run-inflight"></p>
+    <div class="ops-actions-bar" role="group" aria-label="Tarama kontrolleri">
       <button type="button" class="button secondary" id="ops-pause-btn" hidden>Duraklat</button>
       <button type="button" class="button" id="ops-resume-btn" hidden>Devam ettir</button>
-      <button type="button" class="button secondary" id="ops-reconcile-btn">Kaynakları şimdi eşitle</button>
-      <button type="button" class="button secondary" id="ops-retry-failed-btn">Hatalıları tekrar dene</button>
-      <button type="button" class="button secondary" id="ops-refresh-btn">↻ İşlem durumunu yenile</button>
+      <button type="button" class="button" id="ops-start-scan-btn">Tüm kaynakları tara</button>
     </div>
-    <details class="advanced-settings"><summary>Arama ve analiz altyapısı</summary><div class="ops-subsystems" id="ops-subsystems-grid">
-      <article class="ops-subcard" id="ops-sub-catalog"><h3>Katalog / FTS5</h3><p class="ops-sub-status" id="ops-sub-catalog-status">—</p><p class="muted small" id="ops-sub-catalog-detail">—</p></article>
-      <article class="ops-subcard" id="ops-sub-vector"><h3>Qdrant / Embedding Profili</h3><p class="ops-sub-status" id="ops-sub-vector-status">—</p><p class="muted small" id="ops-sub-vector-detail">—</p></article>
-      <article class="ops-subcard" id="ops-sub-deep"><h3>Derin Analiz</h3><p class="ops-sub-status" id="ops-sub-deep-status">—</p><p class="muted small" id="ops-sub-deep-detail">—</p></article>
-    </div></details>
-  </article>
-  <article class="card" id="ops-run-card">
-    <div class="card-heading">
-      <div><h2 id="ops-run-title">Etkin ve Son Çalışma</h2><p class="muted small" id="ops-run-subtitle">Henüz kayıtlı çalışma yok.</p></div>
-      <span class="tag" id="ops-run-kind-badge">—</span>
+    <div class="archive-ops-details">
+      <details class="archive-ops-disclosure">
+        <summary>Diğer işlemler</summary>
+        <div class="ops-actions-bar">
+          <button type="button" class="button secondary" id="ops-reconcile-btn">Kaynakları şimdi eşitle</button>
+          <button type="button" class="button secondary" id="ops-retry-failed-btn">Hatalıları tekrar dene</button>
+          <button type="button" class="button secondary" id="ops-refresh-btn">İşlem durumunu yenile</button>
+        </div>
+      </details>
+      <details class="archive-ops-disclosure">
+        <summary><span>Son çalışmalar (<span id="ops-recent-runs-count">0</span>)</span></summary>
+        <div id="ops-recent-runs" class="ops-recent-runs"></div>
+      </details>
+      <details class="archive-ops-disclosure"><summary>Arama ve analiz altyapısı</summary>
+        <div class="ops-subsystems" id="ops-subsystems-grid">
+          <article class="ops-subcard" id="ops-sub-catalog"><h3>Katalog / FTS5</h3><p class="ops-sub-status" id="ops-sub-catalog-status">—</p><p class="muted small" id="ops-sub-catalog-detail">—</p></article>
+          <article class="ops-subcard" id="ops-sub-vector"><h3>Qdrant / Embedding Profili</h3><p class="ops-sub-status" id="ops-sub-vector-status">—</p><p class="muted small" id="ops-sub-vector-detail">—</p></article>
+          <article class="ops-subcard" id="ops-sub-deep"><h3>Derin Analiz</h3><p class="ops-sub-status" id="ops-sub-deep-status">—</p><p class="muted small" id="ops-sub-deep-detail">—</p></article>
+        </div>
+      </details>
     </div>
-    <div class="ops-progress-block">
-      <div class="ops-progress-head"><span id="ops-run-file-label">Dosya ilerlemesi</span><strong id="ops-run-pct-label">—</strong></div>
-      <progress id="ops-run-progress" max="100" aria-label="Dosya işlem ilerlemesi"></progress>
-    </div>
-    <div class="ops-progress-block" id="ops-vec-progress-wrap" hidden>
-      <div class="ops-progress-head"><span id="ops-vec-progress-label">vektör yazımı 0/0 parça</span><strong id="ops-vec-progress-pct">0%</strong></div>
-      <progress id="ops-vec-progress" value="0" max="100" aria-label="Vektör yazım ilerlemesi"></progress>
-    </div>
-    <div class="job-stats" id="ops-run-counters"></div>
-    <p class="muted small" id="ops-run-inflight">Etkin dosya yok.</p>
-    <details class="ops-history-details"><summary>Son çalışmalar (<span id="ops-recent-runs-count">0</span>)</summary><div id="ops-recent-runs" class="ops-recent-runs"></div></details>
   </article>
-  <article class="card">
-    <div class="card-heading"><div><h2>İzlenen Kaynaklar</h2><p class="muted small">Salt okunur arşiv kökleri, izleme kipine göre algılama sınırları ve dosya sayıları</p></div></div>
-    <div class="table-wrap"><table><thead><tr><th>Kaynak / Yol</th><th>Bağlantı ve İzleme</th><th>Son Başarılı Tarama</th><th>İşlemdeki / Bekleyen</th><th>Sonuçlar</th><th>İşlem</th></tr></thead><tbody id="ops-sources-body"><tr><td colspan="6">Kaynaklar yükleniyor…</td></tr></tbody></table></div>
-  </article>
-  <article class="card">
-    <div class="card-heading"><div><h2>Dosya İşlem Kuyruğu ve Hata / Bekleme Nedenleri</h2><p class="muted small">Kararlılık bekleyen, vektör yazan veya yeniden deneme sırasındaki dosyalar</p></div></div>
-    <div class="table-wrap"><table><thead><tr><th>Dosya</th><th>Aşama / Vektör</th><th>Neden bekliyor? / Durum</th><th>İşlem</th></tr></thead><tbody id="ops-queue-body"><tr><td colspan="4">Kuyruk yükleniyor…</td></tr></tbody></table></div>
-  </article>
+  <section class="archive-ops-region">
+    <div class="card-heading"><div><h2>İzlenen kaynaklar</h2><p class="muted small">Klasörlerin bağlantı durumunu ve son tarama sonuçlarını görün.</p></div></div>
+    <div class="table-wrap" role="region" tabindex="0" aria-label="İzlenen kaynaklar tablosu"><table><thead><tr><th>Kaynak / Yol</th><th>Bağlantı ve İzleme</th><th>Son Başarılı Tarama</th><th>İşlemdeki / Bekleyen</th><th>Sonuçlar</th><th>İşlem</th></tr></thead><tbody id="ops-sources-body"><tr><td colspan="6">Kaynaklar yükleniyor…</td></tr></tbody></table></div>
+  </section>
+  <section class="archive-ops-region">
+    <div class="card-heading"><div><h2>Dosya kuyruğu</h2><p class="muted small">İşlenen, bekleyen ve yeniden denenecek dosyaları takip edin.</p></div></div>
+    <div class="table-wrap" role="region" tabindex="0" aria-label="Dosya kuyruğu tablosu"><table><thead><tr><th>Dosya</th><th>Aşama / Vektör</th><th>Neden bekliyor? / Durum</th><th>İşlem</th></tr></thead><tbody id="ops-queue-body"><tr><td colspan="4">Kuyruk yükleniyor…</td></tr></tbody></table></div>
+  </section>
 </section>
 <section data-panel="jobs" hidden>
   <article class="card">
@@ -217,6 +348,287 @@
   </article></details>
 </section>
 <section data-panel="analytics" hidden><article class="card"><div class="card-heading"><div><h2>Veri Analizi</h2><p class="muted">Seçtiğiniz belge ve sütun üzerinden yerel hesaplama yapın.</p></div></div><form id="analytics-form"><div class="form-grid"><div><label for="analysis-doc">Kaynak belge</label><select id="analysis-doc" required><option value="">Belge seçin</option></select></div><div><label for="analysis-sheet">Çalışma sayfası</label><input id="analysis-sheet" list="sheet-list" placeholder="Birden fazla sayfa varsa zorunlu"><datalist id="sheet-list"></datalist></div><div><label for="analysis-column">Sütun başlığı</label><input id="analysis-column" list="column-list" required placeholder="Örn. Net Maaş"><datalist id="column-list"></datalist></div><div><label for="analysis-operation">İşlem</label><select id="analysis-operation"><option value="SUM">Toplam</option><option value="AVG">Ortalama</option><option value="MIN">En küçük</option><option value="MAX">En büyük</option><option value="COUNT">Sayısal kayıt sayısı</option></select></div></div><p id="analysis-hint" class="muted small">Excel belgesi seçildiğinde sayfa ve sütun önerileri burada görüntülenir.</p><button class="button" type="submit">Hesapla</button></form><div id="analysis-result" class="answer" aria-live="polite"></div></article></section>
+<section data-panel="mail" aria-labelledby="mail-title" hidden>
+  <header class="mail-hero">
+    <div class="mail-hero-content">
+      <span class="mail-hero-icon"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg></span>
+      <div>
+        <h1 id="mail-title">E-posta Asistanı</h1>
+        <p>Yazışmalarınızı bulun, yanıt taslaklarını inceleyin ve gönderin.</p>
+      </div>
+    </div>
+    <div class="mail-hero-actions">
+      <button type="button" id="mail-refresh-btn" class="button secondary mail-icon-btn" aria-label="E-posta verilerini yenile" title="Yenile"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5m-4-.5a7 7 0 0 1 12-4l3 4m-16 1 3 4a7 7 0 0 0 12-4"/></svg></button>
+      <button type="button" id="mail-setup-btn" class="button mail-primary" hidden>Hesap bağla</button>
+      <button type="button" id="mail-sync-all-btn" class="button mail-primary" hidden>Tüm hesapları tara</button>
+    </div>
+  </header>
+
+  <dl class="mail-kpi-strip" aria-label="E-posta özeti">
+    <div><dt>Onay bekleyen taslak</dt><dd id="mail-kpi-pending">—</dd></div>
+    <div><dt>Taranan ileti</dt><dd id="mail-kpi-messages">—</dd></div>
+    <div><dt>Bağlı hesap</dt><dd id="mail-kpi-accounts">—</dd></div>
+  </dl>
+
+  <div id="mail-global-feedback" class="auth-feedback" role="status" aria-live="polite" hidden></div>
+  <div class="mail-tabs" role="tablist" aria-label="E-posta asistanı bölümleri">
+    <button type="button" id="mail-tab-drafts-btn" class="mail-tab-btn is-active" role="tab" aria-selected="true" aria-controls="mail-panel-drafts" data-mail-tab="drafts"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v3M11 16l-1 4 4-1 7-7-3-3Z"/></svg><span>Taslaklar</span><span id="mail-tab-pending-pill" class="mail-tab-pill" hidden>0</span></button>
+    <button type="button" id="mail-tab-history-btn" class="mail-tab-btn" role="tab" aria-selected="false" aria-controls="mail-panel-history" data-mail-tab="history" tabindex="-1"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4-1v5l3 2"/></svg><span>E-posta geçmişi</span></button>
+    <button type="button" id="mail-tab-accounts-btn" class="mail-tab-btn" role="tab" aria-selected="false" aria-controls="mail-panel-accounts" data-mail-tab="accounts" tabindex="-1"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3"/><path d="M5 20v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2"/></svg><span>Hesaplar</span></button>
+  </div>
+
+  <section id="mail-panel-drafts" class="mail-tab-panel mail-surface" role="tabpanel" aria-labelledby="mail-tab-drafts-btn" tabindex="0">
+    <div class="mail-section-head">
+      <div>
+        <h2>Yanıt taslakları</h2>
+        <p>Göndermeden önce asistanın hazırladığı yanıtları gözden geçirin.</p>
+      </div>
+      <div class="mail-filter-bar">
+        <label class="sr-only" for="mail-drafts-status-filter">Taslak durumu</label>
+        <select id="mail-drafts-status-filter">
+            <option value="pending_approval">Onay bekleyenler</option>
+            <option value="approved_sent">Onaylanıp gönderilenler</option>
+            <option value="auto_sent">Otomatik gönderilenler</option>
+            <option value="failed">Gönderim hataları</option>
+            <option value="all">Tümü</option>
+        </select>
+        <label class="sr-only" for="mail-drafts-account-filter">Hesaba göre filtrele</label>
+        <select id="mail-drafts-account-filter"><option value="">Tüm hesaplar</option></select>
+      </div>
+    </div>
+    <div id="mail-drafts-list" class="mail-list" aria-live="polite">
+      <p class="muted small">Taslaklar yükleniyor…</p>
+    </div>
+  </section>
+
+  <section id="mail-panel-history" class="mail-tab-panel mail-surface" role="tabpanel" aria-labelledby="mail-tab-history-btn" tabindex="0" hidden>
+    <div class="mail-section-head">
+      <div>
+        <h2>E-posta geçmişi</h2>
+        <p>Taranan iletileri bulun ve gelen e-postalar için yanıt taslağı hazırlayın.</p>
+      </div>
+    </div>
+    <form id="mail-memory-search-form" class="mail-search-form">
+      <div class="mail-search-field">
+        <label class="sr-only" for="mail-memory-query">Geçmiş e-postalarda ara</label>
+        <svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
+        <input id="mail-memory-query" type="search" maxlength="400" placeholder="Konu, kişi veya içerik ara">
+        <button type="submit" id="mail-memory-search-btn" class="button mail-primary">Ara</button>
+      </div>
+      <div class="mail-filter-bar">
+        <label class="sr-only" for="mail-history-account-filter">Hesap filtresi</label>
+        <select id="mail-history-account-filter"><option value="">Tüm hesaplar</option></select>
+        <label class="sr-only" for="mail-history-folder-filter">Klasör filtresi</label>
+        <select id="mail-history-folder-filter" title="Geçmişte gösterilecek klasör">
+          <option value="all">Tüm klasörler</option>
+          <option value="inbox">Gelen kutusu</option>
+          <option value="sent">Gönderilenler</option>
+        </select>
+        <button type="button" id="mail-memory-clear-btn" class="button secondary" hidden>Temizle</button>
+      </div>
+    </form>
+    <div id="mail-messages-list" class="mail-list" aria-live="polite">
+      <p class="muted small">İletiler yükleniyor…</p>
+    </div>
+  </section>
+
+  <section id="mail-panel-accounts" class="mail-tab-panel mail-accounts-layout" role="tabpanel" aria-labelledby="mail-tab-accounts-btn" tabindex="0" hidden>
+    <article class="mail-surface mail-connected">
+      <div class="mail-section-head">
+        <div>
+          <h2>Bağlı hesaplar</h2>
+          <p>Posta taramasını ve her hesabın yanıt ayarlarını yönetin.</p>
+        </div>
+      </div>
+      <div id="mail-accounts-list" class="mail-list" aria-live="polite">
+        <p class="muted small">Hesaplar yükleniyor…</p>
+      </div>
+    </article>
+    <div class="mail-connection">
+      <article class="mail-surface mail-google-oauth-card">
+        <div class="mail-section-head">
+          <div>
+            <h2>Google ile bağlan</h2>
+            <p class="muted small">Kurumsal Google Workspace veya kişisel Gmail hesabınızla giriş yapın.</p>
+          </div>
+          <span id="mail-google-status-pill" class="mail-badge">Durum kontrol ediliyor…</span>
+        </div>
+
+        <details class="mail-options" id="mail-google-options">
+          <summary>Bağlantı seçenekleri</summary>
+          <div class="mail-google-inputs">
+            <div>
+              <label for="mail-google-login-hint">E-posta adresi (isteğe bağlı)</label>
+              <input id="mail-google-login-hint" type="email" maxlength="220" placeholder="ad.soyad@istanbulzemin.com">
+            </div>
+            <div>
+              <label for="mail-google-mode">Yanıt gönderme</label>
+              <select id="mail-google-mode">
+                <option value="draft_approval">Onayımla gönder</option>
+                <option value="auto_reply">Otomatik gönder</option>
+              </select>
+            </div>
+          </div>
+          <p id="mail-google-auto-warning" class="warning-banner" hidden>Asistan yanıt gerektiğinde sizin onayınızı beklemeden e-posta gönderir.</p>
+        </details>
+        <div class="mail-google-cta-wrap">
+            <button type="button" id="mail-google-connect-btn" class="button mail-google-btn">
+              <svg class="google-g-logo" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
+                <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"/>
+                <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"/>
+                <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"/>
+              </svg>
+              <span>Google ile devam et</span>
+            </button>
+        </div>
+
+        <div id="mail-google-feedback" class="auth-feedback" role="status" aria-live="polite" hidden></div>
+        <div id="mail-google-popup-fallback" class="mail-google-fallback" hidden>
+          <span>Açılır pencere engellendiyse Google giriş sayfasını doğrudan açabilirsiniz:</span>
+          <a id="mail-google-fallback-link" class="button secondary small-cta" target="_blank" rel="noopener noreferrer">Google Giriş Sayfasını Aç</a>
+        </div>
+
+        <div id="mail-google-admin-shortcut-row" class="mail-google-admin-shortcut" hidden>
+          <span class="muted small">Google bağlantısını yönetici ayarlarından etkinleştirebilirsiniz.</span>
+          <button type="button" id="mail-google-open-settings-btn" class="button secondary small-cta">Google bağlantı ayarları</button>
+        </div>
+      </article>
+      <details id="mail-manual-connect" class="mail-surface mail-manual-connect">
+        <summary id="mail-manual-summary">Elle bağla</summary>
+
+        <div class="mail-section-head">
+          <div>
+            <h3 id="mail-account-form-title">Hesap bilgileri</h3>
+            <p class="muted small">Gmail uygulama şifresiyle veya posta sunucusu bilgileriyle bağlanın.</p>
+          </div>
+          <button type="button" id="mail-account-reset-btn" class="button secondary small-cta" hidden>İptal</button>
+        </div>
+        <form id="mail-account-form" class="mail-account-form">
+          <input type="hidden" id="mail-acc-id">
+          <div class="form-grid">
+            <div>
+              <label for="mail-acc-provider">Bağlantı türü</label>
+              <select id="mail-acc-provider">
+                <option value="gmail_app">Gmail (Uygulama Şifresi · IMAP/SMTP)</option>
+                <option id="mail-acc-provider-oauth-opt" value="google_workspace_oauth" hidden>Google Workspace / Gmail (OAuth2 API)</option>
+                <option value="imap_smtp">Kurumsal / Özel IMAP &amp; SMTP</option>
+              </select>
+            </div>
+            <div>
+              <label for="mail-acc-email">E-posta Adresi</label>
+              <input id="mail-acc-email" type="email" required maxlength="220" placeholder="ad.soyad@istanbulzemin.com">
+            </div>
+            <div>
+              <label for="mail-acc-display-name">Görünen ad (isteğe bağlı)</label>
+              <input id="mail-acc-display-name" type="text" maxlength="160" placeholder="Örn. Zeynep Kaya · İstanbulzemin">
+            </div>
+            <div>
+              <label for="mail-acc-mode">Yanıt gönderme</label>
+              <select id="mail-acc-mode">
+                <option value="draft_approval">Onayımla gönder</option>
+                <option value="auto_reply">Otomatik gönder</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="mail-acc-password-group" class="mail-cred-group">
+            <div class="form-grid">
+              <div>
+                <label for="mail-acc-password">Uygulama Şifresi / Parola</label>
+                <input id="mail-acc-password" type="password" autocomplete="new-password" maxlength="512" placeholder="Gmail 16 haneli uygulama şifresi veya IMAP parolası">
+              </div>
+              <div>
+                <label for="mail-acc-username">Kullanıcı Adı (Boş bırakılırsa e-posta)</label>
+                <input id="mail-acc-username" type="text" maxlength="220" placeholder="İsteğe bağlı IMAP/SMTP kullanıcı adı">
+              </div>
+            </div>
+          </div>
+
+          <div id="mail-acc-imap-group" class="mail-cred-group" hidden>
+            <div class="form-grid">
+              <div>
+                <label for="mail-acc-imap-host">IMAP Sunucusu</label>
+                <input id="mail-acc-imap-host" type="text" maxlength="200" placeholder="mail.istanbulzemin.com">
+              </div>
+              <div>
+                <label for="mail-acc-imap-port">IMAP Port</label>
+                <input id="mail-acc-imap-port" type="number" min="1" max="65535" value="993">
+              </div>
+              <div>
+                <label for="mail-acc-imap-security">IMAP Güvenliği</label>
+                <select id="mail-acc-imap-security">
+                  <option value="ssl">SSL / TLS (993)</option>
+                  <option value="starttls">STARTTLS (143)</option>
+                  <option value="none">Şifresiz</option>
+                </select>
+              </div>
+              <div>
+                <label for="mail-acc-smtp-host">SMTP Sunucusu</label>
+                <input id="mail-acc-smtp-host" type="text" maxlength="200" placeholder="mail.istanbulzemin.com">
+              </div>
+              <div>
+                <label for="mail-acc-smtp-port">SMTP Port</label>
+                <input id="mail-acc-smtp-port" type="number" min="1" max="65535" value="465">
+              </div>
+              <div>
+                <label for="mail-acc-smtp-security">SMTP Güvenliği</label>
+                <select id="mail-acc-smtp-security">
+                  <option value="ssl">SSL / TLS (465)</option>
+                  <option value="starttls">STARTTLS (587)</option>
+                  <option value="none">Şifresiz</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div id="mail-acc-oauth-group" class="mail-cred-group" hidden>
+            <div class="form-grid">
+              <div>
+                <label for="mail-acc-oauth-client-id">Google OAuth2 Client ID</label>
+                <input id="mail-acc-oauth-client-id" type="text" maxlength="512" placeholder="123456-abc.apps.googleusercontent.com">
+              </div>
+              <div>
+                <label for="mail-acc-oauth-client-secret">Google OAuth2 Client Secret</label>
+                <input id="mail-acc-oauth-client-secret" type="password" autocomplete="new-password" maxlength="512" placeholder="GOCSPX-...">
+              </div>
+              <div>
+                <label for="mail-acc-oauth-refresh-token">Google OAuth2 Refresh Token</label>
+                <input id="mail-acc-oauth-refresh-token" type="password" autocomplete="new-password" maxlength="1024" placeholder="1//0g...">
+              </div>
+            </div>
+          </div>
+
+          <details id="mail-account-sync-options" class="mail-options">
+            <summary>Tarama ayarları</summary>
+            <div class="form-grid mail-sync-options-row">
+              <div>
+                <label for="mail-acc-sync-limit">Klasör başına ilk tarama sınırı</label>
+                <input id="mail-acc-sync-limit" type="number" min="20" max="5000" value="500">
+              </div>
+              <div>
+                <label for="mail-acc-poll-interval">Kontrol aralığı (saniye)</label>
+                <input id="mail-acc-poll-interval" type="number" min="30" max="3600" value="120">
+              </div>
+              <div class="mail-check-wrap">
+                <label class="check"><input id="mail-acc-enabled" type="checkbox" checked> Otomatik izleme etkin</label>
+              </div>
+            </div>
+          </details>
+
+          <div id="mail-acc-auto-warning" class="warning-banner" hidden>
+            Asistan yanıt gerektiğinde sizin onayınızı beklemeden e-posta gönderir.
+          </div>
+
+          <div id="mail-account-feedback" class="auth-feedback" role="status" aria-live="polite" hidden></div>
+          <div class="actions">
+            <button type="submit" id="mail-account-save-btn" class="button mail-primary">Hesabı kaydet</button>
+          </div>
+        </form>
+      </details>
+    </div>
+  </section>
+</section>
 <section data-panel="hardware" hidden>
   <article class="card">
     <div class="card-heading">
@@ -262,88 +674,113 @@
   <h3 id="source-section-title">Kaynak metni</h3><p id="source-location" class="muted"></p>
   <pre id="source-text"></pre><div id="source-card"></div></div></div>
 </dialog>
-<dialog id="model-manager-dialog" class="model-manager-dialog" aria-labelledby="model-manager-title">
-  <div class="source-heading"><div><h2 id="model-manager-title">Model Yönetimi (Yerel ve Bulut)</h2><p class="muted small">Yerel depoya yeni model ekleyin veya bulut yapay zekâ bağlantısını (API Anahtarı / Komut Satırı) yapılandırın.</p></div><button id="model-manager-close" class="button secondary" type="button">Kapat</button></div>
-  <section class="cloud-manager-card" aria-labelledby="cloud-manager-title">
-    <div class="cloud-manager-head">
-      <div>
-        <h3 id="cloud-manager-title">Bulut Yapay Zekâ Sağlayıcısı</h3>
-        <p id="cloud-mgr-summary" class="muted small">Bulut yapay zekâ durumu kontrol ediliyor…</p>
+<dialog id="model-manager-dialog" class="model-manager-dialog management-dialog" aria-labelledby="model-manager-title">
+  <header class="management-head">
+    <h2 id="model-manager-title">Model Yönetimi</h2>
+    <button id="model-manager-close" type="button" class="icon-btn" aria-label="Model yönetimini kapat"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+  </header>
+  <div class="management-content">
+    <section class="cloud-manager-card" aria-labelledby="cloud-manager-title">
+      <div class="cloud-manager-head">
+        <div>
+          <h3 id="cloud-manager-title">Bulut bağlantısı</h3>
+          <p id="cloud-mgr-summary" class="muted small">Bulut yapay zekâ durumu kontrol ediliyor…</p>
+        </div>
+        <span id="cloud-mgr-status-badge" class="tag">Kontrol ediliyor</span>
       </div>
-      <span id="cloud-mgr-status-badge" class="tag">Kontrol ediliyor</span>
-    </div>
-    <p id="cloud-mgr-error" class="muted small cloud-mgr-error" hidden></p>
-    <form id="cloud-settings-form" class="cloud-settings-form">
-      <div class="cloud-form-grid">
-        <div>
-          <label for="cloud-backend-select">Sağlayıcı önceliği</label>
-          <select id="cloud-backend-select">
-            <option value="auto">Otomatik (API Anahtarı → Komut Satırı)</option>
-            <option value="rest">Yalnız Doğrudan API</option>
-            <option value="antigravity_cli">Yalnız Komut Satırı (agy.exe)</option>
-          </select>
+      <p id="cloud-mgr-error" class="muted small cloud-mgr-error" hidden></p>
+      <form id="cloud-settings-form" class="cloud-settings-form">
+        <div class="cloud-form-grid">
+          <div>
+            <label for="cloud-backend-select">Sağlayıcı önceliği</label>
+            <select id="cloud-backend-select">
+              <option value="auto">Otomatik (API → komut satırı)</option>
+              <option value="rest">Yalnız Doğrudan API</option>
+              <option value="antigravity_cli">Yalnız Komut Satırı (agy.exe)</option>
+            </select>
+          </div>
+          <div>
+            <label for="cloud-gemini-model-input">Doğrudan API modeli</label>
+            <input id="cloud-gemini-model-input" type="text" list="cloud-gemini-models-list" maxlength="120" placeholder="gemini-2.5-flash">
+            <datalist id="cloud-gemini-models-list">
+              <option value="gemini-2.5-flash"></option>
+              <option value="gemini-2.5-pro"></option>
+              <option value="gemini-2.0-flash"></option>
+            </datalist>
+          </div>
+          <div>
+            <label for="cloud-agy-model-input">Komut satırı modeli</label>
+            <input id="cloud-agy-model-input" type="text" list="cloud-agy-models-list" maxlength="120" placeholder="Gemini 4 Hydrogen (Low)">
+            <datalist id="cloud-agy-models-list">
+              <option value="Gemini 4 Hydrogen (Low)"></option>
+              <option value="Gemini 4 Hydrogen (Medium)"></option>
+              <option value="Gemini 4 Hydrogen (High)"></option>
+              <option value="Gemini 4 Hydrogen (XHigh)"></option>
+              <option value="Gemini 4 Neon (Low)"></option>
+              <option value="Gemini 4 Neon (Medium)"></option>
+              <option value="Gemini 4 Neon (High)"></option>
+              <option value="Gemini 4 Neon (XHigh)"></option>
+              <option value="Gemini 4 Carbon (Low)"></option>
+              <option value="Gemini 4 Carbon (Medium)"></option>
+              <option value="Gemini 4 Carbon (High)"></option>
+            </datalist>
+          </div>
         </div>
-        <div>
-          <label for="cloud-gemini-model-input">Doğrudan API modeli</label>
-          <input id="cloud-gemini-model-input" type="text" list="cloud-gemini-models-list" maxlength="120" placeholder="gemini-2.5-flash">
-          <datalist id="cloud-gemini-models-list">
-            <option value="gemini-2.5-flash"></option>
-            <option value="gemini-2.5-pro"></option>
-            <option value="gemini-2.0-flash"></option>
-          </datalist>
+        <div class="cloud-key-row">
+          <label for="cloud-api-key-input">Gemini API anahtarı</label>
+          <div class="inline-form">
+            <input id="cloud-api-key-input" type="password" autocomplete="new-password" maxlength="512" placeholder="AIza... (boş bırakılırsa mevcut anahtar korunur)">
+            <button id="cloud-clear-key-btn" class="button secondary danger-ghost" type="button" hidden>Anahtarı Kaldır</button>
+          </div>
         </div>
-        <div>
-          <label for="cloud-agy-model-input">Komut satırı modeli</label>
-          <input id="cloud-agy-model-input" type="text" list="cloud-agy-models-list" maxlength="120" placeholder="Gemini 4 Hydrogen (Low)">
-          <datalist id="cloud-agy-models-list">
-            <option value="Gemini 4 Hydrogen (Low)"></option>
-            <option value="Gemini 4 Hydrogen (Medium)"></option>
-            <option value="Gemini 4 Hydrogen (High)"></option>
-            <option value="Gemini 4 Hydrogen (XHigh)"></option>
-            <option value="Gemini 4 Neon (Low)"></option>
-            <option value="Gemini 4 Neon (Medium)"></option>
-            <option value="Gemini 4 Neon (High)"></option>
-            <option value="Gemini 4 Neon (XHigh)"></option>
-            <option value="Gemini 4 Carbon (Low)"></option>
-            <option value="Gemini 4 Carbon (Medium)"></option>
-            <option value="Gemini 4 Carbon (High)"></option>
-          </datalist>
+        <div class="cloud-manager-actions">
+          <button id="cloud-save-btn" class="button" type="submit">Bulut Ayarlarını Kaydet</button>
+          <button id="cloud-install-cli-btn" class="button secondary" type="button">Komut Satırı Aracını Kur</button>
+          <button id="cloud-test-btn" class="button secondary" type="button">Bağlantıyı Test Et</button>
         </div>
+        <p id="cloud-mgr-feedback" class="muted small cloud-mgr-feedback" role="status" aria-live="polite" hidden></p>
+      </form>
+    </section>
+    <section id="mail-model-settings-card" class="cloud-manager-card" aria-labelledby="mail-model-settings-title">
+      <div class="cloud-manager-head">
+        <div>
+          <h3 id="mail-model-settings-title">E-posta yanıt modeli</h3>
+          <p class="muted small">Yanıt taslakları ve otomatik gönderim için kullanılacak modeli seçin.</p>
+        </div>
+        <span id="mail-model-settings-badge" class="tag">Otomatik</span>
       </div>
-      <div class="cloud-key-row">
-        <label for="cloud-api-key-input">Gemini API Anahtarı (Oturum doğrulaması gerektirmez)</label>
+      <div class="mail-model-settings-body">
+        <label for="mail-draft-model-select">Yanıt oluşturma modeli</label>
+        <select id="mail-draft-model-select" title="E-posta yanıt taslağı ve otomatik yanıt üretecek model">
+          <option value="">Otomatik (Bulut → Yerel)</option>
+        </select>
+        <p class="muted small">Gizli şirket belgeleri eşleştiğinde sistem güvenlik gereği otomatik olarak yerel modele geçer.</p>
+        <p id="mail-model-settings-feedback" class="muted small cloud-mgr-feedback" role="status" aria-live="polite" hidden></p>
+      </div>
+    </section>
+    <section class="management-local-models" aria-labelledby="local-models-title">
+      <h3 id="local-models-title">Yerel modeller</h3>
+      <form id="hf-model-pull-form" class="model-pull-form">
+        <label for="hf-model-input">HuggingFace bağlantısı veya yerel model adı</label>
         <div class="inline-form">
-          <input id="cloud-api-key-input" type="password" autocomplete="new-password" maxlength="512" placeholder="AIza... (boş bırakılırsa mevcut anahtar korunur)">
-          <button id="cloud-clear-key-btn" class="button secondary danger-ghost" type="button" hidden>Anahtarı Kaldır</button>
+          <input id="hf-model-input" type="text" required maxlength="600" placeholder="Örn. qwen3.5:9b veya bir Hugging Face bağlantısı">
+          <button id="hf-model-pull-btn" class="button" type="submit">Modeli İndir / Ekle</button>
+          <button id="hf-model-pull-cancel-btn" class="button secondary danger-ghost" type="button" hidden>İptal</button>
         </div>
+        <p class="muted small">Tam bağlantı, <code>hf.co/kullanici/depo:quant</code>, <code>llama-server -hf ...</code> veya <code>ollama run ...</code> komutları otomatik ayrıştırılır.</p>
+      </form>
+      <div id="model-pull-progress-wrap" class="model-pull-progress-wrap" hidden>
+        <progress id="model-pull-progress" value="0" max="100" aria-label="Model indirme ilerlemesi"></progress>
+        <p id="model-pull-status" class="muted small" role="status" aria-live="polite"></p>
       </div>
-      <div class="cloud-manager-actions">
-        <button id="cloud-save-btn" class="button" type="submit">Bulut Ayarlarını Kaydet</button>
-        <button id="cloud-install-cli-btn" class="button secondary" type="button">Komut Satırı Aracını Kur</button>
-        <button id="cloud-test-btn" class="button secondary" type="button">Bağlantıyı Test Et</button>
+      <div class="model-manager-list-head">
+        <h4>Kurulu modeller</h4>
+        <button id="model-manager-refresh-btn" class="text-button" type="button">↻ Listeyi yenile</button>
       </div>
-      <p id="cloud-mgr-feedback" class="muted small cloud-mgr-feedback" role="status" aria-live="polite" hidden></p>
-    </form>
-  </section>
-  <form id="hf-model-pull-form" class="model-pull-form">
-    <label for="hf-model-input">HuggingFace bağlantısı veya yerel model adı</label>
-    <div class="inline-form">
-      <input id="hf-model-input" type="text" required maxlength="600" placeholder="https://huggingface.co/ggml-org/Qwen3.6-35B-A3B-GGUF:Q4_K_M veya hf.co/... veya qwen3.5:9b">
-      <button id="hf-model-pull-btn" class="button" type="submit">Modeli İndir / Ekle</button>
-      <button id="hf-model-pull-cancel-btn" class="button secondary danger-ghost" type="button" hidden>İptal</button>
-    </div>
-    <p class="muted small">Tam bağlantı, <code>hf.co/kullanici/depo:quant</code>, <code>llama-server -hf ...</code> veya <code>ollama run ...</code> komutları otomatik ayrıştırılır.</p>
-  </form>
-  <div id="model-pull-progress-wrap" class="model-pull-progress-wrap" hidden>
-    <progress id="model-pull-progress" value="0" max="100" aria-label="Model indirme ilerlemesi"></progress>
-    <p id="model-pull-status" class="muted small" role="status" aria-live="polite"></p>
-  </div>
-  <div class="model-manager-list-head">
-    <h3>Kurulu Yerel Modeller</h3>
-    <button id="model-manager-refresh-btn" class="text-button" type="button">↻ Listeyi yenile</button>
-  </div>
-  <div id="installed-models-list" class="installed-models-list" aria-live="polite">
-    <p class="muted small">Modeller yükleniyor…</p>
+      <div id="installed-models-list" class="installed-models-list" aria-live="polite">
+        <p class="muted small">Modeller yükleniyor…</p>
+      </div>
+    </section>
   </div>
 </dialog>
 <dialog id="auth-dialog" class="auth-dialog" aria-labelledby="auth-dialog-title">
@@ -372,104 +809,148 @@
   </form>
   <p class="auth-foot-note muted small">Anonim modda yalnızca genel sohbet ve dosya ekleme kullanılabilir. Kurumsal arşiv, belgeler ve kişisel sohbet geçmişi için oturum açın.</p>
 </dialog>
-<dialog id="profile-dialog" class="auth-dialog profile-dialog" aria-labelledby="profile-dialog-title">
-  <div class="auth-dialog-head">
+<dialog id="profile-dialog" class="auth-dialog profile-dialog management-dialog" aria-labelledby="profile-dialog-title">
+  <header class="management-head">
     <h2 id="profile-dialog-title">Profil ve Hesap</h2>
     <button type="button" id="profile-close-btn" class="icon-btn" aria-label="Profil penceresini kapat"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
-  </div>
-  <div class="profile-summary-card">
-    <span id="profile-avatar-circle" class="profile-avatar-lg" aria-hidden="true">İZ</span>
-    <div class="profile-summary-meta">
-      <div class="profile-name-row">
-        <strong id="profile-user-name">—</strong>
-        <span id="profile-role-badge" class="role-badge">Kullanıcı</span>
+  </header>
+  <div class="management-content">
+    <div class="profile-summary-card">
+      <span id="profile-avatar-circle" class="profile-avatar-lg" aria-hidden="true">İZ</span>
+      <div class="profile-summary-meta">
+        <div class="profile-name-row">
+          <strong id="profile-user-name">—</strong>
+          <span id="profile-role-badge" class="role-badge">Kullanıcı</span>
+        </div>
+        <span id="profile-user-email" class="muted small">—</span>
       </div>
-      <span id="profile-user-email" class="muted small">—</span>
     </div>
-  </div>
-  <div id="profile-admin-shortcut" class="profile-admin-shortcut" hidden>
-    <button type="button" id="profile-open-admin-btn" class="button secondary profile-admin-btn">Yönetici Panelini Aç (Kullanıcılar &amp; Tüm Sohbetler)</button>
-  </div>
-  <section class="profile-pw-section" aria-labelledby="profile-pw-title">
-    <h3 id="profile-pw-title">Şifre Değiştir</h3>
-    <form id="profile-password-form" class="auth-form">
-      <div class="auth-field">
-        <label for="profile-current-password">Mevcut Şifre</label>
-        <input id="profile-current-password" type="password" required autocomplete="current-password" placeholder="Mevcut şifreniz">
-      </div>
-      <div class="auth-field">
-        <label for="profile-new-password">Yeni Şifre</label>
-        <input id="profile-new-password" type="password" required minlength="6" autocomplete="new-password" placeholder="En az 6 karakter">
-      </div>
-      <div class="auth-field">
-        <label for="profile-confirm-password">Yeni Şifre (Tekrar)</label>
-        <input id="profile-confirm-password" type="password" required minlength="6" autocomplete="new-password" placeholder="Yeni şifreyi doğrulayın">
-      </div>
-      <div id="profile-pw-feedback" class="auth-feedback" role="status" aria-live="polite" hidden></div>
-      <button id="profile-pw-submit-btn" class="button" type="submit">Şifreyi Güncelle</button>
-    </form>
-  </section>
-  <div class="profile-dialog-footer">
-    <button type="button" id="profile-logout-btn" class="button secondary danger-ghost">Çıkış Yap</button>
+    <div id="profile-admin-shortcut" class="profile-admin-shortcut" hidden>
+      <button type="button" id="profile-open-admin-btn" class="text-button profile-admin-btn">Yönetici panelini aç <span aria-hidden="true">›</span></button>
+    </div>
+    <details id="profile-password-details" class="management-disclosure profile-pw-section">
+      <summary>Şifre değiştir</summary>
+      <form id="profile-password-form" class="auth-form">
+        <div class="auth-field">
+          <label for="profile-current-password">Mevcut Şifre</label>
+          <input id="profile-current-password" type="password" required autocomplete="current-password" placeholder="Mevcut şifreniz">
+        </div>
+        <div class="auth-field">
+          <label for="profile-new-password">Yeni Şifre</label>
+          <input id="profile-new-password" type="password" required minlength="6" autocomplete="new-password" placeholder="En az 6 karakter">
+        </div>
+        <div class="auth-field">
+          <label for="profile-confirm-password">Yeni Şifre (Tekrar)</label>
+          <input id="profile-confirm-password" type="password" required minlength="6" autocomplete="new-password" placeholder="Yeni şifreyi doğrulayın">
+        </div>
+        <div id="profile-pw-feedback" class="auth-feedback" role="status" aria-live="polite" hidden></div>
+        <button id="profile-pw-submit-btn" class="button" type="submit">Şifreyi Güncelle</button>
+      </form>
+    </details>
+    <div class="profile-dialog-footer">
+      <button type="button" id="profile-logout-btn" class="text-button profile-logout-btn">Çıkış yap</button>
+    </div>
   </div>
 </dialog>
-<dialog id="admin-dialog" class="admin-dialog" aria-labelledby="admin-dialog-title">
-  <div class="source-heading">
-    <div>
-      <h2 id="admin-dialog-title">Yönetici Paneli</h2>
-      <p class="muted small">Kullanıcı hesaplarını yönetin ve tüm sohbet oturumlarını inceleyin.</p>
-    </div>
-    <button id="admin-close-btn" class="button secondary" type="button">Kapat</button>
-  </div>
+<dialog id="admin-dialog" class="admin-dialog management-dialog" aria-labelledby="admin-dialog-title">
+  <header class="management-head">
+    <h2 id="admin-dialog-title">Yönetici Paneli</h2>
+    <button id="admin-close-btn" type="button" class="icon-btn" aria-label="Yönetici panelini kapat"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+  </header>
   <div class="admin-tabs" role="tablist" aria-label="Yönetici sekmeleri">
     <button type="button" id="admin-tab-users-btn" class="admin-tab-btn is-active" role="tab" aria-selected="true" aria-controls="admin-panel-users">Kullanıcılar</button>
-    <button type="button" id="admin-tab-chats-btn" class="admin-tab-btn" role="tab" aria-selected="false" aria-controls="admin-panel-chats">Tüm Sohbetler</button>
+    <button type="button" id="admin-tab-chats-btn" class="admin-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-panel-chats">Tüm Sohbetler</button>
+    <button type="button" id="admin-tab-oauth-btn" class="admin-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-panel-oauth">Google e-posta</button>
   </div>
-  <section id="admin-panel-users" class="admin-tab-panel" role="tabpanel" aria-labelledby="admin-tab-users-btn">
-    <article class="admin-card">
-      <h3>Yeni Kullanıcı Oluştur</h3>
-      <form id="admin-create-user-form" class="admin-create-form">
-        <div class="admin-form-grid">
-          <div class="auth-field">
-            <label for="admin-new-fullname">Ad Soyad</label>
-            <input id="admin-new-fullname" type="text" required maxlength="120" placeholder="Örn. Zeynep Kaya">
+  <div class="management-content">
+    <section id="admin-panel-users" class="admin-tab-panel" role="tabpanel" aria-labelledby="admin-tab-users-btn">
+      <details class="management-disclosure admin-create-user">
+        <summary>Yeni kullanıcı ekle</summary>
+        <form id="admin-create-user-form" class="admin-create-form">
+          <div class="admin-form-grid">
+            <div class="auth-field">
+              <label for="admin-new-fullname">Ad Soyad</label>
+              <input id="admin-new-fullname" type="text" required maxlength="120" placeholder="Örn. Zeynep Kaya">
+            </div>
+            <div class="auth-field">
+              <label for="admin-new-email">E-posta Adresi</label>
+              <input id="admin-new-email" type="email" required maxlength="180" placeholder="zeynep@istanbulzemin.com">
+            </div>
+            <div class="auth-field">
+              <label for="admin-new-password">Başlangıç Şifresi</label>
+              <input id="admin-new-password" type="password" required minlength="6" maxlength="128" placeholder="En az 6 karakter">
+            </div>
           </div>
-          <div class="auth-field">
-            <label for="admin-new-email">E-posta Adresi</label>
-            <input id="admin-new-email" type="email" required maxlength="180" placeholder="zeynep@istanbulzemin.com">
+          <div class="admin-form-actions">
+            <button id="admin-create-user-btn" class="button" type="submit">Kullanıcı Oluştur</button>
           </div>
-          <div class="auth-field">
-            <label for="admin-new-password">Başlangıç Şifresi</label>
-            <input id="admin-new-password" type="password" required minlength="6" maxlength="128" placeholder="En az 6 karakter">
+          <div id="admin-user-feedback" class="auth-feedback" role="status" aria-live="polite" hidden></div>
+        </form>
+      </details>
+      <div class="admin-list-head">
+        <h3>Kayıtlı kullanıcılar</h3>
+        <button type="button" id="admin-users-refresh-btn" class="text-button">↻ Yenile</button>
+      </div>
+      <div id="admin-users-list" class="admin-users-list" aria-live="polite">
+        <p class="muted small">Kullanıcılar yükleniyor…</p>
+      </div>
+    </section>
+    <section id="admin-panel-chats" class="admin-tab-panel" role="tabpanel" aria-labelledby="admin-tab-chats-btn" hidden>
+      <div class="admin-chats-filters">
+        <label class="sr-only" for="admin-chats-search">Sohbetlerde ara</label>
+        <input id="admin-chats-search" type="search" placeholder="Başlık, kullanıcı adı veya e-posta ile ara…">
+        <label class="sr-only" for="admin-chats-user-filter">Kullanıcıya göre filtrele</label>
+        <select id="admin-chats-user-filter">
+          <option value="">Tüm kullanıcılar</option>
+        </select>
+        <button type="button" id="admin-chats-refresh-btn" class="button secondary small-cta">↻ Yenile</button>
+      </div>
+      <div id="admin-chats-list" class="admin-chats-list" aria-live="polite">
+        <p class="muted small">Sohbetler yükleniyor…</p>
+      </div>
+    </section>
+    <section id="admin-panel-oauth" class="admin-tab-panel" role="tabpanel" aria-labelledby="admin-tab-oauth-btn" hidden>
+      <article class="admin-card">
+        <div class="admin-oauth-head">
+          <div>
+            <h3>Kurumsal Google Workspace / Gmail OAuth2 Kimliği</h3>
+            <p class="muted small">Bu ayar yalnızca yöneticiye görünür. Client ID ve Client Secret bilgisini bir kez kaydettiğinizde tüm çalışanlar E-posta Asistanı ekranında teknik ayar görmeden tek tıkla <strong>Google ile Bağlan</strong> düğmesini kullanabilir.</p>
           </div>
+          <span id="mail-google-admin-status-pill" class="mail-badge">Durum kontrol ediliyor…</span>
         </div>
-        <div class="admin-form-actions">
-          <button id="admin-create-user-btn" class="button" type="submit">Kullanıcı Oluştur</button>
+        <form id="mail-google-admin-form" class="mail-google-admin-form">
+          <div class="form-grid">
+            <div class="auth-field">
+              <label for="mail-google-admin-client-id">Kurumsal Client ID</label>
+              <input id="mail-google-admin-client-id" type="text" required maxlength="512" placeholder="123456-abc.apps.googleusercontent.com">
+            </div>
+            <div class="auth-field">
+              <label for="mail-google-admin-client-secret">Kurumsal Client Secret</label>
+              <input id="mail-google-admin-client-secret" type="password" autocomplete="new-password" maxlength="512" placeholder="GOCSPX-... (mevcut sırrı korumak için boş bırakın)">
+            </div>
+          </div>
+          <div class="actions">
+            <button type="submit" id="mail-google-admin-save-btn" class="button small-cta">Kurumsal Kimliği Kaydet</button>
+            <button type="button" id="mail-google-admin-clear-btn" class="button secondary danger-ghost small-cta" hidden>Kurumsal Kimliği Kaldır</button>
+          </div>
+          <div id="mail-google-admin-feedback" class="auth-feedback" role="status" aria-live="polite" hidden></div>
+        </form>
+      </article>
+      <article class="admin-card">
+        <h3>Google Cloud Console Kurulum Rehberi ve Yönlendirme Adresi</h3>
+        <div class="mail-google-redirect-bar">
+          <span class="muted small">Yetkili Yönlendirme Adresi (Redirect URI):</span>
+          <code id="mail-google-redirect-uri" class="mail-redirect-code">http://127.0.0.1:8000/api/mail/google/oauth/callback</code>
+          <button type="button" id="mail-google-copy-redirect-btn" class="button secondary small-cta">Adresi Kopyala</button>
         </div>
-        <div id="admin-user-feedback" class="auth-feedback" role="status" aria-live="polite" hidden></div>
-      </form>
-    </article>
-    <div class="admin-list-head">
-      <h3>Kayıtlı Kullanıcılar</h3>
-      <button type="button" id="admin-users-refresh-btn" class="text-button">↻ Yenile</button>
-    </div>
-    <div id="admin-users-list" class="admin-users-list" aria-live="polite">
-      <p class="muted small">Kullanıcılar yükleniyor…</p>
-    </div>
-  </section>
-  <section id="admin-panel-chats" class="admin-tab-panel" role="tabpanel" aria-labelledby="admin-tab-chats-btn" hidden>
-    <div class="admin-chats-filters">
-      <label class="sr-only" for="admin-chats-search">Sohbetlerde ara</label>
-      <input id="admin-chats-search" type="search" placeholder="Başlık, kullanıcı adı veya e-posta ile ara…">
-      <label class="sr-only" for="admin-chats-user-filter">Kullanıcıya göre filtrele</label>
-      <select id="admin-chats-user-filter">
-        <option value="">Tüm kullanıcılar</option>
-      </select>
-      <button type="button" id="admin-chats-refresh-btn" class="button secondary small-cta">↻ Yenile</button>
-    </div>
-    <div id="admin-chats-list" class="admin-chats-list" aria-live="polite">
-      <p class="muted small">Sohbetler yükleniyor…</p>
-    </div>
-  </section>
+        <ol class="mail-oauth-guide">
+          <li><strong>Google Cloud Console &rarr; Google Auth Platform &rarr; Hedef Kitle (Audience)</strong> (veya <em>OAuth izin ekranı</em>) bölümünde <strong>Gmail API</strong> servisini etkinleştirin. Yalnızca kurumsal <code>@istanbulzemin.com</code> Workspace hesapları kullanılacaksa <strong>Dahili (Internal)</strong> türünü seçebilirsiniz (inceleme gerekmez).</li>
+          <li>Kişisel <code>@gmail.com</code> adresleri de bağlanacaksa türü <strong>Harici (External)</strong> ve durumu <strong>Test</strong> olarak bırakıp aynı sayfadaki <strong>Test kullanıcıları (Test users) &rarr; + Kullanıcı ekle</strong> bölümüne bağlanacak tüm e-posta adreslerini ekleyin (aksi halde Google <code>403: access_denied</code> hatası verir). Girişte "Google bu uygulamayı doğrulamadı" uyarısı çıkarsa <em>Gelişmiş &rarr; Devam et</em> ile onay verilir.</li>
+          <li><strong>İstemciler (Clients) &rarr; İstemci oluştur</strong> bölümünde yerel sunucunun tüm portlarıyla sorunsuz çalışması için <strong>Masaüstü uygulaması (Desktop app)</strong> seçebilirsiniz; alternatif olarak <strong>Web uygulaması</strong> seçip yukarıdaki <em>Yetkili Yönlendirme Adresini</em> ekleyin.</li>
+          <li>Oluşan <strong>Client ID</strong> ve <strong>Client Secret</strong> değerlerini yukarıdaki alana bir kez kaydedin. Ardından çalışanlar kurulum detayı görmeden yalnızca <em>Google ile Bağlan</em> düğmesini kullanır.</li>
+        </ol>
+      </article>
+    </section>
+  </div>
 </dialog>
 </body></html>

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import html
 import inspect
 import ipaddress
 import json
@@ -298,6 +300,90 @@ class AdminUpdateUserRequest(BaseModel):
     full_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     is_active: Optional[bool] = None
     new_password: Optional[str] = Field(default=None, max_length=200)
+
+
+class MailAccountSaveRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    id: Optional[str] = Field(default=None, max_length=80)
+    display_name: str = Field(default="", max_length=160)
+    email_address: str = Field(min_length=3, max_length=220)
+    provider_type: str = Field(default="imap_smtp", max_length=40)
+    automation_mode: str = Field(default="draft_approval", max_length=30)
+    enabled: bool = True
+    poll_interval_sec: int = Field(default=120, ge=30, le=3600)
+    sync_limit: int = Field(default=500, ge=20, le=5000)
+    imap_host: Optional[str] = Field(default=None, max_length=200)
+    imap_port: Optional[int] = Field(default=None, ge=1, le=65535)
+    imap_security: Optional[str] = Field(default=None, max_length=20)
+    smtp_host: Optional[str] = Field(default=None, max_length=200)
+    smtp_port: Optional[int] = Field(default=None, ge=1, le=65535)
+    smtp_security: Optional[str] = Field(default=None, max_length=20)
+    username: Optional[str] = Field(default=None, max_length=220)
+    imap_inbox_folder: Optional[str] = Field(default=None, max_length=120)
+    imap_sent_folder: Optional[str] = Field(default=None, max_length=120)
+    password: Optional[str] = Field(default=None, max_length=512)
+    oauth_client_id: Optional[str] = Field(default=None, max_length=512)
+    oauth_client_secret: Optional[str] = Field(default=None, max_length=512)
+    oauth_refresh_token: Optional[str] = Field(default=None, max_length=1024)
+    draft_model: Optional[str] = Field(default=None, max_length=160)
+
+
+class MailSyncRequest(BaseModel):
+    limit_per_folder: Optional[int] = Field(default=None, ge=10, le=5000)
+    process_new: bool = True
+    lookback_days: int = Field(default=14, ge=1, le=365)
+
+
+class MailDraftGenerateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    draft_model: Optional[str] = Field(default=None, max_length=160)
+
+
+class MailModelPreferenceRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    draft_model: str = Field(default="", max_length=160)
+    account_id: Optional[str] = Field(default=None, max_length=80)
+    apply_to_accounts: bool = True
+
+
+class MailDraftUpdateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    recipient_email: Optional[str] = Field(default=None, max_length=220)
+    cc_emails: Optional[list[str]] = None
+    subject: Optional[str] = Field(default=None, max_length=400)
+    body_text: Optional[str] = Field(default=None, max_length=24000)
+
+
+class MailDraftApproveRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    recipient_email: Optional[str] = Field(default=None, max_length=220)
+    cc_emails: Optional[list[str]] = None
+    subject: Optional[str] = Field(default=None, max_length=400)
+    body_text: Optional[str] = Field(default=None, max_length=24000)
+
+
+class MailSearchMemoryRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    query: str = Field(min_length=1, max_length=600)
+    account_id: Optional[str] = Field(default=None, max_length=80)
+    top_k: int = Field(default=10, ge=1, le=40)
+
+
+class GoogleOAuthAppConfigRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    client_id: str = Field(min_length=5, max_length=512)
+    client_secret: Optional[str] = Field(default=None, max_length=512)
+
+
+class GoogleOAuthStartRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    automation_mode: Literal["draft_approval", "auto_reply"] = "draft_approval"
+    sync_limit: int = Field(default=500, ge=20, le=5000)
+    poll_interval_sec: int = Field(default=120, ge=30, le=3600)
+    client_id: Optional[str] = Field(default=None, max_length=512)
+    client_secret: Optional[str] = Field(default=None, max_length=512)
+    login_hint: str = Field(default="", max_length=220)
+    draft_model: Optional[str] = Field(default=None, max_length=160)
 
 
 
@@ -2189,6 +2275,388 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             )
 
         return _ndjson_streaming_response(_make_iter, request=request)
+
+    # ------------------------------------------------------------------------
+    # Otomatik E-posta Taslak ve Yanıt Asistanı Uç Noktaları
+    # ------------------------------------------------------------------------
+
+    def _get_mail_vm():
+        mvm = getattr(main_vm, "mail_vm", None)
+        if mvm is None:
+            from viewmodels.mail_viewmodel import MailViewModel
+
+            mvm = MailViewModel(main_vm.engine)
+            main_vm.mail_vm = mvm
+        return mvm
+
+    def _mail_owner_id(request: Request) -> str:
+        user = _require_user(request)
+        from services.mail_assistant_service import resolve_owner_scope
+
+        return resolve_owner_scope(user)
+
+    @app.get("/api/mail/overview")
+    def get_mail_overview(request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        return _get_mail_vm().get_overview(owner_id)
+
+    @app.get("/api/mail/model")
+    def get_mail_draft_model(request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        return {"default_draft_model": _get_mail_vm().get_draft_model_preference(owner_id)}
+
+    @app.post("/api/mail/model")
+    def set_mail_draft_model(req: MailModelPreferenceRequest, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().set_draft_model_preference(
+                owner_id,
+                req.draft_model,
+                account_id=req.account_id,
+                apply_to_accounts=req.apply_to_accounts,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mail/accounts")
+    def list_mail_accounts(request: Request) -> list[dict[str, Any]]:
+        owner_id = _mail_owner_id(request)
+        return _get_mail_vm().list_accounts(owner_id)
+
+    @app.post("/api/mail/accounts")
+    def save_mail_account(req: MailAccountSaveRequest, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().save_account(owner_id, req.model_dump(exclude_none=True))
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/mail/accounts/{account_id}")
+    def delete_mail_account(account_id: str, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            _get_mail_vm().delete_account(account_id, owner_id)
+            return {"deleted": True, "account_id": account_id}
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/mail/accounts/{account_id}/test")
+    def test_mail_account(account_id: str, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().test_account_connection(account_id, owner_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mail/accounts/{account_id}/sync")
+    def sync_mail_account(
+        account_id: str,
+        request: Request,
+        req: Optional[MailSyncRequest] = Body(default=None),
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        body = req or MailSyncRequest()
+        try:
+            return _get_mail_vm().sync_account(
+                account_id,
+                owner_id,
+                limit_per_folder=body.limit_per_folder,
+                process_new=body.process_new,
+                lookback_days=body.lookback_days,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mail/accounts/{account_id}/process")
+    def process_mail_account(
+        account_id: str,
+        request: Request,
+        lookback_days: int = 14,
+        max_messages: int = 20,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().process_account(
+                account_id,
+                owner_user_id=owner_id,
+                lookback_days=lookback_days,
+                max_messages=max_messages,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/mail/messages")
+    def list_mail_messages(
+        request: Request,
+        account_id: Optional[str] = None,
+        folder_role: Optional[str] = None,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        owner_id = _mail_owner_id(request)
+        return _get_mail_vm().list_messages(
+            owner_id,
+            account_id=account_id,
+            folder_role=folder_role,
+            limit=limit,
+        )
+
+    @app.post("/api/mail/messages/{message_id}/draft")
+    def generate_mail_message_draft(
+        message_id: int,
+        request: Request,
+        req: Optional[MailDraftGenerateRequest] = Body(default=None),
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        mvm = _get_mail_vm()
+        row = main_vm.engine.catalog._conn.execute(
+            "SELECT account_id FROM email_messages WHERE id = ? AND owner_user_id = ?",
+            (int(message_id), owner_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="E-posta iletisi bulunamadı.")
+        try:
+            return mvm.generate_draft_for_message(
+                str(row["account_id"]),
+                int(message_id),
+                owner_id,
+                force=True,
+                draft_model=req.draft_model if req else None,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/mail/search")
+    def search_mail_memory(req: MailSearchMemoryRequest, request: Request) -> list[dict[str, Any]]:
+        owner_id = _mail_owner_id(request)
+        return _get_mail_vm().search_memory(
+            owner_id,
+            req.query,
+            account_id=req.account_id,
+            top_k=req.top_k,
+        )
+
+    @app.get("/api/mail/drafts")
+    def list_mail_drafts(
+        request: Request,
+        status: str = "pending_approval",
+        account_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        owner_id = _mail_owner_id(request)
+        return _get_mail_vm().list_drafts(
+            owner_id,
+            status=status,
+            account_id=account_id,
+            limit=limit,
+        )
+
+    @app.put("/api/mail/drafts/{draft_id}")
+    def update_mail_draft(draft_id: str, req: MailDraftUpdateRequest, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().update_draft(
+                draft_id,
+                owner_id,
+                recipient_email=req.recipient_email,
+                cc_emails=req.cc_emails,
+                subject=req.subject,
+                body_text=req.body_text,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mail/drafts/{draft_id}/approve")
+    def approve_mail_draft(
+        draft_id: str,
+        request: Request,
+        req: Optional[MailDraftApproveRequest] = Body(default=None),
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        body = req or MailDraftApproveRequest()
+        try:
+            return _get_mail_vm().approve_draft(
+                draft_id,
+                owner_id,
+                recipient_email=body.recipient_email,
+                cc_emails=body.cc_emails,
+                subject=body.subject,
+                body_text=body.body_text,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/mail/drafts/{draft_id}")
+    def reject_mail_draft(draft_id: str, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().reject_draft(draft_id, owner_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/mail/google/oauth/config")
+    def get_mail_google_oauth_config(request: Request) -> dict[str, Any]:
+        _mail_owner_id(request)
+        status = _get_mail_vm().get_google_oauth_app_status()
+        is_admin = not auth_enforced
+        if not is_admin:
+            user, _, _ = _resolve_auth_context(request)
+            is_admin = bool(user and user.get("role") == "admin")
+        if not is_admin:
+            return {"configured": bool(status.get("configured"))}
+        status["recommended_redirect_uri"] = (
+            str(request.base_url).rstrip("/") + "/api/mail/google/oauth/callback"
+        )
+        return status
+
+    @app.post("/api/mail/google/oauth/config")
+    def save_mail_google_oauth_config(req: GoogleOAuthAppConfigRequest, request: Request) -> dict[str, Any]:
+        admin = _require_admin(request)
+        try:
+            status = _get_mail_vm().save_google_oauth_app(
+                client_id=req.client_id,
+                client_secret=req.client_secret,
+                updated_by=str((admin or {}).get("email") or ""),
+            )
+            status["recommended_redirect_uri"] = (
+                str(request.base_url).rstrip("/") + "/api/mail/google/oauth/callback"
+            )
+            return status
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/mail/google/oauth/config")
+    def delete_mail_google_oauth_config(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        status = _get_mail_vm().delete_google_oauth_app()
+        status["recommended_redirect_uri"] = (
+            str(request.base_url).rstrip("/") + "/api/mail/google/oauth/callback"
+        )
+        return status
+
+    @app.post("/api/mail/google/oauth/start")
+    def start_mail_google_oauth(req: GoogleOAuthStartRequest, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        if req.client_id or req.client_secret:
+            _require_admin(request)
+        redirect_uri = str(request.base_url).rstrip("/") + "/api/mail/google/oauth/callback"
+        try:
+            return _get_mail_vm().start_google_oauth_flow(
+                owner_id,
+                redirect_uri=redirect_uri,
+                automation_mode=req.automation_mode,
+                sync_limit=req.sync_limit,
+                poll_interval_sec=req.poll_interval_sec,
+                client_id=req.client_id,
+                client_secret=req.client_secret,
+                login_hint=req.login_hint,
+                draft_model=req.draft_model,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mail/google/oauth/status/{flow_id}")
+    def get_mail_google_oauth_status(flow_id: str, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().get_google_oauth_flow_status(flow_id, owner_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/mail/google/oauth/callback", response_class=HTMLResponse)
+    def mail_google_oauth_callback(
+        state: str = "",
+        code: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> HTMLResponse:
+        flow_id = ""
+        connected_email = ""
+        is_ok = False
+        message = ""
+        http_status = 200
+        try:
+            res = _get_mail_vm().complete_google_oauth_callback(state=state, code=code, error=error)
+            flow_id = str(res.get("flow_id") or "")
+            acc = res.get("account") or {}
+            connected_email = str(acc.get("email_address") or "")
+            if res.get("ok") and acc:
+                is_ok = True
+                message = f"{connected_email} hesabı İstanbulzemin E-posta Asistanı ile bağlandı."
+            else:
+                http_status = 400
+                message = str(res.get("error") or "Google bağlantısı tamamlanamadı.")
+        except (LookupError, ValueError) as exc:
+            http_status = 400
+            message = str(exc)
+        except Exception as exc:
+            http_status = 400
+            message = str(exc) or "Google OAuth2 bağlantısı tamamlanırken beklenmeyen bir hata oluştu."
+
+        static_dir = Path(__file__).parent / "static"
+        css_href = "/static/dashboard.css"
+        js_href = "/static/oauth_done.js"
+        css_file = static_dir / "dashboard.css"
+        js_file = static_dir / "oauth_done.js"
+        if css_file.exists():
+            css_href += "?v=" + hashlib.sha256(css_file.read_bytes()).hexdigest()[:12]
+        if js_file.exists():
+            js_href += "?v=" + hashlib.sha256(js_file.read_bytes()).hexdigest()[:12]
+
+        status_attr = "ok" if is_ok else "error"
+        badge_cls = "mail-badge is-sent" if is_ok else "mail-badge is-danger"
+        badge_txt = "Bağlantı Başarılı" if is_ok else "Bağlantı Tamamlanamadı"
+        title_txt = "Google Hesabı Bağlandı" if is_ok else "Google Bağlantısı Başarısız"
+        sub_txt = (
+            "Bu pencere otomatik olarak kapanacaktır. Kapanmazsa aşağıdaki düğmeyi kullanabilirsiniz."
+            if is_ok
+            else "Bu pencereyi kapatıp İstanbulzemin E-posta Asistanı ekranından tekrar deneyebilirsiniz."
+        )
+
+        page_html = (
+            "<!doctype html>\n"
+            '<html lang="tr">\n'
+            "<head>\n"
+            '<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            "<title>Google E-posta Bağlantısı — İstanbulzemin AI</title>\n"
+            f'<link rel="stylesheet" href="{html.escape(css_href, quote=True)}">\n'
+            f'<script src="{html.escape(js_href, quote=True)}" defer></script>\n'
+            "</head>\n"
+            '<body class="oauth-done-body" data-theme="obsidian">\n'
+            '<main class="oauth-done-wrap">\n'
+            f'<article id="oauth-done-card" class="card oauth-done-card" '
+            f'data-flow-id="{html.escape(flow_id, quote=True)}" '
+            f'data-status="{html.escape(status_attr, quote=True)}" '
+            f'data-email="{html.escape(connected_email, quote=True)}" '
+            f'data-message="{html.escape(message, quote=True)}">\n'
+            f'<span class="{badge_cls}">{html.escape(badge_txt)}</span>\n'
+            f'<h1 class="oauth-done-title">{html.escape(title_txt)}</h1>\n'
+            f'<p class="oauth-done-msg">{html.escape(message)}</p>\n'
+            f'<p class="muted small">{html.escape(sub_txt)}</p>\n'
+            '<div class="oauth-done-actions">\n'
+            '<button type="button" id="oauth-done-close-btn" class="button primary-cta small-cta">Pencereyi Kapat</button>\n'
+            "</div>\n"
+            "</article>\n"
+            "</main>\n"
+            "</body>\n"
+            "</html>\n"
+        )
+        return HTMLResponse(
+            content=page_html,
+            status_code=http_status,
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
     return app
 
