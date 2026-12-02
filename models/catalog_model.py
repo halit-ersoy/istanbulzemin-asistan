@@ -431,6 +431,8 @@ class CatalogModel:
                 title TEXT NOT NULL,
                 mode TEXT NOT NULL DEFAULT 'assistant',
                 model_name TEXT,
+                owner_user_id TEXT,
+                anon_token_hash TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -452,10 +454,56 @@ class CatalogModel:
                 coverage_json TEXT NOT NULL DEFAULT '{}',
                 calculations_json TEXT NOT NULL DEFAULT '[]',
                 warnings_json TEXT NOT NULL DEFAULT '[]',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
+
+            CREATE TABLE IF NOT EXISTS chat_attachments (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                file_name TEXT NOT NULL,
+                stored_path TEXT NOT NULL,
+                extension TEXT NOT NULL DEFAULT '',
+                mime_type TEXT,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT NOT NULL DEFAULT '',
+                health_status TEXT NOT NULL DEFAULT 'healthy',
+                extracted_text TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                page_or_sheet_count INTEGER NOT NULL DEFAULT 0,
+                owner_user_id TEXT,
+                anon_token_hash TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_attachments_session ON chat_attachments(session_id);
+
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                full_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_login_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                user_agent TEXT,
+                ip_address TEXT,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
+            CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);
 
             CREATE TABLE IF NOT EXISTS deleted_chat_sessions (
                 session_id TEXT PRIMARY KEY,
@@ -551,6 +599,7 @@ class CatalogModel:
             ("calculations_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("warnings_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("interactive_cards_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
         ):
             if col_name not in chat_cols:
                 self._conn.execute(f"ALTER TABLE chat_messages ADD COLUMN {col_name} {col_def}")
@@ -558,10 +607,67 @@ class CatalogModel:
         for col_name, col_def in (
             ("title_source", "TEXT NOT NULL DEFAULT 'provisional'"),
             ("title_locked", "INTEGER NOT NULL DEFAULT 0"),
+            ("owner_user_id", "TEXT"),
+            ("anon_token_hash", "TEXT"),
         ):
             if col_name not in sess_cols:
                 self._conn.execute(f"ALTER TABLE chat_sessions ADD COLUMN {col_name} {col_def}")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_sessions_owner_user ON chat_sessions(owner_user_id, updated_at)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_sessions_anon ON chat_sessions(anon_token_hash, updated_at)")
         self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS chat_attachments (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                file_name TEXT NOT NULL,
+                stored_path TEXT NOT NULL,
+                extension TEXT NOT NULL DEFAULT '',
+                mime_type TEXT,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT NOT NULL DEFAULT '',
+                health_status TEXT NOT NULL DEFAULT 'healthy',
+                extracted_text TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                page_or_sheet_count INTEGER NOT NULL DEFAULT 0,
+                owner_user_id TEXT,
+                anon_token_hash TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_attachments_session ON chat_attachments(session_id);
+        """)
+        att_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(chat_attachments)")}
+        for col_name, col_def in (
+            ("owner_user_id", "TEXT"),
+            ("anon_token_hash", "TEXT"),
+        ):
+            if col_name not in att_cols:
+                self._conn.execute(f"ALTER TABLE chat_attachments ADD COLUMN {col_name} {col_def}")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_attachments_owner_user ON chat_attachments(owner_user_id)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_attachments_anon ON chat_attachments(anon_token_hash)")
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                full_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_login_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                user_agent TEXT,
+                ip_address TEXT,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
+            CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);
             CREATE TABLE IF NOT EXISTS source_extractions (
                 version_id INTEGER PRIMARY KEY REFERENCES document_versions(id) ON DELETE CASCADE,
                 pipeline_version TEXT NOT NULL, full_text TEXT NOT NULL,
@@ -5125,12 +5231,81 @@ class CatalogModel:
         except ValueError:
             return {}
 
+    @staticmethod
+    def _clean_owner_scope(
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+    ) -> tuple[Optional[str], Optional[str]]:
+        uid = (owner_user_id or "").strip() or None
+        anon = None if uid else ((anon_token_hash or "").strip() or None)
+        return uid, anon
+
+    @staticmethod
+    def _chat_row_matches_scope(
+        row_owner_user_id: Optional[str],
+        row_anon_hash: Optional[str],
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
+        allow_admin_read: bool = False,
+        enforce_scope: bool = True,
+    ) -> bool:
+        if not enforce_scope:
+            return True
+        if is_admin and allow_admin_read:
+            return True
+        uid, anon = CatalogModel._clean_owner_scope(owner_user_id, anon_token_hash)
+        row_uid = (row_owner_user_id or "").strip() or None
+        row_anon = (row_anon_hash or "").strip() or None
+        if uid is not None:
+            return row_uid == uid
+        if anon is not None:
+            return row_uid is None and row_anon == anon
+        return False
+
+    def check_chat_session_access(
+        self,
+        session_id: str,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
+        allow_admin_read: bool = False,
+        enforce_scope: bool = True,
+    ) -> str:
+        """Returns 'not_found', 'allowed', or 'forbidden'."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return "not_found"
+        row = self._conn.execute(
+            "SELECT owner_user_id, anon_token_hash FROM chat_sessions WHERE id = ?",
+            (sid,),
+        ).fetchone()
+        if not row:
+            return "not_found"
+        if self._chat_row_matches_scope(
+            row["owner_user_id"],
+            row["anon_token_hash"],
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
+            allow_admin_read=allow_admin_read,
+            enforce_scope=enforce_scope,
+        ):
+            return "allowed"
+        return "forbidden"
+
     def create_chat_session(
         self,
         session_id: Optional[str] = None,
         title: Optional[str] = None,
         mode: str = "assistant",
         model_name: Optional[str] = None,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
     ) -> dict[str, Any]:
         target = self._prepare_write_target()
         if target is not self:
@@ -5139,7 +5314,11 @@ class CatalogModel:
                 title=title,
                 mode=mode,
                 model_name=model_name,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=enforce_scope,
             )
+        uid, anon = self._clean_owner_scope(owner_user_id, anon_token_hash)
         sid = (session_id or "").strip() or uuid.uuid4().hex
         explicit_sid = bool((session_id or "").strip())
         now = datetime.now(timezone.utc).isoformat()
@@ -5161,6 +5340,8 @@ class CatalogModel:
             "title_locked": True,
             "mode": clean_mode,
             "model_name": model_name,
+            "owner_user_id": uid,
+            "is_anonymous_owner": uid is None,
             "created_at": now,
             "updated_at": now,
             "message_count": 0,
@@ -5184,16 +5365,29 @@ class CatalogModel:
                             return deleted_payload
                     existing = self._conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
                     if existing:
+                        if enforce_scope and not self._chat_row_matches_scope(
+                            existing["owner_user_id"],
+                            existing["anon_token_hash"],
+                            owner_user_id=uid,
+                            anon_token_hash=anon,
+                            enforce_scope=True,
+                        ):
+                            raise PermissionError("Bu sohbet oturumuna erişim yetkiniz yok.")
                         row_dict = self._row_dict(existing)
+                        row_dict.pop("anon_token_hash", None)
+                        row_dict["is_anonymous_owner"] = not bool(row_dict.get("owner_user_id"))
                         row_dict.setdefault("message_count", 0)
                         row_dict.setdefault("preview", "")
                         return row_dict
                     self._conn.execute(
                         """
-                        INSERT INTO chat_sessions (id, title, title_source, title_locked, mode, model_name, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO chat_sessions (
+                            id, title, title_source, title_locked, mode, model_name,
+                            owner_user_id, anon_token_hash, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (sid, clean_title, title_source, title_locked, clean_mode, model_name, now, now),
+                        (sid, clean_title, title_source, title_locked, clean_mode, model_name, uid, anon, now, now),
                     )
         except sqlite3.IntegrityError as exc:
             if "deleted_chat_session_tombstone" in str(exc):
@@ -5205,6 +5399,9 @@ class CatalogModel:
                 title=title,
                 mode=mode,
                 model_name=model_name,
+                owner_user_id=uid,
+                anon_token_hash=anon,
+                enforce_scope=enforce_scope,
             )
         return {
             "id": sid,
@@ -5213,45 +5410,129 @@ class CatalogModel:
             "title_locked": bool(title_locked),
             "mode": clean_mode,
             "model_name": model_name,
+            "owner_user_id": uid,
+            "is_anonymous_owner": uid is None,
             "created_at": now,
             "updated_at": now,
             "message_count": 0,
             "preview": "",
         }
 
-    def list_chat_sessions(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_chat_sessions(
+        self,
+        limit: int = 100,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        include_all: bool = False,
+        filter_user_id: Optional[str] = None,
+        query: Optional[str] = None,
+        enforce_scope: bool = False,
+    ) -> list[dict[str, Any]]:
+        uid, anon = self._clean_owner_scope(owner_user_id, anon_token_hash)
+        where_clauses: list[str] = []
+        params: list[Any] = []
+        if include_all:
+            fuid = (filter_user_id or "").strip()
+            if fuid == "__anonymous__":
+                where_clauses.append("s.owner_user_id IS NULL")
+            elif fuid:
+                where_clauses.append("s.owner_user_id = ?")
+                params.append(fuid)
+            q_clean = " ".join((query or "").strip().lower().split())
+            if q_clean:
+                like = f"%{q_clean}%"
+                where_clauses.append(
+                    "(LOWER(s.title) LIKE ? OR LOWER(COALESCE(u.email, '')) LIKE ? OR LOWER(COALESCE(u.full_name, '')) LIKE ?)"
+                )
+                params.extend([like, like, like])
+        elif uid is not None:
+            where_clauses.append("s.owner_user_id = ?")
+            params.append(uid)
+        elif anon is not None:
+            where_clauses.append("s.owner_user_id IS NULL AND s.anon_token_hash = ?")
+            params.append(anon)
+        elif enforce_scope:
+            return []
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        params.append(max(1, int(limit)))
         rows = self._conn.execute(
-            """
-            SELECT s.id, s.title, s.title_source, s.title_locked, s.mode, s.model_name, s.created_at, s.updated_at,
+            f"""
+            SELECT s.id, s.title, s.title_source, s.title_locked, s.mode, s.model_name,
+                   s.owner_user_id, s.created_at, s.updated_at,
+                   u.email AS owner_email, u.full_name AS owner_full_name, u.role AS owner_role,
                    COUNT(m.id) AS message_count,
                    COALESCE((SELECT content FROM chat_messages lm WHERE lm.session_id = s.id ORDER BY lm.id DESC LIMIT 1), '') AS last_content
             FROM chat_sessions s
             LEFT JOIN chat_messages m ON m.session_id = s.id
+            LEFT JOIN users u ON u.id = s.owner_user_id
+            {where_sql}
             GROUP BY s.id
             ORDER BY s.updated_at DESC, s.rowid DESC
             LIMIT ?
             """,
-            (max(1, int(limit)),),
+            tuple(params),
         ).fetchall()
         items: list[dict[str, Any]] = []
         for r in rows:
             d = self._row_dict(r)
             d["title_locked"] = bool(d.get("title_locked"))
+            d["is_anonymous_owner"] = not bool(d.get("owner_user_id"))
+            if d["is_anonymous_owner"] and not d.get("owner_full_name"):
+                d["owner_full_name"] = "Anonim Oturum"
             preview = " ".join(str(d.pop("last_content", "") or "").split())
             d["preview"] = preview if len(preview) <= 90 else preview[:87].rstrip() + "…"
             items.append(d)
         return items
 
-    def get_chat_session(self, session_id: str) -> Optional[dict[str, Any]]:
+    def get_chat_session(
+        self,
+        session_id: str,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
+        enforce_scope: bool = False,
+        include_messages: bool = True,
+    ) -> Optional[dict[str, Any]]:
         sid = (session_id or "").strip()
         if not sid:
             return None
-        row = self._conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
+        row = self._conn.execute(
+            """
+            SELECT s.*, u.email AS owner_email, u.full_name AS owner_full_name, u.role AS owner_role
+            FROM chat_sessions s
+            LEFT JOIN users u ON u.id = s.owner_user_id
+            WHERE s.id = ?
+            """,
+            (sid,),
+        ).fetchone()
         if not row:
             return None
+        if enforce_scope and not self._chat_row_matches_scope(
+            row["owner_user_id"],
+            row["anon_token_hash"],
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
+            allow_admin_read=True,
+            enforce_scope=True,
+        ):
+            raise PermissionError("Bu sohbet oturumuna erişim yetkiniz yok.")
         session = self._row_dict(row)
+        session.pop("anon_token_hash", None)
         session["title_locked"] = bool(session.get("title_locked"))
         session.setdefault("title_source", "provisional")
+        session["is_anonymous_owner"] = not bool(session.get("owner_user_id"))
+        if session["is_anonymous_owner"] and not session.get("owner_full_name"):
+            session["owner_full_name"] = "Anonim Oturum"
+        req_uid = (owner_user_id or "").strip() or None
+        session["is_read_only"] = bool(is_admin and req_uid and session.get("owner_user_id") != req_uid)
+        if not include_messages:
+            cnt_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM chat_messages WHERE session_id = ?", (sid,)).fetchone()
+            session["message_count"] = int(cnt_row["cnt"]) if cnt_row else 0
+            return session
         msg_rows = self._conn.execute(
             "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id",
             (sid,),
@@ -5278,6 +5559,7 @@ class CatalogModel:
                     "calculations": self._json_loads_list(mr["calculations_json"]) if "calculations_json" in mr_keys else [],
                     "warnings": self._json_loads_list(mr["warnings_json"]) if "warnings_json" in mr_keys else [],
                     "interactive_cards": self._json_loads_list(mr["interactive_cards_json"]) if "interactive_cards_json" in mr_keys else [],
+                    "attachments": self._json_loads_list(mr["attachments_json"]) if "attachments_json" in mr_keys else [],
                     "created_at": mr["created_at"],
                 }
             )
@@ -5285,10 +5567,24 @@ class CatalogModel:
         session["message_count"] = len(messages)
         return session
 
-    def rename_chat_session(self, session_id: str, title: str) -> Optional[dict[str, Any]]:
+    def rename_chat_session(
+        self,
+        session_id: str,
+        title: str,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
+    ) -> Optional[dict[str, Any]]:
         target = self._prepare_write_target()
         if target is not self:
-            return target.rename_chat_session(session_id=session_id, title=title)
+            return target.rename_chat_session(
+                session_id=session_id,
+                title=title,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=enforce_scope,
+            )
         sid = (session_id or "").strip()
         clean_title = " ".join((title or "").strip().split())
         if not clean_title:
@@ -5301,6 +5597,21 @@ class CatalogModel:
                 retarget_target = retarget
             else:
                 retarget_target = None
+                existing = self._conn.execute(
+                    "SELECT id, owner_user_id, anon_token_hash FROM chat_sessions WHERE id = ?",
+                    (sid,),
+                ).fetchone()
+                if not existing:
+                    return None
+                if enforce_scope and not self._chat_row_matches_scope(
+                    existing["owner_user_id"],
+                    existing["anon_token_hash"],
+                    owner_user_id=owner_user_id,
+                    anon_token_hash=anon_token_hash,
+                    allow_admin_read=False,
+                    enforce_scope=True,
+                ):
+                    raise PermissionError("Bu sohbet oturumunu yeniden adlandırma yetkiniz yok.")
                 cur = self._conn.execute(
                     "UPDATE chat_sessions SET title = ?, title_source = 'user', title_locked = 1, updated_at = ? WHERE id = ?",
                     (clean_title, now, sid),
@@ -5308,8 +5619,19 @@ class CatalogModel:
                 if cur.rowcount == 0:
                     return None
         if retarget_target is not None:
-            return retarget_target.rename_chat_session(session_id=session_id, title=title)
-        return self.get_chat_session(sid)
+            return retarget_target.rename_chat_session(
+                session_id=session_id,
+                title=title,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=enforce_scope,
+            )
+        return self.get_chat_session(
+            sid,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            enforce_scope=enforce_scope,
+        )
 
     def update_auto_chat_title(
         self,
@@ -5378,10 +5700,24 @@ class CatalogModel:
         ).fetchone()
         return row is not None
 
-    def delete_chat_session(self, session_id: str, *, retry_budget_sec: float = 0.8) -> bool:
+    def delete_chat_session(
+        self,
+        session_id: str,
+        *,
+        retry_budget_sec: float = 0.8,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
+    ) -> bool:
         target = self._prepare_write_target()
         if target is not self:
-            return target.delete_chat_session(session_id=session_id, retry_budget_sec=retry_budget_sec)
+            return target.delete_chat_session(
+                session_id=session_id,
+                retry_budget_sec=retry_budget_sec,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=enforce_scope,
+            )
         sid = (session_id or "").strip()
         if not sid:
             return False
@@ -5394,12 +5730,33 @@ class CatalogModel:
                     self._check_profile_switch_write_gate()
                     retarget = self._resolve_active_catalog()
                     if retarget is not self:
-                        return retarget.delete_chat_session(session_id=session_id, retry_budget_sec=retry_budget_sec)
+                        return retarget.delete_chat_session(
+                            session_id=session_id,
+                            retry_budget_sec=retry_budget_sec,
+                            owner_user_id=owner_user_id,
+                            anon_token_hash=anon_token_hash,
+                            enforce_scope=enforce_scope,
+                        )
                     prev_timeout_row = self._conn.execute("PRAGMA busy_timeout").fetchone()
                     prev_timeout_ms = int(prev_timeout_row[0]) if prev_timeout_row else 30000
                     self._conn.execute(f"PRAGMA busy_timeout = {attempt_busy_ms};")
                     try:
                         with self.atomic(label="delete_chat_session"):
+                            existing = self._conn.execute(
+                                "SELECT id, owner_user_id, anon_token_hash FROM chat_sessions WHERE id = ?",
+                                (sid,),
+                            ).fetchone()
+                            if not existing:
+                                return False
+                            if enforce_scope and not self._chat_row_matches_scope(
+                                existing["owner_user_id"],
+                                existing["anon_token_hash"],
+                                owner_user_id=owner_user_id,
+                                anon_token_hash=anon_token_hash,
+                                allow_admin_read=False,
+                                enforce_scope=True,
+                            ):
+                                raise PermissionError("Bu sohbet oturumunu silme yetkiniz yok.")
                             cur = self._conn.execute("DELETE FROM chat_sessions WHERE id = ?", (sid,))
                             deleted = cur.rowcount > 0
                             if deleted:
@@ -5461,6 +5818,11 @@ class CatalogModel:
         calculations: Optional[list[dict[str, Any]]] = None,
         warnings: Optional[list[str]] = None,
         interactive_cards: Optional[list[dict[str, Any]]] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
     ) -> dict[str, Any]:
         target = self._prepare_write_target()
         if target is not self:
@@ -5482,12 +5844,18 @@ class CatalogModel:
                 calculations=calculations,
                 warnings=warnings,
                 interactive_cards=interactive_cards,
+                attachments=attachments,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=enforce_scope,
             )
+        uid, anon = self._clean_owner_scope(owner_user_id, anon_token_hash)
         sid = (session_id or "").strip() or uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
         clean_role = "user" if role == "user" else "assistant"
         clean_status = str(status or "completed").strip() or "completed"
         clean_cards = list(interactive_cards or [])
+        clean_attachments = list(attachments or [])
         deleted_msg_payload = {
             "id": None,
             "session_id": sid,
@@ -5506,6 +5874,7 @@ class CatalogModel:
             "calculations": [],
             "warnings": [],
             "interactive_cards": [],
+            "attachments": [],
             "created_at": now,
             "deleted": True,
             "ignored_deleted": True,
@@ -5525,16 +5894,30 @@ class CatalogModel:
                     if tomb:
                         return deleted_msg_payload
                     sess = self._conn.execute(
-                        "SELECT id, title, title_source, title_locked, mode, model_name FROM chat_sessions WHERE id = ?",
+                        "SELECT id, title, title_source, title_locked, mode, model_name, owner_user_id, anon_token_hash FROM chat_sessions WHERE id = ?",
                         (sid,),
                     ).fetchone()
                     if not sess:
                         init_title = self._derive_chat_title(content) if clean_role == "user" else "Yeni sohbet"
                         self._conn.execute(
-                            "INSERT INTO chat_sessions (id, title, title_source, title_locked, mode, model_name, created_at, updated_at) VALUES (?, ?, 'provisional', 0, ?, ?, ?, ?)",
-                            (sid, init_title, (mode or "assistant"), model_name, now, now),
+                            """
+                            INSERT INTO chat_sessions (
+                                id, title, title_source, title_locked, mode, model_name,
+                                owner_user_id, anon_token_hash, created_at, updated_at
+                            ) VALUES (?, ?, 'provisional', 0, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (sid, init_title, (mode or "assistant"), model_name, uid, anon, now, now),
                         )
                     else:
+                        if enforce_scope and not self._chat_row_matches_scope(
+                            sess["owner_user_id"],
+                            sess["anon_token_hash"],
+                            owner_user_id=uid,
+                            anon_token_hash=anon,
+                            allow_admin_read=False,
+                            enforce_scope=True,
+                        ):
+                            raise PermissionError("Bu sohbet oturumuna mesaj ekleme yetkiniz yok.")
                         new_title = sess["title"]
                         is_locked = bool(sess["title_locked"]) or str(sess["title_source"] or "") == "user"
                         if (
@@ -5552,8 +5935,9 @@ class CatalogModel:
                         INSERT INTO chat_messages (
                             session_id, role, content, mode, meta, provider_used, thinking,
                             citations_json, notes_json, executed_scripts_json, file_exports_json,
-                            status, coverage_json, calculations_json, warnings_json, interactive_cards_json, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            status, coverage_json, calculations_json, warnings_json, interactive_cards_json,
+                            attachments_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             sid,
@@ -5572,6 +5956,7 @@ class CatalogModel:
                             json.dumps(calculations or [], ensure_ascii=False),
                             json.dumps(warnings or [], ensure_ascii=False),
                             json.dumps(clean_cards, ensure_ascii=False),
+                            json.dumps(clean_attachments, ensure_ascii=False),
                             now,
                         ),
                     )
@@ -5599,6 +5984,10 @@ class CatalogModel:
                 calculations=calculations,
                 warnings=warnings,
                 interactive_cards=interactive_cards,
+                attachments=attachments,
+                owner_user_id=uid,
+                anon_token_hash=anon,
+                enforce_scope=enforce_scope,
             )
         return {
             "id": msg_id,
@@ -5618,8 +6007,216 @@ class CatalogModel:
             "calculations": calculations or [],
             "warnings": warnings or [],
             "interactive_cards": clean_cards,
+            "attachments": clean_attachments,
             "created_at": now,
         }
+
+    def save_chat_attachment(
+        self,
+        *,
+        attachment_id: str,
+        session_id: Optional[str],
+        file_name: str,
+        stored_path: str,
+        extension: str,
+        mime_type: Optional[str],
+        size_bytes: int,
+        sha256: str,
+        health_status: str,
+        extracted_text: str,
+        preview: str,
+        page_or_sheet_count: int = 0,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        created_at: Optional[str] = None,
+    ) -> dict[str, Any]:
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.save_chat_attachment(
+                attachment_id=attachment_id,
+                session_id=session_id,
+                file_name=file_name,
+                stored_path=stored_path,
+                extension=extension,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+                sha256=sha256,
+                health_status=health_status,
+                extracted_text=extracted_text,
+                preview=preview,
+                page_or_sheet_count=page_or_sheet_count,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                created_at=created_at,
+            )
+        uid, anon = self._clean_owner_scope(owner_user_id, anon_token_hash)
+        now = created_at or datetime.now(timezone.utc).isoformat()
+        clean_id = (attachment_id or "").strip() or uuid.uuid4().hex
+        clean_sid = (session_id or "").strip() or None
+        with self.atomic(label="save_chat_attachment"):
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                retarget_target = retarget
+            else:
+                retarget_target = None
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO chat_attachments (
+                        id, session_id, file_name, stored_path, extension, mime_type,
+                        size_bytes, sha256, health_status, extracted_text, preview,
+                        page_or_sheet_count, owner_user_id, anon_token_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_id,
+                        clean_sid,
+                        file_name,
+                        stored_path,
+                        extension or "",
+                        mime_type or "application/octet-stream",
+                        int(size_bytes or 0),
+                        sha256 or "",
+                        health_status or "healthy",
+                        extracted_text or "",
+                        preview or "",
+                        int(page_or_sheet_count or 0),
+                        uid,
+                        anon,
+                        now,
+                    ),
+                )
+        if retarget_target is not None:
+            return retarget_target.save_chat_attachment(
+                attachment_id=attachment_id,
+                session_id=session_id,
+                file_name=file_name,
+                stored_path=stored_path,
+                extension=extension,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+                sha256=sha256,
+                health_status=health_status,
+                extracted_text=extracted_text,
+                preview=preview,
+                page_or_sheet_count=page_or_sheet_count,
+                owner_user_id=uid,
+                anon_token_hash=anon,
+                created_at=now,
+            )
+        return {
+            "id": clean_id,
+            "attachment_id": clean_id,
+            "session_id": clean_sid,
+            "file_name": file_name,
+            "stored_path": stored_path,
+            "extension": extension or "",
+            "mime_type": mime_type or "application/octet-stream",
+            "size_bytes": int(size_bytes or 0),
+            "sha256": sha256 or "",
+            "health_status": health_status or "healthy",
+            "extracted_text": extracted_text or "",
+            "preview": preview or "",
+            "page_or_sheet_count": int(page_or_sheet_count or 0),
+            "owner_user_id": uid,
+            "created_at": now,
+        }
+
+    def get_chat_attachments_by_ids(
+        self,
+        attachment_ids: Sequence[str],
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
+        allow_admin_read: bool = False,
+        enforce_scope: bool = False,
+    ) -> list[dict[str, Any]]:
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for aid in attachment_ids or []:
+            s = str(aid or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                clean_ids.append(s)
+        if not clean_ids:
+            return []
+        placeholders = ",".join("?" for _ in clean_ids)
+        rows = self._conn.execute(
+            f"SELECT * FROM chat_attachments WHERE id IN ({placeholders})",
+            tuple(clean_ids),
+        ).fetchall()
+        by_id = {}
+        for r in rows:
+            d = self._row_dict(r)
+            if enforce_scope and not self._chat_row_matches_scope(
+                d.get("owner_user_id"),
+                d.get("anon_token_hash"),
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
+                allow_admin_read=allow_admin_read,
+                enforce_scope=True,
+            ):
+                raise PermissionError("Bu dosya ekine erişim yetkiniz yok.")
+            d.pop("anon_token_hash", None)
+            d["attachment_id"] = d["id"]
+            by_id[str(d["id"])] = d
+        return [by_id[i] for i in clean_ids if i in by_id]
+
+    def bind_chat_attachments_to_session(
+        self,
+        attachment_ids: Sequence[str],
+        session_id: str,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
+    ) -> None:
+        clean_ids = [str(aid or "").strip() for aid in (attachment_ids or []) if str(aid or "").strip()]
+        clean_sid = (session_id or "").strip()
+        if not clean_ids or not clean_sid:
+            return
+        target = self._prepare_write_target()
+        if target is not self:
+            target.bind_chat_attachments_to_session(
+                clean_ids,
+                clean_sid,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=enforce_scope,
+            )
+            return
+        uid, anon = self._clean_owner_scope(owner_user_id, anon_token_hash)
+        with self.atomic(label="bind_chat_attachments_to_session"):
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                retarget_target = retarget
+            else:
+                retarget_target = None
+                placeholders = ",".join("?" for _ in clean_ids)
+                scope_sql = ""
+                params: list[Any] = [clean_sid, *clean_ids]
+                if enforce_scope:
+                    if uid is not None:
+                        scope_sql = " AND owner_user_id = ?"
+                        params.append(uid)
+                    elif anon is not None:
+                        scope_sql = " AND owner_user_id IS NULL AND anon_token_hash = ?"
+                        params.append(anon)
+                    else:
+                        return
+                self._conn.execute(
+                    f"UPDATE chat_attachments SET session_id = ? WHERE id IN ({placeholders}) AND (session_id IS NULL OR session_id = ''){scope_sql}",
+                    tuple(params),
+                )
+        if retarget_target is not None:
+            retarget_target.bind_chat_attachments_to_session(
+                clean_ids,
+                clean_sid,
+                owner_user_id=uid,
+                anon_token_hash=anon,
+                enforce_scope=enforce_scope,
+            )
 
     def update_chat_message_cards(
         self,

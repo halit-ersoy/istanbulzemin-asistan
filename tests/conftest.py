@@ -8,6 +8,7 @@ from models.provider_model import ProviderModel
 def isolate_model_network():
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("ISTANBULZEMIN_PDF_BACKEND", "native")
+        mp.setenv("ISTANBULZEMIN_TEST_AUTH_COMPAT", "1")
         mp.setattr(OllamaModel, "is_available", lambda self: False)
         mp.setattr(ProviderModel, "call_gemini_api", lambda *a, **k: None)
         mp.setattr(ProviderModel, "call_ollama_api", lambda *a, **k: None)

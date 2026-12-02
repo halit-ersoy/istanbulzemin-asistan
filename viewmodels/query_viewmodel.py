@@ -12,6 +12,7 @@ import time
 from typing import Any, Iterator, Optional, Sequence
 
 from models.engine_model import EngineModel
+from services.chat_attachment_service import ChatAttachmentService
 from services.conversation_context_service import (
     ConversationContextService,
     PreparedConversationContext,
@@ -28,6 +29,7 @@ class QueryViewModel:
         self.engine = engine
         self.assistant_service = GeneralAssistantService(engine)
         self.context_service = ConversationContextService(self.engine.catalog)
+        self.attachment_service = ChatAttachmentService(self.engine.catalog)
         self._locks_guard = threading.Lock()
         self._session_locks: dict[str, threading.RLock] = {}
 
@@ -119,24 +121,63 @@ class QueryViewModel:
     # Sohbet Geçmişi ve Oturum Yönetimi
     # ------------------------------------------------------------------
 
-    def list_chat_sessions(self, limit: int = 100) -> list[dict[str, Any]]:
-        return self.engine.catalog.list_chat_sessions(limit=limit)
+    def list_chat_sessions(
+        self,
+        limit: int = 100,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        include_all: bool = False,
+        filter_user_id: Optional[str] = None,
+        query: Optional[str] = None,
+        enforce_scope: bool = False,
+    ) -> list[dict[str, Any]]:
+        return self.engine.catalog.list_chat_sessions(
+            limit=limit,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            include_all=include_all,
+            filter_user_id=filter_user_id,
+            query=query,
+            enforce_scope=enforce_scope,
+        )
 
     def create_chat_session(
         self,
         title: Optional[str] = None,
         mode: str = "assistant",
         model_name: Optional[str] = None,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
     ) -> dict[str, Any]:
         active_model = model_name or self.engine.provider.ollama_model
         return self.engine.catalog.create_chat_session(
             title=title,
             mode=mode,
             model_name=active_model,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            enforce_scope=enforce_scope,
         )
 
-    def get_chat_session(self, session_id: str) -> Optional[dict[str, Any]]:
-        session = self.engine.catalog.get_chat_session(session_id)
+    def get_chat_session(
+        self,
+        session_id: str,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
+        enforce_scope: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        session = self.engine.catalog.get_chat_session(
+            session_id,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
+            enforce_scope=enforce_scope,
+        )
         if not session:
             return None
         for msg in session.get("messages") or []:
@@ -158,8 +199,22 @@ class QueryViewModel:
             pass
         return session
 
-    def rename_chat_session(self, session_id: str, title: str) -> Optional[dict[str, Any]]:
-        return self.engine.catalog.rename_chat_session(session_id, title)
+    def rename_chat_session(
+        self,
+        session_id: str,
+        title: str,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        return self.engine.catalog.rename_chat_session(
+            session_id,
+            title,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            enforce_scope=enforce_scope,
+        )
 
     def _is_session_deleted(self, session_id: Optional[str]) -> bool:
         sid = (session_id or "").strip()
@@ -173,13 +228,80 @@ class QueryViewModel:
                 return False
         return False
 
-    def delete_chat_session(self, session_id: str) -> bool:
+    def delete_chat_session(
+        self,
+        session_id: str,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
+    ) -> bool:
         from services.task_registry_service import TaskRegistryService
 
-        deleted = self.engine.catalog.delete_chat_session(session_id)
+        deleted = self.engine.catalog.delete_chat_session(
+            session_id,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            enforce_scope=enforce_scope,
+        )
         if deleted:
             TaskRegistryService.cancel_session_events(session_id)
         return deleted
+
+    def upload_chat_attachment(
+        self,
+        *,
+        file_name: str,
+        data: bytes,
+        mime_type: Optional[str] = None,
+        session_id: Optional[str] = None,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
+    ) -> dict[str, Any]:
+        clean_sid = (session_id or "").strip() or None
+        if enforce_scope and clean_sid:
+            status = self.engine.catalog.check_chat_session_access(
+                clean_sid,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=True,
+            )
+            if status == "forbidden":
+                raise PermissionError("Bu sohbet oturumuna dosya ekleme yetkiniz yok.")
+        return self.attachment_service.save_uploaded_file(
+            file_name=file_name,
+            data=data,
+            mime_type=mime_type,
+            session_id=clean_sid,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+        )
+
+    def _resolve_turn_attachments(
+        self,
+        question: str,
+        attachment_ids: Optional[Sequence[str]],
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+        resolved = self.attachment_service.get_attachments(
+            attachment_ids,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            enforce_scope=enforce_scope,
+        )
+        lightweight = [self.attachment_service.to_public_dto(r) for r in resolved]
+        clean_q = (question or "").strip()
+        if not clean_q and resolved:
+            clean_q = (
+                "Ekli dosyayı incele ve özetle."
+                if len(resolved) == 1
+                else "Ekli dosyaları incele ve özetle."
+            )
+        return clean_q, resolved, lightweight
 
     def _prepare_chat_turn(
         self,
@@ -187,13 +309,25 @@ class QueryViewModel:
         question: str,
         mode: str,
         model_name: Optional[str] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
     ) -> tuple[Optional[str], list[dict[str, str]], Optional[PreparedConversationContext]]:
         sid = (session_id or "").strip() or None
         if not sid:
             return None, [], None
         if self._is_session_deleted(sid):
             return None, [], None
-        created = self.engine.catalog.create_chat_session(session_id=sid, mode=mode, model_name=model_name)
+        created = self.engine.catalog.create_chat_session(
+            session_id=sid,
+            mode=mode,
+            model_name=model_name,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            enforce_scope=enforce_scope,
+        )
         if isinstance(created, dict) and created.get("deleted"):
             return None, [], None
         prior_context_msgs = self.engine.catalog.get_session_context_messages(sid, limit_messages=None)
@@ -203,12 +337,26 @@ class QueryViewModel:
             current_query=question,
             prior_messages=prior_context_msgs,
         )
+        clean_att_meta = [dict(a) for a in (attachments or []) if isinstance(a, dict)]
+        if clean_att_meta:
+            att_ids = [str(a.get("attachment_id") or a.get("id") or "") for a in clean_att_meta]
+            self.attachment_service.bind_to_session(
+                att_ids,
+                sid,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=enforce_scope,
+            )
         msg_res = self.engine.catalog.append_chat_message(
             session_id=sid,
             role="user",
             content=question,
             mode=mode,
             model_name=model_name,
+            attachments=clean_att_meta,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            enforce_scope=enforce_scope,
         )
         if isinstance(msg_res, dict) and msg_res.get("ignored_deleted"):
             return None, [], None
@@ -221,6 +369,10 @@ class QueryViewModel:
         mode: str,
         model_name: Optional[str] = None,
         meta_label: Optional[str] = None,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
     ) -> None:
         if not session_id or self._is_session_deleted(session_id):
             return
@@ -257,6 +409,9 @@ class QueryViewModel:
             calculations=calculations,
             warnings=warnings,
             interactive_cards=interactive_cards,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            enforce_scope=enforce_scope,
         )
         if isinstance(saved_msg, dict) and saved_msg.get("ignored_deleted"):
             return
@@ -431,18 +586,39 @@ class QueryViewModel:
         local_model: Optional[str] = None,
         think_mode: Optional[bool] = None,
         session_id: Optional[str] = None,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
     ) -> dict[str, Any]:
         mode = "cloud" if prefer_cloud else "local"
         used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
         lock = self._get_session_lock(session_id)
         with (lock if lock is not None else nullcontext()):
-            sid, _, prepared_ctx = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
+            sid, _, prepared_ctx = self._prepare_chat_turn(
+                session_id,
+                question,
+                mode=mode,
+                model_name=used_model,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=enforce_scope,
+            )
             if session_id and self._is_session_deleted(session_id):
                 return {"question": question, "answer_text": "Sohbet oturumu silindiği için işlem iptal edildi.", "status": "cancelled", "cancelled": True}
             cont_payload = self._resolve_continuity_payload_if_applicable(question, prepared_ctx, prefer_cloud)
             if cont_payload is not None:
                 meta_str = self._format_stream_meta(mode, cont_payload, None if prefer_cloud else used_model, think_mode, None)
-                self._finalize_chat_turn(sid, cont_payload, mode=mode, model_name=used_model, meta_label=meta_str)
+                self._finalize_chat_turn(
+                    sid,
+                    cont_payload,
+                    mode=mode,
+                    model_name=used_model,
+                    meta_label=meta_str,
+                    owner_user_id=owner_user_id,
+                    anon_token_hash=anon_token_hash,
+                    enforce_scope=enforce_scope,
+                )
                 return cont_payload
             kw: dict[str, Any] = {"question": question, "top_k": top_k, "prefer_cloud": prefer_cloud}
             if local_model:
@@ -453,7 +629,16 @@ class QueryViewModel:
                 kw["prepared_context"] = prepared_ctx
             payload = asdict(self.engine.answer_question(**kw))
             meta_str = self._format_stream_meta(mode, payload, None if prefer_cloud else used_model, think_mode, None)
-            self._finalize_chat_turn(sid, payload, mode=mode, model_name=used_model, meta_label=meta_str)
+            self._finalize_chat_turn(
+                sid,
+                payload,
+                mode=mode,
+                model_name=used_model,
+                meta_label=meta_str,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=enforce_scope,
+            )
             return payload
 
     def stream_ask(
@@ -465,10 +650,22 @@ class QueryViewModel:
         think_mode: Optional[bool] = None,
         session_id: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
     ) -> Iterator[dict[str, Any]]:
         mode = "cloud" if prefer_cloud else "local"
         used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
         clean_sid = (session_id or "").strip() or None
+        if enforce_scope and clean_sid:
+            if self.engine.catalog.check_chat_session_access(
+                clean_sid,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=True,
+            ) == "forbidden":
+                raise PermissionError("Bu sohbet oturumuna erişim yetkiniz yok.")
         if not clean_sid:
             kw: dict[str, Any] = {"question": question, "top_k": top_k, "prefer_cloud": prefer_cloud}
             if local_model:
@@ -506,7 +703,15 @@ class QueryViewModel:
                     return
 
                 yield {"type": "status", "stage": "context", "message": "Sohbet bağlamı hazırlanıyor…"}
-                sid, _, prepared_ctx = self._prepare_chat_turn(clean_sid, question, mode=mode, model_name=used_model)
+                sid, _, prepared_ctx = self._prepare_chat_turn(
+                    clean_sid,
+                    question,
+                    mode=mode,
+                    model_name=used_model,
+                    owner_user_id=owner_user_id,
+                    anon_token_hash=anon_token_hash,
+                    enforce_scope=enforce_scope,
+                )
                 if sid is None or self._is_session_deleted(clean_sid):
                     yield {"type": "cancelled", "message": "Sohbet oturumu silindiği için işlem durduruldu."}
                     return
@@ -520,7 +725,16 @@ class QueryViewModel:
                     if cont_payload.get("pdf_export"):
                         yield {"type": "pdf_ready", "pdf_export": cont_payload["pdf_export"]}
                     meta_str = self._format_stream_meta(mode, cont_payload, None if prefer_cloud else used_model, think_mode, None)
-                    self._finalize_chat_turn(sid, cont_payload, mode=mode, model_name=used_model, meta_label=meta_str)
+                    self._finalize_chat_turn(
+                        sid,
+                        cont_payload,
+                        mode=mode,
+                        model_name=used_model,
+                        meta_label=meta_str,
+                        owner_user_id=owner_user_id,
+                        anon_token_hash=anon_token_hash,
+                        enforce_scope=enforce_scope,
+                    )
                     yield {"type": "done", "payload": cont_payload}
                     return
                 kw: dict[str, Any] = {"question": question, "top_k": top_k, "prefer_cloud": prefer_cloud}
@@ -550,7 +764,16 @@ class QueryViewModel:
                     elif ev.get("type") == "done":
                         payload = dict(ev.get("payload") or {})
                         meta_str = self._format_stream_meta(mode, payload, meta_model or used_model, meta_think, meta_ctx)
-                        self._finalize_chat_turn(sid, payload, mode=mode, model_name=meta_model or used_model, meta_label=meta_str)
+                        self._finalize_chat_turn(
+                            sid,
+                            payload,
+                            mode=mode,
+                            model_name=meta_model or used_model,
+                            meta_label=meta_str,
+                            owner_user_id=owner_user_id,
+                            anon_token_hash=anon_token_hash,
+                            enforce_scope=enforce_scope,
+                        )
                         ev = {"type": "done", "payload": payload}
                     yield ev
             finally:
@@ -577,16 +800,38 @@ class QueryViewModel:
         think_mode: Optional[bool] = None,
         session_id: Optional[str] = None,
         archive_top_k: Optional[int] = None,
+        attachment_ids: Optional[Sequence[str]] = None,
+        *,
+        allow_official_documents: bool = True,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
     ) -> dict[str, Any]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
         used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
+        eff_question, resolved_atts, att_meta = self._resolve_turn_attachments(
+            question,
+            attachment_ids,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            enforce_scope=enforce_scope,
+        )
         lock = self._get_session_lock(session_id)
         with (lock if lock is not None else nullcontext()):
-            sid, prior, prepared_ctx = self._prepare_chat_turn(session_id, question, mode=mode, model_name=used_model)
+            sid, prior, prepared_ctx = self._prepare_chat_turn(
+                session_id,
+                eff_question,
+                mode=mode,
+                model_name=used_model,
+                attachments=att_meta,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=enforce_scope,
+            )
             if session_id and self._is_session_deleted(session_id):
-                return {"question": question, "answer_text": "Sohbet oturumu silindiği için işlem iptal edildi.", "status": "cancelled", "cancelled": True}
+                return {"question": eff_question, "answer_text": "Sohbet oturumu silindiği için işlem iptal edildi.", "status": "cancelled", "cancelled": True}
             run_kw: dict[str, Any] = {
-                "question": question,
+                "question": eff_question,
                 "prefer_cloud": prefer_cloud,
                 "allow_web_search": allow_web_search,
                 "allow_archive_search": allow_archive_search,
@@ -601,9 +846,22 @@ class QueryViewModel:
                 run_kw["prepared_context"] = prepared_ctx
             if sid is not None and self._accepts_kwarg(self.assistant_service.run, "session_id"):
                 run_kw["session_id"] = sid
+            if resolved_atts and self._accepts_kwarg(self.assistant_service.run, "attachments"):
+                run_kw["attachments"] = resolved_atts
+            if self._accepts_kwarg(self.assistant_service.run, "allow_official_documents"):
+                run_kw["allow_official_documents"] = allow_official_documents
             payload = self.assistant_service.run(**run_kw)
             meta_str = self._format_stream_meta(mode, payload, None if prefer_cloud else used_model, think_mode, None)
-            self._finalize_chat_turn(sid, payload, mode=mode, model_name=used_model, meta_label=meta_str)
+            self._finalize_chat_turn(
+                sid,
+                payload,
+                mode=mode,
+                model_name=used_model,
+                meta_label=meta_str,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=enforce_scope,
+            )
             return payload
 
     def stream_assistant(
@@ -619,13 +877,34 @@ class QueryViewModel:
         session_id: Optional[str] = None,
         archive_top_k: Optional[int] = None,
         cancel_event: Optional[threading.Event] = None,
+        attachment_ids: Optional[Sequence[str]] = None,
+        *,
+        allow_official_documents: bool = True,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        enforce_scope: bool = False,
     ) -> Iterator[dict[str, Any]]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
         used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
         clean_sid = (session_id or "").strip() or None
+        if enforce_scope and clean_sid:
+            if self.engine.catalog.check_chat_session_access(
+                clean_sid,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                enforce_scope=True,
+            ) == "forbidden":
+                raise PermissionError("Bu sohbet oturumuna erişim yetkiniz yok.")
+        eff_question, resolved_atts, att_meta = self._resolve_turn_attachments(
+            question,
+            attachment_ids,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            enforce_scope=enforce_scope,
+        )
         if not clean_sid:
             stream_kw: dict[str, Any] = {
-                "question": question,
+                "question": eff_question,
                 "prefer_cloud": prefer_cloud,
                 "allow_web_search": allow_web_search,
                 "allow_archive_search": allow_archive_search,
@@ -638,6 +917,10 @@ class QueryViewModel:
             }
             if cancel_event is not None and self._accepts_kwarg(self.assistant_service.stream_run, "cancel_event"):
                 stream_kw["cancel_event"] = cancel_event
+            if resolved_atts and self._accepts_kwarg(self.assistant_service.stream_run, "attachments"):
+                stream_kw["attachments"] = resolved_atts
+            if self._accepts_kwarg(self.assistant_service.stream_run, "allow_official_documents"):
+                stream_kw["allow_official_documents"] = allow_official_documents
             return self.assistant_service.stream_run(**stream_kw)
 
         from services.task_registry_service import TaskRegistryService
@@ -667,12 +950,21 @@ class QueryViewModel:
                     return
 
                 yield {"type": "status", "stage": "context", "message": "Sohbet bağlamı hazırlanıyor…"}
-                sid, prior, prepared_ctx = self._prepare_chat_turn(clean_sid, question, mode=mode, model_name=used_model)
+                sid, prior, prepared_ctx = self._prepare_chat_turn(
+                    clean_sid,
+                    eff_question,
+                    mode=mode,
+                    model_name=used_model,
+                    attachments=att_meta,
+                    owner_user_id=owner_user_id,
+                    anon_token_hash=anon_token_hash,
+                    enforce_scope=enforce_scope,
+                )
                 if sid is None or self._is_session_deleted(clean_sid):
                     yield {"type": "cancelled", "message": "Sohbet oturumu silindiği için işlem durduruldu."}
                     return
                 stream_kw: dict[str, Any] = {
-                    "question": question,
+                    "question": eff_question,
                     "prefer_cloud": prefer_cloud,
                     "allow_web_search": allow_web_search,
                     "allow_archive_search": allow_archive_search,
@@ -689,6 +981,10 @@ class QueryViewModel:
                     stream_kw["cancel_event"] = eff_cancel
                 if sid is not None and self._accepts_kwarg(self.assistant_service.stream_run, "session_id"):
                     stream_kw["session_id"] = sid
+                if resolved_atts and self._accepts_kwarg(self.assistant_service.stream_run, "attachments"):
+                    stream_kw["attachments"] = resolved_atts
+                if self._accepts_kwarg(self.assistant_service.stream_run, "allow_official_documents"):
+                    stream_kw["allow_official_documents"] = allow_official_documents
                 raw_iter = self.assistant_service.stream_run(**stream_kw)
                 sess = self.engine.catalog.get_chat_session(sid) if sid else None
                 if sess:
@@ -712,12 +1008,30 @@ class QueryViewModel:
                     elif ev.get("type") == "done":
                         payload = dict(ev.get("payload") or {})
                         meta_str = self._format_stream_meta(mode, payload, meta_model or used_model, meta_think, meta_ctx)
-                        self._finalize_chat_turn(sid, payload, mode=mode, model_name=meta_model or used_model, meta_label=meta_str)
+                        self._finalize_chat_turn(
+                            sid,
+                            payload,
+                            mode=mode,
+                            model_name=meta_model or used_model,
+                            meta_label=meta_str,
+                            owner_user_id=owner_user_id,
+                            anon_token_hash=anon_token_hash,
+                            enforce_scope=enforce_scope,
+                        )
                         ev = {"type": "done", "payload": payload}
                     elif ev.get("type") == "cancelled" and ev.get("payload") and not self._is_session_deleted(clean_sid):
                         payload = dict(ev.get("payload") or {})
                         meta_str = self._format_stream_meta(mode, payload, meta_model or used_model, meta_think, meta_ctx)
-                        self._finalize_chat_turn(sid, payload, mode=mode, model_name=meta_model or used_model, meta_label=meta_str)
+                        self._finalize_chat_turn(
+                            sid,
+                            payload,
+                            mode=mode,
+                            model_name=meta_model or used_model,
+                            meta_label=meta_str,
+                            owner_user_id=owner_user_id,
+                            anon_token_hash=anon_token_hash,
+                            enforce_scope=enforce_scope,
+                        )
                         ev = dict(ev)
                         ev["payload"] = payload
                     yield ev

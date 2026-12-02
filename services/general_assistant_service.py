@@ -1169,6 +1169,8 @@ class GeneralAssistantService:
         prepared_context: Optional[Any] = None,
         pending_disambiguation: Optional[dict[str, Any]] = None,
         final_synthesis_only: bool = False,
+        attachments: Optional[list[dict[str, Any]]] = None,
+        allow_official_documents: bool = True,
     ) -> str:
         """Seçili modele kullanıcının özgün mesajını, sohbet bağlamını ve yalnızca izin/uygunluk temelli araç sözleşmelerini iletir."""
         today_str = time.strftime("%d/%m/%Y")
@@ -1211,16 +1213,25 @@ class GeneralAssistantService:
                 "Excel'de kimlik/sicil alanlarını metin, tutarları sayı tut ve `services.excel_formatter.style_worksheet` ile biçimlendir. "
                 'Çağrı: `{"tool": "run_python", "args": {"code": "..."}}` veya `<run_python>...</run_python>`'
             )
-        tools_doc.extend(
-            [
+        if allow_official_documents:
+            tools_doc.append(
                 '- `prepare_official_document` — Resmî atama/görevlendirme dilekçesi (`kind="official_letter"`) veya etkileşimli genel PDF tercih kartı (`kind="general_pdf"`) akışını başlatır '
                 '(yalnız tam resmî görevlendirme yazısı/PDF belgesi istendiğinde kullan; verilen tek bir cümleyi/metni düzeltme veya yeniden yazma isteklerinde araç çağırma). '
-                'Çağrı: `{"tool": "prepare_official_document", "args": {"kind": "official_letter", "question": "..."}}`',
+                'Çağrı: `{"tool": "prepare_official_document", "args": {"kind": "official_letter", "question": "..."}}`'
+            )
+        else:
+            tools_doc.append(
+                '- `prepare_official_document` — Etkileşimli genel PDF tercih kartı (`kind="general_pdf"`) akışını başlatır '
+                '(kurum arşivi ve resmî belge şablonu bu oturumda kapalı). '
+                'Çağrı: `{"tool": "prepare_official_document", "args": {"kind": "general_pdf", "question": "..."}}`'
+            )
+        tools_doc.extend(
+            [
                 '- `recall_session_history` — Oturumun önceki kullanıcı mesajlarını, güncel/ilk firma veya proje adını, önceki asistan yanıtını ya da önceki iddianın arşivden yeniden doğrulamasını SQLite kaydından getirir (`target`: `first_user_message` | `current_company` | `prior_assistant` | `reverify_claim`). '
                 'Çağrı: `{"tool": "recall_session_history", "args": {"target": "reverify_claim"}}`',
                 '- `edit_session_draft` — Oturumdaki mevcut taslak veya yazıyı (paragraf kısaltma/genişletme, firma adı güncelleme, T.C. ekleme/çıkarma, tarihi kaldırma, güncel taslağı PDF yapma) düzenler. '
                 'Çağrı: `{"tool": "edit_session_draft", "args": {"instruction": "..."}}`',
-                '- `ask_clarification` — Referans belirsizse (`"diğer belge"`, önceki atıf eksikliği) veya arşivde aynı adlı birden fazla aday çıktıysa kullanıcıya soru/seçenek kartı sunar; açık bir netleştirme kartında kullanıcı seçim yaptıysa `selected_choice` ile devam ettirir. '
+                '- `ask_clarification` — Referans belirsizse (`"diğer belge"`, önceki atıf eksikliği) veya birden fazla aday çıktıysa kullanıcıya soru/seçenek kartı sunar; açık bir netleştirme kartında kullanıcı seçim yaptıysa `selected_choice` ile devam ettirir. '
                 'Çağrı: `{"tool": "ask_clarification", "args": {"prompt": "...", "options": []}}`',
             ]
         )
@@ -1236,6 +1247,10 @@ class GeneralAssistantService:
             '- Belgede sorulan niceliğin doğrudan değeri veya açık karşılığı (ör. X = değer) varsa ek türetme katsayısı arayıp "bulunamadı" deme.',
             '- Tüm araştırma adımları tamamlandığında nihai yanıtı kendin düzenli, açık Türkçe Markdown olarak yaz (```markdown bloğuna alma); bulunan her bilginin hangi kaynağa (dosya adı / sayfa / web / sistem saati) dayandığını belirt.',
         ]
+        if attachments:
+            rules_lines.append(
+                '- Kullanıcı bu mesaja dışarıdan dosya eklediyse öncelikle "EKLİ KULLANICI DOSYALARI" bölümündeki çıkarılmış içeriği incele ve kaynak olarak dosya adını an; tablo hesaplaması, veri dönüştürme veya ikili dosya analizi gerekirse `run_python` içinde verilen tam dosya yolunu okuyabilirsin.'
+            )
 
         system_prompt = (
             "Sen İstanbulzemin Asistanısın (resmî yazışmalarda ürünü düzenleyen kurum/yetkili olarak yazma). "
@@ -1348,9 +1363,36 @@ class GeneralAssistantService:
                 f"Seçenekler=[{', '.join(cands)}]. Kullanıcı seçim yaptıysa `ask_clarification` (`selected_choice`) ile devam edebilirsin."
             )
 
+        att_block = ""
+        if attachments:
+            att_sections: list[str] = []
+            total_budget = 28_000
+            per_file_cap = max(4_000, total_budget // max(1, len(attachments)))
+            for idx, att in enumerate(attachments, start=1):
+                if not isinstance(att, dict):
+                    continue
+                fname = str(att.get("file_name") or f"ek_{idx}")
+                ext = str(att.get("extension") or "")
+                size_b = int(att.get("size_bytes") or 0)
+                status = str(att.get("health_status") or "healthy")
+                spath = str(att.get("stored_path") or "")
+                body = str(att.get("extracted_text") or "").strip()
+                take = min(len(body), per_file_cap, max(800, total_budget))
+                if take < len(body):
+                    snippet = body[:take].rstrip() + f"\n[... Dosyanın ilk {take} karakteri gösterildi; tam yol: {spath}]"
+                else:
+                    snippet = body
+                total_budget = max(0, total_budget - take)
+                att_sections.append(
+                    f"--- Ek {idx}: {fname} (uzantı={ext or '-'}, boyut={size_b} bayt, durum={status}, yol={spath}) ---\n"
+                    + (snippet or "[Metin içeriği çıkarılamadı]")
+                )
+            if att_sections:
+                att_block = "\n\nEKLİ KULLANICI DOSYALARI:\n" + "\n\n".join(att_sections) + "\n"
+
         ctx_block = ("\n\nOTURUM BAĞLAMI:\n" + "\n".join(ctx_lines) + "\n") if ctx_lines else ""
         hist_text = ("\n\n" + "\n\n".join(hist_blocks)) if hist_blocks else ""
-        return f"{system_prompt}{conv_text}{ctx_block}\nKULLANICI İSTEĞİ: {question}{hist_text}{extra}\n\nYANIT VEYA ARAÇ ÇAĞRISI:"
+        return f"{system_prompt}{conv_text}{ctx_block}{att_block}\nKULLANICI İSTEĞİ: {question}{hist_text}{extra}\n\nYANIT VEYA ARAÇ ÇAĞRISI:"
 
     @staticmethod
     def _apply_company_replacement(text: str, old_company: Optional[str], new_company: Optional[str]) -> str:
@@ -2824,6 +2866,8 @@ class GeneralAssistantService:
         cancel_event: Optional[threading.Event] = None,
         resume_task_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
+        allow_official_documents: bool = True,
     ) -> Iterator[dict[str, Any]]:
         """Seçili modelin sohbeti ve araç seçimini yönettiği otonom asistan akışını yürütür."""
         run_started_t = time.perf_counter()
@@ -2922,6 +2966,50 @@ class GeneralAssistantService:
         doc_coverage_tracker: dict[tuple[int, Optional[int]], dict[str, Any]] = {}
         seen_source_keys: set[str] = set()
         seen_tool_sigs: set[str] = set()
+        clean_attachments: list[dict[str, Any]] = [
+            dict(a) for a in (attachments or []) if isinstance(a, dict)
+        ]
+        if clean_attachments:
+            notes.append(f"Kullanıcı tarafından eklenen {len(clean_attachments)} dosya bağlama eklendi.")
+            for att in clean_attachments:
+                att_id = str(att.get("attachment_id") or att.get("id") or att.get("file_name") or "").strip()
+                fname = str(att.get("file_name") or "Ekli dosya").strip()
+                spath = str(att.get("stored_path") or "").strip()
+                ext = str(att.get("extension") or "").strip()
+                size_b = int(att.get("size_bytes") or 0)
+                sha = str(att.get("sha256") or "").strip()
+                raw_txt = str(att.get("extracted_text") or "").strip()
+                preview = str(att.get("preview") or "").strip()
+                ev_text = (
+                    f"Dosya: {fname} | Uzantı: {ext or '-'} | Boyut: {size_b} bayt | SHA-256: {sha}\n"
+                    + (raw_txt or preview or "Ekli dosya eklendi.")
+                ).strip()
+                s_key = f"att:{att_id}"
+                if s_key not in seen_source_keys:
+                    seen_source_keys.add(s_key)
+                    sources.append(
+                        {
+                            "source_type": "attached",
+                            "attachment_id": att_id,
+                            "file_name": fname,
+                            "file_path": spath,
+                            "section_title": "Ekli kullanıcı dosyası",
+                            "sha256": sha or None,
+                            "snippet": (raw_txt or preview or fname)[:400],
+                            "excerpt": (raw_txt or preview or fname)[:400],
+                        }
+                    )
+                evidence_entries.append(
+                    {
+                        "source_type": "attached",
+                        "attachment_id": att_id,
+                        "file_name": fname,
+                        "file_path": spath,
+                        "section_title": "Ekli kullanıcı dosyası",
+                        "text": ev_text,
+                        "snippet": (raw_txt or preview or fname)[:400],
+                    }
+                )
         executed_scripts: list[dict[str, Any]] = []
         created_pdfs: list[dict[str, Any]] = []
         created_outputs: list[dict[str, Any]] = []
@@ -3014,6 +3102,8 @@ class GeneralAssistantService:
                 tool_meta_acc["executed_tools"].append(t_label)
 
         def _source_dedup_key(src: dict[str, Any]) -> str:
+            if src.get("attachment_id"):
+                return f"att:{src['attachment_id']}"
             if src.get("url") and src.get("doc_id") is None:
                 return f"web:{src['url']}"
             return (
@@ -3239,6 +3329,8 @@ class GeneralAssistantService:
                 final_synthesis_only=bool(
                     step == max_steps and (last_step_was_tool or bool(evidence_entries))
                 ),
+                attachments=clean_attachments,
+                allow_official_documents=allow_official_documents,
             )
 
             yield {
@@ -3550,6 +3642,13 @@ class GeneralAssistantService:
                         doc_kind = str(args.get("kind") or "official_letter").strip().lower()
                         doc_q = str(args.get("question") or question).strip() or question
                         wants_desktop_doc = bool(save_to_desktop) or bool(args.get("save_to_desktop"))
+                        if doc_kind != "general_pdf" and not allow_official_documents:
+                            model_actions.append({"step": step, "action": "tool_call", "tool": norm_tool, "args": args, "status": "blocked"})
+                            history.append({
+                                "role": f"ARAÇ SONUCU ({tool_name})",
+                                "content": "Kurum arşivi ve resmî belge şablonu erişimi bu oturumda kapalı. İstersen genel PDF (`kind=\"general_pdf\"`) veya `run_python` kullanabilirsin.",
+                            })
+                            continue
                         model_actions.append({"step": step, "action": "tool_call", "tool": norm_tool, "args": args, "status": "delegated"})
                         if doc_kind == "general_pdf":
                             yield {
@@ -4048,6 +4147,8 @@ class GeneralAssistantService:
                 prepared_context=prepared_context,
                 pending_disambiguation=pending_disambiguation,
                 final_synthesis_only=True,
+                attachments=clean_attachments,
+                allow_official_documents=allow_official_documents,
             )
             yield {
                 "type": "status",
@@ -4145,7 +4246,7 @@ class GeneralAssistantService:
                 for sc in executed_scripts
             )
 
-        has_arch_ev = any(e.get("source_type") == "archive" for e in evidence_entries)
+        has_arch_ev = any(e.get("source_type") in {"archive", "attached"} for e in evidence_entries)
         has_web_ev = any(e.get("source_type") == "web" for e in evidence_entries)
         if has_arch_ev and has_web_ev:
             knowledge_type = "mixed"
@@ -5243,6 +5344,8 @@ class GeneralAssistantService:
         cancel_event: Optional[threading.Event] = None,
         resume_task_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
+        allow_official_documents: bool = True,
     ) -> dict[str, Any]:
         """Otonom asistanı senkron olarak çalıştırır ve son çıktıyı döner."""
         final_payload: dict[str, Any] = {}
@@ -5262,6 +5365,8 @@ class GeneralAssistantService:
             cancel_event=cancel_event,
             resume_task_id=resume_task_id,
             session_id=session_id,
+            attachments=attachments,
+            allow_official_documents=allow_official_documents,
         ):
             if ev.get("type") in ("done", "cancelled"):
                 final_payload = ev.get("payload") or {}

@@ -52,11 +52,17 @@ class MainViewModel:
                 profile_name=profile_name,
             )
         from viewmodels.source_viewmodel import SourceViewModel
+        from services.auth_service import AuthService
         self.source_vm = SourceViewModel(self.engine)
         self.scan_vm = ScanViewModel(self.engine)
         self.query_vm = QueryViewModel(self.engine)
         self.eval_vm = EvaluationViewModel(self.engine)
         self.auth_vm = AuthViewModel(self.engine)
+        self.auth_service = AuthService(self.engine.catalog)
+        try:
+            self.auth_service.ensure_initial_admin()
+        except Exception:
+            pass
         self.jobs_vm = JobsViewModel(self.engine)
         self.archive_ops_vm = ArchiveOpsViewModel(self.engine)
         from services.compute_service import ComputeService
@@ -94,12 +100,18 @@ class MainViewModel:
             pass
         self.engine.reload_runtime_profile(profile_path=profile_path, profile_name=profile_name)
         from viewmodels.source_viewmodel import SourceViewModel
+        from services.auth_service import AuthService
         from services.compute_service import ComputeService
         self.source_vm = SourceViewModel(self.engine)
         self.scan_vm = ScanViewModel(self.engine)
         self.query_vm = QueryViewModel(self.engine)
         self.eval_vm = EvaluationViewModel(self.engine)
         self.auth_vm = AuthViewModel(self.engine)
+        self.auth_service = AuthService(self.engine.catalog)
+        try:
+            self.auth_service.ensure_initial_admin()
+        except Exception:
+            pass
         self.jobs_vm = JobsViewModel(self.engine)
         self.archive_ops_vm = ArchiveOpsViewModel(self.engine)
         self.compute_service = ComputeService(self.engine)

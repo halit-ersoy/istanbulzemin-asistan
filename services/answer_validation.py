@@ -4244,6 +4244,9 @@ _GENERIC_ENTITY_SKIP = {
     "evet", "hayır", "hayir", "ilk", "son", "diğer", "diger", "tüm", "tum", "bütün", "butun",
     "nasıl", "nasil", "neden", "niçin", "nicin", "kısa", "kisa", "uzun", "özgün", "ozgun",
     "düzelt", "duzelt", "cümledeki", "cumledeki", "yazım", "yazim", "hatasını", "hatasini",
+    "ekli", "eklenen", "yuklenen", "dosya", "dosyalar", "dosyayi", "dosyalari", "dosyada",
+    "dosyadaki", "belge", "belgeyi", "belgeler", "belgeleri", "incele", "ozetle", "ozet",
+    "analiz", "buna", "sunu",
 }
 _CORP_CLAUSE_CUES = (
     "bizim",
@@ -5093,7 +5096,7 @@ def _claim_matches_location_lines(claim_fold: str, loc_lines: Sequence[str]) -> 
 
 
 def _evidence_supports_corporate_clause(ev: dict[str, Any], clause_norm: str, target_tokens: list[str]) -> bool:
-    if str(ev.get("source_type") or "") != "archive":
+    if str(ev.get("source_type") or "") not in {"archive", "attached"}:
         return False
     pos_lines = _positive_lines_for_evidence(str(ev.get("text") or ""))
     if not pos_lines:
@@ -5805,6 +5808,7 @@ def prune_supporting_citations(
 
     ev_text_by_doc: dict[int, str] = {}
     ev_text_by_url: dict[str, str] = {}
+    ev_text_by_att: dict[str, str] = {}
     for ev in evidence_entries:
         txt = str(ev.get("text") or "")
         if ev.get("doc_id") is not None:
@@ -5813,17 +5817,23 @@ def prune_supporting_citations(
         if ev.get("url"):
             u = str(ev["url"])
             ev_text_by_url[u] = (ev_text_by_url.get(u, "") + "\n" + txt).strip()
+        if ev.get("attachment_id"):
+            aid = str(ev["attachment_id"])
+            ev_text_by_att[aid] = (ev_text_by_att.get(aid, "") + "\n" + txt).strip()
 
     scored: list[tuple[int, dict[str, Any]]] = []
     for c in base_cits:
         fn = str(c.get("file_name") or "")
         fn_norm = _normalize_for_match(fn)
         u = str(c.get("url") or "")
+        aid = str(c.get("attachment_id") or "")
         ev_blob = ""
         if c.get("doc_id") is not None and int(c["doc_id"]) in ev_text_by_doc:
             ev_blob = ev_text_by_doc[int(c["doc_id"])]
         elif u and u in ev_text_by_url:
             ev_blob = ev_text_by_url[u]
+        elif aid and aid in ev_text_by_att:
+            ev_blob = ev_text_by_att[aid]
         else:
             ev_blob = str(c.get("snippet") or c.get("section_title") or fn)
 

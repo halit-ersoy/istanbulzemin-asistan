@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import ipaddress
 import json
 import os
+import secrets
 import socket
 import threading
 from pathlib import Path
@@ -14,11 +16,11 @@ from typing import Any, Callable, Iterator, Optional
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.datastructures import Headers, URL
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from viewmodels.main_viewmodel import MainViewModel
 
@@ -71,7 +73,7 @@ class QueryRequest(BaseModel):
 
 class AssistantRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
-    question: str = Field(min_length=1, max_length=12000)
+    question: str = Field(default="", max_length=12000)
     prefer_cloud: bool = Field(default_factory=lambda: os.getenv("ISTANBULZEMIN_PREFER_CLOUD", "0") == "1")
     allow_web_search: bool = True
     allow_archive_search: bool = True
@@ -81,6 +83,7 @@ class AssistantRequest(BaseModel):
     think_mode: Optional[bool] = None
     session_id: Optional[str] = Field(default=None, max_length=80)
     archive_top_k: Optional[int] = Field(default=None, ge=1, le=50)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
 class LocalModelConfigRequest(BaseModel):
@@ -270,6 +273,31 @@ class OfficialDocumentAnswerRequest(BaseModel):
 class BulkResumeRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     save_to_desktop: bool = False
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    email: str = Field(min_length=3, max_length=200)
+    password: str = Field(min_length=1, max_length=200)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=200)
+    new_password: str = Field(min_length=6, max_length=200)
+
+
+class AdminCreateUserRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    email: str = Field(min_length=3, max_length=200)
+    full_name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=6, max_length=200)
+
+
+class AdminUpdateUserRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    full_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    is_active: Optional[bool] = None
+    new_password: Optional[str] = Field(default=None, max_length=200)
 
 
 
@@ -492,13 +520,163 @@ def _ndjson_streaming_response(
     )
 
 
-def create_app(main_vm: MainViewModel) -> FastAPI:
+_SESSION_COOKIE_NAME = "iz_session"
+_ANON_COOKIE_NAME = "iz_anon"
+_SESSION_COOKIE_MAX_AGE = 30 * 24 * 3600
+_ANON_COOKIE_MAX_AGE = 365 * 24 * 3600
+
+
+def _resolve_enforce_auth(explicit: Optional[bool]) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    env_flag = os.getenv("ISTANBULZEMIN_AUTH_ENFORCED", "").strip().lower()
+    if env_flag in {"1", "true", "yes", "on"}:
+        return True
+    if env_flag in {"0", "false", "no", "off"}:
+        return False
+    if os.getenv("PYTEST_CURRENT_TEST") and os.getenv("ISTANBULZEMIN_TEST_AUTH_COMPAT") == "1":
+        return False
+    return True
+
+
+def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -> FastAPI:
+    auth_enforced = _resolve_enforce_auth(enforce_auth)
+    auth_service = getattr(main_vm, "auth_service", None)
+    if auth_service is None:
+        cat = getattr(getattr(main_vm, "engine", None), "catalog", None)
+        if cat is not None:
+            from services.auth_service import AuthService
+
+            auth_service = AuthService(cat)
+            try:
+                auth_service.ensure_initial_admin()
+            except Exception:
+                pass
+            main_vm.auth_service = auth_service
+
     app = FastAPI(
         title="İstanbulzemin AI — Kurumsal Araştırma Asistanı ve Yönetim Paneli",
         version="0.9.0-faz9",
     )
     app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
     app.add_middleware(_LocalAccessSecurityMiddleware)
+
+    def _cookie_secure(request: Request) -> bool:
+        try:
+            return (request.url.scheme or "").lower() == "https"
+        except Exception:
+            return False
+
+    def _set_cookie(response: Response, request: Request, name: str, value: str, max_age: int) -> None:
+        response.set_cookie(
+            key=name,
+            value=value,
+            max_age=max_age,
+            httponly=True,
+            samesite="lax",
+            path="/",
+            secure=_cookie_secure(request),
+        )
+
+    def _attach_anon_cookie(response: Response, request: Request, new_anon_token: Optional[str]) -> Response:
+        if new_anon_token:
+            _set_cookie(response, request, _ANON_COOKIE_NAME, new_anon_token, _ANON_COOKIE_MAX_AGE)
+        return response
+
+    def _resolve_auth_context(request: Request) -> tuple[Optional[dict[str, Any]], Optional[str], Optional[str]]:
+        if not auth_enforced:
+            return None, None, None
+        raw_session = (request.cookies.get(_SESSION_COOKIE_NAME) or "").strip()
+        user: Optional[dict[str, Any]] = None
+        if raw_session and auth_service is not None:
+            try:
+                user = auth_service.resolve_session_user(raw_session)
+            except Exception:
+                user = None
+        if user is not None:
+            return user, None, None
+        raw_anon = (request.cookies.get(_ANON_COOKIE_NAME) or "").strip()
+        from services.auth_service import AuthService
+
+        if len(raw_anon) >= 16:
+            return None, AuthService.hash_token(raw_anon), None
+        fresh_anon = secrets.token_urlsafe(24)
+        return None, AuthService.hash_token(fresh_anon), fresh_anon
+
+    def _build_permissions(user: Optional[dict[str, Any]]) -> dict[str, bool]:
+        if not auth_enforced:
+            return {
+                "can_chat": True,
+                "can_access_archive": True,
+                "can_manage_users": True,
+                "can_view_all_chats": True,
+            }
+        if user is not None:
+            is_admin = user.get("role") == "admin"
+            return {
+                "can_chat": True,
+                "can_access_archive": True,
+                "can_manage_users": is_admin,
+                "can_view_all_chats": is_admin,
+            }
+        return {
+            "can_chat": True,
+            "can_access_archive": False,
+            "can_manage_users": False,
+            "can_view_all_chats": False,
+        }
+
+    def _require_user(request: Request) -> Optional[dict[str, Any]]:
+        if not auth_enforced:
+            return None
+        user, _, _ = _resolve_auth_context(request)
+        if user is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Belge ve arşiv özelliklerine erişmek için giriş yapmanız gerekiyor.",
+            )
+        return user
+
+    def _require_admin(request: Request) -> Optional[dict[str, Any]]:
+        if not auth_enforced:
+            return {"id": None, "role": "admin", "email": "admin@istanbulzemin.com", "full_name": "Sistem Yöneticisi"}
+        user = _require_user(request)
+        if user is None or user.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="Bu işlem için yönetici yetkisi gerekiyor.")
+        return user
+
+    def _chat_scope(request: Request) -> tuple[dict[str, Any], Optional[str]]:
+        if not auth_enforced:
+            return {
+                "owner_user_id": None,
+                "anon_token_hash": None,
+                "is_admin": True,
+                "enforce_scope": False,
+            }, None
+        user, anon_hash, new_anon = _resolve_auth_context(request)
+        if user is not None:
+            return {
+                "owner_user_id": str(user["id"]),
+                "anon_token_hash": None,
+                "is_admin": user.get("role") == "admin",
+                "enforce_scope": True,
+            }, None
+        return {
+            "owner_user_id": None,
+            "anon_token_hash": anon_hash,
+            "is_admin": False,
+            "enforce_scope": True,
+        }, new_anon
+
+    def _query_kw_with_scope(fn: Any, base_kw: dict[str, Any], scope: dict[str, Any]) -> dict[str, Any]:
+        kw = dict(base_kw)
+        if _accepts_kwarg(fn, "owner_user_id"):
+            kw["owner_user_id"] = scope["owner_user_id"]
+        if _accepts_kwarg(fn, "anon_token_hash"):
+            kw["anon_token_hash"] = scope["anon_token_hash"]
+        if _accepts_kwarg(fn, "enforce_scope"):
+            kw["enforce_scope"] = scope["enforce_scope"]
+        return kw
 
     @app.exception_handler(ValueError)
     async def invalid_value(request, exc):
@@ -551,12 +729,202 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             )
         return HTMLResponse(content="<h1>İstanbulzemin AI — Sistem Yönetim Merkezi</h1>")
 
+    # ------------------------------------------------------------------------
+    # Kimlik Doğrulama, Profil ve Yönetici Paneli Uç Noktaları
+    # ------------------------------------------------------------------------
+
+    @app.get("/api/auth/me")
+    def get_auth_me(request: Request) -> JSONResponse:
+        user, _, new_anon = _resolve_auth_context(request)
+        payload = {
+            "auth_enforced": auth_enforced,
+            "authenticated": bool(user) if auth_enforced else True,
+            "user": user,
+            "permissions": _build_permissions(user),
+        }
+        resp = JSONResponse(payload)
+        return _attach_anon_cookie(resp, request, new_anon)
+
+    @app.post("/api/auth/login")
+    def auth_login(req: LoginRequest, request: Request) -> JSONResponse:
+        if auth_service is None:
+            raise HTTPException(status_code=503, detail="Kimlik doğrulama servisi kullanılamıyor.")
+        client_ip = request.client.host if request.client else ""
+        user_agent = request.headers.get("user-agent") or ""
+        try:
+            res = auth_service.login(
+                req.email,
+                req.password,
+                user_agent=user_agent,
+                ip_address=client_ip,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        user = res["user"]
+        resp = JSONResponse(
+            {
+                "auth_enforced": auth_enforced,
+                "authenticated": True,
+                "user": user,
+                "permissions": _build_permissions(user),
+            }
+        )
+        _set_cookie(resp, request, _SESSION_COOKIE_NAME, res["token"], _SESSION_COOKIE_MAX_AGE)
+        return resp
+
+    @app.post("/api/auth/logout")
+    def auth_logout(request: Request) -> JSONResponse:
+        raw_session = (request.cookies.get(_SESSION_COOKIE_NAME) or "").strip()
+        if auth_service is not None and raw_session:
+            try:
+                auth_service.logout(raw_session)
+            except Exception:
+                pass
+        resp = JSONResponse(
+            {
+                "auth_enforced": auth_enforced,
+                "authenticated": False if auth_enforced else True,
+                "user": None,
+                "permissions": _build_permissions(None),
+            }
+        )
+        resp.delete_cookie(key=_SESSION_COOKIE_NAME, path="/")
+        raw_anon = (request.cookies.get(_ANON_COOKIE_NAME) or "").strip()
+        if len(raw_anon) < 16:
+            _set_cookie(resp, request, _ANON_COOKIE_NAME, secrets.token_urlsafe(24), _ANON_COOKIE_MAX_AGE)
+        return resp
+
+    @app.post("/api/auth/change-password")
+    def auth_change_password(req: ChangePasswordRequest, request: Request) -> dict[str, Any]:
+        if auth_service is None:
+            raise HTTPException(status_code=503, detail="Kimlik doğrulama servisi kullanılamıyor.")
+        user = _require_user(request)
+        if user is None:
+            raise HTTPException(status_code=400, detail="Test uyumluluk modunda aktif kullanıcı oturumu bulunmuyor.")
+        try:
+            updated = auth_service.change_password(
+                user["id"],
+                req.current_password,
+                req.new_password,
+                keep_token=request.cookies.get(_SESSION_COOKIE_NAME),
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"updated": True, "user": updated}
+
+    @app.get("/api/admin/users")
+    def admin_list_users(request: Request) -> list[dict[str, Any]]:
+        _require_admin(request)
+        if auth_service is None:
+            return []
+        return auth_service.list_users()
+
+    @app.post("/api/admin/users")
+    def admin_create_user(req: AdminCreateUserRequest, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        if auth_service is None:
+            raise HTTPException(status_code=503, detail="Kimlik doğrulama servisi kullanılamıyor.")
+        try:
+            return auth_service.create_user(req.email, req.full_name, req.password)
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.patch("/api/admin/users/{user_id}")
+    def admin_update_user(user_id: str, req: AdminUpdateUserRequest, request: Request) -> dict[str, Any]:
+        actor = _require_admin(request)
+        if auth_service is None:
+            raise HTTPException(status_code=503, detail="Kimlik doğrulama servisi kullanılamıyor.")
+        try:
+            return auth_service.update_user(
+                user_id,
+                full_name=req.full_name,
+                is_active=req.is_active,
+                new_password=req.new_password,
+                actor_user_id=actor["id"] if actor else None,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/admin/users/{user_id}")
+    def admin_delete_user(user_id: str, request: Request) -> dict[str, Any]:
+        actor = _require_admin(request)
+        if auth_service is None:
+            raise HTTPException(status_code=503, detail="Kimlik doğrulama servisi kullanılamıyor.")
+        try:
+            ok = auth_service.delete_user(user_id, actor_user_id=actor["id"] if actor else None)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not ok:
+            raise HTTPException(status_code=404, detail="Kullanıcı bulunamadı.")
+        return {"deleted": True, "user_id": user_id}
+
+    @app.get("/api/admin/chats")
+    def admin_list_all_chats(
+        request: Request,
+        user_id: Optional[str] = None,
+        q: Optional[str] = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        _require_admin(request)
+        return main_vm.query_vm.list_chat_sessions(
+            limit=limit,
+            include_all=True,
+            filter_user_id=user_id,
+            query=q,
+            enforce_scope=False,
+        )
+
+    @app.get("/api/admin/chats/{session_id}")
+    def admin_get_chat_detail(session_id: str, request: Request) -> dict[str, Any]:
+        actor = _require_admin(request)
+        session = main_vm.query_vm.get_chat_session(
+            session_id,
+            owner_user_id=actor["id"] if actor else None,
+            is_admin=True,
+            enforce_scope=auth_enforced,
+        )
+        if session is None:
+            raise HTTPException(status_code=404, detail="Sohbet oturumu bulunamadı.")
+        return session
+
     @app.get("/api/status")
-    def get_status() -> dict[str, Any]:
-        return main_vm.get_system_status()
+    def get_status(request: Request) -> dict[str, Any]:
+        status = main_vm.get_system_status()
+        if not auth_enforced:
+            return status
+        user, _, _ = _resolve_auth_context(request)
+        if user is not None:
+            return status
+        sanitized = dict(status)
+        sanitized["db_path"] = ""
+        sanitized["qdrant_path"] = ""
+        sanitized["collection_name"] = ""
+        sanitized["allowed_roots"] = []
+        sanitized["vector_backend"] = "Kısıtlı (Giriş gerekli)"
+        sanitized["vector_store"] = {"enabled": False}
+        sanitized["vector_verification"] = {}
+        sanitized["vectors_ready"] = False
+        sanitized["vector_status_code"] = "restricted"
+        sanitized["vector_status_label"] = "Giriş gerekli"
+        sanitized["catalog"] = {
+            "total_documents": 0,
+            "indexed_documents": 0,
+            "failed_documents": 0,
+            "pending_documents": 0,
+            "active_chunks": 0,
+        }
+        if isinstance(sanitized.get("cloud_provider"), dict):
+            cp = dict(sanitized["cloud_provider"])
+            cp.pop("agy_cli_path", None)
+            cp.pop("cli_path", None)
+            sanitized["cloud_provider"] = cp
+        return sanitized
 
     @app.post("/api/system/graceful-stop")
-    def request_graceful_shutdown() -> dict[str, Any]:
+    def request_graceful_shutdown(request: Request) -> dict[str, Any]:
+        _require_admin(request)
         active_desc = ""
         watcher = getattr(getattr(main_vm, "archive_ops_vm", None), "watcher", None)
         if watcher is not None:
@@ -587,21 +955,24 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         return main_vm.get_local_models_state()
 
     @app.post("/api/models/local")
-    def configure_local_models(req: LocalModelConfigRequest) -> dict[str, Any]:
+    def configure_local_models(req: LocalModelConfigRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.update_local_model_settings(
             model=req.model,
             think_enabled=req.think_enabled,
         )
 
     @app.post("/api/models/local/pull")
-    def pull_local_model(req: LocalModelPullRequest) -> dict[str, Any]:
+    def pull_local_model(req: LocalModelPullRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         try:
             return main_vm.pull_local_model(req.reference)
         except RuntimeError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/models/local/pull/stream")
-    async def pull_local_model_stream(req: LocalModelPullRequest) -> StreamingResponse:
+    async def pull_local_model_stream(req: LocalModelPullRequest, request: Request) -> StreamingResponse:
+        _require_user(request)
         # Bulut / geçersiz referans hatalarını akış başlamadan 422 ile yakala
         main_vm.engine.ollama.normalize_model_pull_reference(req.reference)
 
@@ -611,7 +982,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         return _ndjson_streaming_response(_make_iter)
 
     @app.post("/api/models/local/delete")
-    def delete_local_model_post(req: LocalModelDeleteRequest) -> dict[str, Any]:
+    def delete_local_model_post(req: LocalModelDeleteRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         try:
             return main_vm.delete_local_model(req.model)
         except LookupError as exc:
@@ -620,7 +992,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.delete("/api/models/local/{model_name:path}")
-    def delete_local_model_by_path(model_name: str) -> dict[str, Any]:
+    def delete_local_model_by_path(model_name: str, request: Request) -> dict[str, Any]:
+        _require_user(request)
         try:
             return main_vm.delete_local_model(model_name)
         except LookupError as exc:
@@ -629,11 +1002,21 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.get("/api/models/cloud")
-    def get_cloud_models(probe: bool = False) -> dict[str, Any]:
-        return main_vm.get_cloud_model_settings(probe_cli=probe)
+    def get_cloud_models(request: Request, probe: bool = False) -> dict[str, Any]:
+        if not auth_enforced:
+            return main_vm.get_cloud_model_settings(probe_cli=probe)
+        user, _, _ = _resolve_auth_context(request)
+        if user is not None:
+            return main_vm.get_cloud_model_settings(probe_cli=probe)
+        data = dict(main_vm.get_cloud_model_settings(probe_cli=False) or {})
+        for secret_key in ("gemini_api_key", "gemini_api_key_masked", "agy_cli_path", "agy_cli_command"):
+            if secret_key in data:
+                data[secret_key] = ""
+        return data
 
     @app.post("/api/models/cloud")
-    def configure_cloud_models(req: CloudModelConfigRequest) -> dict[str, Any]:
+    def configure_cloud_models(req: CloudModelConfigRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         try:
             return main_vm.update_cloud_model_settings(
                 gemini_api_key=req.gemini_api_key,
@@ -647,30 +1030,70 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/models/cloud/install-cli")
-    def install_cloud_antigravity_cli(req: CloudCliInstallRequest = Body(default_factory=CloudCliInstallRequest)) -> dict[str, Any]:
+    def install_cloud_antigravity_cli(
+        request: Request,
+        req: CloudCliInstallRequest = Body(default_factory=CloudCliInstallRequest),
+    ) -> dict[str, Any]:
+        _require_user(request)
         try:
             return main_vm.install_antigravity_cli(force_update=req.force_update)
         except RuntimeError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/models/cloud/test")
-    def test_cloud_connection() -> dict[str, Any]:
+    def test_cloud_connection(request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.test_cloud_connection()
 
+    def _assert_chat_and_attachments_access(
+        scope: dict[str, Any],
+        session_id: Optional[str],
+        attachment_ids: Optional[list[str]] = None,
+    ) -> None:
+        if not scope.get("enforce_scope"):
+            return
+        cat = getattr(getattr(main_vm, "engine", None), "catalog", None)
+        if cat is None:
+            return
+        clean_sid = (session_id or "").strip()
+        if clean_sid and hasattr(cat, "check_chat_session_access"):
+            status = cat.check_chat_session_access(
+                clean_sid,
+                owner_user_id=scope["owner_user_id"],
+                anon_token_hash=scope["anon_token_hash"],
+                enforce_scope=True,
+            )
+            if status == "forbidden":
+                raise HTTPException(status_code=403, detail="Bu sohbet oturumuna erişim yetkiniz yok.")
+        if attachment_ids and hasattr(cat, "get_chat_attachments_by_ids"):
+            try:
+                cat.get_chat_attachments_by_ids(
+                    attachment_ids,
+                    owner_user_id=scope["owner_user_id"],
+                    anon_token_hash=scope["anon_token_hash"],
+                    enforce_scope=True,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+
     @app.get("/api/system/hardware")
-    def get_system_hardware(refresh: bool = False) -> dict[str, Any]:
+    def get_system_hardware(request: Request, refresh: bool = False) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.get_hardware_and_compute(refresh=refresh)
 
     @app.post("/api/system/hardware/scan")
-    def scan_system_hardware() -> dict[str, Any]:
+    def scan_system_hardware(request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.get_hardware_and_compute(refresh=True)
 
     @app.get("/api/system/compute")
-    def get_system_compute(refresh: bool = False) -> dict[str, Any]:
+    def get_system_compute(request: Request, refresh: bool = False) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.get_hardware_and_compute(refresh=refresh)
 
     @app.put("/api/system/compute")
-    def update_system_compute(req: ComputeUpdateRequest) -> dict[str, Any]:
+    def update_system_compute(req: ComputeUpdateRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         updates = req.model_dump(exclude_none=True)
         try:
             return main_vm.update_compute_settings(updates)
@@ -678,7 +1101,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/scan")
-    def scan_archive(req: ScanRequest) -> dict[str, Any]:
+    def scan_archive(req: ScanRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         overrides = {
             k: v
             for k, v in {
@@ -696,7 +1120,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.get("/api/archive/operations")
-    def get_archive_operations() -> dict[str, Any]:
+    def get_archive_operations(request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.archive_ops_vm.get_operations_overview()
 
     @app.get("/api/live/progress/stream")
@@ -707,6 +1132,7 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         doc_limit: int = 120,
         doc_filter: Optional[str] = None,
     ) -> StreamingResponse:
+        _require_user(request)
         import time
         from datetime import datetime, timezone
 
@@ -830,8 +1256,10 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
 
     @app.post("/api/archive/scans")
     def start_background_archive_scan(
+        request: Request,
         req: Optional[ArchiveScanStartRequest] = Body(default=None),
     ) -> Any:
+        _require_user(request)
         from services.archive_watcher_service import WorkerLockConflictError
 
         if req is not None:
@@ -864,11 +1292,13 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.post("/api/archive/pause")
-    def pause_archive_operations() -> Any:
+    def pause_archive_operations(request: Request) -> Any:
+        _require_user(request)
         return main_vm.archive_ops_vm.pause_operations()
 
     @app.post("/api/archive/resume")
-    def resume_archive_operations() -> Any:
+    def resume_archive_operations(request: Request) -> Any:
+        _require_user(request)
         from services.archive_watcher_service import WorkerLockConflictError
 
         try:
@@ -885,18 +1315,21 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             )
 
     @app.get("/api/archive/runs/{run_id}")
-    def get_archive_run_detail(run_id: str) -> dict[str, Any]:
+    def get_archive_run_detail(run_id: str, request: Request) -> dict[str, Any]:
+        _require_user(request)
         run = main_vm.archive_ops_vm.get_run_detail(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Arşiv çalışması bulunamadı.")
         return run
 
     @app.get("/api/archive/sources")
-    def list_archive_sources() -> list[dict[str, Any]]:
+    def list_archive_sources(request: Request) -> list[dict[str, Any]]:
+        _require_user(request)
         return main_vm.archive_ops_vm.get_operations_overview().get("sources", [])
 
     @app.post("/api/archive/sources")
-    def register_archive_source(req: ArchiveSourceRequest) -> dict[str, Any]:
+    def register_archive_source(req: ArchiveSourceRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.archive_ops_vm.register_source(
             req.path,
             name=req.name,
@@ -906,7 +1339,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.post("/api/archive/sources/{source_id}/reconcile")
-    def reconcile_archive_source(source_id: str) -> Any:
+    def reconcile_archive_source(source_id: str, request: Request) -> Any:
+        _require_user(request)
         from services.archive_watcher_service import WorkerLockConflictError
 
         try:
@@ -923,7 +1357,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             )
 
     @app.post("/api/archive/watcher/reconcile")
-    def reconcile_all_archive_sources() -> Any:
+    def reconcile_all_archive_sources(request: Request) -> Any:
+        _require_user(request)
         from services.archive_watcher_service import WorkerLockConflictError
 
         try:
@@ -940,114 +1375,251 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             )
 
     @app.post("/api/archive/queue/{item_id}/retry")
-    def retry_archive_queue_item(item_id: int) -> dict[str, Any]:
+    def retry_archive_queue_item(item_id: int, request: Request) -> dict[str, Any]:
+        _require_user(request)
         try:
             return main_vm.archive_ops_vm.retry_queue_item(item_id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/archive/queue/retry-failed")
-    def retry_failed_archive_queue_items() -> dict[str, Any]:
+    def retry_failed_archive_queue_items(request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.archive_ops_vm.retry_failed_items()
 
     @app.post("/api/query")
-    def query_archive(req: QueryRequest) -> dict[str, Any]:
-        return main_vm.query_vm.ask(
-            question=req.question,
-            top_k=req.top_k,
-            prefer_cloud=req.prefer_cloud,
-            local_model=req.local_model,
-            think_mode=req.think_mode,
-            session_id=req.session_id,
-        )
-
-    @app.post("/api/query/stream")
-    async def query_archive_stream(req: QueryRequest) -> StreamingResponse:
-        def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
-            kw: dict[str, Any] = {
+    def query_archive(req: QueryRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
+        scope, _ = _chat_scope(request)
+        _assert_chat_and_attachments_access(scope, req.session_id)
+        kw = _query_kw_with_scope(
+            main_vm.query_vm.ask,
+            {
                 "question": req.question,
                 "top_k": req.top_k,
                 "prefer_cloud": req.prefer_cloud,
                 "local_model": req.local_model,
                 "think_mode": req.think_mode,
                 "session_id": req.session_id,
-            }
+            },
+            scope,
+        )
+        return main_vm.query_vm.ask(**kw)
+
+    @app.post("/api/query/stream")
+    async def query_archive_stream(req: QueryRequest, request: Request) -> StreamingResponse:
+        _require_user(request)
+        scope, _ = _chat_scope(request)
+        _assert_chat_and_attachments_access(scope, req.session_id)
+
+        def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            kw = _query_kw_with_scope(
+                main_vm.query_vm.stream_ask,
+                {
+                    "question": req.question,
+                    "top_k": req.top_k,
+                    "prefer_cloud": req.prefer_cloud,
+                    "local_model": req.local_model,
+                    "think_mode": req.think_mode,
+                    "session_id": req.session_id,
+                },
+                scope,
+            )
             if _accepts_kwarg(main_vm.query_vm.stream_ask, "cancel_event"):
                 kw["cancel_event"] = cancel_event
             return main_vm.query_vm.stream_ask(**kw)
 
-        return _ndjson_streaming_response(_make_iter)
+        return _ndjson_streaming_response(_make_iter, request=request)
 
     @app.post("/api/assistant/ask")
-    def ask_general_assistant(req: AssistantRequest) -> dict[str, Any]:
-        return main_vm.query_vm.ask_assistant(
-            question=req.question,
-            prefer_cloud=req.prefer_cloud,
-            allow_web_search=req.allow_web_search,
-            allow_archive_search=req.allow_archive_search,
-            export_pdf=req.export_pdf,
-            save_to_desktop=req.save_to_desktop,
-            local_model=req.local_model,
-            think_mode=req.think_mode,
-            session_id=req.session_id,
-            archive_top_k=req.archive_top_k,
-        )
+    def ask_general_assistant(req: AssistantRequest, request: Request) -> JSONResponse:
+        if not req.question.strip() and not req.attachment_ids:
+            raise HTTPException(
+                status_code=422,
+                detail="Soru metni veya en az bir dosya eki gereklidir.",
+            )
+        scope, new_anon = _chat_scope(request)
+        _assert_chat_and_attachments_access(scope, req.session_id, req.attachment_ids)
+        is_anon = auth_enforced and scope["owner_user_id"] is None
+        eff_allow_archive = False if is_anon else req.allow_archive_search
+        eff_allow_official = False if is_anon else True
+        eff_save_desktop = False if is_anon else req.save_to_desktop
+        base_kw: dict[str, Any] = {
+            "question": req.question,
+            "prefer_cloud": req.prefer_cloud,
+            "allow_web_search": req.allow_web_search,
+            "allow_archive_search": eff_allow_archive,
+            "export_pdf": req.export_pdf,
+            "save_to_desktop": eff_save_desktop,
+            "local_model": req.local_model,
+            "think_mode": req.think_mode,
+            "session_id": req.session_id,
+            "archive_top_k": req.archive_top_k,
+        }
+        if _accepts_kwarg(main_vm.query_vm.ask_assistant, "allow_official_documents"):
+            base_kw["allow_official_documents"] = eff_allow_official
+        if _accepts_kwarg(main_vm.query_vm.ask_assistant, "attachment_ids"):
+            base_kw["attachment_ids"] = req.attachment_ids
+        kw = _query_kw_with_scope(main_vm.query_vm.ask_assistant, base_kw, scope)
+        resp = JSONResponse(main_vm.query_vm.ask_assistant(**kw))
+        return _attach_anon_cookie(resp, request, new_anon)
 
     @app.post("/api/assistant/stream")
     async def stream_general_assistant(req: AssistantRequest, request: Request) -> StreamingResponse:
+        if not req.question.strip() and not req.attachment_ids:
+            raise HTTPException(
+                status_code=422,
+                detail="Soru metni veya en az bir dosya eki gereklidir.",
+            )
+        scope, new_anon = _chat_scope(request)
+        _assert_chat_and_attachments_access(scope, req.session_id, req.attachment_ids)
+        is_anon = auth_enforced and scope["owner_user_id"] is None
+        eff_allow_archive = False if is_anon else req.allow_archive_search
+        eff_allow_official = False if is_anon else True
+        eff_save_desktop = False if is_anon else req.save_to_desktop
+
         def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
-            kw: dict[str, Any] = {
+            base_kw: dict[str, Any] = {
                 "question": req.question,
                 "prefer_cloud": req.prefer_cloud,
                 "allow_web_search": req.allow_web_search,
-                "allow_archive_search": req.allow_archive_search,
+                "allow_archive_search": eff_allow_archive,
                 "export_pdf": req.export_pdf,
-                "save_to_desktop": req.save_to_desktop,
+                "save_to_desktop": eff_save_desktop,
                 "local_model": req.local_model,
                 "think_mode": req.think_mode,
                 "session_id": req.session_id,
                 "archive_top_k": req.archive_top_k,
             }
+            if _accepts_kwarg(main_vm.query_vm.stream_assistant, "allow_official_documents"):
+                base_kw["allow_official_documents"] = eff_allow_official
+            if _accepts_kwarg(main_vm.query_vm.stream_assistant, "attachment_ids"):
+                base_kw["attachment_ids"] = req.attachment_ids
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "cancel_event"):
-                kw["cancel_event"] = cancel_event
+                base_kw["cancel_event"] = cancel_event
+            kw = _query_kw_with_scope(main_vm.query_vm.stream_assistant, base_kw, scope)
             return main_vm.query_vm.stream_assistant(**kw)
 
-        return _ndjson_streaming_response(_make_iter, request=request)
+        resp = _ndjson_streaming_response(_make_iter, request=request)
+        return _attach_anon_cookie(resp, request, new_anon)
+
+    @app.post("/api/chats/attachments")
+    async def upload_chat_attachment(request: Request) -> JSONResponse:
+        scope, new_anon = _chat_scope(request)
+        ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        file_name = ""
+        session_id: Optional[str] = (
+            request.query_params.get("session_id")
+            or request.headers.get("x-session-id")
+            or None
+        )
+        mime_type: Optional[str] = (
+            request.query_params.get("mime_type")
+            or request.headers.get("x-mime-type")
+            or None
+        )
+        raw_bytes: bytes = b""
+
+        if ctype == "application/json":
+            try:
+                body = await request.json()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Geçersiz JSON yükleme gövdesi.") from exc
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=400, detail="Geçersiz JSON yükleme biçimi.")
+            file_name = str(body.get("file_name") or "").strip()
+            session_id = str(body.get("session_id") or session_id or "").strip() or None
+            mime_type = str(body.get("mime_type") or mime_type or "").strip() or None
+            if body.get("content_base64") is not None:
+                try:
+                    raw_bytes = base64.b64decode(str(body.get("content_base64") or ""), validate=True)
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail="Geçersiz base64 dosya içeriği.") from exc
+            elif body.get("content_text") is not None:
+                raw_bytes = str(body.get("content_text") or "").encode("utf-8")
+        else:
+            raw_name = (
+                request.query_params.get("file_name")
+                or request.headers.get("x-file-name")
+                or ""
+            )
+            file_name = unquote(raw_name).strip()
+            if not mime_type and ctype and ctype != "application/octet-stream":
+                mime_type = ctype
+            raw_bytes = await request.body()
+
+        if not file_name:
+            raise HTTPException(status_code=400, detail="Dosya adı (file_name) gereklidir.")
+
+        _assert_chat_and_attachments_access(scope, session_id)
+        try:
+            kw = _query_kw_with_scope(
+                main_vm.query_vm.upload_chat_attachment,
+                {
+                    "file_name": file_name,
+                    "data": raw_bytes,
+                    "mime_type": mime_type,
+                    "session_id": session_id,
+                },
+                scope,
+            )
+            resp = JSONResponse(main_vm.query_vm.upload_chat_attachment(**kw))
+            return _attach_anon_cookie(resp, request, new_anon)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/chats")
-    def list_chats() -> list[dict[str, Any]]:
-        return main_vm.query_vm.list_chat_sessions()
+    def list_chats(request: Request) -> JSONResponse:
+        scope, new_anon = _chat_scope(request)
+        kw = _query_kw_with_scope(main_vm.query_vm.list_chat_sessions, {}, scope)
+        resp = JSONResponse(main_vm.query_vm.list_chat_sessions(**kw))
+        return _attach_anon_cookie(resp, request, new_anon)
 
     @app.post("/api/chats")
-    def create_chat(req: Optional[ChatCreateRequest] = Body(default=None)) -> dict[str, Any]:
-        return main_vm.query_vm.create_chat_session(
-            title=req.title if req else None,
-            mode=req.mode if req else "assistant",
-            model_name=req.model_name if req else None,
+    def create_chat(request: Request, req: Optional[ChatCreateRequest] = Body(default=None)) -> JSONResponse:
+        scope, new_anon = _chat_scope(request)
+        kw = _query_kw_with_scope(
+            main_vm.query_vm.create_chat_session,
+            {
+                "title": req.title if req else None,
+                "mode": req.mode if req else "assistant",
+                "model_name": req.model_name if req else None,
+            },
+            scope,
         )
+        resp = JSONResponse(main_vm.query_vm.create_chat_session(**kw))
+        return _attach_anon_cookie(resp, request, new_anon)
 
     @app.get("/api/chats/{session_id}")
-    def get_chat(session_id: str) -> dict[str, Any]:
-        session = main_vm.query_vm.get_chat_session(session_id)
+    def get_chat(session_id: str, request: Request) -> dict[str, Any]:
+        scope, _ = _chat_scope(request)
+        kw: dict[str, Any] = _query_kw_with_scope(main_vm.query_vm.get_chat_session, {}, scope)
+        if _accepts_kwarg(main_vm.query_vm.get_chat_session, "is_admin"):
+            kw["is_admin"] = scope["is_admin"]
+        session = main_vm.query_vm.get_chat_session(session_id, **kw)
         if session is None:
             raise HTTPException(status_code=404, detail="Sohbet oturumu bulunamadı.")
         return session
 
     @app.patch("/api/chats/{session_id}")
     @app.post("/api/chats/{session_id}/rename")
-    def rename_chat(session_id: str, req: ChatRenameRequest) -> dict[str, Any]:
-        session = main_vm.query_vm.rename_chat_session(session_id, req.title)
+    def rename_chat(session_id: str, req: ChatRenameRequest, request: Request) -> dict[str, Any]:
+        scope, _ = _chat_scope(request)
+        kw = _query_kw_with_scope(main_vm.query_vm.rename_chat_session, {}, scope)
+        session = main_vm.query_vm.rename_chat_session(session_id, req.title, **kw)
         if session is None:
             raise HTTPException(status_code=404, detail="Sohbet oturumu bulunamadı.")
         return session
 
     @app.delete("/api/chats/{session_id}")
-    def delete_chat(session_id: str) -> Any:
+    def delete_chat(session_id: str, request: Request) -> Any:
         import sqlite3
         from models.catalog_model import CatalogBusyError, is_sqlite_lock_error
 
+        scope, _ = _chat_scope(request)
+        kw = _query_kw_with_scope(main_vm.query_vm.delete_chat_session, {}, scope)
         try:
-            ok = main_vm.query_vm.delete_chat_session(session_id)
+            ok = main_vm.query_vm.delete_chat_session(session_id, **kw)
         except CatalogBusyError as exc:
             return JSONResponse(
                 status_code=503,
@@ -1077,7 +1649,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         return {"deleted": True, "session_id": session_id}
 
     @app.post("/api/export/pdf")
-    def export_answer_pdf(req: PdfExportRequest) -> dict[str, Any]:
+    def export_answer_pdf(req: PdfExportRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.query_vm.export_pdf(
             title=req.title,
             markdown_text=req.markdown_text,
@@ -1111,7 +1684,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.post("/api/export/excel")
-    def export_answer_excel(req: ExcelExportRequest) -> dict[str, Any]:
+    def export_answer_excel(req: ExcelExportRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.query_vm.export_excel(
             title=req.title,
             project_name=req.project_name,
@@ -1134,14 +1708,16 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.get("/api/export/pdf/{export_id}")
-    def download_exported_pdf(export_id: str) -> FileResponse:
+    def download_exported_pdf(export_id: str, request: Request) -> FileResponse:
+        _require_user(request)
         path = main_vm.query_vm.resolve_pdf_export_path(export_id)
         if path is None:
             raise HTTPException(status_code=404, detail="PDF dosyası bulunamadı.")
         return FileResponse(path, filename=path.name, media_type="application/pdf")
 
     @app.get("/api/export/file/{export_id}")
-    def download_exported_file(export_id: str) -> FileResponse:
+    def download_exported_file(export_id: str, request: Request) -> FileResponse:
+        _require_user(request)
         import mimetypes
 
         path = main_vm.query_vm.resolve_file_export_path(export_id)
@@ -1159,7 +1735,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         return FileResponse(path, filename=path.name, media_type=media_type)
 
     @app.post("/api/search/multi-level")
-    def search_multi_level(req: MultiLevelSearchRequest) -> list[dict[str, Any]]:
+    def search_multi_level(req: MultiLevelSearchRequest, request: Request) -> list[dict[str, Any]]:
+        _require_user(request)
         return main_vm.query_vm.search_multi_level(
             query=req.query,
             top_k=req.top_k,
@@ -1168,7 +1745,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.post("/api/research")
-    def research_archive(req: ResearchRequest) -> dict[str, Any]:
+    def research_archive(req: ResearchRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.query_vm.research(
             query=req.query,
             max_steps=req.max_steps,
@@ -1179,7 +1757,9 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.post("/api/research/stream")
-    async def research_archive_stream(req: ResearchRequest) -> StreamingResponse:
+    async def research_archive_stream(req: ResearchRequest, request: Request) -> StreamingResponse:
+        _require_user(request)
+
         def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
             yield {"type": "status", "stage": "research", "message": "Planlı araştırma adımları yürütülüyor…"}
             if cancel_event.is_set():
@@ -1199,7 +1779,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         return _ndjson_streaming_response(_make_iter)
 
     @app.post("/api/analytics/calculate")
-    def calculate_metric(req: CalculateMetricRequest) -> dict[str, Any]:
+    def calculate_metric(req: CalculateMetricRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.query_vm.calculate_table_metric(
             doc_id=req.doc_id,
             target_column=req.target_column,
@@ -1208,7 +1789,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.post("/api/analytics/simulate-salary")
-    def simulate_salary(req: SalarySimulationRequest) -> dict[str, Any]:
+    def simulate_salary(req: SalarySimulationRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.query_vm.simulate_salary_raise(
             doc_id=req.doc_id,
             salary_column=req.salary_column,
@@ -1221,19 +1803,23 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.get("/api/analytics/tables/{doc_id}")
-    def list_document_tables(doc_id: int) -> list[dict[str, Any]]:
+    def list_document_tables(doc_id: int, request: Request) -> list[dict[str, Any]]:
+        _require_user(request)
         return main_vm.query_vm.get_document_tables(doc_id=doc_id)
 
     @app.get("/api/relations/project/{project_code}")
-    def get_project_relations(project_code: str) -> dict[str, Any]:
+    def get_project_relations(project_code: str, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.query_vm.get_project_graph(project_code=project_code)
 
     @app.get("/api/relations/entity")
-    def get_entity_relations(q: str) -> list[dict[str, Any]]:
+    def get_entity_relations(q: str, request: Request) -> list[dict[str, Any]]:
+        _require_user(request)
         return main_vm.query_vm.find_entity_relations(entity=q)
 
     @app.get("/api/relations/discrepancies/{project_code}")
-    def get_project_discrepancies(project_code: str) -> list[dict[str, Any]]:
+    def get_project_discrepancies(project_code: str, request: Request) -> list[dict[str, Any]]:
+        _require_user(request)
         return main_vm.query_vm.detect_discrepancies(project_code=project_code)
 
     # ------------------------------------------------------------------------
@@ -1241,7 +1827,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
     # ------------------------------------------------------------------------
 
     @app.post("/api/network/shares")
-    def register_network_share(req: RegisterShareRequest) -> dict[str, Any]:
+    def register_network_share(req: RegisterShareRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         from models.schemas import NetworkShareConfig
         cfg = NetworkShareConfig(
             share_id=req.share_id,
@@ -1253,19 +1840,23 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         return {"success": True, "share": req.model_dump()}
 
     @app.get("/api/network/shares")
-    def list_network_shares() -> list[dict[str, Any]]:
+    def list_network_shares(request: Request) -> list[dict[str, Any]]:
+        _require_user(request)
         return main_vm.auth_vm.list_shares()
 
     @app.post("/api/network/sync")
-    def run_network_sync() -> dict[str, Any]:
+    def run_network_sync(request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.auth_vm.run_incremental_sync()
 
     @app.post("/api/security/mask-pii")
-    def mask_pii(req: MaskPiiRequest) -> dict[str, Any]:
+    def mask_pii(req: MaskPiiRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.auth_vm.mask_text_pii(req.text)
 
     @app.post("/api/security/verify-policy")
-    def verify_ai_policy(req: VerifyAiPolicyRequest) -> dict[str, Any]:
+    def verify_ai_policy(req: VerifyAiPolicyRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.auth_vm.verify_ai_routing(
             confidentiality=req.confidentiality,
             content_sample=req.content_sample,
@@ -1273,19 +1864,23 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.post("/api/backup/create")
-    def create_snapshot_backup(req: CreateBackupRequest) -> dict[str, Any]:
+    def create_snapshot_backup(req: CreateBackupRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.auth_vm.create_backup(req.backup_dir)
 
     @app.get("/api/backup/list")
-    def list_backups(backup_dir: str) -> list[dict[str, Any]]:
+    def list_backups(backup_dir: str, request: Request) -> list[dict[str, Any]]:
+        _require_user(request)
         return main_vm.auth_vm.list_backups(backup_dir)
 
     @app.post("/api/backup/verify")
-    def verify_backup(req: RestoreBackupRequest) -> dict[str, Any]:
+    def verify_backup(req: RestoreBackupRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.auth_vm.verify_backup(req.manifest_path)
 
     @app.post("/api/backup/restore")
-    def restore_backup(req: RestoreBackupRequest) -> dict[str, Any]:
+    def restore_backup(req: RestoreBackupRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.auth_vm.restore_backup(req.manifest_path)
 
     # ------------------------------------------------------------------------
@@ -1293,43 +1888,50 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
     # ------------------------------------------------------------------------
 
     @app.post("/api/evaluation/run")
-    def evaluate_suite(dataset: dict[str, Any]):
+    def evaluate_suite(dataset: dict[str, Any], request: Request):
+        _require_user(request)
         return main_vm.eval_vm.evaluate_suite(dataset)
 
     @app.get("/api/archive/documents")
-    def list_archive_documents() -> list[dict[str, Any]]:
+    def list_archive_documents(request: Request) -> list[dict[str, Any]]:
+        _require_user(request)
         return main_vm.engine.catalog.get_all_documents()
 
     @app.get("/api/archive/documents/{doc_id}/versions")
-    def document_versions(doc_id: int):
+    def document_versions(doc_id: int, request: Request):
+        _require_user(request)
         try:
             return main_vm.source_vm.versions(doc_id)
         except LookupError as exc:
             raise HTTPException(404, str(exc))
 
     @app.get("/api/archive/documents/{doc_id}/versions/{version_id}/source")
-    def version_source(doc_id: int, version_id: int):
+    def version_source(doc_id: int, version_id: int, request: Request):
+        _require_user(request)
         try:
             return main_vm.source_vm.source(doc_id, version_id)
         except LookupError as exc:
             raise HTTPException(404, str(exc))
 
     @app.get("/api/archive/trace/{level}/{item_id}")
-    def source_trace(level: int, item_id: int, source_kind: Optional[str] = None):
+    def source_trace(level: int, item_id: int, request: Request, source_kind: Optional[str] = None):
+        _require_user(request)
         try:
             return main_vm.source_vm.trace(level, item_id, source_kind=source_kind)
         except LookupError as exc:
             raise HTTPException(404, str(exc))
 
     @app.get("/api/archive/documents/{doc_id}/versions/{version_id}/hierarchy")
-    def version_hierarchy(doc_id: int, version_id: int):
+    def version_hierarchy(doc_id: int, version_id: int, request: Request):
+        _require_user(request)
         try:
             return main_vm.source_vm.hierarchy(doc_id,version_id)
         except LookupError as exc:
             raise HTTPException(404,str(exc))
 
     @app.get("/api/archive/documents/{doc_id}/versions/{version_id}/original")
-    def original_document(doc_id: int, version_id: int):
+    def original_document(doc_id: int, version_id: int, request: Request):
+        _require_user(request)
         try:
             path=main_vm.source_vm.current_original(doc_id,version_id)
             return FileResponse(path,filename=path.name,media_type='application/octet-stream')
@@ -1337,83 +1939,107 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
             raise HTTPException(404,str(exc))
 
     @app.get("/api/archive/problematic")
-    def list_problematic_documents() -> list[dict[str, Any]]:
+    def list_problematic_documents(request: Request) -> list[dict[str, Any]]:
+        _require_user(request)
         docs = main_vm.engine.catalog.get_all_documents()
         return [d for d in docs if d.get("health_status") != "healthy"]
 
     @app.get("/api/jobs/overview")
-    def get_jobs_overview(doc_limit: int = 120, doc_filter: Optional[str] = None) -> dict[str, Any]:
+    def get_jobs_overview(request: Request, doc_limit: int = 120, doc_filter: Optional[str] = None) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.jobs_vm.get_queue_overview(doc_limit=doc_limit, doc_filter=doc_filter)
 
     @app.get("/api/jobs/model-status")
-    def get_local_model_status() -> dict[str, Any]:
+    def get_local_model_status(request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.engine.ollama.readiness()
 
     @app.get("/api/jobs/model")
-    def get_jobs_model_settings() -> dict[str, Any]:
+    def get_jobs_model_settings(request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.jobs_vm.get_model_settings()
 
     @app.get("/api/jobs/model/preview")
-    def preview_jobs_model_transition(model: Optional[str] = None) -> dict[str, Any]:
+    def preview_jobs_model_transition(request: Request, model: Optional[str] = None) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.jobs_vm.preview_model_transition(target_model=model)
 
     @app.post("/api/jobs/model")
-    def configure_jobs_model_settings(req: LocalModelConfigRequest) -> dict[str, Any]:
+    def configure_jobs_model_settings(req: LocalModelConfigRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.jobs_vm.update_model_settings(
             model=req.model,
             think_enabled=req.think_enabled,
         )
 
     @app.post("/api/jobs/start")
-    def start_jobs_worker(req: Optional[LocalModelConfigRequest] = Body(default=None)) -> dict[str, Any]:
+    def start_jobs_worker(request: Request, req: Optional[LocalModelConfigRequest] = Body(default=None)) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.jobs_vm.start_background(
             model=req.model if req else None,
             think_enabled=req.think_enabled if req else None,
         )
 
     @app.post("/api/jobs/stop")
-    def stop_jobs_worker() -> dict[str, Any]:
+    def stop_jobs_worker(request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.jobs_vm.stop_worker()
 
     @app.post("/api/jobs/retry")
-    def retry_failed_jobs() -> dict[str, Any]:
+    def retry_failed_jobs(request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.jobs_vm.retry_failed_jobs()
 
     @app.post("/api/jobs/enqueue")
-    def enqueue_unindexed_jobs() -> dict[str, Any]:
+    def enqueue_unindexed_jobs(request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.jobs_vm.enqueue_unindexed_documents()
 
     @app.get("/api/tasks")
     def list_tasks(
+        request: Request,
         limit: int = 50,
         status: Optional[str] = None,
         task_type: Optional[str] = None,
     ) -> list[dict[str, Any]]:
+        _require_user(request)
         return main_vm.jobs_vm.list_tasks(limit=limit, status=status, task_type=task_type)
 
     @app.get("/api/tasks/{task_id}")
-    def get_task_detail(task_id: str) -> dict[str, Any]:
+    def get_task_detail(task_id: str, request: Request) -> dict[str, Any]:
+        _require_user(request)
         task = main_vm.jobs_vm.get_task(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="Görev kaydı bulunamadı.")
         return task
 
     @app.post("/api/tasks/{task_id}/cancel")
-    def cancel_task(task_id: str) -> dict[str, Any]:
+    def cancel_task(task_id: str, request: Request) -> dict[str, Any]:
+        if auth_enforced:
+            scope, _ = _chat_scope(request)
+            existing = main_vm.jobs_vm.get_task(task_id)
+            if existing is not None:
+                sid = str(existing.get("session_id") or "").strip()
+                if sid:
+                    _assert_chat_and_attachments_access(scope, sid)
+                elif scope["owner_user_id"] is None:
+                    raise HTTPException(status_code=401, detail="Bu görevi iptal etmek için giriş yapmanız gerekiyor.")
         task = main_vm.jobs_vm.cancel_task(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="İptal edilecek görev bulunamadı.")
         return task
 
     @app.post("/api/tasks/{task_id}/retry")
-    def retry_task(task_id: str) -> dict[str, Any]:
+    def retry_task(task_id: str, request: Request) -> dict[str, Any]:
+        _require_user(request)
         try:
             return main_vm.jobs_vm.prepare_resume_task(task_id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
     @app.get("/api/pilot/audit")
-    def audit_pilot_readonly() -> dict[str, Any]:
+    def audit_pilot_readonly(request: Request) -> dict[str, Any]:
+        _require_user(request)
         from services.pilot_audit_service import audit_pilot_catalog
 
         db_path = getattr(main_vm.engine.catalog, "db_path", ":memory:")
@@ -1427,11 +2053,13 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.get("/api/migration/readiness")
-    def get_migration_readiness() -> dict[str, Any]:
+    def get_migration_readiness(request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.jobs_vm.get_migration_readiness()
 
     @app.get("/api/migration/ledger")
-    def list_migration_ledger(limit: int = 20) -> list[dict[str, Any]]:
+    def list_migration_ledger(request: Request, limit: int = 20) -> list[dict[str, Any]]:
+        _require_user(request)
         return main_vm.engine.catalog.list_migration_ledger(limit=limit)
 
     # ------------------------------------------------------------------------
@@ -1439,11 +2067,13 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
     # ------------------------------------------------------------------------
 
     @app.get("/api/org-profiles")
-    def list_org_profiles() -> list[dict[str, Any]]:
+    def list_org_profiles(request: Request) -> list[dict[str, Any]]:
+        _require_user(request)
         return main_vm.query_vm.list_org_profiles()
 
     @app.post("/api/org-profiles")
-    def create_org_profile(req: OrgProfileCreateRequest) -> dict[str, Any]:
+    def create_org_profile(req: OrgProfileCreateRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         return main_vm.query_vm.create_org_profile(
             legal_name=req.legal_name,
             address=req.address,
@@ -1454,7 +2084,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         )
 
     @app.put("/api/org-profiles/{profile_id}")
-    def update_org_profile(profile_id: int, req: OrgProfileUpdateRequest) -> dict[str, Any]:
+    def update_org_profile(profile_id: int, req: OrgProfileUpdateRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
         updated = main_vm.query_vm.update_org_profile(
             profile_id,
             legal_name=req.legal_name,
@@ -1469,14 +2100,16 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         return updated
 
     @app.delete("/api/org-profiles/{profile_id}")
-    def delete_org_profile(profile_id: int) -> dict[str, Any]:
+    def delete_org_profile(profile_id: int, request: Request) -> dict[str, Any]:
+        _require_user(request)
         ok = main_vm.query_vm.delete_org_profile(profile_id)
         if not ok:
             raise HTTPException(status_code=404, detail="Kurum profili bulunamadı.")
         return {"deleted": True, "profile_id": profile_id}
 
     @app.get("/api/official-documents/{document_id}")
-    def get_official_document(document_id: str) -> dict[str, Any]:
+    def get_official_document(document_id: str, request: Request) -> dict[str, Any]:
+        _require_user(request)
         doc = main_vm.query_vm.get_official_document(document_id)
         if doc is None:
             raise HTTPException(status_code=404, detail="Resmî belge taslağı bulunamadı.")
@@ -1487,7 +2120,9 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         document_id: str,
         question_id: str,
         req: OfficialDocumentAnswerRequest,
+        request: Request,
     ):
+        _require_user(request)
         try:
             res = main_vm.query_vm.answer_official_document_question(
                 document_id=document_id,
@@ -1504,7 +2139,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         return res
 
     @app.get("/api/bulk-research/{task_id}")
-    def get_bulk_research_status(task_id: str) -> dict[str, Any]:
+    def get_bulk_research_status(task_id: str, request: Request) -> dict[str, Any]:
+        _require_user(request)
         info = main_vm.query_vm.get_bulk_research_state(task_id)
         if info is None:
             raise HTTPException(status_code=404, detail="Toplu araştırma görevi bulunamadı.")
@@ -1513,8 +2149,10 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
     @app.post("/api/bulk-research/{task_id}/resume")
     async def resume_bulk_research_stream(
         task_id: str,
+        request: Request,
         req: Optional[BulkResumeRequest] = Body(default=None),
     ) -> StreamingResponse:
+        _require_user(request)
         info = main_vm.query_vm.get_bulk_research_state(task_id)
         if info is None:
             raise HTTPException(status_code=404, detail="Toplu araştırma görevi bulunamadı.")
@@ -1530,7 +2168,8 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
         return _ndjson_streaming_response(_make_iter)
 
     @app.get("/api/person-table/{task_id}")
-    def get_person_table_status(task_id: str) -> dict[str, Any]:
+    def get_person_table_status(task_id: str, request: Request) -> dict[str, Any]:
+        _require_user(request)
         info = main_vm.query_vm.get_person_table_state(task_id)
         if info is None:
             raise HTTPException(status_code=404, detail="Kişi listesi tablo görevi bulunamadı.")
@@ -1538,6 +2177,7 @@ def create_app(main_vm: MainViewModel) -> FastAPI:
 
     @app.post("/api/person-table/{task_id}/resume")
     async def resume_person_table_stream(task_id: str, request: Request) -> StreamingResponse:
+        _require_user(request)
         info = main_vm.query_vm.get_person_table_state(task_id)
         if info is None:
             raise HTTPException(status_code=404, detail="Kişi listesi tablo görevi bulunamadı.")

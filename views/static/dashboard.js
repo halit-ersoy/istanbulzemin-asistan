@@ -21,8 +21,40 @@ const state = {
  pageUnloading: false,
  activeSessionId: (()=>{try{return localStorage.getItem('iz_active_chat_id')||null;}catch{return null;}})(),
  modelChoice: (()=>{try{return localStorage.getItem('iz_chat_model')||'';}catch{return '';}})(),
- cloudInfo: null
+ cloudInfo: null,
+ uiTheme: (()=>{try{return localStorage.getItem('iz_ui_theme')||'obsidian';}catch{return 'obsidian';}})(),
+ activeThinkingTarget: null,
+ cloudPickerSaving: false,
+ attachedFiles: [],
+ auth: {
+  auth_enforced: true,
+  authenticated: false,
+  user: null,
+  permissions: {
+   can_chat: true,
+   can_upload_attachments: true,
+   can_access_archive: false,
+   can_manage_models: false,
+   can_manage_users: false,
+   can_view_all_chats: false,
+   can_stop_server: false,
+   is_admin: false,
+   is_authenticated: false
+  }
+ },
+ activeInspectionSession: null,
+ adminUsers: [],
+ adminChats: []
 };
+function applyUiTheme(themeName){
+ const theme=themeName==='cosmic'?'cosmic':'obsidian';
+ state.uiTheme=theme;
+ document.body.dataset.theme=theme;
+ const lbl=$('theme-current-label');
+ if(lbl)lbl.textContent=theme==='obsidian'?'Saf Siyah':'Kozmik Mavi';
+ try{localStorage.setItem('iz_ui_theme',theme);}catch{}
+}
+applyUiTheme(state.uiTheme);
 const PENDING_PFT_STORAGE_KEY='iz_active_pft_task';
 function savePendingPftTask(info){
  if(!info||!info.taskId)return;
@@ -90,7 +122,173 @@ function userFacingIssue(value){
  console.debug('[Asistan] İşlem hatası', {kind:diagnostic[0]});
  return /fetch/i.test(diagnostic[0])?'Sunucuya ulaşılamadı. Bağlantınızı kontrol edip yeniden deneyin.':'İşlem tamamlanamadı. Yeniden deneyebilirsiniz.';
 }
-function notice(message, error=false){const el=$('notice');el.textContent=error?userFacingIssue(message):message;el.className='notice'+(error?' error':'');el.hidden=false;}
+function notice(message, error=false){
+ const el=$('notice');
+ if(!el)return;
+ if(!error){
+  el.textContent='';
+  el.className='notice';
+  el.hidden=true;
+  return;
+ }
+ el.textContent=userFacingIssue(message);
+ el.className='notice error';
+ el.hidden=false;
+}
+function formatFileSizeTr(bytes){
+ const n=Number(bytes||0);
+ if(!n||n<0)return '0 B';
+ if(n<1024)return `${n} B`;
+ if(n<1024*1024)return `${(n/1024).toFixed(1)} KB`;
+ return `${(n/(1024*1024)).toFixed(1)} MB`;
+}
+function formatFileExtBadge(fileName,ext){
+ const raw=String(ext||'').replace(/^\./,'')||(String(fileName||'').includes('.')?String(fileName).split('.').pop():'');
+ const clean=raw.replace(/[^a-zA-Z0-9]/g,'').slice(0,5).toUpperCase();
+ return clean||'DOSYA';
+}
+function closeAttachPopover(){
+ const pop=$('composer-attach-popover'),trig=$('composer-attach-trigger');
+ if(pop)pop.hidden=true;
+ if(trig)trig.setAttribute('aria-expanded','false');
+}
+function openAttachPopover(){
+ closeModelPicker();
+ closeAllChatSessionMenus();
+ const pop=$('composer-attach-popover'),trig=$('composer-attach-trigger');
+ if(!pop||!trig)return;
+ pop.hidden=false;
+ trig.setAttribute('aria-expanded','true');
+}
+function toggleAttachPopover(){
+ const pop=$('composer-attach-popover');
+ if(!pop)return;
+ if(pop.hidden)openAttachPopover();
+ else closeAttachPopover();
+}
+function renderComposerAttachments(){
+ const host=$('composer-attachments'),queryForm=$('query-form');
+ if(!host)return;
+ const files=Array.isArray(state.attachedFiles)?state.attachedFiles:[];
+ host.replaceChildren();
+ if(!files.length){
+  host.hidden=true;
+  if(queryForm)queryForm.classList.remove('has-attachments');
+  return;
+ }
+ host.hidden=false;
+ if(queryForm)queryForm.classList.add('has-attachments');
+ files.forEach(item=>{
+  const chip=document.createElement('div');
+  chip.className='composer-att-chip'+(item.status==='uploading'?' is-uploading':'')+(item.status==='error'?' is-error':'');
+  const badge=document.createElement('span');
+  badge.className='composer-att-ext';
+  badge.textContent=formatFileExtBadge(item.file_name,item.extension);
+  const info=document.createElement('span');
+  info.className='composer-att-info';
+  const name=document.createElement('strong');
+  name.className='composer-att-name';
+  name.textContent=item.file_name||'Dosya';
+  name.title=item.file_name||'Dosya';
+  const meta=document.createElement('small');
+  meta.className='composer-att-meta';
+  if(item.status==='uploading')meta.textContent='Yükleniyor…';
+  else if(item.status==='error')meta.textContent=item.error||'Yüklenemedi';
+  else meta.textContent=formatFileSizeTr(item.size_bytes);
+  info.append(name,meta);
+  const rmBtn=document.createElement('button');
+  rmBtn.type='button';
+  rmBtn.className='composer-att-remove';
+  rmBtn.title='Dosyayı kaldır';
+  rmBtn.setAttribute('aria-label',`${item.file_name||'Dosya'} ekini kaldır`);
+  rmBtn.append(createSvgIcon('M18 6L6 18M6 6l12 12','0 0 24 24',13));
+  rmBtn.addEventListener('click',()=>{
+   state.attachedFiles=(state.attachedFiles||[]).filter(f=>f.localId!==item.localId);
+   renderComposerAttachments();
+   updateComposerSubmitState();
+  });
+  chip.append(badge,info,rmBtn);
+  host.append(chip);
+ });
+}
+let localAttachSeq=0;
+async function uploadChatFiles(fileList){
+ if(state.activeInspectionSession&&state.activeInspectionSession.is_read_only){
+  notice('Yönetici inceleme modunda dosya yüklenemez.',true);
+  return;
+ }
+ const incoming=Array.from(fileList||[]).filter(Boolean);
+ if(!incoming.length)return;
+ for(const file of incoming){
+  localAttachSeq+=1;
+  const entry={
+   localId:`att_${Date.now()}_${localAttachSeq}`,
+   attachment_id:null,
+   file_name:file.name||'dosya',
+   extension:'',
+   size_bytes:Number(file.size||0),
+   mime_type:file.type||'',
+   status:'uploading',
+   error:''
+  };
+  state.attachedFiles.push(entry);
+  renderComposerAttachments();
+  updateComposerSubmitState();
+  try{
+   const qs=new URLSearchParams({file_name:entry.file_name});
+   if(state.activeSessionId)qs.set('session_id',state.activeSessionId);
+   const resp=await fetch(`/api/chats/attachments?${qs.toString()}`,{
+    method:'POST',
+    headers:{
+     'X-File-Name':encodeURIComponent(entry.file_name),
+     'Content-Type':file.type||'application/octet-stream'
+    },
+    body:file
+   });
+   const data=await resp.json().catch(()=>({}));
+   if(!resp.ok){
+    throw new Error(data.detail||data.message||'Dosya yüklenemedi.');
+   }
+   entry.attachment_id=data.attachment_id||data.id||null;
+   entry.file_name=data.file_name||entry.file_name;
+   entry.extension=data.extension||'';
+   entry.size_bytes=data.size_bytes!=null?data.size_bytes:entry.size_bytes;
+   entry.mime_type=data.mime_type||entry.mime_type;
+   entry.status=entry.attachment_id?'ready':'error';
+   if(!entry.attachment_id)entry.error='Dosya kimliği alınamadı.';
+  }catch(error){
+   entry.status='error';
+   entry.error=userFacingIssue(error&&error.message?error.message:'Yükleme hatası');
+   notice(`${entry.file_name}: ${entry.error}`,true);
+  }finally{
+   renderComposerAttachments();
+   updateComposerSubmitState();
+  }
+ }
+}
+function updateComposerSubmitState(){
+ const queryInput=$('query'),queryForm=$('query-form'),submitBtn=$('query-submit-btn');
+ const attachTrigger=$('composer-attach-trigger'),thinkToggle=$('chat-think-toggle');
+ if(!queryInput||!queryForm)return;
+ const isReadOnly=Boolean(state.activeInspectionSession&&state.activeInspectionSession.is_read_only);
+ queryInput.disabled=isReadOnly;
+ if(attachTrigger)attachTrigger.disabled=isReadOnly;
+ if(thinkToggle&&isReadOnly)thinkToggle.disabled=true;
+ const hasText=Boolean(queryInput.value.trim());
+ const files=Array.isArray(state.attachedFiles)?state.attachedFiles:[];
+ const readyCount=files.filter(f=>f.status==='ready'&&f.attachment_id).length;
+ const hasUploading=files.some(f=>f.status==='uploading');
+ const hasInput=!isReadOnly&&(hasText||readyCount>0);
+ const active=hasInput&&!hasUploading&&!state.chatBusy;
+ queryForm.classList.toggle('has-text',hasInput&&!hasUploading);
+ queryForm.classList.toggle('has-attachments',files.length>0);
+ queryForm.classList.toggle('is-readonly',isReadOnly);
+ if(submitBtn){
+  submitBtn.disabled=Boolean(isReadOnly||state.chatBusy||hasUploading);
+  submitBtn.setAttribute('aria-disabled',String(!active));
+  submitBtn.tabIndex=active?0:-1;
+ }
+}
 function formatShortTime(isoStr){
  if(!isoStr)return '';
  const d=new Date(isoStr);
@@ -121,12 +319,424 @@ function formatBytesGb(bytes){
  if(!num||num<=0)return '0 GB';
  return `${(num/(1024**3)).toFixed(1)} GB`;
 }
+function createSvgIcon(paths,viewBox='0 0 24 24',size=17){
+ const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+ svg.setAttribute('viewBox',viewBox);
+ svg.setAttribute('width',String(size));
+ svg.setAttribute('height',String(size));
+ svg.setAttribute('fill','none');
+ svg.setAttribute('stroke','currentColor');
+ svg.setAttribute('stroke-width','2');
+ svg.setAttribute('stroke-linecap','round');
+ svg.setAttribute('stroke-linejoin','round');
+ svg.setAttribute('aria-hidden','true');
+ (Array.isArray(paths)?paths:[paths]).forEach(spec=>{
+  if(typeof spec==='string'){
+   const p=document.createElementNS('http://www.w3.org/2000/svg','path');
+   p.setAttribute('d',spec);
+   svg.append(p);
+  }else if(spec&&typeof spec==='object'){
+   const el=document.createElementNS('http://www.w3.org/2000/svg',spec.tag||'path');
+   Object.entries(spec).forEach(([k,v])=>{if(k!=='tag')el.setAttribute(k,String(v));});
+   svg.append(el);
+  }
+ });
+ return svg;
+}
+const CLOUD_THINKING_TIERS={
+ Low:{label:'Düşük',pill:'Düşük',sub:'Hızlı ve dengeli yanıtlar'},
+ Medium:{label:'Orta',pill:'Orta',sub:'Standart derinlikte akıl yürütme'},
+ High:{label:'Yüksek',pill:'Yüksek',sub:'Ayrıntılı analiz ve karşılaştırma'},
+ XHigh:{label:'Çok Yüksek',pill:'Çok Yüksek',sub:'En kapsamlı düşünme düzeyi'}
+};
+function parseCloudModelName(rawName){
+ const name=String(rawName||'').trim();
+ const agyMatch=name.match(/^(Gemini\s+4\s+\w+)\s*\((Low|Medium|High|XHigh)\)$/i);
+ if(agyMatch){
+  const familyRaw=agyMatch[1].replace(/\s+/g,' ').trim();
+  const family=familyRaw.replace(/carbon/i,'Carbon').replace(/neon/i,'Neon').replace(/hydrogen/i,'Hydrogen').replace(/^gemini/i,'Gemini');
+  const tierNorm=Object.keys(CLOUD_THINKING_TIERS).find(k=>k.toLowerCase()===agyMatch[2].toLowerCase())||'Low';
+  const variantDisplay=family.replace(/^Gemini\s+/i,'').replace(/Hydrogen/i,'Hidrojen').replace(/Carbon/i,'Karbon');
+  return {brand:'Gemini',variant:variantDisplay,family,tier:tierNorm,isAgy:true,raw:name};
+ }
+ if(/^gemini-/i.test(name)){
+  const cleaned=name.replace(/^gemini-/i,'').replace(/-/g,' ').replace(/\b\w/g,c=>c.toUpperCase()).replace(/\bFlash\b/i,'Hızlı').replace(/\bPro\b/i,'Gelişmiş');
+  return {brand:'Gemini',variant:cleaned,family:name,tier:null,isAgy:false,raw:name};
+ }
+ return {brand:name?'Bulut':'Gemini',variant:name||'Otomatik',family:name||'Gemini 4 Hydrogen',tier:null,isAgy:false,raw:name};
+}
+function getActiveModelSummary(){
+ const select=$('local-model-select');
+ const selectedVal=select?select.value:(state.modelChoice||state.activeModel||'');
+ const isCloud=selectedVal==='@cloud';
+ const cp=state.cloudInfo||{};
+ if(isCloud){
+  const activeCloudStr=cp.active_backend==='gemini_rest_api'?(cp.gemini_model||cp.model||'gemini-2.5-flash'):(cp.agy_model||cp.model||'Gemini 4 Hydrogen (Low)');
+  const parsed=parseCloudModelName(activeCloudStr);
+  const tierMeta=parsed.tier?CLOUD_THINKING_TIERS[parsed.tier]:null;
+  return {
+   isCloud:true,
+   backend:cp.active_backend||'antigravity_cli',
+   parsed,
+   brand:parsed.brand,
+   variant:parsed.variant,
+   thinkPill:tierMeta?tierMeta.pill:'',
+   thinkCurrent:tierMeta?tierMeta.label:'Otomatik',
+   badgeText:`Bulut · ${parsed.variant}`+(tierMeta?` (${tierMeta.pill})`:'')
+  };
+ }
+ const localName=selectedVal||state.activeModel||'Yerel model';
+ const thinkOn=Boolean(state.chatThinkPreference ?? state.thinkEnabled);
+ return {
+  isCloud:false,
+  backend:'ollama',
+  parsed:null,
+  brand:'Yerel',
+  variant:localName,
+  thinkPill:thinkOn?'Düşünme':'',
+  thinkCurrent:thinkOn?'Açık · Derin düşünme':'Kapalı · Hızlı',
+  badgeText:`Yerel · ${localName}`
+ };
+}
+function updateStudioModelDisplay(){
+ const summary=getActiveModelSummary();
+ const brandEl=$('studio-model-brand');
+ const variantEl=$('studio-model-variant');
+ const sidebarBadge=$('sidebar-model-badge');
+ const settingsSub=$('settings-model-sub');
+ if(brandEl)brandEl.textContent=summary.brand;
+ if(variantEl)variantEl.textContent=summary.variant;
+ if(sidebarBadge)sidebarBadge.textContent=summary.badgeText;
+ if(settingsSub)settingsSub.textContent=summary.badgeText;
+}
+async function selectCloudModelAndTier(modelName,{isRest=false}={}){
+ if(!canAccessArchive()){
+  if(state.cloudInfo&&state.cloudInfo.ready){
+   state.modelChoice='@cloud';
+   try{localStorage.setItem('iz_chat_model','@cloud');}catch{}
+   syncLocalModelUI(state.cloudInfo);
+   closeModelPicker();
+   return;
+  }
+  closeModelPicker();
+  openAuthDialog('Bulut model ayarlarını değiştirmek için giriş yapın.');
+  return;
+ }
+ if(state.cloudPickerSaving)return;
+ state.cloudPickerSaving=true;
+ const pop=$('model-picker-popover');
+ if(pop)pop.classList.add('is-saving');
+ try{
+  const body=isRest?{gemini_model:modelName}:{agy_model:modelName};
+  const res=await api('/api/models/cloud',body);
+  state.modelChoice='@cloud';
+  try{localStorage.setItem('iz_chat_model','@cloud');}catch{}
+  renderCloudManagerState(res);
+  syncLocalModelUI(res);
+  closeModelPicker();
+  notice(`Model güncellendi: ${res.model||modelName}`);
+ }catch(error){
+  notice(error.message||'Model değiştirilemedi.',true);
+ }finally{
+  state.cloudPickerSaving=false;
+  if(pop)pop.classList.remove('is-saving');
+ }
+}
+function closeThinkingFlyout(){
+ state.activeThinkingTarget=null;
+ const pop=$('model-picker-popover');
+ const flyout=$('thinking-flyout');
+ if(pop)pop.classList.remove('is-submenu-inline');
+ if(flyout){flyout.hidden=true;flyout.replaceChildren();}
+ document.querySelectorAll('.model-picker-row.is-submenu-open').forEach(r=>r.classList.remove('is-submenu-open'));
+ document.querySelectorAll('.model-picker-arrow-btn[aria-expanded="true"]').forEach(b=>b.setAttribute('aria-expanded','false'));
+}
+function openThinkingFlyout(target, rowEl, arrowBtn){
+ const pop=$('model-picker-popover');
+ const flyout=$('thinking-flyout');
+ if(!pop||!flyout||!target)return;
+ state.activeThinkingTarget=target;
+ document.querySelectorAll('.model-picker-row.is-submenu-open').forEach(r=>r.classList.remove('is-submenu-open'));
+ document.querySelectorAll('.model-picker-arrow-btn[aria-expanded="true"]').forEach(b=>b.setAttribute('aria-expanded','false'));
+ if(rowEl)rowEl.classList.add('is-submenu-open');
+ if(arrowBtn)arrowBtn.setAttribute('aria-expanded','true');
+
+ flyout.replaceChildren();
+ const head=document.createElement('div');head.className='thinking-flyout-head';
+ const backBtn=document.createElement('button');backBtn.type='button';backBtn.className='thinking-flyout-back';
+ backBtn.append(createSvgIcon('M15 18l-6-6 6-6','0 0 24 24',15));
+ const backTxt=document.createElement('span');backTxt.textContent='Geri';
+ backBtn.append(backTxt);
+ backBtn.addEventListener('click',e=>{e.stopPropagation();closeThinkingFlyout();});
+ const titleEl=document.createElement('span');titleEl.className='thinking-flyout-title';
+ titleEl.textContent=`Düşünme düzeyi · ${target.shortTitle||target.title}`;
+ head.append(backBtn,titleEl);
+ flyout.append(head);
+
+ const select=$('local-model-select');
+ const selectedVal=select?select.value:(state.modelChoice||state.activeModel||'');
+ const isCloudSelected=selectedVal==='@cloud';
+ const cp=state.cloudInfo||{};
+ const cloudReady=Boolean(cp.ready);
+ const activeBackend=cp.active_backend||'antigravity_cli';
+ const parsedCloud=parseCloudModelName(activeBackend==='gemini_rest_api'?(cp.gemini_model||cp.model):(cp.agy_model||cp.model));
+
+ if(target.type==='cloud'){
+  const isThisModel=cloudReady&&isCloudSelected&&parsedCloud.isAgy&&parsedCloud.family===target.family;
+  const currentTier=parsedCloud.tier||'Low';
+  const tiers=['Low','Medium','High'];
+  if(!/carbon/i.test(target.family))tiers.push('XHigh');
+  tiers.forEach(tier=>{
+   const meta=CLOUD_THINKING_TIERS[tier];
+   const active=isThisModel&&currentTier===tier;
+   const btn=document.createElement('button');
+   btn.type='button';
+   btn.className='thinking-level-opt'+(active?' is-active':'');
+   const checkSlot=document.createElement('span');checkSlot.className='tl-check';
+   if(active)checkSlot.append(createSvgIcon('M20 6L9 17l-5-5','0 0 24 24',15));
+   const textWrap=document.createElement('span');textWrap.className='tl-text';
+   const tTitle=document.createElement('strong');tTitle.textContent=meta.label;
+   const tSub=document.createElement('small');tSub.textContent=meta.sub;
+   textWrap.append(tTitle,tSub);
+   btn.append(checkSlot,textWrap);
+   btn.addEventListener('click',e=>{
+    e.stopPropagation();
+    selectCloudModelAndTier(`${target.family} (${tier})`);
+   });
+   flyout.append(btn);
+  });
+ }else{
+  const isThisLocal=!isCloudSelected&&selectedVal===target.name;
+  const thinkOn=Boolean(state.chatThinkPreference ?? state.thinkEnabled);
+  [
+   {val:false,title:'Kapalı · Hızlı yanıt',sub:'Doğrudan ve kısa sürede cevap üretir'},
+   {val:true,title:'Açık · Derin düşünme',sub:'Destekleyen modellerde adım adım akıl yürütür'}
+  ].forEach(opt=>{
+   const active=isThisLocal&&thinkOn===opt.val;
+   const btn=document.createElement('button');
+   btn.type='button';
+   btn.className='thinking-level-opt'+(active?' is-active':'');
+   const checkSlot=document.createElement('span');checkSlot.className='tl-check';
+   if(active)checkSlot.append(createSvgIcon('M20 6L9 17l-5-5','0 0 24 24',15));
+   const textWrap=document.createElement('span');textWrap.className='tl-text';
+   const tTitle=document.createElement('strong');tTitle.textContent=opt.title;
+   const tSub=document.createElement('small');tSub.textContent=opt.sub;
+   textWrap.append(tTitle,tSub);
+   btn.append(checkSlot,textWrap);
+   btn.addEventListener('click',e=>{
+    e.stopPropagation();
+    if(select&&select.value!==target.name){
+     select.value=target.name;
+     select.dispatchEvent(new Event('change',{bubbles:true}));
+    }else{
+     state.modelChoice=target.name;
+     try{localStorage.setItem('iz_chat_model',target.name);}catch{}
+    }
+    state.chatThinkPreference=opt.val;
+    try{localStorage.setItem('iz_chat_think',String(opt.val));}catch{}
+    syncChatThinkControl();
+    closeModelPicker();
+   });
+   flyout.append(btn);
+  });
+ }
+
+ flyout.hidden=false;
+ const popRect=pop.getBoundingClientRect();
+ const flyRect=flyout.getBoundingClientRect();
+ const fitsBeside=window.innerWidth>=660&&(popRect.right+256)<=(window.innerWidth-8);
+ if(fitsBeside&&rowEl){
+  pop.classList.remove('is-submenu-inline');
+  const rowRect=rowEl.getBoundingClientRect();
+  const maxTop=Math.max(6,popRect.height-flyRect.height-6);
+  const relTop=Math.max(6,Math.min(rowRect.top-popRect.top-4,maxTop));
+  flyout.style.top=`${Math.round(relTop)}px`;
+  flyout.style.left='calc(100% + 8px)';
+ }else{
+  pop.classList.add('is-submenu-inline');
+  flyout.style.top='';
+  flyout.style.left='';
+ }
+}
+function renderModelPickerPopover(){
+ const listEl=$('model-picker-list');
+ if(!listEl)return;
+ closeThinkingFlyout();
+ listEl.replaceChildren();
+ const select=$('local-model-select');
+ const selectedVal=select?select.value:(state.modelChoice||state.activeModel||'');
+ const isCloudSelected=selectedVal==='@cloud';
+ const cp=state.cloudInfo||{};
+ const cloudReady=Boolean(cp.ready);
+ const activeBackend=cp.active_backend||'antigravity_cli';
+ const parsedCloud=parseCloudModelName(activeBackend==='gemini_rest_api'?(cp.gemini_model||cp.model):(cp.agy_model||cp.model));
+
+ const makeOptionRow=({title,sub,active=false,locked=false,submenuTarget=null,onClick})=>{
+  const row=document.createElement('div');
+  row.className='model-picker-row'+(active?' is-active':'')+(locked?' is-locked':'');
+  const btn=document.createElement('button');
+  btn.type='button';
+  btn.className='model-picker-option'+(active?' is-active':'')+(locked?' is-locked':'');
+  const iconSlot=document.createElement('span');iconSlot.className='model-picker-icon-slot';
+  if(locked){
+   iconSlot.append(createSvgIcon([{tag:'rect',x:5,y:11,width:14,height:10,rx:2},'M7 11V7a5 5 0 0 1 10 0v4'],'0 0 24 24',16));
+  }else if(active){
+   iconSlot.append(createSvgIcon('M20 6L9 17l-5-5','0 0 24 24',17));
+  }
+  const txt=document.createElement('span');txt.className='model-picker-text';
+  const tEl=document.createElement('strong');tEl.textContent=title;
+  txt.append(tEl);
+  if(sub){
+   const sEl=document.createElement('small');sEl.textContent=sub;
+   txt.append(sEl);
+  }
+  btn.append(iconSlot,txt);
+  btn.addEventListener('click',onClick);
+  row.append(btn);
+  if(submenuTarget&&!locked){
+   const arrowBtn=document.createElement('button');
+   arrowBtn.type='button';
+   arrowBtn.className='model-picker-arrow-btn';
+   arrowBtn.setAttribute('aria-haspopup','menu');
+   arrowBtn.setAttribute('aria-expanded','false');
+   arrowBtn.setAttribute('aria-label',`${submenuTarget.shortTitle||title} düşünme düzeyi`);
+   arrowBtn.title='Düşünme düzeyini seç';
+   arrowBtn.append(createSvgIcon('M9 6l6 6-6 6','0 0 24 24',15));
+   arrowBtn.addEventListener('click',e=>{
+    e.stopPropagation();
+    if(state.activeThinkingTarget&&state.activeThinkingTarget.key===submenuTarget.key){
+     closeThinkingFlyout();
+    }else{
+     openThinkingFlyout(submenuTarget,row,arrowBtn);
+    }
+   });
+   btn.addEventListener('keydown',e=>{
+    if(e.key==='ArrowRight'){
+     e.preventDefault();
+     openThinkingFlyout(submenuTarget,row,arrowBtn);
+    }
+   });
+   row.append(arrowBtn);
+  }
+  return row;
+ };
+
+ if(cloudReady&&activeBackend==='gemini_rest_api'){
+  const lbl=document.createElement('div');lbl.className='model-picker-section-label';lbl.textContent='Bulut Modelleri';
+  listEl.append(lbl);
+  const restCandidates=['gemini-2.5-flash','gemini-2.5-pro','gemini-2.0-flash'];
+  if(cp.gemini_model&&!restCandidates.includes(cp.gemini_model))restCandidates.unshift(cp.gemini_model);
+  restCandidates.forEach(mName=>{
+   const parsed=parseCloudModelName(mName);
+   const isCurrent=isCloudSelected&&(cp.gemini_model||cp.model)===mName;
+   listEl.append(makeOptionRow({
+    title:`Gemini ${parsed.variant}`,
+    sub:isCurrent?'Etkin bulut modeli':'Doğrudan API modeli',
+    active:isCurrent,
+    onClick:()=>selectCloudModelAndTier(mName,{isRest:true})
+   }));
+  });
+ }else{
+  const currentFamily=parsedCloud.isAgy?parsedCloud.family:'';
+  const currentTier=parsedCloud.tier||'Low';
+  const tierMeta=CLOUD_THINKING_TIERS[currentTier];
+  const agyPresets=[
+   {title:'Otomatik',sub:'İhtiyaçlarınıza uyum sağlar',shortTitle:'Otomatik',family:'Gemini 4 Hydrogen',fixedTier:'Low',matchAuto:true,hasSubmenu:false},
+   {title:'Günlük işlerde yardım',sub:'4 Hidrojen',shortTitle:'4 Hidrojen',family:'Gemini 4 Hydrogen',key:'agy:hydrogen',hasSubmenu:true},
+   {title:'Daha ayrıntılı analiz',sub:'4 Neon',shortTitle:'4 Neon',family:'Gemini 4 Neon',key:'agy:neon',hasSubmenu:true},
+   {title:'Kodlama ve karmaşık görevler',sub:'4 Karbon',shortTitle:'4 Karbon',family:'Gemini 4 Carbon',key:'agy:carbon',hasSubmenu:true}
+  ];
+  agyPresets.forEach(preset=>{
+   const isMatched=cloudReady&&isCloudSelected&&(
+    preset.matchAuto ? (currentFamily==='Gemini 4 Hydrogen'&&currentTier==='Low')
+     : (currentFamily===preset.family&&!(preset.family==='Gemini 4 Hydrogen'&&currentTier==='Low'))
+   );
+   const activeTierNote=(isMatched&&tierMeta&&!preset.matchAuto)?` · ${tierMeta.pill}`:'';
+   listEl.append(makeOptionRow({
+    title:preset.title,
+    sub:cloudReady?`${preset.sub}${activeTierNote}`:`${preset.sub} · Giriş veya anahtar gerekli`,
+    active:isMatched,
+    locked:!cloudReady,
+    submenuTarget:preset.hasSubmenu?{type:'cloud',key:preset.key,family:preset.family,title:preset.title,shortTitle:preset.shortTitle}:null,
+    onClick:()=>{
+     if(!cloudReady){
+      closeModelPicker();
+      openModelManager();
+      return;
+     }
+     let nextTier=preset.fixedTier||(currentTier||'Low');
+     if(/carbon/i.test(preset.family)&&nextTier==='XHigh')nextTier='High';
+     selectCloudModelAndTier(`${preset.family} (${nextTier})`);
+    }
+   }));
+  });
+ }
+
+ const locals=[...(Array.isArray(state.localModels)?state.localModels:[])];
+ if(state.activeModel&&!locals.some(m=>m.name===state.activeModel)){
+  locals.unshift({name:state.activeModel});
+ }
+ if(locals.length){
+  const lbl=document.createElement('div');lbl.className='model-picker-section-label';lbl.textContent='Yerel Modeller';
+  listEl.append(lbl);
+  const thinkOn=Boolean(state.chatThinkPreference ?? state.thinkEnabled);
+  locals.forEach(m=>{
+   const active=!isCloudSelected&&selectedVal===m.name;
+   const baseSub=formatModelMeta(m)||'Yerel model';
+   const subTxt=active?`${baseSub} · ${thinkOn?'Derin düşünme':'Hızlı yanıt'}`:baseSub;
+   listEl.append(makeOptionRow({
+    title:m.name,
+    sub:subTxt,
+    active,
+    submenuTarget:{type:'local',key:`local:${m.name}`,name:m.name,title:m.name,shortTitle:m.name},
+    onClick:()=>{
+     if(select){
+      select.value=m.name;
+      select.dispatchEvent(new Event('change',{bubbles:true}));
+     }else{
+      state.modelChoice=m.name;
+      try{localStorage.setItem('iz_chat_model',m.name);}catch{}
+      syncChatThinkControl();
+     }
+     closeModelPicker();
+    }
+   }));
+  });
+ }
+}
+function openModelPicker(){
+ closeAttachPopover();
+ const pop=$('model-picker-popover'),trigger=$('studio-model-trigger');
+ if(!pop||!trigger)return;
+ renderModelPickerPopover();
+ pop.hidden=false;
+ trigger.setAttribute('aria-expanded','true');
+}
+function closeModelPicker(){
+ closeThinkingFlyout();
+ const pop=$('model-picker-popover'),trigger=$('studio-model-trigger');
+ if(pop)pop.hidden=true;
+ if(trigger)trigger.setAttribute('aria-expanded','false');
+}
+function toggleModelPicker(){
+ const pop=$('model-picker-popover');
+ if(!pop)return;
+ if(pop.hidden)openModelPicker();
+ else closeModelPicker();
+}
 function syncChatThinkControl(){
  const toggle=$('chat-think-toggle');
- const local=$('local-model-select').value!=='@cloud';
- toggle.checked=state.chatThinkPreference ?? state.thinkEnabled;
- toggle.disabled=!local;
- toggle.closest('label').hidden=!local;
+ const select=$('local-model-select');
+ const local=!select||select.value!=='@cloud';
+ if(toggle){
+  toggle.checked=state.chatThinkPreference ?? state.thinkEnabled;
+  toggle.disabled=!local;
+  const lbl=toggle.closest('label');
+  if(lbl)lbl.hidden=!local;
+ }
+ updateStudioModelDisplay();
+ const pop=$('model-picker-popover');
+ if(pop&&!pop.hidden)renderModelPickerPopover();
 }
 function syncLocalModelUI(info={}){
  if(info.research_model||info.active_model)state.activeModel=info.active_model||info.research_model;
@@ -146,7 +756,8 @@ function syncLocalModelUI(info={}){
    if(meta)opt.title=meta;
    select.append(opt);
   });
-  if(info.cloud_provider)state.cloudInfo=info.cloud_provider;
+  const cp=info.cloud_provider||((info&&typeof info==='object'&&('ready' in info||'active_backend' in info))?info:null);
+  if(cp)state.cloudInfo=cp;
   if(state.cloudInfo?.ready){
    const cloudOpt=new Option(String(state.cloudInfo.model||'Bulut'),'@cloud');
    cloudOpt.title='Bulut modeli';
@@ -189,7 +800,7 @@ function syncJobsModelUI(info={}, isJobsEndpoint=false){
  const thinkToggle=$('jobs-think-toggle');
  if(thinkToggle){thinkToggle.checked=Boolean(state.deepThinkEnabled);thinkToggle.disabled=locked;}
  const thinkLabel=$('jobs-think-label');
- if(thinkLabel)thinkLabel.textContent=state.deepThinkEnabled?'Açık · Derin Analiz':'Kapalı · Hızlı JSON';
+ if(thinkLabel)thinkLabel.textContent=state.deepThinkEnabled?'Açık · Derin analiz':'Kapalı · Hızlı analiz';
  const modelGroup=$('jobs-model-group');
  if(modelGroup)modelGroup.classList.toggle('is-disabled',locked);
  const thinkGroup=$('jobs-think-group');
@@ -263,7 +874,7 @@ function renderCloudManagerState(data={}){
 
  if(badge){
   if(info.ready){
-   const lbl=info.active_backend==='gemini_rest_api'?'Hazır · REST API':'Hazır · Antigravity CLI';
+   const lbl=info.active_backend==='gemini_rest_api'?'Hazır · Doğrudan API':'Hazır · Komut Satırı';
    badge.textContent=lbl;
    badge.className='tag ok';
   }else if(info.antigravity_cli_available){
@@ -279,9 +890,9 @@ function renderCloudManagerState(data={}){
   parts.push(info.rest_api_configured?`API Anahtarı: Kayıtlı (${info.rest_api_key_masked||'****'})`:'API Anahtarı: Yok');
   if(info.antigravity_cli_available){
    const authNote=probe?(probe.authenticated?'Oturum açık':'Google oturum girişi gerekli'):'Kurulu';
-   parts.push(`Antigravity CLI: ${authNote} (${info.antigravity_cli_path||'agy.exe'})`);
+   parts.push(`Komut Satırı: ${authNote} (${info.antigravity_cli_path||'agy.exe'})`);
   }else{
-   parts.push('Antigravity CLI (agy.exe): Kurulu değil');
+   parts.push('Komut Satırı Aracı (agy.exe): Kurulu değil');
   }
   summary.textContent=parts.join(' · ');
  }
@@ -310,13 +921,13 @@ function renderCloudManagerState(data={}){
  if(apiKeyIn){
   apiKeyIn.placeholder=info.rest_api_configured
    ?`Kayıtlı (${info.rest_api_key_masked||'****'}) — değiştirmek için yeni anahtar girin`
-   :'AIza... (sunucuda CLI/OAuth gerektirmez)';
+   :'AIza... (oturum doğrulaması gerektirmez)';
  }
  if(clearKeyBtn){
   clearKeyBtn.hidden=!(info.rest_api_configured&&info.rest_api_key_source==='config');
  }
  if(installBtn){
-  installBtn.textContent=info.antigravity_cli_available?'Antigravity CLI (agy.exe) Güncelle':'Antigravity CLI (Gemini) Kur';
+  installBtn.textContent=info.antigravity_cli_available?'Komut Satırı Aracını Güncelle':'Komut Satırı Aracını Kur';
  }
 }
 async function refreshCloudModelsSettings({probe=false}={}){
@@ -379,18 +990,18 @@ async function handleCloudInstallCli(){
  const btn=$('cloud-install-cli-btn');
  const isUpdate=Boolean(state.cloudInfo?.antigravity_cli_available);
  if(btn)btn.disabled=true;
- setCloudFeedback(isUpdate?'Antigravity CLI güncelleniyor…':'Antigravity CLI (agy.exe) indiriliyor ve kuruluyor… Bu işlem bir dakika sürebilir.');
+ setCloudFeedback(isUpdate?'Komut satırı aracı güncelleniyor…':'Komut satırı aracı (agy.exe) indiriliyor ve kuruluyor… Bu işlem bir dakika sürebilir.');
  try{
   const res=await api('/api/models/cloud/install-cli',{force_update:isUpdate});
   renderCloudManagerState(res);
   syncLocalModelUI(res);
   const needsLogin=Boolean(res.login_required&&!res.authenticated);
-  setCloudFeedback(res.message||'Antigravity CLI hazır.',false);
-  notice(res.message||(needsLogin?'Antigravity CLI kuruldu; sunucuda Google oturumu açılması gerekiyor.':'Antigravity CLI hazır.'));
+  setCloudFeedback(res.message||'Komut satırı aracı hazır.',false);
+  notice(res.message||(needsLogin?'Komut satırı aracı kuruldu; sunucuda Google oturumu açılması gerekiyor.':'Komut satırı aracı hazır.'));
   refresh().catch(()=>{});
  }catch(error){
-  setCloudFeedback(error.message||'Antigravity CLI kurulumu başarısız oldu.',true);
-  notice(error.message||'Antigravity CLI kurulamadı.',true);
+  setCloudFeedback(error.message||'Komut satırı aracı kurulumu başarısız oldu.',true);
+  notice(error.message||'Komut satırı aracı kurulamadı.',true);
  }finally{
   if(btn)btn.disabled=false;
  }
@@ -419,6 +1030,10 @@ async function refreshLocalModelsList(){
  return data;
 }
 async function openModelManager(){
+ if(!canAccessArchive()){
+  openAuthDialog('Model yönetimi ve bulut ayarları için giriş yapın.');
+  return;
+ }
  const dlg=$('model-manager-dialog');
  if(!dlg)return;
  if(!dlg.open)dlg.showModal();
@@ -574,7 +1189,597 @@ async function api(path, body, method){
  }
  return data;
 }
-function show(view){if(!titles[view])view='research';document.body.dataset.screen=view;document.querySelectorAll('[data-panel]').forEach(x=>x.hidden=x.dataset.panel!==view);document.querySelectorAll('[data-view]').forEach(x=>{const active=x.dataset.view===view;x.classList.toggle('active',active);if(active)x.setAttribute('aria-current','page');else x.removeAttribute('aria-current');});const [crumb,title,description]=titles[view];$('breadcrumb').textContent=crumb;$('page-title').textContent=title;$('page-description').textContent=description;location.hash=view;renderLiveActivityBanner();if(view==='archive-ops'&&typeof refreshArchiveOperations==='function'){refreshArchiveOperations().catch(()=>{});}if(view==='jobs'&&typeof refreshJobs==='function'){refreshJobs().catch(()=>{});refreshJobsModelPreview().catch(()=>{});}if(view==='hardware'&&typeof refreshHardwareAndCompute==='function'){refreshHardwareAndCompute(false).catch(()=>{});}}
+const ARCHIVE_GATED_VIEWS=new Set(['overview','archive','archive-ops','jobs','analytics','hardware','security','quality']);
+function isAuthenticatedUser(){
+ return Boolean(!state.auth?.auth_enforced||state.auth?.authenticated);
+}
+function canAccessArchive(){
+ return Boolean(!state.auth?.auth_enforced||state.auth?.permissions?.can_access_archive);
+}
+function isAdminUser(){
+ return Boolean(state.auth?.permissions?.is_admin||state.auth?.user?.role==='admin');
+}
+function computeUserInitials(name,email){
+ const cleanName=String(name||'').trim();
+ if(cleanName){
+  const parts=cleanName.split(/\s+/).filter(Boolean);
+  if(parts.length>=2){
+   return (parts[0][0]+parts[parts.length-1][0]).toLocaleUpperCase('tr-TR');
+  }
+  return cleanName.slice(0,2).toLocaleUpperCase('tr-TR');
+ }
+ const cleanEmail=String(email||'').trim();
+ if(cleanEmail)return cleanEmail.slice(0,2).toLocaleUpperCase('tr-TR');
+ return 'İZ';
+}
+function setInlineFeedback(el,message,kind=''){
+ if(!el)return;
+ el.classList.remove('is-error','is-ok');
+ if(!message){
+  el.textContent='';
+  el.hidden=true;
+  return;
+ }
+ el.textContent=userFacingIssue(message);
+ if(kind==='error')el.classList.add('is-error');
+ else if(kind==='ok')el.classList.add('is-ok');
+ el.hidden=false;
+}
+function openAuthDialog(reason=''){
+ closeModelPicker();
+ closeAttachPopover();
+ closeAllChatSessionMenus();
+ const sheet=$('settings-sheet');
+ if(sheet&&sheet.open)sheet.close();
+ const wm=$('workspace-menu');
+ if(wm&&wm.open)wm.close();
+ const dlg=$('auth-dialog');
+ if(!dlg)return;
+ const reasonEl=$('auth-reason-banner');
+ const errEl=$('auth-error');
+ if(errEl){errEl.textContent='';errEl.hidden=true;}
+ if(reasonEl){
+  if(reason){reasonEl.textContent=reason;reasonEl.hidden=false;}
+  else{reasonEl.textContent='';reasonEl.hidden=true;}
+ }
+ if(!dlg.open)dlg.showModal();
+ const emailEl=$('auth-email');
+ if(emailEl){requestAnimationFrame(()=>{try{emailEl.focus();}catch{}});}
+}
+function closeAuthDialog(){
+ const dlg=$('auth-dialog');
+ if(dlg&&dlg.open)dlg.close();
+}
+function openProfileDialog(){
+ if(!isAuthenticatedUser()){
+  openAuthDialog();
+  return;
+ }
+ closeModelPicker();
+ closeAttachPopover();
+ closeAllChatSessionMenus();
+ const sheet=$('settings-sheet');
+ if(sheet&&sheet.open)sheet.close();
+ const wm=$('workspace-menu');
+ if(wm&&wm.open)wm.close();
+ const dlg=$('profile-dialog');
+ if(!dlg)return;
+ const user=state.auth?.user||{};
+ const isAdmin=isAdminUser();
+ const avatar=$('profile-avatar-circle'),nameEl=$('profile-user-name'),emailEl=$('profile-user-email'),roleBadge=$('profile-role-badge');
+ const adminShortcut=$('profile-admin-shortcut');
+ if(avatar)avatar.textContent=computeUserInitials(user.full_name,user.email);
+ if(nameEl)nameEl.textContent=user.full_name||user.email||'Kullanıcı';
+ if(emailEl)emailEl.textContent=user.email||'';
+ if(roleBadge){
+  roleBadge.textContent=isAdmin?'Yönetici':'Kullanıcı';
+  roleBadge.className='role-badge '+(isAdmin?'is-admin':'is-user');
+ }
+ if(adminShortcut)adminShortcut.hidden=!isAdmin;
+ const curPw=$('profile-current-password'),newPw=$('profile-new-password'),confPw=$('profile-confirm-password');
+ if(curPw)curPw.value='';
+ if(newPw)newPw.value='';
+ if(confPw)confPw.value='';
+ setInlineFeedback($('profile-pw-feedback'),'');
+ if(!dlg.open)dlg.showModal();
+}
+function closeProfileDialog(){
+ const dlg=$('profile-dialog');
+ if(dlg&&dlg.open)dlg.close();
+}
+function applyPermissionUI(){
+ const user=state.auth?.user||null;
+ const isAuth=Boolean(state.auth?.authenticated&&user);
+ const archiveOk=canAccessArchive();
+ const adminOk=isAdminUser();
+ const initials=isAuth?computeUserInitials(user.full_name,user.email):'İZ';
+ const roleLabel=adminOk?'Yönetici':'Kullanıcı';
+
+ const sCircle=$('sidebar-avatar-circle'),sAvatar=$('sidebar-avatar-text'),sIcon=$('sidebar-avatar-icon'),sName=$('sidebar-user-name'),sSub=$('sidebar-user-sub');
+ if(sCircle)sCircle.classList.toggle('is-anon',!isAuth);
+ if(sAvatar){sAvatar.textContent=initials;sAvatar.hidden=!isAuth;}
+ if(sIcon)sIcon.toggleAttribute('hidden',isAuth);
+ if(sName)sName.textContent=isAuth?(user.full_name||user.email):'Giriş Yap';
+ if(sSub)sSub.textContent=isAuth?roleLabel:'Anonim';
+
+ const topBtn=$('topbar-settings-btn'),topAvatar=$('topbar-avatar-text'),topIcon=$('topbar-avatar-icon');
+ if(topBtn){
+  topBtn.classList.toggle('is-anon',!isAuth);
+  const tip=isAuth?`${user.full_name||user.email} (${roleLabel})`:'Giriş yapın';
+  topBtn.title=tip;
+  topBtn.setAttribute('aria-label',isAuth?`Hesabım: ${user.full_name||user.email}`:'Giriş yapın');
+ }
+ if(topAvatar){topAvatar.textContent=initials;topAvatar.hidden=!isAuth;}
+ if(topIcon)topIcon.toggleAttribute('hidden',isAuth);
+
+ const accTitle=$('settings-account-title'),accSub=$('settings-account-sub'),accAdminBtn=$('settings-admin-btn');
+ if(accTitle)accTitle.textContent=isAuth?'Hesabım ve Şifre':'Oturum Aç';
+ if(accSub)accSub.textContent=isAuth?`${user.full_name||user.email} (${roleLabel})`:'Anonim · Yalnız Sohbet';
+ if(accAdminBtn)accAdminBtn.hidden=!adminOk;
+
+ document.querySelectorAll('[data-view], [data-go]').forEach(el=>{
+  const target=el.dataset.view||el.dataset.go;
+  const locked=Boolean(target&&ARCHIVE_GATED_VIEWS.has(target)&&!archiveOk);
+  el.classList.toggle('is-locked',locked);
+  if(locked)el.title='Bu bölüm için giriş yapın';
+  else if(el.title==='Bu bölüm için giriş yapın')el.removeAttribute('title');
+ });
+ const mmBtn=$('open-model-manager-btn');
+ if(mmBtn){
+  mmBtn.classList.toggle('is-locked',!archiveOk);
+  if(!archiveOk)mmBtn.title='Model yönetimi için giriş yapın';
+  else mmBtn.removeAttribute('title');
+ }
+ document.querySelectorAll('.model-picker-manage-btn').forEach(btn=>{
+  btn.classList.toggle('is-locked',!archiveOk);
+ });
+ const connEl=$('connection');
+ if(connEl&&!archiveOk){
+  connEl.textContent='Anonim Mod';
+  connEl.dataset.state='connected';
+ }
+}
+async function loadAuthState(){
+ const data=await api('/api/auth/me');
+ state.auth=data||{auth_enforced:true,authenticated:false,user:null,permissions:{}};
+ return state.auth;
+}
+async function refreshPublicSystemInfo(){
+ const connEl=$('connection');
+ try{
+  const [status,localInfo,cloudInfo]=await Promise.all([
+   api('/api/status'),
+   api('/api/models/local'),
+   api('/api/models/cloud')
+  ]);
+  syncLocalModelUI({...localInfo,...status,cloud_provider:cloudInfo||status.cloud_provider});
+  renderCloudManagerState(cloudInfo||{});
+  if(connEl){connEl.textContent='Anonim Mod';connEl.dataset.state='connected';}
+  const upd=$('updated-at');
+  if(upd)upd.textContent='Anonim oturum · '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});
+ }catch{
+  if(connEl){connEl.textContent='Bağlantı hatası';connEl.dataset.state='error';}
+ }
+}
+function setInspectionMode(session){
+ const banner=$('chat-inspection-banner');
+ const titleEl=$('chat-inspection-title');
+ const metaEl=$('chat-inspection-meta');
+ const queryInput=$('query'),attachTrig=$('composer-attach-trigger'),thinkToggle=$('chat-think-toggle'),renameBtn=$('rename-chat-btn');
+ if(session&&session.is_read_only){
+  state.activeInspectionSession=session;
+  const ownerName=session.owner_full_name||(session.is_anonymous_owner?'Anonim Oturum':'Kullanıcı');
+  const ownerEmail=session.owner_email?(session.owner_email):'Anonimsiz kayıt';
+  if(titleEl)titleEl.textContent='Yönetici İnceleme Modu (Salt Okunur)';
+  if(metaEl)metaEl.textContent=`Sahip: ${ownerName} (${ownerEmail}) · ${session.title||'Sohbet'}`;
+  if(banner)banner.hidden=false;
+  if(renameBtn)renameBtn.hidden=true;
+ }else{
+  state.activeInspectionSession=null;
+  if(banner)banner.hidden=true;
+  if(queryInput)queryInput.disabled=false;
+  if(attachTrig)attachTrig.disabled=false;
+  if(thinkToggle)syncChatThinkControl();
+ }
+ updateComposerSubmitState();
+}
+async function switchAccountCleanly({forceView='research'}={}){
+ if(state.activeAbortController){try{state.activeAbortController.abort('account_switch');}catch{}}
+ state.chatBusy=false;
+ resetActiveQueryTracking();
+ clearPendingPftTask();
+ setActiveSessionId(null);
+ state.activeInspectionSession=null;
+ state.documents=[];
+ state.orgProfiles=[];
+ state.chatSessions=[];
+ state.attachedFiles=[];
+ state.adminUsers=[];
+ state.adminChats=[];
+ setInspectionMode(null);
+ renderComposerAttachments();
+ startNewChat({focus:false});
+ applyPermissionUI();
+ if(!canAccessArchive()){
+  stopLiveProgressStream();
+  if(opsState.timerId){clearTimeout(opsState.timerId);opsState.timerId=null;}
+  if(jobsState.timerId){clearTimeout(jobsState.timerId);jobsState.timerId=null;}
+  liveBannerState.opsData=null;
+  liveBannerState.jobsData=null;
+  renderLiveActivityBanner();
+  show('research');
+  await Promise.all([
+   loadChatSessions({restoreActive:false}).catch(()=>{}),
+   refreshPublicSystemInfo().catch(()=>{})
+  ]);
+  return;
+ }
+ show(forceView&&titles[forceView]?forceView:'research');
+ await loadChatSessions({restoreActive:false}).catch(()=>{});
+ await refresh().catch(()=>{});
+ loadOrgProfiles();
+ refreshArchiveOperations().catch(()=>{});
+ startLiveProgressStream().catch(()=>{});
+}
+async function handleAuthLoginSubmit(event){
+ event.preventDefault();
+ const emailEl=$('auth-email'),pwEl=$('auth-password'),errEl=$('auth-error'),btn=$('auth-submit-btn');
+ const email=(emailEl?.value||'').trim(),password=pwEl?.value||'';
+ if(!email||!password)return;
+ if(errEl){errEl.textContent='';errEl.hidden=true;}
+ if(btn)btn.disabled=true;
+ try{
+  const data=await api('/api/auth/login',{email,password});
+  state.auth=data;
+  if(pwEl)pwEl.value='';
+  closeAuthDialog();
+  await switchAccountCleanly({forceView:'research'});
+  notice(`Hoş geldiniz, ${(data.user&&data.user.full_name)||email}.`);
+ }catch(error){
+  if(errEl){
+   errEl.textContent=userFacingIssue(error&&error.message?error.message:'Giriş yapılamadı.');
+   errEl.hidden=false;
+  }
+ }finally{
+  if(btn)btn.disabled=false;
+ }
+}
+async function handleProfilePasswordSubmit(event){
+ event.preventDefault();
+ const curEl=$('profile-current-password'),newEl=$('profile-new-password'),confEl=$('profile-confirm-password');
+ const fb=$('profile-pw-feedback'),btn=$('profile-pw-submit-btn');
+ const currentPassword=curEl?.value||'',newPassword=newEl?.value||'',confirmPassword=confEl?.value||'';
+ setInlineFeedback(fb,'');
+ if(newPassword.length<6){
+  setInlineFeedback(fb,'Yeni şifre en az 6 karakter olmalıdır.','error');
+  return;
+ }
+ if(newPassword!==confirmPassword){
+  setInlineFeedback(fb,'Yeni şifre ve tekrarı eşleşmiyor.','error');
+  return;
+ }
+ if(btn)btn.disabled=true;
+ try{
+  await api('/api/auth/change-password',{current_password:currentPassword,new_password:newPassword});
+  if(curEl)curEl.value='';
+  if(newEl)newEl.value='';
+  if(confEl)confEl.value='';
+  setInlineFeedback(fb,'Şifreniz başarıyla güncellendi.','ok');
+ }catch(error){
+  setInlineFeedback(fb,error&&error.message?error.message:'Şifre güncellenemedi.','error');
+ }finally{
+  if(btn)btn.disabled=false;
+ }
+}
+async function handleLogoutClick(){
+ const btn=$('profile-logout-btn');
+ if(btn)btn.disabled=true;
+ try{
+  const data=await api('/api/auth/logout',{});
+  state.auth=data||{auth_enforced:true,authenticated:false,user:null,permissions:{}};
+  closeProfileDialog();
+  const adm=$('admin-dialog');
+  if(adm&&adm.open)adm.close();
+  await switchAccountCleanly({forceView:'research'});
+  notice('Oturum kapatıldı.');
+ }catch(error){
+  notice(error.message||'Oturum kapatılamadı.',true);
+ }finally{
+  if(btn)btn.disabled=false;
+ }
+}
+function switchAdminTab(tabName){
+ const isChats=tabName==='chats';
+ const usersBtn=$('admin-tab-users-btn'),chatsBtn=$('admin-tab-chats-btn');
+ const usersPanel=$('admin-panel-users'),chatsPanel=$('admin-panel-chats');
+ if(usersBtn){usersBtn.classList.toggle('is-active',!isChats);usersBtn.setAttribute('aria-selected',String(!isChats));}
+ if(chatsBtn){chatsBtn.classList.toggle('is-active',isChats);chatsBtn.setAttribute('aria-selected',String(isChats));}
+ if(usersPanel)usersPanel.hidden=isChats;
+ if(chatsPanel)chatsPanel.hidden=!isChats;
+}
+function syncAdminChatUserFilter(){
+ const sel=$('admin-chats-user-filter');
+ if(!sel)return;
+ const prev=sel.value;
+ sel.replaceChildren(new Option('Tüm kullanıcılar',''),new Option('Anonim ziyaretçiler','__anonymous__'));
+ (state.adminUsers||[]).forEach(u=>{
+  sel.append(new Option(`${u.full_name||u.email} (${u.email})`,String(u.id)));
+ });
+ if(Array.from(sel.options).some(o=>o.value===prev))sel.value=prev;
+}
+function renderAdminUsersList(){
+ const host=$('admin-users-list');
+ if(!host)return;
+ host.replaceChildren();
+ const users=Array.isArray(state.adminUsers)?state.adminUsers:[];
+ if(!users.length){
+  const p=document.createElement('p');p.className='muted small';p.textContent='Kayıtlı kullanıcı bulunamadı.';
+  host.append(p);
+  return;
+ }
+ const currentUserId=state.auth?.user?.id||'';
+ const activeAdminCount=users.filter(u=>u.role==='admin'&&u.is_active!==false).length;
+ users.forEach(u=>{
+  const isSelf=u.id===currentUserId;
+  const isAdmin=u.role==='admin';
+  const isActive=u.is_active!==false;
+  const row=document.createElement('div');row.className='admin-user-row';
+  const main=document.createElement('div');main.className='admin-row-main';
+  const info=document.createElement('div');info.className='admin-row-info';
+  const titleRow=document.createElement('div');titleRow.className='admin-row-title';
+  const nameStrong=document.createElement('strong');nameStrong.textContent=u.full_name||u.email;
+  const roleBadge=document.createElement('span');roleBadge.className='role-badge '+(isAdmin?'is-admin':'is-user');
+  roleBadge.textContent=isAdmin?'Yönetici':'Kullanıcı';
+  const stBadge=document.createElement('span');stBadge.className='status-pill-mini '+(isActive?'is-active':'is-passive');
+  stBadge.textContent=isActive?'Aktif':'Pasif';
+  titleRow.append(nameStrong,roleBadge,stBadge);
+  const subParts=[u.email,`${number(u.chat_count||0)} sohbet`,u.last_login_at?`Son giriş: ${formatShortTime(u.last_login_at)}`:'Henüz giriş yok'];
+  const subEl=document.createElement('span');subEl.className='admin-row-sub';subEl.textContent=subParts.join(' · ');
+  info.append(titleRow,subEl);
+
+  const actions=document.createElement('div');actions.className='admin-row-actions';
+  const viewChatsBtn=document.createElement('button');viewChatsBtn.type='button';viewChatsBtn.className='button secondary small-cta';
+  viewChatsBtn.textContent='Sohbetleri';
+  viewChatsBtn.addEventListener('click',()=>{
+   syncAdminChatUserFilter();
+   const sel=$('admin-chats-user-filter');
+   if(sel)sel.value=String(u.id);
+   switchAdminTab('chats');
+   loadAdminChats().catch(()=>{});
+  });
+
+  const editPanel=document.createElement('form');editPanel.className='admin-user-edit-panel';editPanel.hidden=true;
+  const editGrid=document.createElement('div');editGrid.className='admin-user-edit-grid';
+  const nameField=document.createElement('div');nameField.className='auth-field';
+  const nameLbl=document.createElement('label');nameLbl.textContent='Ad Soyad';
+  const nameIn=document.createElement('input');nameIn.type='text';nameIn.required=true;nameIn.maxLength=120;nameIn.value=u.full_name||'';
+  nameField.append(nameLbl,nameIn);
+  const pwField=document.createElement('div');pwField.className='auth-field';
+  const pwLbl=document.createElement('label');pwLbl.textContent='Yeni Şifre (isteğe bağlı)';
+  const pwIn=document.createElement('input');pwIn.type='password';pwIn.minLength=6;pwIn.maxLength=128;pwIn.placeholder='Değiştirmek için yazın';
+  pwField.append(pwLbl,pwIn);
+  editGrid.append(nameField,pwField);
+  const editFb=document.createElement('div');editFb.className='auth-feedback';editFb.hidden=true;
+  const editActs=document.createElement('div');editActs.className='admin-row-actions';
+  const saveEditBtn=document.createElement('button');saveEditBtn.type='submit';saveEditBtn.className='button small-cta';saveEditBtn.textContent='Kaydet';
+  const cancelEditBtn=document.createElement('button');cancelEditBtn.type='button';cancelEditBtn.className='button secondary small-cta';cancelEditBtn.textContent='İptal';
+  cancelEditBtn.addEventListener('click',()=>{editPanel.hidden=true;setInlineFeedback(editFb,'');});
+  editActs.append(saveEditBtn,cancelEditBtn);
+  editPanel.append(editGrid,editFb,editActs);
+  editPanel.addEventListener('submit',async e=>{
+   e.preventDefault();
+   setInlineFeedback(editFb,'');
+   const body={full_name:nameIn.value.trim()};
+   if(pwIn.value)body.new_password=pwIn.value;
+   saveEditBtn.disabled=true;
+   try{
+    await api(`/api/admin/users/${encodeURIComponent(u.id)}`,body,'PATCH');
+    editPanel.hidden=true;
+    await loadAdminUsers();
+    notice('Kullanıcı bilgileri güncellendi.');
+   }catch(err){
+    setInlineFeedback(editFb,err.message||'Güncellenemedi.','error');
+   }finally{
+    saveEditBtn.disabled=false;
+   }
+  });
+
+  const editBtn=document.createElement('button');editBtn.type='button';editBtn.className='button secondary small-cta';
+  editBtn.textContent='Düzenle';
+  editBtn.addEventListener('click',()=>{
+   editPanel.hidden=!editPanel.hidden;
+   if(!editPanel.hidden)nameIn.focus();
+  });
+
+  const toggleBtn=document.createElement('button');toggleBtn.type='button';toggleBtn.className='button secondary small-cta';
+  toggleBtn.textContent=isActive?'Pasif Yap':'Aktif Yap';
+  toggleBtn.disabled=isSelf;
+  if(isSelf)toggleBtn.title='Kendi hesabınızı pasifleştiremezsiniz.';
+  toggleBtn.addEventListener('click',async()=>{
+   toggleBtn.disabled=true;
+   try{
+    await api(`/api/admin/users/${encodeURIComponent(u.id)}`,{is_active:!isActive},'PATCH');
+    await loadAdminUsers();
+    notice(isActive?'Kullanıcı pasifleştirildi.':'Kullanıcı aktifleştirildi.');
+   }catch(err){
+    notice(err.message||'İşlem başarısız.',true);
+    toggleBtn.disabled=false;
+   }
+  });
+
+  const delBtn=document.createElement('button');delBtn.type='button';delBtn.className='button secondary danger-ghost small-cta';
+  delBtn.textContent='Sil';
+  const lastAdmin=isAdmin&&activeAdminCount<=1;
+  delBtn.disabled=isSelf||lastAdmin;
+  if(delBtn.disabled)delBtn.title=isSelf?'Kendi hesabınızı silemezsiniz.':'Son yönetici silinemez.';
+  delBtn.addEventListener('click',async()=>{
+   if(!window.confirm(`"${u.full_name||u.email}" kullanıcısını kalıcı olarak silmek istiyor musunuz?`))return;
+   delBtn.disabled=true;
+   try{
+    await api(`/api/admin/users/${encodeURIComponent(u.id)}`,undefined,'DELETE');
+    await loadAdminUsers();
+    notice('Kullanıcı silindi.');
+   }catch(err){
+    notice(err.message||'Kullanıcı silinemedi.',true);
+    delBtn.disabled=false;
+   }
+  });
+
+  actions.append(viewChatsBtn,editBtn,toggleBtn,delBtn);
+  main.append(info,actions);
+  row.append(main,editPanel);
+  host.append(row);
+ });
+}
+async function loadAdminUsers(){
+ if(!isAdminUser())return[];
+ const users=await api('/api/admin/users');
+ state.adminUsers=Array.isArray(users)?users:[];
+ renderAdminUsersList();
+ syncAdminChatUserFilter();
+ return state.adminUsers;
+}
+async function handleAdminCreateUserSubmit(event){
+ event.preventDefault();
+ const nameEl=$('admin-new-fullname'),emailEl=$('admin-new-email'),pwEl=$('admin-new-password');
+ const fb=$('admin-user-feedback'),btn=$('admin-create-user-btn');
+ setInlineFeedback(fb,'');
+ const fullName=(nameEl?.value||'').trim(),email=(emailEl?.value||'').trim(),password=pwEl?.value||'';
+ if(!fullName||!email||password.length<6){
+  setInlineFeedback(fb,'Ad soyad, geçerli e-posta ve en az 6 karakter şifre gereklidir.','error');
+  return;
+ }
+ if(btn)btn.disabled=true;
+ try{
+  await api('/api/admin/users',{full_name:fullName,email,password});
+  if(nameEl)nameEl.value='';
+  if(emailEl)emailEl.value='';
+  if(pwEl)pwEl.value='';
+  setInlineFeedback(fb,'Yeni kullanıcı oluşturuldu.','ok');
+  await loadAdminUsers();
+ }catch(err){
+  setInlineFeedback(fb,err.message||'Kullanıcı oluşturulamadı.','error');
+ }finally{
+  if(btn)btn.disabled=false;
+ }
+}
+function renderAdminChatsList(){
+ const host=$('admin-chats-list');
+ if(!host)return;
+ host.replaceChildren();
+ const chats=Array.isArray(state.adminChats)?state.adminChats:[];
+ if(!chats.length){
+  const p=document.createElement('p');p.className='muted small';p.textContent='Filtreye uyan sohbet bulunamadı.';
+  host.append(p);
+  return;
+ }
+ chats.forEach(c=>{
+  const row=document.createElement('div');row.className='admin-chat-row';
+  const main=document.createElement('div');main.className='admin-row-main';
+  const info=document.createElement('div');info.className='admin-row-info';
+  const titleRow=document.createElement('div');titleRow.className='admin-row-title';
+  const titleStrong=document.createElement('strong');titleStrong.textContent=c.title||'Yeni sohbet';
+  const ownerBadge=document.createElement('span');
+  ownerBadge.className='role-badge '+(c.is_anonymous_owner?'':(c.owner_role==='admin'?'is-admin':'is-user'));
+  ownerBadge.textContent=c.is_anonymous_owner?'Anonim':(c.owner_full_name||c.owner_email||'Kullanıcı');
+  titleRow.append(titleStrong,ownerBadge);
+  const subParts=[
+   c.owner_email||(c.is_anonymous_owner?'Anonim oturum':''),
+   `${number(c.message_count||0)} mesaj`,
+   formatShortTime(c.updated_at)
+  ].filter(Boolean);
+  const subEl=document.createElement('span');subEl.className='admin-row-sub';subEl.textContent=subParts.join(' · ');
+  info.append(titleRow,subEl);
+  if(c.preview){
+   const prev=document.createElement('p');prev.className='admin-chat-preview';prev.textContent=c.preview;
+   info.append(prev);
+  }
+  const actions=document.createElement('div');actions.className='admin-row-actions';
+  const inspectBtn=document.createElement('button');inspectBtn.type='button';inspectBtn.className='button secondary small-cta';
+  inspectBtn.textContent='İncele';
+  inspectBtn.addEventListener('click',()=>{openAdminInspectChat(c.id).catch(()=>{});});
+  actions.append(inspectBtn);
+  main.append(info,actions);
+  row.append(main);
+  host.append(row);
+ });
+}
+async function loadAdminChats(){
+ if(!isAdminUser())return[];
+ const q=($('admin-chats-search')?.value||'').trim();
+ const uid=$('admin-chats-user-filter')?.value||'';
+ const qs=new URLSearchParams({limit:'200'});
+ if(q)qs.set('q',q);
+ if(uid)qs.set('user_id',uid);
+ const list=await api('/api/admin/chats?'+qs.toString());
+ state.adminChats=Array.isArray(list)?list:[];
+ renderAdminChatsList();
+ return state.adminChats;
+}
+async function openAdminDialog(tab='users'){
+ if(!isAdminUser()){
+  openAuthDialog('Yönetici paneli yalnızca yönetici yetkisiyle açılabilir.');
+  return;
+ }
+ closeProfileDialog();
+ const sheet=$('settings-sheet');
+ if(sheet&&sheet.open)sheet.close();
+ const wm=$('workspace-menu');
+ if(wm&&wm.open)wm.close();
+ const dlg=$('admin-dialog');
+ if(!dlg)return;
+ switchAdminTab(tab);
+ setInlineFeedback($('admin-user-feedback'),'');
+ if(!dlg.open)dlg.showModal();
+ await loadAdminUsers().catch(err=>notice(err.message,true));
+ if(tab==='chats'){
+  await loadAdminChats().catch(err=>notice(err.message,true));
+ }
+}
+async function openAdminInspectChat(sessionId){
+ if(state.chatBusy){notice('Devam eden yanıt tamamlanırken sohbet değiştirilemez.',true);return;}
+ try{
+  const session=await api(`/api/admin/chats/${encodeURIComponent(sessionId)}`);
+  const adm=$('admin-dialog');
+  if(adm&&adm.open)adm.close();
+  show('research');
+  await renderSessionIntoThread(session,{readOnly:Boolean(session.is_read_only)});
+ }catch(error){
+  notice(error.message||'Sohbet yüklenemedi.',true);
+ }
+}
+let splashFailsafeTimer=null;
+function dismissAppSplash(){
+ if(splashFailsafeTimer){clearTimeout(splashFailsafeTimer);splashFailsafeTimer=null;}
+ document.body.classList.remove('is-booting');
+ const splash=$('app-splash');
+ if(!splash||splash.dataset.dismissed==='1')return;
+ splash.dataset.dismissed='1';
+ splash.classList.add('is-hidden');
+ setTimeout(()=>{splash.hidden=true;},240);
+}
+async function bootstrapApp(){
+ if(!splashFailsafeTimer)splashFailsafeTimer=setTimeout(dismissAppSplash,6000);
+ try{
+  await loadAuthState().catch(()=>{});
+  applyPermissionUI();
+  const initialHash=location.hash.slice(1)||'research';
+  const targetView=(ARCHIVE_GATED_VIEWS.has(initialHash)&&!canAccessArchive())?'research':initialHash;
+  show(targetView);
+  await loadChatSessions({restoreActive:true}).catch(()=>{});
+  if(canAccessArchive()){
+   await Promise.race([refresh().catch(()=>{}),new Promise(resolve=>setTimeout(resolve,4000))]);
+   loadOrgProfiles();
+   if(!opsState.initialized)refreshArchiveOperations().catch(()=>{});
+   startLiveProgressStream().catch(()=>{});
+  }else{
+   await refreshPublicSystemInfo().catch(()=>{});
+  }
+ }finally{
+  dismissAppSplash();
+ }
+}
+function show(view){if(!titles[view])view='research';if(ARCHIVE_GATED_VIEWS.has(view)&&!canAccessArchive()){openAuthDialog('Belge ve arşiv bölümüne erişmek için giriş yapın.');if(document.body.dataset.screen!=='research')show('research');return;}document.body.dataset.screen=view;document.querySelectorAll('[data-panel]').forEach(x=>x.hidden=x.dataset.panel!==view);document.querySelectorAll('[data-view]').forEach(x=>{const active=x.dataset.view===view;x.classList.toggle('active',active);if(active)x.setAttribute('aria-current','page');else x.removeAttribute('aria-current');});const [crumb,title,description]=titles[view];$('breadcrumb').textContent=crumb;$('page-title').textContent=title;$('page-description').textContent=description;location.hash=view;renderLiveActivityBanner();if(view==='archive-ops'&&typeof refreshArchiveOperations==='function'){refreshArchiveOperations().catch(()=>{});}if(view==='jobs'&&typeof refreshJobs==='function'){refreshJobs().catch(()=>{});refreshJobsModelPreview().catch(()=>{});}if(view==='hardware'&&typeof refreshHardwareAndCompute==='function'){refreshHardwareAndCompute(false).catch(()=>{});}}
 const health={healthy:'Sağlıklı',partial_ocr:'OCR gerekli',empty:'Boş',corrupted:'Bozuk',encrypted:'Şifreli',unsupported:'Desteklenmiyor',access_denied:'Erişim yok'};
 const confidentiality={internal:'Kurum içi',public:'Açık',confidential:'Gizli'};
 function cell(text){const td=document.createElement('td');td.textContent=text;return td;}
@@ -747,9 +1952,9 @@ function formatJobSpeed(speedVal){
 }
 function scheduleJobsPoll(delayMs){
  if(jobsState.timerId){clearTimeout(jobsState.timerId);jobsState.timerId=null;}
- if(document.hidden||liveStreamState.connected)return;
+ if(document.hidden||liveStreamState.connected||!canAccessArchive())return;
  jobsState.timerId=setTimeout(()=>{
-  if(!document.hidden&&!liveStreamState.connected){
+  if(!document.hidden&&!liveStreamState.connected&&canAccessArchive()){
    const screen=document.body.dataset.screen;
    if(screen==='jobs'||jobsState.wasRunning){
     refreshJobs().catch(()=>{});
@@ -1140,7 +2345,7 @@ function syncScanComputeSelects(compute){
  if(embSel&&compute.embedding_device)embSel.value=compute.embedding_device;
  if(pdfSel&&compute.pdf_backend)pdfSel.value=compute.pdf_backend;
 }
-async function refresh(){if(state.busy)return;state.busy=true;const refreshBtn=$('refresh');refreshBtn.disabled=true;const connEl=$('connection');try{const [status,docs]=await Promise.all([api('/api/status'),api('/api/archive/documents')]);state.documents=docs;document.querySelectorAll('[data-stat]').forEach(el=>el.textContent=number(status.catalog[el.dataset.stat]));$('ollama-status').textContent=status.ollama_online?`Bağlı (${status.research_model||'yerel'})`:'Çevrimdışı';syncLocalModelUI(status);syncScanComputeSelects(status.compute);const cp=status.cloud_provider||{};const backendNames={antigravity_cli:'Antigravity CLI',gemini_rest_api:'Gemini REST API',none:'Hazır değil'};const cpLabel=backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';const fullUnrestricted=Boolean(status.allow_cloud_for_confidential&&status.allow_cloud_for_internal);const permScope=fullUnrestricted?'Tam yetkili (Gizlilik kısıtı yok)':(status.allow_cloud_for_confidential?'Tam izinli (Kurum içi + Gizli)':'Kurum içi izinli');$('cloud-policy-detail').textContent=fullUnrestricted?'Gizlilik kısıtlaması kapalı: Yerel ve bulut modeller arşivdeki tüm belge, tablo ve içerikleri eksiksiz işleyebilir.':status.allow_cloud_for_internal?'Kurum içi içerik için bulut aktarımı açık. Gizli belgeler ve tespit edilen kişisel veriler yerel modele yönlendirilir.':'Kurum içi ve gizli içerik için bulut aktarımı kapalı. Açık belgeler, seçtiğiniz yönteme göre bulutta işlenebilir.';$('cloud-status').textContent=status.allow_cloud_for_internal?(cp.ready?`${cpLabel} · ${permScope}`:`${permScope} · Sağlayıcı yok`):(cp.ready?`Kapalı (${cpLabel} hazır)`:'Kapalı (yalnız yerel)');const searchBackendEl=$('search-backend');if(searchBackendEl)searchBackendEl.textContent=status.vector_backend||'SQLite + FTS5';const vv=status.vector_verification||null;const vectorNoteEl=$('vector-note');if(vectorNoteEl)vectorNoteEl.textContent=(vv&&vv.status_code==='activation_pending')?`${vv.status_label||'Etkinleştirme bekleniyor'} · ${status.embedding_model||'vektör'} sürümü arka planda otomatik yeniden denenecek.`:((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) aktif · Embedding: ${status.embedding_model||'bilinmiyor'} (${status.embedding_ready?'hazır':'yedek hash'})`:'Qdrant devre dışı; SQLite + FTS5 kullanılıyor.');const qdrantPilotEl=$('qdrant-pilot-status');if(qdrantPilotEl)qdrantPilotEl.textContent=(vv&&vv.status_code==='activation_pending')?(vv.status_label||'Etkinleştirme bekleniyor'):((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) + ${status.embedding_model||'embedding'} aktif`:'Qdrant bekleniyor');const relCountEl=$('relations-count');if(relCountEl)relCountEl.textContent=number(status.catalog.total_relations);const allowedRootsEl=$('allowed-roots');allowedRootsEl.replaceChildren();for(const path of status.allowed_roots){const li=document.createElement('li');li.textContent=path;allowedRootsEl.append(li);}const unrestrictedPaths=Boolean(status.allow_unrestricted_paths);const rootsNoteEl=$('allowed-roots-note');if(rootsNoteEl)rootsNoteEl.textContent=unrestrictedPaths?'Tam erişim etkin: Seçtiğiniz tüm yerel ve ağ klasörleri taranabilir; taranan klasörler otomatik izleme listesine eklenir.':'Arşiv taraması bu klasörlerle sınırlıdır.';const scanNoteEl=$('scan-path-note');if(scanNoteEl)scanNoteEl.textContent=unrestrictedPaths?'Seçtiğiniz tüm yerel klasörler ve UNC ağ yolları taranabilir. Tarama arka planda sürer; ilerlemeyi bu ekrandan veya Arşiv işlemleri sekmesinden canlı izleyebilirsiniz.':'Yalnızca yapılandırmada izin verilen kökler taranabilir. Tarama arka planda sürer ve Arşiv işlemleri ekranından canlı izlenir.';const analysisDocEl=$('analysis-doc');const selected=analysisDocEl.value;analysisDocEl.replaceChildren(new Option('Belge seçin',''));docs.filter(d=>d.category==='excel').forEach(d=>analysisDocEl.append(new Option(`${d.file_name} (#${d.id})`,String(d.id))));analysisDocEl.value=selected;if(analysisDocEl.value)await loadAnalyticsTables(analysisDocEl.value);renderDocuments();await refreshJobs();connEl.textContent='Sistem bağlı';connEl.dataset.state='connected';$('updated-at').textContent='Son güncelleme '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});}catch(error){connEl.textContent='Bağlantı hatası';connEl.dataset.state='error';notice(error.message,true);}finally{state.busy=false;refreshBtn.disabled=false;}}
+async function refresh(){if(state.busy)return;state.busy=true;const refreshBtn=$('refresh');refreshBtn.disabled=true;const connEl=$('connection');try{const [status,docs]=await Promise.all([api('/api/status'),api('/api/archive/documents')]);state.documents=docs;document.querySelectorAll('[data-stat]').forEach(el=>el.textContent=number(status.catalog[el.dataset.stat]));$('ollama-status').textContent=status.ollama_online?`Bağlı (${status.research_model||'yerel'})`:'Çevrimdışı';syncLocalModelUI(status);syncScanComputeSelects(status.compute);const cp=status.cloud_provider||{};const backendNames={antigravity_cli:'Komut Satırı',gemini_rest_api:'Doğrudan API',none:'Hazır değil'};const cpLabel=backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';const fullUnrestricted=Boolean(status.allow_cloud_for_confidential&&status.allow_cloud_for_internal);const permScope=fullUnrestricted?'Tam yetkili (Gizlilik kısıtı yok)':(status.allow_cloud_for_confidential?'Tam izinli (Kurum içi + Gizli)':'Kurum içi izinli');$('cloud-policy-detail').textContent=fullUnrestricted?'Gizlilik kısıtlaması kapalı: Yerel ve bulut modeller arşivdeki tüm belge, tablo ve içerikleri eksiksiz işleyebilir.':status.allow_cloud_for_internal?'Kurum içi içerik için bulut aktarımı açık. Gizli belgeler ve tespit edilen kişisel veriler yerel modele yönlendirilir.':'Kurum içi ve gizli içerik için bulut aktarımı kapalı. Açık belgeler, seçtiğiniz yönteme göre bulutta işlenebilir.';$('cloud-status').textContent=status.allow_cloud_for_internal?(cp.ready?`${cpLabel} · ${permScope}`:`${permScope} · Sağlayıcı yok`):(cp.ready?`Kapalı (${cpLabel} hazır)`:'Kapalı (yalnız yerel)');const searchBackendEl=$('search-backend');if(searchBackendEl)searchBackendEl.textContent=status.vector_backend||'Yerel Arama Dizini';const vv=status.vector_verification||null;const vectorNoteEl=$('vector-note');if(vectorNoteEl)vectorNoteEl.textContent=(vv&&vv.status_code==='activation_pending')?`${vv.status_label||'Etkinleştirme bekleniyor'} · ${status.embedding_model||'vektör'} sürümü arka planda otomatik yeniden denenecek.`:((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) aktif · Vektörleştirme: ${status.embedding_model||'bilinmiyor'} (${status.embedding_ready?'hazır':'yedek özet'})`:'Vektör deposu devre dışı; yerel arama dizini kullanılıyor.');const qdrantPilotEl=$('qdrant-pilot-status');if(qdrantPilotEl)qdrantPilotEl.textContent=(vv&&vv.status_code==='activation_pending')?(vv.status_label||'Etkinleştirme bekleniyor'):((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) + ${status.embedding_model||'vektörleştirme'} aktif`:'Vektör deposu bekleniyor');const relCountEl=$('relations-count');if(relCountEl)relCountEl.textContent=number(status.catalog.total_relations);const allowedRootsEl=$('allowed-roots');allowedRootsEl.replaceChildren();for(const path of status.allowed_roots){const li=document.createElement('li');li.textContent=path;allowedRootsEl.append(li);}const unrestrictedPaths=Boolean(status.allow_unrestricted_paths);const rootsNoteEl=$('allowed-roots-note');if(rootsNoteEl)rootsNoteEl.textContent=unrestrictedPaths?'Tam erişim etkin: Seçtiğiniz tüm yerel ve ağ klasörleri taranabilir; taranan klasörler otomatik izleme listesine eklenir.':'Arşiv taraması bu klasörlerle sınırlıdır.';const scanNoteEl=$('scan-path-note');if(scanNoteEl)scanNoteEl.textContent=unrestrictedPaths?'Seçtiğiniz tüm yerel klasörler ve ağ yolları taranabilir. Tarama arka planda sürer; ilerlemeyi bu ekrandan veya Arşiv işlemleri sekmesinden canlı izleyebilirsiniz.':'Yalnızca yapılandırmada izin verilen kökler taranabilir. Tarama arka planda sürer ve Arşiv işlemleri ekranından canlı izlenir.';const analysisDocEl=$('analysis-doc');const selected=analysisDocEl.value;analysisDocEl.replaceChildren(new Option('Belge seçin',''));docs.filter(d=>d.category==='excel').forEach(d=>analysisDocEl.append(new Option(`${d.file_name} (#${d.id})`,String(d.id))));analysisDocEl.value=selected;if(analysisDocEl.value)await loadAnalyticsTables(analysisDocEl.value);renderDocuments();await refreshJobs();connEl.textContent='Sistem bağlı';connEl.dataset.state='connected';$('updated-at').textContent='Son güncelleme '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});}catch(error){connEl.textContent='Bağlantı hatası';connEl.dataset.state='error';notice(error.message,true);}finally{state.busy=false;refreshBtn.disabled=false;}}
 function renderSources(sources){$('studio-sources').hidden=!sources.length;$('source-count').textContent=String(sources.length);const sourcesEl=$('sources');sourcesEl.replaceChildren();if(!sources.length){sourcesEl.textContent='Bu yanıt için kaynak bulunamadı.';return;}sources.forEach((s,i)=>{const item=document.createElement('div');item.className='source-item';const title=document.createElement('strong');const kind=s.source_type==='web'?'[Web] ':'[Arşiv] ';title.textContent=`${i+1}. ${kind}${s.file_name||s.title||'Kaynak'}`;const location=document.createElement('p');location.textContent=[s.page_number?`Sayfa ${s.page_number}`:'',s.section_title||s.title||'',s.cell_address?`Hücre ${s.cell_address}`:'',s.chunk_index!=null?`Parça ${s.chunk_index}`:'',s.version_id!=null?`Sürüm #${s.version_id}`:'',s.sha256?`SHA ${String(s.sha256).slice(0,8)}`:''].filter(Boolean).join(' · ')||'Konum bilgisi verilmedi';const path=document.createElement('p');path.textContent=s.file_path||s.url||'';item.append(title,location,path);if(s.doc_id){const open=document.createElement('button');open.type='button';open.className='text-button';open.textContent='Kaynağı incele ↗';open.addEventListener('click',()=>openSource(s.doc_id,s.version_id!=null?s.version_id:null));item.append(open);}else if(s.url&&/^https?:\/\//i.test(s.url)){const link=document.createElement('a');link.className='text-button';link.href=s.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Web sayfasını aç ↗';item.append(link);}sourcesEl.append(item);});}
  async function streamNdjson(path,body,onEvent,{signal=null,firstEventTimeoutMs=45000,idleTimeoutMs=240000}={}){
   const internalController=new AbortController();
@@ -1914,6 +3119,11 @@ function renderOrgProfiles(){
  });
 }
 async function loadOrgProfiles(){
+ if(!canAccessArchive()){
+  state.orgProfiles=[];
+  renderOrgProfiles();
+  return;
+ }
  try{
   const list=await api('/api/org-profiles');
   state.orgProfiles=Array.isArray(list)?list:[];
@@ -1924,14 +3134,37 @@ const welcomeContent = document.querySelector('#answer .empty-state').cloneNode(
 function createEmptyStateEl(){
  return welcomeContent.cloneNode(true);
 }
-function createUserTurnEl(text, createdAt){
+function createUserTurnEl(text, createdAt, attachments=[]){
  const turn=document.createElement('div');turn.className='chat-turn user';
  const head=document.createElement('div');head.className='chat-turn-head';
  const who=document.createElement('span');who.textContent='Siz';
  const when=document.createElement('span');when.textContent=formatShortTime(createdAt);
  head.append(who,when);
- const body=document.createElement('div');body.className='chat-turn-user-text';body.textContent=text||'';
- turn.append(head,body);
+ turn.append(head);
+ const atts=Array.isArray(attachments)?attachments.filter(Boolean):[];
+ if(atts.length){
+  const list=document.createElement('div');list.className='user-attachments-list';
+  atts.forEach(att=>{
+   const chip=document.createElement('div');chip.className='user-att-chip';
+   const ext=document.createElement('span');ext.className='user-att-ext';
+   ext.textContent=formatFileExtBadge(att.file_name,att.extension);
+   const name=document.createElement('span');name.className='user-att-name';
+   name.textContent=att.file_name||'Ek dosya';
+   name.title=att.file_name||'Ek dosya';
+   chip.append(ext,name);
+   if(att.size_bytes!=null&&Number(att.size_bytes)>0){
+    const sz=document.createElement('small');sz.className='user-att-size';
+    sz.textContent=formatFileSizeTr(att.size_bytes);
+    chip.append(sz);
+   }
+   list.append(chip);
+  });
+  turn.append(list);
+ }
+ if(String(text||'').trim()||!atts.length){
+  const body=document.createElement('div');body.className='chat-turn-user-text';body.textContent=text||'';
+  turn.append(body);
+ }
  return turn;
 }
 function updateChatHeader(session){
@@ -1946,7 +3179,7 @@ function updateChatHeader(session){
   const tm=formatShortTime(session.updated_at);
   if(tm)parts.push(tm);
   metaEl.textContent=parts.join(' · ')||'Kalıcı sohbet oturumu';
-  if(renameBtn)renameBtn.hidden=false;
+  if(renameBtn)renameBtn.hidden=Boolean(session.is_read_only);
  }else{
   titleEl.textContent='Yeni sohbet';
   metaEl.textContent='Kalıcı kayıt · Sohbet seçin veya yeni soru yazın';
@@ -1967,6 +3200,14 @@ function scheduleAsyncTitleSync(sessionId){
    }
   }catch{}
  },1800);
+}
+function closeAllChatSessionMenus(exceptMenu=null){
+ document.querySelectorAll('#chat-sessions-list .chat-session-menu').forEach(menu=>{
+  if(menu===exceptMenu)return;
+  menu.hidden=true;
+  const moreBtn=menu.parentElement?.querySelector('.chat-more-btn');
+  if(moreBtn)moreBtn.setAttribute('aria-expanded','false');
+ });
 }
 function renderChatSessionsList(){
  const listEl=$('chat-sessions-list');
@@ -1991,17 +3232,72 @@ function renderChatSessionsList(){
   item.dataset.sessionId=s.id;
   const openBtn=document.createElement('button');openBtn.type='button';openBtn.className='chat-session-btn';
   const title=document.createElement('span');title.className='chat-session-title';title.textContent=s.title||'Yeni sohbet';
-  const sub=document.createElement('span');sub.className='chat-session-sub';
   const subParts=[formatShortTime(s.updated_at),s.message_count?`${s.message_count} mesaj`:''].filter(Boolean);
-  sub.textContent=subParts.join(' · ')||s.preview||s.last_preview||'Boş sohbet';
+  const subText=subParts.join(' · ')||s.preview||s.last_preview||'Boş sohbet';
+  openBtn.title=`${s.title||'Yeni sohbet'} — ${subText}`;
+  const sub=document.createElement('span');sub.className='chat-session-sub';
+  sub.textContent=subText;
   openBtn.append(title,sub);
-  openBtn.addEventListener('click',()=>openChatSession(s.id));
-  const delBtn=document.createElement('button');delBtn.type='button';delBtn.className='chat-delete-btn';
+  openBtn.addEventListener('click',()=>{closeAllChatSessionMenus();openChatSession(s.id);});
+
+  const moreBtn=document.createElement('button');moreBtn.type='button';moreBtn.className='chat-more-btn';
+  moreBtn.title='Sohbet seçenekleri';
+  moreBtn.setAttribute('aria-label',`${s.title||'Sohbet'} seçenekleri`);
+  moreBtn.setAttribute('aria-haspopup','menu');
+  moreBtn.setAttribute('aria-expanded','false');
+  moreBtn.append(createSvgIcon([
+   {tag:'circle',cx:12,cy:5,r:1.4,fill:'currentColor',stroke:'none'},
+   {tag:'circle',cx:12,cy:12,r:1.4,fill:'currentColor',stroke:'none'},
+   {tag:'circle',cx:12,cy:19,r:1.4,fill:'currentColor',stroke:'none'}
+  ],'0 0 24 24',16));
+
+  const menu=document.createElement('div');
+  menu.className='chat-session-menu';
+  menu.setAttribute('role','menu');
+  menu.hidden=true;
+
+  const renameBtn=document.createElement('button');
+  renameBtn.type='button';
+  renameBtn.className='chat-rename-btn';
+  renameBtn.setAttribute('role','menuitem');
+  renameBtn.textContent='Başlığı düzenle';
+  renameBtn.addEventListener('click',e=>{
+   e.stopPropagation();
+   closeAllChatSessionMenus();
+   renameChatSessionById(s.id,s.title||'Yeni sohbet');
+  });
+
+  const delBtn=document.createElement('button');
+  delBtn.type='button';
+  delBtn.className='chat-delete-btn';
+  delBtn.setAttribute('role','menuitem');
   delBtn.title='Sohbeti sil';
   delBtn.setAttribute('aria-label',`${s.title||'Sohbet'} oturumunu sil`);
-  delBtn.textContent='×';
-  delBtn.addEventListener('click',e=>{e.stopPropagation();deleteChatSession(s.id);});
-  item.append(openBtn,delBtn);
+  delBtn.textContent='Sohbeti sil';
+  delBtn.addEventListener('click',e=>{
+   e.stopPropagation();
+   closeAllChatSessionMenus();
+   deleteChatSession(s.id);
+  });
+
+  moreBtn.addEventListener('click',e=>{
+   e.stopPropagation();
+   const willOpen=menu.hidden;
+   closeAllChatSessionMenus(willOpen?menu:null);
+   menu.classList.remove('open-up');
+   menu.hidden=!willOpen;
+   moreBtn.setAttribute('aria-expanded',String(willOpen));
+   if(willOpen){
+    const listRect=listEl.getBoundingClientRect();
+    const menuRect=menu.getBoundingClientRect();
+    if(menuRect.bottom>listRect.bottom-4){
+     menu.classList.add('open-up');
+    }
+   }
+  });
+
+  menu.append(renameBtn,delBtn);
+  item.append(openBtn,moreBtn,menu);
   listEl.append(item);
  });
 }
@@ -2067,101 +3363,121 @@ async function syncPendingPersonTableTurn(session,taskId,thread,ans,fallbackQues
   });
  }catch{}
 }
+async function renderSessionIntoThread(session,{readOnly=false}={}){
+ if(!session)return;
+ const messages=Array.isArray(session.messages)?session.messages:[];
+ if(readOnly){
+  setActiveSessionId(null);
+  state.attachedFiles=[];
+  renderComposerAttachments();
+ }else{
+  setActiveSessionId(session.id);
+ }
+ updateChatHeader({...session,message_count:messages.length});
+ setInspectionMode(readOnly?{...session,is_read_only:true}:null);
+ renderChatSessionsList();
+ const thread=$('chat-thread'),ans=$('answer');
+ ans.className='answer';ans.replaceChildren();
+ const frag=document.createDocumentFragment();
+ let lastUserPrompt='',lastSources=[],lastAssistantMsg=null;
+ if(!messages.length){
+  ans.append(createEmptyStateEl());
+ }else{
+  messages.forEach(m=>{
+   if(m.role==='user'){
+    lastUserPrompt=m.content||'';
+    frag.append(createUserTurnEl(m.content,m.created_at,m.attachments||[]));
+   }else{
+    lastAssistantMsg=m;
+    const box=document.createElement('div');box.className='chat-turn assistant';
+    const cites=Array.isArray(m.citations)?m.citations:[];
+    if(cites.length)lastSources=cites;
+    renderCompletedAnswer({
+     question:lastUserPrompt||session.title||'Araştırma',
+     answer:m.content,
+     meta:m.meta||m.provider_used||'',
+     providerUsed:m.provider_used||'',
+     sources:cites,
+     notes:m.notes||[],
+     thinking:m.thinking||'',
+     executedScripts:m.executed_scripts||[],
+     fileExports:m.file_exports||[],
+     status:m.status||'completed',
+     coverage:m.coverage||{},
+     calculations:m.calculations||[],
+     warnings:m.warnings||[],
+     interactiveCards:Array.isArray(m.interactive_cards)?m.interactive_cards:[],
+     createdAt:m.created_at,
+     target:box,
+     updateSources:false
+    });
+    frag.append(box);
+   }
+  });
+ }
+ frag.append(ans);
+ thread.replaceChildren(frag);
+ renderSources(lastSources);
+ if(!readOnly){
+  const msgTaskId=lastAssistantMsg&&lastAssistantMsg.coverage&&lastAssistantMsg.coverage.resumable_person_table_task_id;
+  const storedPft=loadPendingPftTask();
+  const storedTaskId=(storedPft&&(!storedPft.sessionId||storedPft.sessionId===session.id))?storedPft.taskId:null;
+  const syncTaskId=msgTaskId||session.pending_person_table_task_id||storedTaskId;
+  if(syncTaskId){
+   await syncPendingPersonTableTurn(session,syncTaskId,thread,ans,lastUserPrompt||(storedPft&&storedPft.question)||'');
+  }
+ }
+}
 async function openChatSession(sessionId,{navigate=true}={}){
  if(state.chatBusy){notice('Yanıt tamamlanırken sohbet değiştirilemez.',true);return;}
  try{
   const session=await api(`/api/chats/${encodeURIComponent(sessionId)}`);
   if(navigate)show('research');
-  setActiveSessionId(session.id);
-  const messages=Array.isArray(session.messages)?session.messages:[];
-  updateChatHeader({...session,message_count:messages.length});
-  renderChatSessionsList();
-  const thread=$('chat-thread'),ans=$('answer');
-  ans.className='answer';ans.replaceChildren();
-  const frag=document.createDocumentFragment();
-  let lastUserPrompt='',lastSources=[],lastAssistantMsg=null;
-  if(!messages.length){
-   ans.append(createEmptyStateEl());
-  }else{
-   messages.forEach(m=>{
-    if(m.role==='user'){
-     lastUserPrompt=m.content||'';
-     frag.append(createUserTurnEl(m.content,m.created_at));
-    }else{
-     lastAssistantMsg=m;
-     const box=document.createElement('div');box.className='chat-turn assistant';
-     const cites=Array.isArray(m.citations)?m.citations:[];
-     if(cites.length)lastSources=cites;
-      renderCompletedAnswer({
-       question:lastUserPrompt||session.title||'Araştırma',
-       answer:m.content,
-       meta:m.meta||m.provider_used||'',
-       providerUsed:m.provider_used||'',
-       sources:cites,
-       notes:m.notes||[],
-       thinking:m.thinking||'',
-       executedScripts:m.executed_scripts||[],
-       fileExports:m.file_exports||[],
-       status:m.status||'completed',
-       coverage:m.coverage||{},
-       calculations:m.calculations||[],
-       warnings:m.warnings||[],
-       interactiveCards:Array.isArray(m.interactive_cards)?m.interactive_cards:[],
-       createdAt:m.created_at,
-       target:box,
-       updateSources:false
-      });
-      frag.append(box);
-     }
-    });
-   }
-   frag.append(ans);
-   thread.replaceChildren(frag);
-   renderSources(lastSources);
-   const msgTaskId=lastAssistantMsg&&lastAssistantMsg.coverage&&lastAssistantMsg.coverage.resumable_person_table_task_id;
-   const storedPft=loadPendingPftTask();
-   const storedTaskId=(storedPft&&(!storedPft.sessionId||storedPft.sessionId===session.id))?storedPft.taskId:null;
-   const syncTaskId=msgTaskId||session.pending_person_table_task_id||storedTaskId;
-   if(syncTaskId){
-    await syncPendingPersonTableTurn(session,syncTaskId,thread,ans,lastUserPrompt||(storedPft&&storedPft.question)||'');
-   }
+  await renderSessionIntoThread(session,{readOnly:Boolean(session.is_read_only)});
+ }catch(error){
+  notice(error.message,true);
+ }
+}
+function startNewChat({focus=true}={}){
+ if(state.chatBusy){notice('Devam eden yanıt tamamlanana kadar bekleyin.',true);return;}
+ setInspectionMode(null);
+ setActiveSessionId(null);
+ updateChatHeader(null);
+ state.attachedFiles=[];
+ renderComposerAttachments();
+ closeAttachPopover();
+ const ans=$('answer');
+ ans.className='answer';
+ ans.replaceChildren(createEmptyStateEl());
+ const threadEl=$('chat-thread');
+ if(threadEl)threadEl.replaceChildren(ans);
+ renderSources([]);
+ renderChatSessionsList();
+ const queryEl=$('query');
+ if(queryEl){
+  queryEl.style.height='';
+  updateComposerSubmitState();
+  if(focus)queryEl.focus();
+ }
+}
+ async function renameChatSessionById(sessionId, currentTitle=''){
+  if(!sessionId)return;
+  const next=window.prompt('Sohbet başlığını düzenleyin:',String(currentTitle||''));
+  if(next==null||!next.trim())return;
+  try{
+   const updated=await api(`/api/chats/${encodeURIComponent(sessionId)}/rename`,{title:next.trim()});
+   if(sessionId===state.activeSessionId)updateChatHeader(updated);
+   await loadChatSessions();
+   notice('Sohbet başlığı güncellendi.');
   }catch(error){
    notice(error.message,true);
-  }
- }
- function startNewChat({focus=true}={}){
-  if(state.chatBusy){notice('Devam eden yanıt tamamlanana kadar bekleyin.',true);return;}
-  setActiveSessionId(null);
-  updateChatHeader(null);
-  const ans=$('answer');
-  ans.className='answer';
-  ans.replaceChildren(createEmptyStateEl());
-  const threadEl=$('chat-thread');
-  if(threadEl)threadEl.replaceChildren(ans);
-  renderSources([]);
-  renderChatSessionsList();
-  const queryEl=$('query');
-  if(queryEl){
-   queryEl.style.height='';
-   const qFormEl=$('query-form');
-   if(qFormEl)qFormEl.classList.toggle('has-text',Boolean(queryEl.value.trim()));
-   if(focus)queryEl.focus();
   }
  }
  async function renameActiveChat(){
   if(!state.activeSessionId)return;
   const activeTitleEl=$('active-chat-title');
   const current=(activeTitleEl&&activeTitleEl.textContent)||'';
-  const next=window.prompt('Sohbet başlığını düzenleyin:',current);
-  if(next==null||!next.trim())return;
-  try{
-   const updated=await api(`/api/chats/${encodeURIComponent(state.activeSessionId)}/rename`,{title:next.trim()});
-   updateChatHeader(updated);
-   await loadChatSessions();
-   notice('Sohbet başlığı güncellendi.');
-  }catch(error){
-   notice(error.message,true);
-  }
+  await renameChatSessionById(state.activeSessionId,current);
  }
  const deletingChatIds=new Set();
  async function deleteChatSession(sessionId){
@@ -2746,8 +4062,18 @@ async function openChatSession(sessionId,{navigate=true}={}){
  async function submitQuery(event){
   event.preventDefault();
   if(state.chatBusy)return;
+  if(state.activeInspectionSession&&state.activeInspectionSession.is_read_only){
+   notice('İnceleme modunda salt okunur sohbete mesaj gönderilemez. Kendi sohbetlerinize dönün.',true);
+   return;
+  }
+  closeAttachPopover();
   const queryEl=$('query');
-  const q=queryEl.value.trim();if(!q)return;
+  const q=queryEl.value.trim();
+  const readyAtts=(state.attachedFiles||[]).filter(f=>f.status==='ready'&&f.attachment_id);
+  const hasUploading=(state.attachedFiles||[]).some(f=>f.status==='uploading');
+  if(hasUploading){notice('Dosya yüklemesi tamamlanana kadar bekleyin.',true);return;}
+  if(!q&&!readyAtts.length)return;
+  const sentAttachments=readyAtts.map(a=>({...a}));
   const qFormEl=$('query-form');
   const button=qFormEl.querySelector('button[type=submit]');
   const cancelBtn=$('query-cancel-btn');
@@ -2777,7 +4103,7 @@ async function openChatSession(sessionId,{navigate=true}={}){
   const cloud=choice==='@cloud';
   const mode=cloud?'assistant_cloud':'assistant';
   const selectedModel=cloud?state.cloudInfo?.model:(choice||state.activeModel||null);
-  const providerNames={local_qwen3:'Yerel model',cloud_gemini:'Bulut modeli (Gemini)',cloud_antigravity_cli:'Antigravity CLI',python_analytics:'Kaynak hücrelerle hesaplama',research_agent:'Kaynak araştırması',deterministic_analytics:'Kesin tablo analizi',knowledge_graph:'Bilgi grafı',official_document_workflow:'Resmî Belge Asistanı',general_pdf_workflow:'Belge Hazırlama Asistanı',bulk_research_pipeline:'Kanıtlı Toplu Araştırma',person_field_table_workflow:'Kaynaklı Alan Tablosu',extractive_fallback:'Model yanıtı alınamadı · Kaynak alıntıları',none:'Yeterli kanıt bulunamadı'};
+  const providerNames={local_qwen3:'Yerel model',cloud_gemini:'Bulut modeli (Gemini)',cloud_antigravity_cli:'Bulut Komut Satırı',python_analytics:'Kaynak hücrelerle hesaplama',research_agent:'Kaynak araştırması',deterministic_analytics:'Kesin tablo analizi',knowledge_graph:'Bilgi grafı',official_document_workflow:'Resmî Belge Asistanı',general_pdf_workflow:'Belge Hazırlama Asistanı',bulk_research_pipeline:'Kanıtlı Toplu Araştırma',person_field_table_workflow:'Kaynaklı Alan Tablosu',extractive_fallback:'Model yanıtı alınamadı · Kaynak alıntıları',none:'Yeterli kanıt bulunamadı'};
   const thread=$('chat-thread'),ans=$('answer');
   let turnBox=null,streamedTextState='',latestSourcesState=[];
   try{
@@ -2788,9 +4114,11 @@ async function openChatSession(sessionId,{navigate=true}={}){
    const prevTurn=ans.querySelector('.chat-turn.assistant');
    if(prevTurn)thread.insertBefore(prevTurn,ans);
    ans.replaceChildren();
-   thread.insertBefore(createUserTurnEl(q,new Date().toISOString()),ans);
+   thread.insertBefore(createUserTurnEl(q,new Date().toISOString(),sentAttachments),ans);
    queryEl.value='';
    queryEl.style.height='';
+   state.attachedFiles=(state.attachedFiles||[]).filter(f=>f.status==='uploading');
+   renderComposerAttachments();
    if(qFormEl)qFormEl.classList.remove('has-text');
    turnBox=document.createElement('div');turnBox.className='chat-turn assistant';
    ans.append(turnBox);
@@ -2799,7 +4127,10 @@ async function openChatSession(sessionId,{navigate=true}={}){
    turnBox.scrollIntoView({block:'nearest'});
    {
     const endpoint='/api/assistant/stream';
-    const payload={question:q,prefer_cloud:cloud,session_id:state.activeSessionId};
+    const payload={question:q,prefer_cloud:cloud,session_id:state.activeSessionId,allow_archive_search:canAccessArchive()};
+    if(sentAttachments.length){
+     payload.attachment_ids=sentAttachments.map(a=>a.attachment_id);
+    }
     if(!cloud){
      if(selectedModel)payload.local_model=selectedModel;
      payload.think_mode=$('chat-think-toggle').checked;
@@ -2964,7 +4295,7 @@ async function openChatSession(sessionId,{navigate=true}={}){
    resetActiveQueryTracking();
    state.chatBusy=false;
    button.hidden=false;
-   button.disabled=false;
+   updateComposerSubmitState();
    ans.setAttribute('aria-busy','false');
   }
   if(pendingReconnect&&pendingReconnect.taskId&&pendingReconnect.host){
@@ -2985,26 +4316,158 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  $('chat-think-toggle').addEventListener('change',event=>{
   state.chatThinkPreference=event.target.checked;
   try{localStorage.setItem('iz_chat_think',String(state.chatThinkPreference));}catch{}
+  updateStudioModelDisplay();
+  const pop=$('model-picker-popover');
+  if(pop&&!pop.hidden)renderModelPickerPopover();
  });
  $('local-model-select').addEventListener('change',event=>{
-  syncChatThinkControl();
   state.modelChoice=event.target.value;
   try{localStorage.setItem('iz_chat_model',state.modelChoice);}catch{}
+  syncChatThinkControl();
+ });
+ const studioModelTrigger=$('studio-model-trigger');
+ if(studioModelTrigger)studioModelTrigger.addEventListener('click',e=>{e.stopPropagation();toggleModelPicker();});
+ const drawerSearchToggle=$('drawer-search-toggle');
+ if(drawerSearchToggle)drawerSearchToggle.addEventListener('click',()=>{
+  const wm=$('workspace-menu');
+  if(!wm)return;
+  const opened=wm.classList.toggle('is-search-open');
+  drawerSearchToggle.setAttribute('aria-expanded',String(opened));
+  const cf=$('chat-filter');
+  if(opened&&cf){requestAnimationFrame(()=>{try{cf.focus();}catch{}});}
+ });
+ const openSettingsSheet=()=>{
+  closeModelPicker();
+  closeAttachPopover();
+  closeAllChatSessionMenus();
+  const wm=$('workspace-menu');
+  if(wm&&wm.open)wm.close();
+  const sheet=$('settings-sheet');
+  if(sheet&&!sheet.open)sheet.showModal();
+ };
+ const openSettingsBtn=$('open-settings-sheet-btn'),topbarSettingsBtn=$('topbar-settings-btn');
+ const sidebarProfileBtn=$('sidebar-profile-btn'),settingsAccountBtn=$('settings-account-btn'),settingsAdminBtn=$('settings-admin-btn');
+ const openAccountTrigger=()=>{if(isAuthenticatedUser())openProfileDialog();else openAuthDialog();};
+ if(openSettingsBtn)openSettingsBtn.addEventListener('click',openSettingsSheet);
+ if(topbarSettingsBtn)topbarSettingsBtn.addEventListener('click',openAccountTrigger);
+ const settingsSheet=$('settings-sheet'),settingsClose=$('settings-sheet-close'),themeToggleBtn=$('theme-toggle-btn');
+ if(settingsClose)settingsClose.addEventListener('click',()=>{if(settingsSheet&&settingsSheet.open)settingsSheet.close();});
+ if(settingsSheet)settingsSheet.addEventListener('click',event=>{
+  if(event.target===settingsSheet||event.target.closest('[data-view], [data-open-model-manager], #install-app, #settings-account-btn, #settings-admin-btn')){
+   settingsSheet.close();
+  }
+ });
+ if(sidebarProfileBtn)sidebarProfileBtn.addEventListener('click',openAccountTrigger);
+ if(settingsAccountBtn)settingsAccountBtn.addEventListener('click',openAccountTrigger);
+ if(settingsAdminBtn)settingsAdminBtn.addEventListener('click',()=>{openAdminDialog('users').catch(()=>{});});
+ const inspectionExitBtn=$('chat-inspection-exit-btn');
+ if(inspectionExitBtn)inspectionExitBtn.addEventListener('click',async()=>{
+  setInspectionMode(null);
+  startNewChat({focus:true});
+  await loadChatSessions({restoreActive:false}).catch(()=>{});
+ });
+ const authCloseBtn=$('auth-close-btn'),authForm=$('auth-login-form');
+ if(authCloseBtn)authCloseBtn.addEventListener('click',closeAuthDialog);
+ if(authForm)authForm.addEventListener('submit',handleAuthLoginSubmit);
+ const profileCloseBtn=$('profile-close-btn'),profileOpenAdminBtn=$('profile-open-admin-btn'),profilePwForm=$('profile-password-form'),profileLogoutBtn=$('profile-logout-btn');
+ if(profileCloseBtn)profileCloseBtn.addEventListener('click',closeProfileDialog);
+ if(profileOpenAdminBtn)profileOpenAdminBtn.addEventListener('click',()=>{openAdminDialog('users').catch(()=>{});});
+ if(profilePwForm)profilePwForm.addEventListener('submit',handleProfilePasswordSubmit);
+ if(profileLogoutBtn)profileLogoutBtn.addEventListener('click',handleLogoutClick);
+ const adminCloseBtn=$('admin-close-btn'),adminTabUsers=$('admin-tab-users-btn'),adminTabChats=$('admin-tab-chats-btn');
+ const adminCreateForm=$('admin-create-user-form'),adminUsersRefresh=$('admin-users-refresh-btn');
+ const adminChatsSearch=$('admin-chats-search'),adminChatsFilter=$('admin-chats-user-filter'),adminChatsRefresh=$('admin-chats-refresh-btn');
+ if(adminCloseBtn)adminCloseBtn.addEventListener('click',()=>{const d=$('admin-dialog');if(d&&d.open)d.close();});
+ if(adminTabUsers)adminTabUsers.addEventListener('click',()=>{switchAdminTab('users');loadAdminUsers().catch(()=>{});});
+ if(adminTabChats)adminTabChats.addEventListener('click',()=>{switchAdminTab('chats');loadAdminChats().catch(()=>{});});
+ if(adminCreateForm)adminCreateForm.addEventListener('submit',handleAdminCreateUserSubmit);
+ if(adminUsersRefresh)adminUsersRefresh.addEventListener('click',()=>{loadAdminUsers().catch(err=>notice(err.message,true));});
+ let adminChatSearchTimer=null;
+ if(adminChatsSearch)adminChatsSearch.addEventListener('input',()=>{
+  if(adminChatSearchTimer)clearTimeout(adminChatSearchTimer);
+  adminChatSearchTimer=setTimeout(()=>{loadAdminChats().catch(()=>{});},220);
+ });
+ if(adminChatsFilter)adminChatsFilter.addEventListener('change',()=>{loadAdminChats().catch(()=>{});});
+ if(adminChatsRefresh)adminChatsRefresh.addEventListener('click',()=>{loadAdminChats().catch(err=>notice(err.message,true));});
+ if(themeToggleBtn)themeToggleBtn.addEventListener('click',()=>{
+  const next=state.uiTheme==='obsidian'?'cosmic':'obsidian';
+  applyUiTheme(next);
+  notice(next==='obsidian'?'Tema: Saf Siyah':'Tema: Kozmik Mavi');
  });
  const syncComposerBox=()=>{
   queryInput.style.height='auto';
   const nextH=Math.min(180,Math.max(26,queryInput.scrollHeight));
   queryInput.style.height=nextH+'px';
   queryInput.style.overflowY=queryInput.scrollHeight>180?'auto':'hidden';
-  queryForm.classList.toggle('has-text',Boolean(queryInput.value.trim()));
+  updateComposerSubmitState();
  };
  queryInput.addEventListener('input',syncComposerBox);
  queryInput.addEventListener('keydown',e=>{
   if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){
    e.preventDefault();
-   if(queryInput.value.trim())queryForm.requestSubmit();
+   const readyAtts=(state.attachedFiles||[]).filter(f=>f.status==='ready'&&f.attachment_id);
+   const hasUploading=(state.attachedFiles||[]).some(f=>f.status==='uploading');
+   if(!hasUploading&&(queryInput.value.trim()||readyAtts.length>0))queryForm.requestSubmit();
   }
  });
+ queryInput.addEventListener('paste',e=>{
+  const files=e.clipboardData&&e.clipboardData.files;
+  if(files&&files.length){
+   e.preventDefault();
+   uploadChatFiles(files);
+  }
+ });
+ const attachTrigger=$('composer-attach-trigger'),attachPop=$('composer-attach-popover'),attachFilesBtn=$('attach-files-btn'),chatFileInput=$('chat-file-input');
+ if(attachTrigger)attachTrigger.addEventListener('click',e=>{e.stopPropagation();toggleAttachPopover();});
+ if(attachFilesBtn&&chatFileInput)attachFilesBtn.addEventListener('click',e=>{e.stopPropagation();closeAttachPopover();chatFileInput.value='';chatFileInput.click();});
+ if(chatFileInput)chatFileInput.addEventListener('change',e=>{const files=e.target.files;if(files&&files.length)uploadChatFiles(files);e.target.value='';});
+ if(attachPop)attachPop.querySelectorAll('[data-go]').forEach(btn=>btn.addEventListener('click',()=>closeAttachPopover()));
+ const researchPanel=document.querySelector('section[data-panel="research"]'),dropOverlay=$('chat-drop-overlay');
+ if(researchPanel&&dropOverlay){
+  let dragDepth=0;
+  const hasDraggedFiles=e=>!(state.activeInspectionSession&&state.activeInspectionSession.is_read_only)&&Boolean(e.dataTransfer&&Array.from(e.dataTransfer.types||[]).includes('Files'));
+  const setDropOverlay=visible=>{
+   dropOverlay.hidden=!visible;
+   researchPanel.classList.toggle('is-drag-over',visible);
+  };
+  researchPanel.addEventListener('dragenter',e=>{
+   if(!hasDraggedFiles(e))return;
+   e.preventDefault();
+   dragDepth+=1;
+   setDropOverlay(true);
+  });
+  researchPanel.addEventListener('dragover',e=>{
+   if(!hasDraggedFiles(e))return;
+   e.preventDefault();
+   if(e.dataTransfer)e.dataTransfer.dropEffect='copy';
+   setDropOverlay(true);
+  });
+  researchPanel.addEventListener('dragleave',e=>{
+   if(!hasDraggedFiles(e))return;
+   e.preventDefault();
+   dragDepth=Math.max(0,dragDepth-1);
+   if(dragDepth===0)setDropOverlay(false);
+  });
+  researchPanel.addEventListener('drop',e=>{
+   if(!hasDraggedFiles(e))return;
+   e.preventDefault();
+   dragDepth=0;
+   setDropOverlay(false);
+   if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length){
+    uploadChatFiles(e.dataTransfer.files);
+   }
+  });
+  window.addEventListener('dragover',e=>{
+   if(document.body.dataset.screen==='research'&&hasDraggedFiles(e))e.preventDefault();
+  });
+  window.addEventListener('drop',e=>{
+   if(document.body.dataset.screen==='research'&&hasDraggedFiles(e)){
+    e.preventDefault();
+    dragDepth=0;
+    setDropOverlay(false);
+   }
+  });
+ }
  syncComposerBox();
  $('doc-filter').addEventListener('input',()=>{state.page=0;renderDocuments();});$('problem-only').addEventListener('change',()=>{state.page=0;renderDocuments();});$('prev-page').addEventListener('click',()=>{state.page--;renderDocuments();});$('next-page').addEventListener('click',()=>{state.page++;renderDocuments();});
  const analysisDoc=$('analysis-doc'),analysisSheet=$('analysis-sheet');
@@ -3014,7 +4477,7 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  const jobsModelSel=$('jobs-model-select'),jobsThinkTgl=$('jobs-think-toggle');
  if(jobsModelSel)jobsModelSel.addEventListener('change',()=>applyJobsModelSettings({model:jobsModelSel.value}));
  if(jobsThinkTgl)jobsThinkTgl.addEventListener('change',()=>applyJobsModelSettings({thinkEnabled:jobsThinkTgl.checked}));
- document.querySelectorAll('[data-open-model-manager]').forEach(b=>b.addEventListener('click',openModelManager));
+ document.querySelectorAll('[data-open-model-manager]').forEach(b=>b.addEventListener('click',()=>{closeModelPicker();openModelManager();}));
  const modelMgrClose=$('model-manager-close'),modelMgrRefresh=$('model-manager-refresh-btn'),hfPullForm=$('hf-model-pull-form'),hfPullCancel=$('hf-model-pull-cancel-btn');
  const cloudForm=$('cloud-settings-form'),cloudClearKey=$('cloud-clear-key-btn'),cloudInstallCli=$('cloud-install-cli-btn'),cloudTestBtn=$('cloud-test-btn');
  if(modelMgrClose)modelMgrClose.addEventListener('click',closeModelManager);
@@ -3103,9 +4566,9 @@ const opsRunStatusLabels={
 };
 function scheduleArchiveOpsPoll(delayMs){
  if(opsState.timerId){clearTimeout(opsState.timerId);opsState.timerId=null;}
- if(document.hidden||liveStreamState.connected)return;
+ if(document.hidden||liveStreamState.connected||!canAccessArchive())return;
  opsState.timerId=setTimeout(()=>{
-  if(!document.hidden&&!liveStreamState.connected){
+  if(!document.hidden&&!liveStreamState.connected&&canAccessArchive()){
    const screen=document.body.dataset.screen;
    if(screen==='archive-ops'||opsState.wasActive){
     refreshArchiveOperations().catch(()=>{});
@@ -3534,7 +4997,7 @@ function handleLiveProgressEvent(ev){
  }
 }
 async function startLiveProgressStream(){
- if(document.hidden||liveStreamState.abortController)return;
+ if(document.hidden||liveStreamState.abortController||!canAccessArchive())return;
  if(liveStreamState.reconnectTimer){clearTimeout(liveStreamState.reconnectTimer);liveStreamState.reconnectTimer=null;}
  const controller=new AbortController();
  liveStreamState.abortController=controller;
@@ -3568,7 +5031,7 @@ async function startLiveProgressStream(){
    liveStreamState.abortController=null;
   }
   liveStreamState.connected=false;
-  if(!document.hidden&&!state.pageUnloading){
+  if(!document.hidden&&!state.pageUnloading&&canAccessArchive()){
    scheduleArchiveOpsPoll(opsState.wasActive?1500:5000);
    scheduleJobsPoll(jobsState.wasRunning?1200:6000);
    const waitMs=liveStreamState.retryMs;
@@ -3580,7 +5043,7 @@ async function startLiveProgressStream(){
 document.addEventListener('visibilitychange',()=>{
  if(document.hidden){
   stopLiveProgressStream();
- }else{
+ }else if(canAccessArchive()){
   startLiveProgressStream().catch(()=>{});
   const screen=document.body.dataset.screen;
   if(screen==='archive-ops'||opsState.wasActive){
@@ -3662,19 +5125,19 @@ async function resumeArchiveOperations(){
   const gpuVal=$('hw-gpu-val'),gpuSub=$('hw-gpu-sub');
   if(gpus.length){
    const g=gpus[0];
-   if(gpuVal)gpuVal.textContent=g.name||'NVIDIA GPU';
-   if(gpuSub)gpuSub.textContent=`VRAM: ${number(g.vram_free_mb||0)} / ${number(g.vram_total_mb||0)} MB · Sürücü: ${g.driver_version||'—'}`;
+   if(gpuVal)gpuVal.textContent=g.name||'Ekran Kartı';
+   if(gpuSub)gpuSub.textContent=`Bellek: ${number(g.vram_free_mb||0)} / ${number(g.vram_total_mb||0)} MB · Sürücü: ${g.driver_version||'—'}`;
   }else{
-   if(gpuVal)gpuVal.textContent='NVIDIA GPU algılanmadı';
-   if(gpuSub)gpuSub.textContent='GPU gerektiren işlemler CPU üzerinden çalıştırılır.';
+   if(gpuVal)gpuVal.textContent='Harici ekran kartı algılanmadı';
+   if(gpuSub)gpuSub.textContent='Ekran kartı gerektiren işlemler işlemci üzerinden çalıştırılır.';
   }
 
   const doc=hw.docling_env||{};
   const docVal=$('hw-docling-val'),docSub=$('hw-docling-sub');
-  if(docVal)docVal.textContent=doc.configured?(doc.cuda_available?'Docling · CUDA GPU Hazır':'Docling · CPU Modu'):'Docling ortamı bulunamadı';
+  if(docVal)docVal.textContent=doc.configured?(doc.cuda_available?'Belge Çözümleyici · Ekran Kartı Hazır':'Belge Çözümleyici · İşlemci Modu'):'Belge çözümleyici ortamı bulunamadı';
   if(docSub){
-   if(!doc.configured)docSub.textContent=doc.error||'work/phase012/docling-env kurulu değil.';
-   else docSub.textContent=`Torch ${doc.torch_version||'yok'} · CUDA: ${doc.cuda_available?'Evet':'Hayır'} · RapidOCR: ${doc.rapidocr_available?'Hazır':'Yok'}`;
+   if(!doc.configured)docSub.textContent=doc.error||'Belge çözümleme ortamı kurulu değil.';
+   else docSub.textContent=`Altyapı ${doc.torch_version||'yok'} · Ekran Kartı Desteği: ${doc.cuda_available?'Evet':'Hayır'} · Hızlı Metin Tanıma: ${doc.rapidocr_available?'Hazır':'Yok'}`;
   }
 
   const ol=hw.ollama||{};
@@ -3685,14 +5148,14 @@ async function resumeArchiveOperations(){
    if(running.length){
     olSub.textContent='Etkin: '+running.map(m=>`${m.name} (${m.processor||'—'})`).join(', ');
    }else{
-    olSub.textContent=ol.online?`Adres: ${ol.base_url||'yerel'} · Etkin yüklü model yok`:'Ollama servisi yanıt vermiyor.';
+    olSub.textContent=ol.online?`Adres: ${ol.base_url||'yerel'} · Etkin yüklü model yok`:'Yerel model servisi yanıt vermiyor.';
    }
   }
 
   const qd=hw.qdrant||{};
   const qdVal=$('hw-qdrant-val'),qdSub=$('hw-qdrant-sub');
-  if(qdVal)qdVal.textContent=qd.enabled?`Etkin (${qd.active_mode==='remote'?'Harici Sunucu CPU':'Gömülü Disk CPU'})`:'Devre dışı';
-  if(qdSub)qdSub.textContent=`Sunucu (${qd.server_url||'http://127.0.0.1:6333'}): ${qd.server_reachable?'Erişilebilir':'Kapalı'} · Docker: ${qd.docker_installed?'Var':'Yok'}`;
+  if(qdVal)qdVal.textContent=qd.enabled?`Etkin (${qd.active_mode==='remote'?'Harici Sunucu':'Yerel Depo'})`:'Devre dışı';
+  if(qdSub)qdSub.textContent=`Sunucu (${qd.server_url||'http://127.0.0.1:6333'}): ${qd.server_reachable?'Erişilebilir':'Kapalı'} · Kapsayıcı: ${qd.docker_installed?'Var':'Yok'}`;
 
   const listEl=$('compute-workloads-list');
   const qUrlWrap=$('compute-qdrant-url-wrap'),qUrlInput=$('compute-qdrant-url');
@@ -3804,7 +5267,7 @@ async function resumeArchiveOperations(){
  })();
 
  if(window.matchMedia('(max-width:720px)').matches)document.querySelector('.rail-history').open=false;
- show(location.hash.slice(1)||'research');loadChatSessions({restoreActive:true});refresh();loadOrgProfiles();if(!opsState.initialized)refreshArchiveOperations().catch(()=>{});startLiveProgressStream().catch(()=>{});
+ bootstrapApp().catch(()=>{});
 
 
 let sourceDocumentId=null,sourceRequest=0,activeSourceQuestionCtx=null;
@@ -3820,6 +5283,10 @@ function syncSourceQuestionBar(){
  }
 }
 async function openSource(docId,preferredVersionId=null,questionCtx=null){
+ if(!canAccessArchive()){
+  openAuthDialog('Belge içeriğini görüntülemek için giriş yapın.');
+  return;
+ }
  sourceDocumentId=docId;const token=++sourceRequest;
  activeSourceQuestionCtx=(questionCtx&&typeof questionCtx.onSelect==='function')?questionCtx:null;
  syncSourceQuestionBar();
@@ -4057,14 +5524,38 @@ $('today-label').textContent=new Intl.DateTimeFormat('tr-TR',{day:'numeric',mont
 
 
 const workspaceMenu = $('workspace-menu');
-$('workspace-menu-open').addEventListener('click', () => workspaceMenu.showModal());
-$('header-new-chat').addEventListener('click', () => {
- $('new-chat-btn').click();
- $('query').focus();
+$('workspace-menu-open').addEventListener('click', () => {
+ closeModelPicker();
+ closeAttachPopover();
+ closeAllChatSessionMenus();
+ workspaceMenu.showModal();
 });
 workspaceMenu.addEventListener('click', event => {
- if (event.target === workspaceMenu || event.target.closest('[data-view], #new-chat-btn, .chat-session-item, [data-open-model-manager], #install-app')) {
+ if (!event.target.closest('.chat-more-btn, .chat-session-menu')) {
+  closeAllChatSessionMenus();
+ }
+ if (event.target === workspaceMenu || event.target.closest('[data-view], #new-chat-btn, .chat-session-btn, [data-open-model-manager], #install-app, #sidebar-profile-btn')) {
   workspaceMenu.close();
+ }
+});
+document.addEventListener('click', event => {
+ const pop = $('model-picker-popover');
+ if (pop && !pop.hidden && !event.target.closest('.studio-model')) {
+  closeModelPicker();
+ }
+ const attachPop = $('composer-attach-popover');
+ if (attachPop && !attachPop.hidden && !event.target.closest('#composer-attach-wrap')) {
+  closeAttachPopover();
+ }
+ if (!event.target.closest('.chat-session-item')) {
+  closeAllChatSessionMenus();
+ }
+});
+document.addEventListener('keydown', event => {
+ if (event.key === 'Escape') {
+  closeModelPicker();
+  closeAttachPopover();
+  closeAllChatSessionMenus();
  }
 });
 document.querySelector('[data-panel="research"]').addEventListener('click', event => {

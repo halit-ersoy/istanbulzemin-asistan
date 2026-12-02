@@ -249,8 +249,14 @@ DEFAULT_ANTIGRAVITY_MODELS: tuple[str, ...] = (
     "Gemini 4 Hydrogen (Low)",
     "Gemini 4 Hydrogen (Medium)",
     "Gemini 4 Hydrogen (High)",
+    "Gemini 4 Hydrogen (XHigh)",
     "Gemini 4 Neon (Low)",
+    "Gemini 4 Neon (Medium)",
+    "Gemini 4 Neon (High)",
+    "Gemini 4 Neon (XHigh)",
     "Gemini 4 Carbon (Low)",
+    "Gemini 4 Carbon (Medium)",
+    "Gemini 4 Carbon (High)",
 )
 ANTIGRAVITY_INSTALL_PS1_URL = "https://antigravity.google/cli/install.ps1"
 ANTIGRAVITY_INSTALL_SH_URL = "https://antigravity.google/cli/install.sh"
