@@ -441,5 +441,143 @@ def test_cloud_install_antigravity_cli_endpoint_and_ui_presence(tmp_path: Path, 
         assert 'id="cloud-api-key-input"' in html
         assert 'id="cloud-install-cli-btn"' in html
         assert 'id="cloud-test-btn"' in html
+        assert 'gemini-3.5-flash-lite' in html
+        assert 'gemma-4-26b-a4b-it' in html
     finally:
         eng.close()
+
+
+def test_gemini_rest_defaults_gemma4_normalization_and_404_diagnostics(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("ISTANBULZEMIN_GEMINI_MODEL", raising=False)
+    monkeypatch.setattr(ProviderModel, "_resolve_antigravity_cli", lambda self: None)
+
+    # Eski anahtarsız cloud-settings.json (gemini-2.5-flash) otomatik gemini-3.5-flash-lite olur
+    legacy_cfg = tmp_path / "cloud-settings.json"
+    legacy_cfg.write_text(
+        json.dumps({"gemini_backend": "auto", "gemini_model": "gemini-2.5-flash", "agy_model": "Gemini 4 Hydrogen (Low)"}),
+        encoding="utf-8",
+    )
+
+    provider = ProviderModel(SecurityPolicy(), cloud_settings_path=legacy_cfg)
+    assert provider.gemini_model == "gemini-3.5-flash-lite"
+
+    settings = provider.get_cloud_settings(probe_cli=False)
+    for expected in (
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-3.6-flash",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
+        "gemma-4-26b-a4b-it",
+        "gemma-4-31b-it",
+    ):
+        assert expected in settings["rest_models"]
+
+    # models/ öneki çiftlenerek 404 üretmemeli
+    captured_urls: list[str] = []
+
+    def fake_post_ok(url, json=None, timeout=None, trust_env=None):
+        captured_urls.append(url)
+        req = httpx.Request("POST", url)
+        return httpx.Response(
+            200,
+            request=req,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "İç düşünce adımı"},
+                                {"text": "Gerçek yanıt"},
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr("httpx.post", fake_post_ok)
+    out = provider._dispatch_gemini("Merhaba", api_key="AIzaTest123456", model="models/gemma-4-26b-a4b-it")
+    assert out == "Gerçek yanıt"
+    assert "/v1beta/models/gemma-4-26b-a4b-it:generateContent" in captured_urls[-1]
+    assert "/models/models/" not in captured_urls[-1]
+
+    # 404 yanıtında Google hata detayı ve yönlendirme mesajı yakalanmalı
+    def fake_post_404(url, json=None, timeout=None, trust_env=None):
+        req = httpx.Request("POST", url)
+        return httpx.Response(
+            404,
+            request=req,
+            json={"error": {"code": 404, "message": "models/gemini-2.5-flash is not found for API version v1beta."}},
+        )
+
+    monkeypatch.setattr("httpx.post", fake_post_404)
+    res_404 = provider.test_cloud_connection(
+        gemini_api_key="AIzaDirectFormKey",
+        gemini_backend="rest",
+        gemini_model="gemini-2.5-flash",
+    )
+    assert res_404["ok"] is False
+    assert "404" in res_404["error"]
+    assert "is not found" in res_404["error"]
+    assert "gemini-3.5-flash-lite" in res_404["message"]
+
+
+def test_stream_gemini_api_gemma4_thought_parts_and_test_endpoint_overrides(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(ProviderModel, "_resolve_antigravity_cli", lambda self: None)
+
+    provider = ProviderModel(SecurityPolicy(), gemini_api_key="AIzaStreamKey", gemini_backend="rest", gemini_model="gemma-4-31b-it")
+
+    class _FakeStreamResp:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def iter_lines(self):
+            yield "data: " + json.dumps({"candidates": [{"content": {"parts": [{"thought": True, "text": "Düşünce"}]}}]})
+            yield "data: " + json.dumps({"candidates": [{"content": {"parts": [{"text": "Sonuç "}]}}]})
+            yield "data: " + json.dumps({"candidates": [{"content": {"parts": [{"text": "tamam."}], "role": "model"}, "finishReason": "STOP"}]})
+
+    monkeypatch.setattr("httpx.stream", lambda *a, **k: _FakeStreamResp())
+    events = list(provider.stream_gemini_api("Test"))
+    assert events[0] == {"type": "meta", "model": "gemma-4-31b-it", "num_ctx": 262144}
+    assert {"type": "thinking", "delta": "Düşünce"} in events
+    tokens = "".join(e["delta"] for e in events if e.get("type") == "token")
+    assert tokens == "Sonuç tamam."
+
+    # /api/models/cloud/test formdan gelen anahtar/model ile kaydetmeden de doğrulama yapabilmeli
+    db_path = tmp_path / "override_test.db"
+    eng = EngineModel(SecurityPolicy(allowed_roots=[], allow_cloud_for_internal=True), db_path=db_path)
+    try:
+        vm = MainViewModel(engine=eng)
+        client = TestClient(create_app(vm))
+
+        def fake_post(url, json=None, timeout=None, trust_env=None):
+            assert "gemini-3.5-flash-lite:generateContent?key=AIzaUnsavedKey99" in url
+            req = httpx.Request("POST", url)
+            return httpx.Response(200, request=req, json={"candidates": [{"content": {"parts": [{"text": "OK"}]}}]})
+
+        monkeypatch.setattr("httpx.post", fake_post)
+        res = client.post(
+            "/api/models/cloud/test",
+            json={
+                "gemini_api_key": "AIzaUnsavedKey99",
+                "gemini_backend": "rest",
+                "gemini_model": "models/gemini-3.5-flash-lite",
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["ok"] is True
+        assert "gemini-3.5-flash-lite" in body["message"]
+    finally:
+        eng.close()
+

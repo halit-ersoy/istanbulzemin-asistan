@@ -414,8 +414,30 @@ const CLOUD_THINKING_TIERS={
  High:{label:'Yüksek',pill:'Yüksek',sub:'Ayrıntılı analiz ve karşılaştırma'},
  XHigh:{label:'Çok Yüksek',pill:'Çok Yüksek',sub:'En kapsamlı düşünme düzeyi'}
 };
+const DEFAULT_CLOUD_REST_MODELS=[
+ 'gemini-3.5-flash-lite',
+ 'gemini-3.1-flash-lite',
+ 'gemini-3.8-flash',
+ 'gemini-4-hydrogen',
+ 'gemini-3.6-flash',
+ 'gemini-3-flash-preview',
+ 'gemini-2.5-flash-lite',
+ 'gemma-4-26b-a4b-it',
+ 'gemma-4-31b-it'
+];
+const CLOUD_REST_MODEL_HINTS={
+ 'gemini-3.5-flash-lite':{title:'Gemini 3.5 Flash-Lite',sub:'15/dk · 500/gün · Varsayılan sohbet ve e-posta'},
+ 'gemini-3.1-flash-lite':{title:'Gemini 3.1 Flash-Lite',sub:'15/dk · 500/gün · Günlük işler alternatifi'},
+ 'gemini-3.8-flash':{title:'Gemini 3.8 Flash',sub:'5/dk · 20/gün · Zor belge ve çok adımlı analiz'},
+ 'gemini-4-hydrogen':{title:'Gemini 4 Hydrogen',sub:'5/dk · 20/gün · Karmaşık araştırma soruları'},
+ 'gemini-3.6-flash':{title:'Gemini 3.6 Flash',sub:'5/dk · 20/gün · Ayrıntılı analiz alternatifi'},
+ 'gemini-3-flash-preview':{title:'Gemini 3 Flash Preview',sub:'5/dk · 20/gün · Önizleme modeli'},
+ 'gemini-2.5-flash-lite':{title:'Gemini 2.5 Flash-Lite',sub:'10/dk · 20/gün · Eski seçenek (2.5 erişimi)'},
+ 'gemma-4-26b-a4b-it':{title:'Gemma 4 26B A4B',sub:'16K giriş tokenı/dk · Kısa metin ve özet'},
+ 'gemma-4-31b-it':{title:'Gemma 4 31B',sub:'16K giriş tokenı/dk · Kısa metin ve özet'}
+};
 function parseCloudModelName(rawName){
- const name=String(rawName||'').trim();
+ const name=String(rawName||'').trim().replace(/^models\//i,'');
  const agyMatch=name.match(/^(Gemini\s+4\s+\w+)\s*\((Low|Medium|High|XHigh)\)$/i);
  if(agyMatch){
   const familyRaw=agyMatch[1].replace(/\s+/g,' ').trim();
@@ -424,8 +446,12 @@ function parseCloudModelName(rawName){
   const variantDisplay=family.replace(/^Gemini\s+/i,'').replace(/Hydrogen/i,'Hidrojen').replace(/Carbon/i,'Karbon');
   return {brand:'Gemini',variant:variantDisplay,family,tier:tierNorm,isAgy:true,raw:name};
  }
+ if(/^gemma-/i.test(name)){
+  const cleaned=name.replace(/^gemma-/i,'').replace(/-it$/i,'').replace(/-/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
+  return {brand:'Gemma',variant:cleaned,family:name,tier:null,isAgy:false,raw:name};
+ }
  if(/^gemini-/i.test(name)){
-  const cleaned=name.replace(/^gemini-/i,'').replace(/-/g,' ').replace(/\b\w/g,c=>c.toUpperCase()).replace(/\bFlash\b/i,'Hızlı').replace(/\bPro\b/i,'Gelişmiş');
+  const cleaned=name.replace(/^gemini-/i,'').replace(/-/g,' ').replace(/\b\w/g,c=>c.toUpperCase()).replace(/\bFlash\b/i,'Flash').replace(/\bLite\b/i,'Lite');
   return {brand:'Gemini',variant:cleaned,family:name,tier:null,isAgy:false,raw:name};
  }
  return {brand:name?'Bulut':'Gemini',variant:name||'Otomatik',family:name||'Gemini 4 Hydrogen',tier:null,isAgy:false,raw:name};
@@ -436,7 +462,7 @@ function getActiveModelSummary(){
  const isCloud=selectedVal==='@cloud';
  const cp=state.cloudInfo||{};
  if(isCloud){
-  const activeCloudStr=cp.active_backend==='gemini_rest_api'?(cp.gemini_model||cp.model||'gemini-2.5-flash'):(cp.agy_model||cp.model||'Gemini 4 Hydrogen (Low)');
+  const activeCloudStr=cp.active_backend==='gemini_rest_api'?(cp.gemini_model||cp.model||'gemini-3.5-flash-lite'):(cp.agy_model||cp.model||'Gemini 4 Hydrogen (Low)');
   const parsed=parseCloudModelName(activeCloudStr);
   const tierMeta=parsed.tier?CLOUD_THINKING_TIERS[parsed.tier]:null;
   return {
@@ -687,16 +713,19 @@ function renderModelPickerPopover(){
  };
 
  if(cloudReady&&activeBackend==='gemini_rest_api'){
-  const lbl=document.createElement('div');lbl.className='model-picker-section-label';lbl.textContent='Bulut Modelleri';
+  const lbl=document.createElement('div');lbl.className='model-picker-section-label';lbl.textContent='Bulut Modelleri (Doğrudan API)';
   listEl.append(lbl);
-  const restCandidates=['gemini-2.5-flash','gemini-2.5-pro','gemini-2.0-flash'];
+  const restCandidates=[...(Array.isArray(state.cloudRestModels)&&state.cloudRestModels.length?state.cloudRestModels:DEFAULT_CLOUD_REST_MODELS)];
   if(cp.gemini_model&&!restCandidates.includes(cp.gemini_model))restCandidates.unshift(cp.gemini_model);
   restCandidates.forEach(mName=>{
    const parsed=parseCloudModelName(mName);
+   const hint=CLOUD_REST_MODEL_HINTS[mName];
    const isCurrent=isCloudSelected&&(cp.gemini_model||cp.model)===mName;
+   const title=hint?hint.title:`${parsed.brand} ${parsed.variant}`;
+   const subBase=hint?hint.sub:'Doğrudan API modeli';
    listEl.append(makeOptionRow({
-    title:`Gemini ${parsed.variant}`,
-    sub:isCurrent?'Etkin bulut modeli':'Doğrudan API modeli',
+    title,
+    sub:isCurrent?`Etkin · ${subBase}`:subBase,
     active:isCurrent,
     onClick:()=>selectCloudModelAndTier(mName,{isRest:true})
    }));
@@ -977,8 +1006,25 @@ function renderCloudManagerState(data={}){
   agyModelIn.value=info.agy_model;
  }
  if(Array.isArray(data.rest_models)){
+  state.cloudRestModels=data.rest_models.map(m=>String(m));
   const dl=$('cloud-gemini-models-list');
-  if(dl){dl.replaceChildren(...data.rest_models.map(m=>{const o=document.createElement('option');o.value=String(m);return o;}));}
+  if(dl){
+   const catalogMap=new Map((Array.isArray(data.rest_model_catalog)?data.rest_model_catalog:[]).map(item=>[String(item.id||''),item]));
+   dl.replaceChildren(...data.rest_models.map(m=>{
+    const mid=String(m);
+    const o=document.createElement('option');
+    o.value=mid;
+    const cat=catalogMap.get(mid);
+    const hint=CLOUD_REST_MODEL_HINTS[mid];
+    if(cat){
+     const quota=cat.rpm&&cat.rpd?`${cat.rpm} dk / ${cat.rpd} gün`:(cat.tpm?`${Math.round(cat.tpm/1000)}K TPM`:'');
+     o.textContent=[quota,cat.role].filter(Boolean).join(' · ');
+    }else if(hint){
+     o.textContent=hint.sub;
+    }
+    return o;
+   }));
+  }
  }
  if(Array.isArray(data.agy_models)){
   const dl=$('cloud-agy-models-list');
@@ -1015,7 +1061,7 @@ async function handleCloudSettingsSubmit(event){
  try{
   const body={
    gemini_backend:backendSel?backendSel.value:'auto',
-   gemini_model:(gemModelIn?.value||'').trim()||'gemini-2.5-flash',
+   gemini_model:(gemModelIn?.value||'').trim()||'gemini-3.5-flash-lite',
    agy_model:(agyModelIn?.value||'').trim()||'Gemini 4 Hydrogen (Low)'
   };
   const rawKey=(apiKeyIn?.value||'').trim();
@@ -1074,10 +1120,22 @@ async function handleCloudInstallCli(){
 }
 async function handleCloudTestConnection(){
  const btn=$('cloud-test-btn');
+ const backendSel=$('cloud-backend-select');
+ const gemModelIn=$('cloud-gemini-model-input');
+ const agyModelIn=$('cloud-agy-model-input');
+ const apiKeyIn=$('cloud-api-key-input');
  if(btn)btn.disabled=true;
  setCloudFeedback('Bulut Gemini bağlantısı test ediliyor…');
  try{
-  const res=await api('/api/models/cloud/test',{});
+  const body={};
+  if(backendSel?.value)body.gemini_backend=backendSel.value;
+  const gemModel=(gemModelIn?.value||'').trim();
+  if(gemModel)body.gemini_model=gemModel;
+  const agyModel=(agyModelIn?.value||'').trim();
+  if(agyModel)body.agy_model=agyModel;
+  const rawKey=(apiKeyIn?.value||'').trim();
+  if(rawKey)body.gemini_api_key=rawKey;
+  const res=await api('/api/models/cloud/test',body);
   renderCloudManagerState(res);
   syncLocalModelUI(res);
   setCloudFeedback(res.message||(res.ok?'Bağlantı başarılı.':'Bağlantı başarısız.'),!res.ok);
@@ -6038,7 +6096,7 @@ function populateMailModelSelect(sel, { emptyLabel = 'Otomatik (Bulut → Yerel)
   const cloudGroup = document.createElement('optgroup');
   cloudGroup.label = 'Bulut Modelleri (Gemini)';
   const activeCloudModel = cp.active_backend === 'gemini_rest_api'
-   ? (cp.gemini_model || cp.model || 'gemini-2.5-flash')
+   ? (cp.gemini_model || cp.model || 'gemini-3.5-flash-lite')
    : (cp.agy_model || cp.model || 'Gemini 4 Hydrogen (Low)');
   cloudGroup.append(new Option(`Bulut · Etkin (${activeCloudModel})`, '@cloud'));
 
@@ -6047,11 +6105,11 @@ function populateMailModelSelect(sel, { emptyLabel = 'Otomatik (Bulut → Yerel)
    const clean = String(name || '').trim();
    if (clean && !cloudCandidates.includes(clean)) cloudCandidates.push(clean);
   };
-  const wantRest = Boolean(cp.rest_api_configured || cp.active_backend === 'gemini_rest_api' || (prevVal.startsWith('cloud:gemini-') && cp.rest_api_configured !== false));
+  const wantRest = Boolean(cp.rest_api_configured || cp.active_backend === 'gemini_rest_api' || ((prevVal.startsWith('cloud:gemini-') || prevVal.startsWith('cloud:gemma-')) && cp.rest_api_configured !== false));
   const wantAgy = Boolean(cp.antigravity_cli_available || cp.active_backend === 'antigravity_cli' || (prevVal.startsWith('cloud:Gemini ') && cp.antigravity_cli_available !== false));
   if (wantRest) {
    addCandidate(cp.gemini_model);
-   ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'].forEach(addCandidate);
+   (Array.isArray(state.cloudRestModels) && state.cloudRestModels.length ? state.cloudRestModels : DEFAULT_CLOUD_REST_MODELS).forEach(addCandidate);
    Array.from($('cloud-gemini-models-list')?.options || []).forEach(o => addCandidate(o.value));
   }
   if (wantAgy || !wantRest) {

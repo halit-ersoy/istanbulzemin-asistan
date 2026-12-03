@@ -242,9 +242,82 @@ class AnswerPayload:
 
 _VALID_GEMINI_BACKENDS = {"auto", "rest", "antigravity_cli"}
 DEFAULT_GEMINI_REST_MODELS: tuple[str, ...] = (
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash-lite",
+    "gemma-4-26b-a4b-it",
+    "gemma-4-31b-it",
+)
+GEMINI_REST_MODEL_CATALOG: tuple[dict[str, Any], ...] = (
+    {
+        "id": "gemini-3.5-flash-lite",
+        "label": "Gemini 3.5 Flash-Lite",
+        "rpm": 15,
+        "rpd": 500,
+        "role": "Varsayılan sohbet ve e-posta taslakları",
+    },
+    {
+        "id": "gemini-3.1-flash-lite",
+        "label": "Gemini 3.1 Flash-Lite",
+        "rpm": 15,
+        "rpd": 500,
+        "role": "Günlük işler için alternatif",
+    },
+    {
+        "id": "gemini-3.8-flash",
+        "label": "Gemini 3.8 Flash",
+        "rpm": 5,
+        "rpd": 20,
+        "role": "Zor belge karşılaştırmaları ve çok adımlı analiz",
+    },
+    {
+        "id": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen",
+        "rpm": 5,
+        "rpd": 20,
+        "role": "Az sayıdaki karmaşık araştırma sorusu",
+    },
+    {
+        "id": "gemini-3.6-flash",
+        "label": "Gemini 3.6 Flash",
+        "rpm": 5,
+        "rpd": 20,
+        "role": "Ayrıntılı analiz için alternatif",
+    },
+    {
+        "id": "gemini-3-flash-preview",
+        "label": "Gemini 3 Flash Preview",
+        "rpm": 5,
+        "rpd": 20,
+        "role": "Önizleme modeli olarak deneme",
+    },
+    {
+        "id": "gemini-2.5-flash-lite",
+        "label": "Gemini 2.5 Flash-Lite",
+        "rpm": 10,
+        "rpd": 20,
+        "role": "Eski seçenek (önceki Gemini 2.5 kullanımı gerektirir)",
+    },
+    {
+        "id": "gemma-4-26b-a4b-it",
+        "label": "Gemma 4 26B A4B",
+        "rpm": None,
+        "rpd": None,
+        "tpm": 16000,
+        "role": "Kısa sınıflandırma ve özetler (16K giriş tokenı/dk sınırı)",
+    },
+    {
+        "id": "gemma-4-31b-it",
+        "label": "Gemma 4 31B",
+        "rpm": None,
+        "rpd": None,
+        "tpm": 16000,
+        "role": "Kısa sınıflandırma ve özetler (16K giriş tokenı/dk sınırı)",
+    },
 )
 DEFAULT_ANTIGRAVITY_MODELS: tuple[str, ...] = (
     "Gemini 4 Hydrogen (Low)",
@@ -261,6 +334,18 @@ DEFAULT_ANTIGRAVITY_MODELS: tuple[str, ...] = (
 )
 ANTIGRAVITY_INSTALL_PS1_URL = "https://antigravity.google/cli/install.ps1"
 ANTIGRAVITY_INSTALL_SH_URL = "https://antigravity.google/cli/install.sh"
+
+
+def _normalize_gemini_rest_model(raw: Optional[str], default: str = "gemini-3.5-flash-lite") -> str:
+    clean = str(raw or "").strip()
+    if not clean:
+        return default
+    if clean.lower().startswith("models/"):
+        clean = clean[7:].strip()
+    for suffix in (":generateContent", ":streamGenerateContent"):
+        if clean.lower().endswith(suffix.lower()):
+            clean = clean[: -len(suffix)].strip()
+    return clean or default
 
 
 def _mask_secret_key(raw: Optional[str]) -> Optional[str]:
@@ -322,11 +407,14 @@ class ProviderModel:
         if raw_backend not in _VALID_GEMINI_BACKENDS:
             raise ValueError("Geçersiz Gemini arka ucu. İzin verilen değerler: auto, rest, antigravity_cli")
         self.gemini_backend = raw_backend
-        self.gemini_model = (
+        saved_model = str(saved_cloud.get("gemini_model") or "").strip()
+        if not saved_key and saved_model in {"gemini-2.5-flash", "gemini-2.0-flash"}:
+            saved_model = "gemini-3.5-flash-lite"
+        self.gemini_model = _normalize_gemini_rest_model(
             gemini_model
-            or str(saved_cloud.get("gemini_model") or "")
-            or os.getenv("ISTANBULZEMIN_GEMINI_MODEL", "gemini-2.5-flash")
-        ).strip()
+            or saved_model
+            or os.getenv("ISTANBULZEMIN_GEMINI_MODEL", "gemini-3.5-flash-lite")
+        )
         saved_agy_path = str(saved_cloud.get("agy_cli_path") or "").strip()
         self.agy_cli_path = (agy_cli_path or saved_agy_path or os.getenv("ISTANBULZEMIN_AGY_PATH") or "").strip() or None
         self.agy_model = (
@@ -552,6 +640,7 @@ class ProviderModel:
             **readiness,
             "cloud_provider": readiness,
             "rest_models": rest_choices,
+            "rest_model_catalog": [dict(item) for item in GEMINI_REST_MODEL_CATALOG],
             "agy_models": agy_choices,
             "cli_probe": cli_probe,
         }
@@ -574,7 +663,7 @@ class ProviderModel:
                     raise ValueError("Geçersiz Gemini arka ucu. İzin verilen değerler: auto, rest, antigravity_cli")
                 self.gemini_backend = clean_backend
             if gemini_model is not None:
-                clean_gm = gemini_model.strip()
+                clean_gm = _normalize_gemini_rest_model(gemini_model, default="")
                 if not clean_gm:
                     raise ValueError("Gemini REST model adı boş olamaz.")
                 self.gemini_model = clean_gm
@@ -770,24 +859,101 @@ class ProviderModel:
             "message": msg,
         }
 
-    def test_cloud_connection(self) -> dict[str, Any]:
+    @staticmethod
+    def _extract_gemini_rest_error(resp: httpx.Response, target_model: str, *, prefix: str = "REST") -> str:
+        detail = ""
+        try:
+            body = resp.json()
+            if isinstance(body, dict):
+                err_obj = body.get("error")
+                if isinstance(err_obj, dict):
+                    detail = str(err_obj.get("message") or "").strip()
+                elif err_obj:
+                    detail = str(err_obj).strip()
+        except Exception:
+            try:
+                detail = (resp.text or "").strip()
+            except Exception:
+                detail = ""
+        detail = " ".join(detail.split())[:220]
+        msg = f"{prefix} HTTP {resp.status_code}"
+        if detail:
+            msg += f": {detail}"
+        if resp.status_code == 404:
+            msg += f" — Seçili model ('{target_model}') bu API anahtarı için bulunamadı/kapalı; 'gemini-3.5-flash-lite' deneyin."
+        elif resp.status_code in {400, 403} and any(tok in detail.lower() for tok in ("api key", "api_key", "permission", "denied")):
+            msg += " — API anahtarını veya Google AI Studio proje izinlerini kontrol edin."
+        elif resp.status_code == 429:
+            msg += " — Dakikalık veya günlük ücretsiz kota aşıldı."
+        return msg
+
+    def test_cloud_connection(
+        self,
+        *,
+        gemini_api_key: Optional[str] = None,
+        gemini_backend: Optional[str] = None,
+        gemini_model: Optional[str] = None,
+        agy_model: Optional[str] = None,
+    ) -> dict[str, Any]:
         """Etkin Bulut Gemini arka ucuna kısa bir doğrulama isteği göndererek çalışmasını test eder."""
         import time
 
+        has_override = any(
+            v is not None and str(v).strip() != ""
+            for v in (gemini_api_key, gemini_backend, gemini_model, agy_model)
+        )
         readiness = self.cloud_readiness()
-        if not readiness.get("ready"):
-            return {
-                "ok": False,
-                "active_backend": "none",
-                "latency_ms": 0,
-                "error": "Etkin bulut sağlayıcısı yapılandırılmamış (API anahtarı veya agy.exe gerekli).",
-                "cloud_provider": readiness,
-                "message": "Önce Gemini API anahtarı girin veya Antigravity CLI kurun.",
-            }
-        started = time.perf_counter()
-        out = self._dispatch_gemini("Bağlantı doğrulaması: yalnızca tek kelime olarak OK yaz.")
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        updated = self.cloud_readiness()
+        if not has_override:
+            if not readiness.get("ready"):
+                return {
+                    "ok": False,
+                    "active_backend": "none",
+                    "latency_ms": 0,
+                    "error": "Etkin bulut sağlayıcısı yapılandırılmamış (API anahtarı veya agy.exe gerekli).",
+                    "cloud_provider": readiness,
+                    "message": "Önce Gemini API anahtarı girin veya Antigravity CLI kurun.",
+                }
+            started = time.perf_counter()
+            out = self._dispatch_gemini("Bağlantı doğrulaması: yalnızca tek kelime olarak OK yaz.")
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            updated = self.cloud_readiness()
+            tested_model = updated["model"]
+        else:
+            eff_backend = (gemini_backend or self.gemini_backend).strip().lower()
+            if eff_backend not in _VALID_GEMINI_BACKENDS:
+                raise ValueError("Geçersiz Gemini arka ucu. İzin verilen değerler: auto, rest, antigravity_cli")
+            eff_key = str(gemini_api_key or "").strip() or str(self.gemini_api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip()
+            eff_rest_model = _normalize_gemini_rest_model(gemini_model or self.gemini_model)
+            eff_agy_model = str(agy_model or self.agy_model).strip() or self.agy_model
+            agy_path = self._resolve_antigravity_cli()
+            if eff_backend == "rest":
+                eff_active = "gemini_rest_api" if eff_key else "none"
+            elif eff_backend == "antigravity_cli":
+                eff_active = "antigravity_cli" if agy_path else "none"
+            else:
+                eff_active = "gemini_rest_api" if eff_key else ("antigravity_cli" if agy_path else "none")
+            if eff_active == "none":
+                return {
+                    "ok": False,
+                    "active_backend": "none",
+                    "latency_ms": 0,
+                    "error": "Etkin bulut sağlayıcısı yapılandırılmamış (API anahtarı veya agy.exe gerekli).",
+                    "cloud_provider": readiness,
+                    "message": "Önce Gemini API anahtarı girin veya Antigravity CLI kurun.",
+                }
+            started = time.perf_counter()
+            self.last_cloud_backend = None
+            if eff_active == "gemini_rest_api":
+                out = self._call_gemini_rest("Bağlantı doğrulaması: yalnızca tek kelime olarak OK yaz.", key=eff_key, model=eff_rest_model)
+                tested_model = eff_rest_model
+            else:
+                out = self._call_antigravity_cli("Bağlantı doğrulaması: yalnızca tek kelime olarak OK yaz.", model=eff_agy_model)
+                tested_model = eff_agy_model
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            updated = self.cloud_readiness()
+            updated["active_backend"] = eff_active
+            updated["model"] = tested_model
+
         if out:
             backend = self.last_cloud_backend or updated["active_backend"]
             backend_lbl = "Gemini REST API" if backend == "gemini_rest_api" else "Antigravity CLI"
@@ -798,7 +964,7 @@ class ProviderModel:
                 "response_preview": out[:120],
                 "error": None,
                 "cloud_provider": updated,
-                "message": f"Bağlantı başarılı ({backend_lbl} · {updated['model']} · {latency_ms} ms).",
+                "message": f"Bağlantı başarılı ({backend_lbl} · {tested_model} · {latency_ms} ms).",
             }
         err = self.last_cloud_error or "Bulut sağlayıcısı yanıt vermedi."
         return {
@@ -812,7 +978,7 @@ class ProviderModel:
 
     def _call_gemini_rest(self, prompt: str, key: str, model: Optional[str] = None) -> Optional[str]:
         """Google Gemini API üzerinden (v1beta REST) cevap üretir."""
-        target_model = model or self.gemini_model
+        target_model = _normalize_gemini_rest_model(model or self.gemini_model)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={key}"
         try:
             resp = httpx.post(
@@ -827,12 +993,17 @@ class ProviderModel:
                 if candidates:
                     parts = candidates[0].get("content", {}).get("parts", [])
                     if parts:
-                        text = str(parts[0].get("text", "")).strip()
+                        non_thought = "".join(
+                            str(p.get("text") or "")
+                            for p in parts
+                            if not p.get("thought")
+                        ).strip()
+                        text = non_thought or "".join(str(p.get("text") or "") for p in parts).strip()
                         if text:
                             self.last_cloud_backend = "gemini_rest_api"
                             self.last_cloud_error = None
                             return text
-            self.last_cloud_error = f"REST HTTP {resp.status_code}"
+            self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
         except Exception as exc:
             self.last_cloud_error = f"REST hatası: {type(exc).__name__}"
         return None
@@ -940,8 +1111,10 @@ class ProviderModel:
 
         if clean_model:
             low_m = clean_model.lower()
-            if low_m.startswith("gemini-") and key and self.gemini_backend != "antigravity_cli":
-                return self._call_gemini_rest(prompt, key=key, model=clean_model)
+            if low_m.startswith(("gemini-", "gemma-", "models/gemini-", "models/gemma-")) and "(" not in clean_model:
+                norm_model = _normalize_gemini_rest_model(clean_model)
+                if key and self.gemini_backend != "antigravity_cli":
+                    return self._call_gemini_rest(prompt, key=key, model=norm_model)
             if (low_m.startswith("gemini ") or "(" in clean_model) and self.gemini_backend != "rest":
                 return self._call_antigravity_cli(prompt, model=clean_model)
 
@@ -1549,6 +1722,7 @@ class ProviderModel:
         api_key: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
         deadline: Optional[float] = None,
+        model: Optional[str] = None,
     ) -> Iterator[dict[str, Any]]:
         """Bulut Gemini yanıtını desteklenen arka uç üzerinden akışla (veya CLI fallback ile) üretir."""
         if cancel_event is not None and cancel_event.is_set():
@@ -1556,13 +1730,16 @@ class ProviderModel:
             return
         self.last_cloud_backend = None
         key = api_key or self.gemini_api_key or os.getenv("GEMINI_API_KEY")
+        rest_attempted = False
         if self.gemini_backend in {"auto", "rest"} and key:
-            target_model = self.gemini_model
+            rest_attempted = True
+            target_model = _normalize_gemini_rest_model(model or self.gemini_model)
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{target_model}:streamGenerateContent?alt=sse&key={key}"
             )
-            yield {"type": "meta", "model": target_model, "num_ctx": 1000000}
+            num_ctx = 262144 if target_model.lower().startswith("gemma-4-") else 1000000
+            yield {"type": "meta", "model": target_model, "num_ctx": num_ctx}
             timeout = min(60.0, max(0.1, deadline - time.monotonic())) if deadline is not None else 60.0
             try:
                 with httpx.stream(
@@ -1603,7 +1780,11 @@ class ProviderModel:
                                 parts = (cands[0].get("content") or {}).get("parts") or []
                                 for p in parts:
                                     txt = str(p.get("text") or "")
-                                    if txt:
+                                    if not txt:
+                                        continue
+                                    if p.get("thought"):
+                                        yield {"type": "thinking", "delta": txt}
+                                    else:
                                         yield {"type": "token", "delta": txt}
                                 fr = str(cands[0].get("finishReason") or "").strip().upper()
                                 if fr and fr not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
@@ -1616,7 +1797,11 @@ class ProviderModel:
                                 "message": f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish}).",
                             }
                         return
-                    self.last_cloud_error = f"REST HTTP {resp.status_code}"
+                    try:
+                        resp.read()
+                    except Exception:
+                        pass
+                    self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
             except Exception as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
@@ -1626,13 +1811,15 @@ class ProviderModel:
         if cancel_event is not None and cancel_event.is_set():
             yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
             return
-        # Antigravity CLI veya REST fallback
-        if deadline is not None and self.gemini_backend != "antigravity_cli" and key:
+        # Antigravity CLI fallback (REST zaten denendi ve başarısız olduysa yalnızca agy.exe mevcutsa CLI'ya düş)
+        if self.gemini_backend == "rest" or (rest_attempted and (deadline is not None or self._resolve_antigravity_cli() is None)):
             yield {"type": "error", "message": self.last_cloud_error or "Bulut akışı tamamlanamadı."}
             return
         yield {"type": "meta", "model": self.agy_model, "num_ctx": 200000}
         if deadline is not None and self.gemini_backend != "rest":
             text = self._call_antigravity_cli(prompt, deadline=deadline)
+        elif rest_attempted:
+            text = self._call_antigravity_cli(prompt)
         else:
             text = self._dispatch_gemini(prompt, api_key=api_key)
         if text:

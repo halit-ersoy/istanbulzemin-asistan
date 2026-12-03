@@ -114,6 +114,14 @@ class CloudModelConfigRequest(BaseModel):
     agy_cli_path: Optional[str] = Field(default=None, max_length=512)
 
 
+class CloudModelTestRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    gemini_api_key: Optional[str] = Field(default=None, max_length=512)
+    gemini_backend: Optional[str] = Field(default=None, max_length=32)
+    gemini_model: Optional[str] = Field(default=None, max_length=120)
+    agy_model: Optional[str] = Field(default=None, max_length=120)
+
+
 class CloudCliInstallRequest(BaseModel):
     force_update: bool = False
 
@@ -1168,9 +1176,22 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/models/cloud/test")
-    def test_cloud_connection(request: Request) -> dict[str, Any]:
+    def test_cloud_connection(
+        request: Request,
+        req: Optional[CloudModelTestRequest] = Body(default=None),
+    ) -> dict[str, Any]:
         _require_user(request)
-        return main_vm.test_cloud_connection()
+        try:
+            if req is None:
+                return main_vm.test_cloud_connection()
+            return main_vm.test_cloud_connection(
+                gemini_api_key=req.gemini_api_key,
+                gemini_backend=req.gemini_backend,
+                gemini_model=req.gemini_model,
+                agy_model=req.agy_model,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/voice/status")
     def get_voice_status() -> dict[str, Any]:

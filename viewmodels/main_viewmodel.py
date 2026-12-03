@@ -320,9 +320,21 @@ class MainViewModel:
         """Antigravity CLI (`agy.exe`) ikilisini sunucuya kurar veya günceller."""
         return self.engine.provider.install_antigravity_cli(force_update=force_update)
 
-    def test_cloud_connection(self) -> dict[str, Any]:
+    def test_cloud_connection(
+        self,
+        *,
+        gemini_api_key: Optional[str] = None,
+        gemini_backend: Optional[str] = None,
+        gemini_model: Optional[str] = None,
+        agy_model: Optional[str] = None,
+    ) -> dict[str, Any]:
         """Etkin Bulut Gemini bağlantısını doğrular."""
-        return self.engine.provider.test_cloud_connection()
+        return self.engine.provider.test_cloud_connection(
+            gemini_api_key=gemini_api_key,
+            gemini_backend=gemini_backend,
+            gemini_model=gemini_model,
+            agy_model=agy_model,
+        )
 
     def update_local_model_settings(
         self,
