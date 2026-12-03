@@ -173,6 +173,17 @@ def detect_noreply_signal(
     return False, ""
 
 
+def iter_attachment_parts(msg):
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        disposition = part.get_content_disposition() or ""
+        content_type = part.get_content_type().lower()
+        filename = decode_mime_header(part.get_filename())
+        if disposition == "attachment" or (filename and content_type not in {"text/plain", "text/html"}):
+            yield part, filename or "ek_dosya", content_type, disposition
+
+
 def parse_raw_email(
     raw_bytes: bytes,
     *,
@@ -239,23 +250,20 @@ def parse_raw_email(
     html_parts: list[str] = []
     attachments: list[dict[str, Any]] = []
 
+    attachment_parts = set()
+    for part, filename, content_type, disposition in iter_attachment_parts(msg):
+        attachment_parts.add(id(part))
+        attachments.append({
+            "filename": filename,
+            "content_type": content_type,
+            "size_bytes": len(part.get_payload(decode=True) or b""),
+            "disposition": disposition,
+        })
     if msg.is_multipart():
         for part in msg.walk():
-            if part.is_multipart():
+            if part.is_multipart() or id(part) in attachment_parts:
                 continue
-            disp = str(part.get_content_disposition() or "").lower()
             ctype = str(part.get_content_type() or "").lower()
-            fname = decode_mime_header(part.get_filename())
-            if disp == "attachment" or (fname and ctype not in {"text/plain", "text/html"}):
-                raw_att = part.get_payload(decode=True) or b""
-                attachments.append(
-                    {
-                        "filename": fname or "ek_dosya",
-                        "content_type": ctype,
-                        "size_bytes": len(raw_att),
-                    }
-                )
-                continue
             if ctype == "text/plain":
                 txt = _decode_part_payload(part).strip()
                 if txt:
@@ -264,7 +272,7 @@ def parse_raw_email(
                 htxt = _decode_part_payload(part).strip()
                 if htxt:
                     html_parts.append(htxt)
-    else:
+    elif not attachment_parts:
         ctype = str(msg.get_content_type() or "text/plain").lower()
         if ctype == "text/html":
             html_parts.append(_decode_part_payload(msg))
@@ -851,6 +859,54 @@ class MailConnector:
             "sent_folder": sent_name,
             "updated_credentials": None,
         }
+
+    @classmethod
+    def fetch_raw_message(
+        cls, *, provider_type: str, email_address: str, config: dict[str, Any],
+        credentials: dict[str, Any], folder_name: str, external_uid: str, max_bytes: int,
+    ) -> bytes:
+        """İletiyi okunmuş olarak işaretlemeden, boyut sınırı içinde indirir."""
+        cfg, creds = resolve_effective_settings(provider_type, email_address, config, credentials)
+        if provider_type == "google_workspace_oauth":
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", external_uid):
+                raise ValueError("Geçersiz Gmail ileti kimliği.")
+            token, _, _ = cls.refresh_google_oauth_token(creds)
+            url = f"{GMAIL_API_BASE}/messages/{external_uid}"
+            with httpx.Client(timeout=25.0, headers={"Authorization": f"Bearer {token}"}) as client:
+                meta = client.get(url, params={"format": "minimal", "fields": "sizeEstimate"})
+                meta.raise_for_status()
+                if not 0 < int(meta.json().get("sizeEstimate") or 0) <= max_bytes:
+                    raise ValueError("İleti boyutu ek inceleme sınırını aşıyor.")
+                response = client.get(url, params={"format": "raw", "fields": "raw"})
+                response.raise_for_status()
+                raw = str(response.json().get("raw") or "")
+                if len(raw) > ((max_bytes + 2) // 3) * 4:
+                    raise ValueError("İleti boyutu ek inceleme sınırını aşıyor.")
+                return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+
+        if not re.fullmatch(r"[1-9][0-9]*", external_uid):
+            raise ValueError("Geçersiz IMAP ileti kimliği.")
+        imap = _connect_imap(cfg, creds, email_address)
+        try:
+            status, _ = imap.select(_quote_mailbox(folder_name or cfg.get("inbox_folder") or "INBOX"), readonly=True)
+            if status != "OK":
+                raise LookupError("İletinin klasörü açılamadı.")
+            status, parts = imap.uid("fetch", external_uid, "(RFC822.SIZE)")
+            size_info = b" ".join(part for part in (parts or []) if isinstance(part, bytes))
+            match = re.search(rb"\bRFC822\.SIZE\s+(\d+)", size_info)
+            if status != "OK" or not match or not 0 < int(match.group(1)) <= max_bytes:
+                raise ValueError("İleti boyutu doğrulanamadı veya inceleme sınırını aşıyor.")
+            status, parts = imap.uid("fetch", external_uid, "(BODY.PEEK[])")
+            if status == "OK":
+                for part in parts or []:
+                    if isinstance(part, tuple) and isinstance(part[1], bytes) and 0 < len(part[1]) <= max_bytes:
+                        return part[1]
+            raise LookupError("Ek incelemesi için ileti alınamadı.")
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
 
     @classmethod
     def send_reply(

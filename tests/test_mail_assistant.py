@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from io import BytesIO
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from fastapi.testclient import TestClient
+from openpyxl import Workbook
 
 from models.schemas import (
     ConfidentialityLevel,
@@ -277,6 +279,82 @@ def test_parse_raw_email_turkish_html_attachments_and_noreply() -> None:
         account_email="zeynep@istanbulzemin.com",
     )
     assert parsed_self["is_noreply"] is True
+
+
+def test_mail_scan_requires_evidence_and_keeps_internal_sources_out(tmp_path: Path, monkeypatch) -> None:
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "test.db", qdrant_path=tmp_path / "qdrant")
+    _install_fast_deterministic_embeddings(vm)
+    address = "yakup@example.com"
+    newsletter = _make_raw_mime(
+        sender="editor@example.com", to=address, subject="Kampanya duyurusu",
+        body_text="Bilgi almak ister misiniz?", message_id="<news@example.com>",
+        extra_headers={"List-Unsubscribe": "<mailto:list@example.com>"},
+    )
+    received = _make_raw_mime(
+        sender="person@example.com", to=address, subject="C151 hakediş",
+        body_text="İmalat ve hakediş dosyası ektedir. Kontrol edip bilgi verebilir misiniz?",
+        message_id="<attached@example.com>",
+    )
+    from email import message_from_bytes, policy
+    attached = message_from_bytes(received, policy=policy.default)
+    workbook = Workbook()
+    workbook.active.append(["İmalat", "Miktar"])
+    workbook.active.append(["C151 Fore kazık", 348])
+    stream = BytesIO()
+    workbook.save(stream)
+    workbook.close()
+    attached.add_attachment(
+        stream.getvalue(), maintype="application",
+        subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename="C151.xlsx",
+    )
+    raw = {"news": newsletter, "attachment": attached.as_bytes()}
+    parsed = [
+        parse_raw_email(value, external_uid=key, folder_role="inbox", folder_name="INBOX", account_email=address)
+        for key, value in raw.items()
+    ]
+    connector = _FakeMailConnector({address: parsed})
+    svc = MailAssistantService(vm.engine, connector=connector)
+    try:
+        account = svc.save_account("owner", {
+            "provider_type": "gmail_app", "email_address": address, "password": "test",
+            "automation_mode": "auto_reply",
+        })
+        svc.sync_account_history(account["id"], "owner", process_new=False)
+        ids = {m["subject"]: m["id"] for m in svc.list_messages("owner")}
+        called = []
+        decisions = iter([None, {
+            "needs_reply": True, "confidence": 0.98, "reply_body": "Arşivdeki Gizli C151.xlsx incelendi.",
+        }, {
+            "needs_reply": True, "confidence": 0.98, "reply_body": "C151 imalat miktarı için kontrol rica ederiz.",
+        }])
+
+        def invoke(prompt, **kwargs):
+            called.append(prompt)
+            decision = next(decisions)
+            return (json.dumps(decision, ensure_ascii=False) if decision else None, "", "local_ollama")
+
+        monkeypatch.setattr(svc, "_invoke_model_for_draft", invoke)
+        monkeypatch.setattr(svc, "_gather_archive_context", lambda *args, **kwargs: ([{
+            "doc_id": 1, "file_name": "Gizli C151.xlsx", "snippet": "İç kayıt", "page_number": 1,
+        }], False))
+
+        assert svc.evaluate_and_draft_message(account["id"], ids["Kampanya duyurusu"], "owner")["action"] == "skipped_noreply"
+        evaluate = lambda: svc.evaluate_and_draft_message(account["id"], ids["C151 hakediş"], "owner")
+        assert evaluate()["action"] == "awaiting_attachment_review"
+        assert called == []
+        monkeypatch.setattr(connector, "fetch_raw_message", lambda **kwargs: raw[kwargs["external_uid"]], raising=False)
+        assert evaluate()["action"] == "model_unavailable"
+        assert "348" in called[-1] and "OKUNAN E-POSTA EKLERİ" in called[-1]
+        assert evaluate()["action"] == "draft_needs_review"
+        assert not svc.list_drafts("owner")
+        action = evaluate()
+        assert action["action"] == "draft_created"
+        assert "Gizli C151.xlsx" not in action["draft"]["body_text"]
+        assert not connector.sent_calls
+    finally:
+        vm.close()
 
 
 def test_credential_cipher_roundtrip_and_tamper(tmp_path: Path) -> None:

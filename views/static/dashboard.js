@@ -6236,6 +6236,10 @@ const mailTriageLabels = {
  sent_archive: 'Gönderilen Arşiv',
  skipped_noreply: 'Otomatik / Yanıtsız',
  skipped_no_reply_needed: 'Yanıt Gerekmiyor',
+ awaiting_attachment_review: 'Ek incelemesi bekliyor',
+ model_unavailable: 'Model yanıtı bekliyor',
+ draft_needs_review: 'Taslak kontrolü gerekiyor',
+ queued_for_approval: 'Tekrar taranacak',
  draft_created: 'Taslak Hazır',
  replied: 'Yanıtlandı',
  auto_replied: 'Otomatik Yanıtlandı',
@@ -6794,7 +6798,8 @@ function renderMailMessages(messages, isSearchMode = false) {
   badges.className = 'mail-badges-row';
   badges.append(makeMailBadge(m.folder_role === 'sent' ? 'Gönderilen' : 'Gelen', m.folder_role === 'sent' ? 'is-auto' : ''));
   if (m.triage_status) {
-   const stCls = m.triage_status === 'draft_created' ? 'is-pending' : (['replied', 'auto_replied'].includes(m.triage_status) ? 'is-sent' : '');
+   const pending = ['draft_created','awaiting_attachment_review','model_unavailable','draft_needs_review','queued_for_approval'];
+   const stCls = pending.includes(m.triage_status) ? 'is-pending' : (['replied', 'auto_replied'].includes(m.triage_status) ? 'is-sent' : '');
    badges.append(makeMailBadge(mailTriageLabels[m.triage_status] || m.triage_status, stCls));
   }
   head.append(tg, badges);
