@@ -22,6 +22,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import threading
 import tempfile
 import time
@@ -50,6 +51,57 @@ _VALID_PROVIDERS = {"gmail_app", "google_workspace_oauth", "imap_smtp"}
 _VALID_AUTOMATION_MODES = {"draft_approval", "auto_reply"}
 
 _EPHEMERAL_SECRET_KEYS: dict[str, bytes] = {}
+
+_IMAGE_ATTACHMENT_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+_WINDOWS_MAIL_OCR = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$fileType = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+$streamType = [Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windows.Storage.Streams, ContentType=WindowsRuntime]
+$decoderType = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+$bitmapType = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+$engineType = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+$resultType = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType=WindowsRuntime]
+$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetGenericArguments().Count -eq 1 -and
+    $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+} | Select-Object -First 1
+function Get-Result($operation, [type]$resultType) {
+    $task = $asTask.MakeGenericMethod($resultType).Invoke($null, @($operation))
+    $task.GetAwaiter().GetResult()
+}
+$engine = $engineType::TryCreateFromUserProfileLanguages()
+if (-not $engine) { exit 1 }
+$file = Get-Result ($fileType::GetFileFromPathAsync($env:IZ_MAIL_OCR_IMAGE)) $fileType
+$stream = Get-Result ($file.OpenReadAsync()) $streamType
+try {
+    $decoder = Get-Result ($decoderType::CreateAsync($stream)) $decoderType
+    if ($decoder.PixelWidth -gt $engineType::MaxImageDimension -or $decoder.PixelHeight -gt $engineType::MaxImageDimension) { exit 1 }
+    $bitmap = Get-Result ($decoder.GetSoftwareBitmapAsync()) $bitmapType
+    try {
+        $result = Get-Result ($engine.RecognizeAsync($bitmap)) $resultType
+        [Console]::WriteLine($result.Text)
+    } finally { $bitmap.Dispose() }
+} finally { $stream.Dispose() }
+"""
+
+
+def _windows_mail_ocr(path: Path) -> str:
+    if os.name != "nt":
+        return ""
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    command = base64.b64encode(_WINDOWS_MAIL_OCR.encode("utf-16le")).decode("ascii")
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
+            env={**os.environ, "IZ_MAIL_OCR_IMAGE": str(path.resolve())},
+            capture_output=True, encoding="utf-8", errors="replace", timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
 
 
 def _now_iso() -> str:
@@ -1850,7 +1902,7 @@ class MailAssistantService:
             # Gmail and IMAP clients use different exception types for transport errors.
             return [], True
 
-        extensions = {".pdf", ".docx", ".xlsx", ".csv", ".txt", ".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+        extensions = {".pdf", ".docx", ".xlsx", ".csv", ".txt"} | _IMAGE_ATTACHMENT_EXTENSIONS
         mime_extensions = {"image/jpeg": ".jpg", "image/png": ".png", "application/pdf": ".pdf"}
         fragments = []
         incomplete = False
@@ -1871,18 +1923,25 @@ class MailAssistantService:
                 path = Path(folder) / f"attachment_{index}{suffix}"
                 try:
                     path.write_bytes(payload)
-                    result = self.engine.structure_service.extract_structured(path)
-                    content = "\n".join(chunk.text for chunk in result.chunks if chunk.text).strip()
+                    image = suffix in _IMAGE_ATTACHMENT_EXTENSIONS
+                    content = _windows_mail_ocr(path) if image else ""
+                    if not content:
+                        result = self.engine.structure_service.extract_structured(path)
+                        if result.health_status == FileHealthStatus.HEALTHY or (
+                            image and result.extraction_strategy == "docling_image_ocr"
+                        ):
+                            content = "\n".join(chunk.text for chunk in result.chunks if chunk.text).strip()
                 except Exception:
                     incomplete = True
                     continue
-                if result.health_status != FileHealthStatus.HEALTHY or not content:
+                if not content:
                     incomplete = True
                     continue
                 if len(content) > 10000:
                     incomplete = True
                     content = content[:10000]
-                fragments.append(f"Ek {index + 1} ({suffix})\n{content}")
+                source_type = "görsel OCR" if image else suffix
+                fragments.append(f"Ek {index + 1} ({source_type})\n{content}")
         return fragments, incomplete or (attachment_required and not fragments)
 
     def evaluate_and_draft_message(
