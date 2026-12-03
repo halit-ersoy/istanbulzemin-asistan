@@ -166,11 +166,21 @@ class AnalyticsService:
                 header_row = 0
             else:
                 header_row = sorted_rows[0]
-                for cand_r in sorted_rows[:10]:
-                    row_cells = list(by_row[cand_r].values())
-                    if len(row_cells) >= 2 and all(self._looks_like_header_text(cell["raw_value"]) for cell in row_cells):
-                        header_row = cand_r
-                        break
+                first_cells = by_row[header_row].values()
+                indexed_data_row = header_row > 1 and any(
+                    self._looks_like_header_text(cell.get("column_header"))
+                    and cell["column_header"] != cell["raw_value"]
+                    and cell["column_header"] != self._col_letter_from_addr(cell["cell_address"], cell["col_index"])
+                    for cell in first_cells
+                )
+                if indexed_data_row:
+                    header_row -= 1
+                else:
+                    for cand_r in sorted_rows[:10]:
+                        row_cells = list(by_row[cand_r].values())
+                        if len(row_cells) >= 2 and all(self._looks_like_header_text(cell["raw_value"]) for cell in row_cells):
+                            header_row = cand_r
+                            break
 
             # Başlıkları çıkar ve aynı sayfadaki tekrar eden sütun adlarını (örn. iki tane 'gün') ayrıştır
             sheet_headers: dict[int, str] = {}

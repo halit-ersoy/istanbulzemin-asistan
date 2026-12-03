@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -836,7 +837,9 @@ class ProviderModel:
             self.last_cloud_error = f"REST hatası: {type(exc).__name__}"
         return None
 
-    def _call_antigravity_cli(self, prompt: str, model: Optional[str] = None) -> Optional[str]:
+    def _call_antigravity_cli(
+        self, prompt: str, model: Optional[str] = None, deadline: Optional[float] = None,
+    ) -> Optional[str]:
         """Yerel oturum açmış Antigravity CLI (`agy.exe`) üzerinden Gemini cevabı üretir."""
         agy_path = self._resolve_antigravity_cli()
         if agy_path is None:
@@ -851,6 +854,10 @@ class ProviderModel:
         )
         payload = json.dumps({"event": "user", "message": {"content": guarded_prompt}}, ensure_ascii=False)
         timeout_sec = max(5, int(self.agy_timeout_sec))
+        process_timeout = float(timeout_sec) + 10.0
+        if deadline is not None:
+            process_timeout = min(process_timeout, max(0.1, deadline - time.monotonic()))
+            timeout_sec = max(1, min(timeout_sec, int(process_timeout)))
         cmd = [
             str(agy_path),
             "--disable-slash-commands",
@@ -874,7 +881,7 @@ class ProviderModel:
                     encoding="utf-8",
                     errors="replace",
                     cwd=sandbox_dir,
-                    timeout=float(timeout_sec) + 10.0,
+                    timeout=process_timeout,
                 )
         except subprocess.TimeoutExpired:
             self.last_cloud_error = f"Antigravity CLI zaman aşımı ({timeout_sec}s)"
@@ -1396,6 +1403,7 @@ class ProviderModel:
         multi_step: bool = False,
         think_override: Optional[bool] = None,
         cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
     ) -> Iterator[dict[str, Any]]:
         """Yerel Ollama /api/generate üzerinden düşünme + yanıt token'larını canlı akışla üretir."""
         if cancel_event is not None and cancel_event.is_set():
@@ -1409,6 +1417,8 @@ class ProviderModel:
             think_override=think_override,
         )
         use_think = allow_think
+        if deadline is not None:
+            timeout_sec = min(timeout_sec, max(0.1, deadline - time.monotonic()))
         from models.ollama_model import OllamaModel
         llm_num_gpu = OllamaModel.device_to_num_gpu(getattr(self, "ollama_device", "auto"))
         yield {"type": "meta", "model": target_model, "num_ctx": num_ctx, "num_predict": num_predict, "think": use_think}
@@ -1440,7 +1450,7 @@ class ProviderModel:
                     "keep_alive": keep_alive,
                     "options": self._build_ollama_options(num_ctx, num_predict, use_think, num_gpu=llm_num_gpu),
                 },
-                timeout=httpx.Timeout(timeout_sec, connect=5.0),
+                timeout=httpx.Timeout(timeout_sec, connect=min(5.0, timeout_sec)),
                 trust_env=False,
             ) as resp:
                 if resp.status_code != 200:
@@ -1449,6 +1459,9 @@ class ProviderModel:
                 for raw_line in resp.iter_lines():
                     if cancel_event is not None and cancel_event.is_set():
                         yield {"type": "cancelled", "message": "Model isteği kullanıcı tarafından iptal edildi."}
+                        return
+                    if deadline is not None and time.monotonic() >= deadline:
+                        yield {"type": "error", "truncated": True, "message": "Yerel model süre bütçesi doldu."}
                         return
                     line = (raw_line or "").strip()
                     if not line:
@@ -1535,6 +1548,7 @@ class ProviderModel:
         prompt: str,
         api_key: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
     ) -> Iterator[dict[str, Any]]:
         """Bulut Gemini yanıtını desteklenen arka uç üzerinden akışla (veya CLI fallback ile) üretir."""
         if cancel_event is not None and cancel_event.is_set():
@@ -1549,12 +1563,13 @@ class ProviderModel:
                 f"{target_model}:streamGenerateContent?alt=sse&key={key}"
             )
             yield {"type": "meta", "model": target_model, "num_ctx": 1000000}
+            timeout = min(60.0, max(0.1, deadline - time.monotonic())) if deadline is not None else 60.0
             try:
                 with httpx.stream(
                     "POST",
                     url,
                     json={"contents": [{"parts": [{"text": prompt}]}]},
-                    timeout=httpx.Timeout(60.0, connect=5.0),
+                    timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
                     trust_env=False,
                 ) as resp:
                     if resp.status_code == 200:
@@ -1564,6 +1579,9 @@ class ProviderModel:
                         for raw_line in resp.iter_lines():
                             if cancel_event is not None and cancel_event.is_set():
                                 yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                                return
+                            if deadline is not None and time.monotonic() >= deadline:
+                                yield {"type": "error", "truncated": True, "message": "Bulut model süre bütçesi doldu."}
                                 return
                             line = (raw_line or "").strip()
                             if not line.startswith("data:"):
@@ -1609,8 +1627,14 @@ class ProviderModel:
             yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
             return
         # Antigravity CLI veya REST fallback
+        if deadline is not None and self.gemini_backend != "antigravity_cli" and key:
+            yield {"type": "error", "message": self.last_cloud_error or "Bulut akışı tamamlanamadı."}
+            return
         yield {"type": "meta", "model": self.agy_model, "num_ctx": 200000}
-        text = self._dispatch_gemini(prompt, api_key=api_key)
+        if deadline is not None and self.gemini_backend != "rest":
+            text = self._call_antigravity_cli(prompt, deadline=deadline)
+        else:
+            text = self._dispatch_gemini(prompt, api_key=api_key)
         if text:
             yield {"type": "token", "delta": text}
         else:

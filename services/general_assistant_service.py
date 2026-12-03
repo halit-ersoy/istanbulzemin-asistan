@@ -14,6 +14,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import inspect
 import json
+import logging
 import re
 import threading
 import time
@@ -34,7 +35,11 @@ from services.answer_validation import (
     verify_answer_claims,
     verify_question_grounding,
 )
-from services.bulk_research_service import BulkResearchService
+from services.archive_review_service import (
+    LOOKUP_HITS, LOOKUP_TOOLS, SYNTHESIS_SECONDS, LookupBudget, byte_count, clip, compact_history,
+    format_quote, review_scope, stream_review,
+)
+from services.bulk_research_service import BulkResearchService, is_bulk_research_request
 from services.chat_title_service import ChatTitleService
 from services.clock_service import DEFAULT_TIMEZONE, get_current_time_info
 from services.conversation_context_service import (
@@ -61,6 +66,8 @@ from services.python_executor_service import PythonExecutorService
 from services.response_contract import enrich_citations, finalize_contract_fields
 from services.task_registry_service import TaskRegistryService
 from services.web_search_service import WebSearchService
+
+logger = logging.getLogger(__name__)
 
 
 def _clean_conflict_excerpt_text(raw_text: Any, limit: int = 220) -> str:
@@ -1171,6 +1178,7 @@ class GeneralAssistantService:
         final_synthesis_only: bool = False,
         attachments: Optional[list[dict[str, Any]]] = None,
         allow_official_documents: bool = True,
+        wide_review: bool = False,
     ) -> str:
         """Seçili modele kullanıcının özgün mesajını, sohbet bağlamını ve yalnızca izin/uygunluk temelli araç sözleşmelerini iletir."""
         today_str = time.strftime("%d/%m/%Y")
@@ -1183,8 +1191,8 @@ class GeneralAssistantService:
         if allow_archive_search:
             tools_doc.extend(
                 [
-                    '- `search_archive` — Kurum arşivinde anlamsal + tam kelime araması yapar (`top_k`: 1–100 arası, varsayılan 24; `per_doc`: belge başına kesit sayısı 1–10; `offset`: sayfalama). '
-                    'Sonuçta `next_offset` varsa veya aradığın bilgi (ör. T.C. Kimlik No, telefon, tutar) henüz görünmüyorsa `offset`, daha yüksek `top_k`/`per_doc` veya alternatif anahtar kelimelerle (ör. yalnız soyad, `"kimlik"`, `"iletişim"`) yeni arama yaparak daha fazla kaynak iste. '
+                    '- `search_archive` — Kurum arşivinde anlamsal + tam kelime araması yapar (`top_k`: 1–24 arası, varsayılan 12; `per_doc`: belge başına kesit sayısı 1–10; `offset`: sayfalama). '
+                    'Eksik bir bilgi varsa önce ilgili belgeyi oku veya hedefli anahtar kelimeyle ara. Ek sonuç gerekiyorsa `next_offset` değerini kullan. '
                     'İsteğe bağlı `qualifier` ve `core_entity` parametreleriyle adaş belgeleri ayıklayabilirsin. '
                     'Çağrı: `{"tool": "search_archive", "args": {"query": "aranacak ifade", "top_k": 24, "per_doc": 2}}`',
                     '- `search_archive_tables` — Excel / CSV / tablo satırlarında ve sütun başlıklarında doğrudan hücre araması yapar (isim, TCKN, bordro, fiş, telefon, tarih, plaka vb.). '
@@ -1193,10 +1201,20 @@ class GeneralAssistantService:
                     '- `read_archive_document` — Aday bir belgenin tamamını veya ilgili bölümlerini okur (`doc_id` veya `file_name`, `offset`, `limit`: en fazla `36000`, `cursor`, `query`). '
                     'Kişi veya kayıt ayrıntısı özet kesitte yoksa `query` ile (ör. `"T.C."`, `"kimlik"`, kişi adı) ya da `offset`/`next_cursor` ile belgeyi okumaya devam et. '
                     'Çağrı: `{"tool": "read_archive_document", "args": {"doc_id": 1, "offset": 0, "limit": 12000}}`',
+                    '- `calculate_archive_table` — Bir tablonun sütununda SUM, COUNT (sayısal hücre), AVG, MIN veya MAX işlemini kodla yapar ve soru koşullarını doğrular. '
+                    'Önce tabloyu, sütunu ve kapsamı doğrula. Birleşik sorularda hesabı ve belge yorumunu ayrı araçlarla yap. '
+                    'Çağrı: `{"tool": "calculate_archive_table", "args": {"doc_id": 1, "sheet_name": "Sayfa1", "column": "Tutar", "operation": "SUM"}}`',
                     '- `run_bulk_archive_research` — Tüm arşivden toplu envanter/uyum taraması yapıp Excel tablosu üretir '
                     '(Yalnız toplu Excel envanter/uyum taramalarında kullan; kişi profili, tekil proje özeti, teknik değer veya normal soru için ASLA bunu çağırma, `search_archive` / `search_archive_tables` / `read_archive_document` ile kendin araştır). '
                     'Çağrı: `{"tool": "run_bulk_archive_research", "args": {"question": "konu/kriter"}}`',
                 ]
+            )
+        if wide_review and not final_synthesis_only:
+            tools_doc.append(
+                '- `review_archive_scope` — Açıkça geniş kapsamlı arşiv incelemesini gruplar halinde yapar. '
+                'Kaynakları ve kapsama oranını döndürür. Yalnız desteklenen bulguları kullan. '
+                'Aday sayısı, ilgili iddianın tüm arşivdeki tekrar sayısı değildir. Alıntı seçimini kesin sayım veya toplam için kullanma. '
+                'Çağrı: `{"tool": "review_archive_scope", "args": {}}`'
             )
         if allow_web_search:
             tools_doc.append(
@@ -1263,7 +1281,7 @@ class GeneralAssistantService:
         )
 
         hist_blocks: list[str] = []
-        for entry in history:
+        for entry in compact_history(history):
             hist_blocks.append(f"[{entry['role']}]\n{entry['content']}")
 
         extra = ""
@@ -2127,6 +2145,8 @@ class GeneralAssistantService:
         session_id: Optional[str] = None,
         export_pdf: bool = False,
         tool_meta_out: Optional[dict[str, Any]] = None,
+        archive_budget: Optional[LookupBudget] = None,
+        local_table_access: bool = False,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
         tname = tool_name.strip().lower()
@@ -2254,16 +2274,26 @@ class GeneralAssistantService:
         if tname == "search_archive":
             if not allow_archive_search:
                 return "Arşiv araması bu istek için devre dışı bırakılmış.", new_sources, False
+            if archive_budget is not None and archive_top_k is None and len(archive_budget.shown_hits) >= LOOKUP_HITS:
+                archive_budget.hits_limited = True
+                return (
+                    "Arama kesiti sınırına ulaşıldı. Gerekirse ilgili doc_id ile hedefli belge okuması yap, "
+                    "ardından toplanan kanıtlar ve sınırlı kapsamla yanıtla."
+                ), new_sources, False
             query = str(args.get("query") or args.get("q") or "").strip()
             if not query:
                 return "Hata: 'query' parametresi boş.", new_sources, False
             raw_k = args.get("top_k") if args.get("top_k") is not None else args.get("limit")
             automatic = archive_top_k is None
+            bounded = archive_budget is not None
+            default_page = archive_top_k or (12 if bounded else 24)
             try:
-                requested = int(raw_k) if raw_k is not None else (archive_top_k or 24)
+                requested = int(raw_k) if raw_k is not None else default_page
             except (TypeError, ValueError):
-                requested = archive_top_k or 24
-            page_size = max(1, min(100, requested))
+                requested = default_page
+            page_size = max(1, min(24 if bounded and automatic else 100, requested))
+            if bounded and automatic:
+                page_size = min(page_size, LOOKUP_HITS - len(archive_budget.shown_hits))
             try:
                 offset = max(0, int(args.get("offset") or 0))
             except (TypeError, ValueError):
@@ -2341,18 +2371,30 @@ class GeneralAssistantService:
                 )
                 if offset + len(hits) < len(ordered):
                     lines.append(
-                        f"Daha fazla kaynak için aynı aramayı `offset={offset + len(hits)}` (next_offset) veya daha yüksek `per_doc` ile sürdür."
+                        f"Gerekirse aynı aramayı `offset={offset + len(hits)}` (next_offset) ile sürdür."
                     )
             else:
                 hits = hits[:page_size]
+            if archive_budget is not None:
+                fresh_hits = []
+                for hit in hits:
+                    identity = (hit.doc_id, getattr(hit, "version_id", None), hit.chunk_index)
+                    if identity not in archive_budget.shown_hits:
+                        archive_budget.shown_hits.add(identity)
+                        fresh_hits.append(hit)
+                hits = fresh_hits
             hits = self.engine._expand_short_hits(hits)
             snippet_limit = (
                 min(2400, max(900, 40000 // max(1, len(hits))))
                 if automatic
                 else 2400
             )
+            if bounded:
+                snippet_limit = min(snippet_limit, 10000 // max(1, len(hits)))
+                if not hits:
+                    lines.append("Bu sayfadaki kesitler önceki aramalarda zaten gösterildi.")
             for idx, h in enumerate(hits, start=1):
-                snip_txt = str(h.snippet)[:snippet_limit]
+                snip_txt = clip(str(h.snippet), snippet_limit) if bounded else str(h.snippet)[:snippet_limit]
                 page_label = str(h.page_number) if h.page_number is not None else "bilinmiyor"
                 lines.append(
                     f"[Arşiv {idx}] doc_id={h.doc_id} | dosya={h.file_name} | sayfa={page_label} | skor={h.score:.3f}\n"
@@ -2365,6 +2407,8 @@ class GeneralAssistantService:
                         "file_name": h.file_name,
                         "page_number": h.page_number,
                         "section_id": h.section_title or "",
+                        "version_id": getattr(h, "version_id", None),
+                        "chunk_index": h.chunk_index,
                         "text": snip_txt,
                     })
                 key = f"doc:{h.doc_id}:{h.chunk_index}"
@@ -2395,6 +2439,8 @@ class GeneralAssistantService:
                 req_limit = max(1, min(100, int(args.get("limit") or args.get("top_k") or 30)))
             except (TypeError, ValueError):
                 req_limit = 30
+            if archive_budget is not None:
+                req_limit = min(20, req_limit)
             try:
                 req_offset = max(0, int(args.get("offset") or 0))
             except (TypeError, ValueError):
@@ -2468,6 +2514,62 @@ class GeneralAssistantService:
                     sources.append(src)
                     new_sources.append(src)
             return "\n\n".join(lines), new_sources, False
+
+        if tname == "calculate_archive_table":
+            if not allow_archive_search:
+                return "Arşiv araması bu istek için kapalı.", new_sources, False
+            try:
+                doc_id = int(args.get("doc_id") or 0)
+            except (TypeError, ValueError):
+                doc_id = 0
+            doc = self.engine.catalog.get_document_by_id(doc_id) if doc_id > 0 else None
+            if not doc or doc.get("is_deleted"):
+                return "Hesaplanacak tablonun arşivdeki doc_id değerini belirt.", new_sources, False
+            level = doc.get("confidentiality") or "confidential"
+            if not local_table_access and not self.engine.security_policy.can_send_to_cloud(level):
+                return "Bu belge için tablo hesaplama ayrıntıları bulut modeline aktarılamıyor.", new_sources, False
+            sheet = str(args.get("sheet_name") or "").strip()
+            column = str(args.get("column") or "").strip()
+            version = self.engine.catalog.get_searchable_document_version_map([doc_id]).get(doc_id)
+            tables = self.engine.reconstruct_table(doc_id, sheet_name=sheet or None)
+            if len(tables) != 1:
+                return "Önce uygun tabloyu doğrula. Birden fazla tablo varsa sayfa adını belirt.", new_sources, False
+            if self.engine.catalog.get_searchable_document_version_map([doc_id]).get(doc_id) != version:
+                return "Belge sürümü hesaplama sırasında değişti. Tabloyu yeniden doğrula.", new_sources, False
+            table = tables[0]
+            try:
+                row_filter, applied_filters = self.engine.analytics_service.query_filter(table, question)
+                result = self.engine.calculate_metric(
+                    table, column, str(args.get("operation") or "").upper(), filter_fn=row_filter,
+                )
+            except ValueError as exc:
+                return str(exc), new_sources, False
+            cells = [{k: cell[k] for k in ("cell_address", "raw_value")} for cell in result.contributing_cells[:8]]
+            summary = f"{doc['file_name']} / {table.sheet_name}, {result.row_count} sayısal hücre: {result.summary}"
+            if applied_filters:
+                summary += f" Filtreler: {', '.join(applied_filters)}."
+            source = {
+                "doc_id": doc_id, "file_name": doc["file_name"], "file_path": doc["file_path"],
+                "section_title": table.sheet_name, "version_id": version, "source_type": "archive",
+            }
+            if result.row_count:
+                key = f"metric:{doc_id}:{version}:{table.sheet_name}"
+                if key not in seen_source_keys:
+                    seen_source_keys.add(key)
+                    sources.append(source)
+                    new_sources.append(source)
+                if calculations is not None:
+                    calculations.append({
+                        "operation": result.operation, "target_column": column,
+                        "result_value": result.result_value, "row_count": result.row_count,
+                        "is_exact_math": result.is_exact_math, "summary": summary,
+                        "currency_or_unit": result.currency_or_unit, "contributing_cells": cells,
+                        "result": str(result.result_value), "unit": result.currency_or_unit,
+                        "verified": bool(result.is_exact_math), "source": source,
+                    })
+                if evidence_entries is not None:
+                    evidence_entries.append({**source, "section_id": table.sheet_name, "text": summary})
+            return f"{summary}\nÖrnek hücreler: {json.dumps(cells, ensure_ascii=False)}", new_sources, False
 
         if tname == "read_archive_document":
             if not allow_archive_search:
@@ -2875,7 +2977,23 @@ class GeneralAssistantService:
         clean_local_model = (local_model or "").strip() or None
         if clean_local_model and "cloud" in clean_local_model.lower():
             raise ValueError("Yerel asistan çağrısı için bulut modeli seçilemez.")
-        provider_name = self._select_model_provider(prefer_cloud=prefer_cloud)
+        scope = review_scope(question) if allow_archive_search else None
+        if (
+            scope is not None and re.search(r"\b(?:excel|xlsx)\b", question, re.IGNORECASE)
+            and is_bulk_research_request(question)
+        ):
+            scope = None
+        policy = self.engine.security_policy
+        wide_cloud_allowed = bool(
+            getattr(policy, "allow_cloud_for_internal", False)
+            and getattr(policy, "allow_cloud_for_confidential", False)
+        )
+        provider_name = self._select_model_provider(
+            prefer_cloud=prefer_cloud and (scope is None or wide_cloud_allowed),
+        )
+        archive_budget = LookupBudget()
+        review_coverage = None
+        synthesis_deadline = None
         active_local_name = clean_local_model or provider.ollama_model
         if think_mode is None and archive_top_k is None:
             task_text = normalize_turkish(question.lower())
@@ -2903,6 +3021,43 @@ class GeneralAssistantService:
                 cancel_event=cancel_event,
             )
             return
+
+        def _extract_archive_group(prompt: str, deadline: float) -> Optional[str]:
+            if provider_name == "cloud_gemini":
+                stream_group = provider.stream_gemini_api
+                kwargs: dict[str, Any] = {}
+            else:
+                stream_group = provider.stream_ollama_api
+                kwargs = {"think_override": False}
+                if clean_local_model:
+                    kwargs["model"] = clean_local_model
+            if self._accepts_kwarg(stream_group, "cancel_event"):
+                kwargs["cancel_event"] = effective_cancel_event
+            if self._accepts_kwarg(stream_group, "deadline"):
+                kwargs["deadline"] = min(deadline, time.monotonic() + 45)
+            group_stream = stream_group(prompt, **kwargs)
+            result = []
+            size = 0
+            try:
+                for event in group_stream:
+                    if _is_cancelled() or time.monotonic() >= deadline:
+                        return None
+                    if event.get("type") in {"error", "cancelled", "loop_detected"}:
+                        return None
+                    if event.get("type") == "token":
+                        delta = str(event.get("delta") or "")
+                        size += byte_count(delta)
+                        if size > 18000:
+                            return None
+                        result.append(delta)
+            except Exception:
+                logger.exception("Arşiv grubu model tarafından işlenemedi")
+                return None
+            finally:
+                close = getattr(group_stream, "close", None)
+                if close:
+                    close()
+            return "".join(result)
 
         resumed_completed: dict[str, dict[str, Any]] = {}
         if resume_task_id:
@@ -3317,6 +3472,12 @@ class GeneralAssistantService:
             if nudge_now:
                 nudged_for_file = True
 
+            final_archive_turn = bool(
+                archive_budget.limited
+                and not export_pdf and not structured_expected_output
+            )
+            if (final_archive_turn or review_coverage is not None) and synthesis_deadline is None:
+                synthesis_deadline = time.monotonic() + SYNTHESIS_SECONDS
             prompt = self._build_agent_prompt(
                 question=question,
                 history=history,
@@ -3327,10 +3488,11 @@ class GeneralAssistantService:
                 prepared_context=prepared_context,
                 pending_disambiguation=pending_disambiguation,
                 final_synthesis_only=bool(
-                    step == max_steps and (last_step_was_tool or bool(evidence_entries))
+                    final_archive_turn or (step == max_steps and (last_step_was_tool or bool(evidence_entries)))
                 ),
                 attachments=clean_attachments,
                 allow_official_documents=allow_official_documents,
+                wide_review=scope is not None and review_coverage is None,
             )
 
             yield {
@@ -3353,6 +3515,13 @@ class GeneralAssistantService:
             if provider_name == "cloud_gemini":
                 if self._accepts_kwarg(provider.stream_gemini_api, "cancel_event"):
                     gemini_kw["cancel_event"] = effective_cancel_event
+                if self._accepts_kwarg(provider.stream_gemini_api, "deadline"):
+                    if synthesis_deadline is not None:
+                        gemini_kw["deadline"] = synthesis_deadline
+                    elif archive_budget.deadline:
+                        gemini_kw["deadline"] = archive_budget.deadline + SYNTHESIS_SECONDS
+                    elif scope is not None:
+                        gemini_kw["deadline"] = time.monotonic() + SYNTHESIS_SECONDS
             else:
                 if clean_local_model:
                     ollama_kw["model"] = clean_local_model
@@ -3360,11 +3529,18 @@ class GeneralAssistantService:
                     ollama_kw["think_override"] = think_mode
                 if self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
                     ollama_kw["cancel_event"] = effective_cancel_event
+                if self._accepts_kwarg(provider.stream_ollama_api, "deadline"):
+                    if synthesis_deadline is not None:
+                        ollama_kw["deadline"] = synthesis_deadline
+                    elif archive_budget.deadline and scope is None:
+                        ollama_kw["deadline"] = archive_budget.deadline + SYNTHESIS_SECONDS
+                    elif scope is not None:
+                        ollama_kw["deadline"] = time.monotonic() + SYNTHESIS_SECONDS
 
             turn_buf = ""
             streaming_direct = False
             is_tool_candidate = False
-            defer_step_tokens = bool(nudge_now or delegated_results or evidence_entries)
+            defer_step_tokens = bool(nudge_now or delegated_results or evidence_entries or scope is not None)
             turn_tokens: list[str] = []
             turn_error: Optional[str] = None
             step_has_thinking = False
@@ -3479,6 +3655,25 @@ class GeneralAssistantService:
                         model_subgoals.append(sg)
 
             parsed_calls = list(parsed_turn.get("tool_calls") or [])
+            if final_archive_turn and parsed_calls:
+                final_answer_text = str(parsed_turn.get("final_answer") or "")
+                if not final_answer_text and evidence_entries:
+                    archive_excerpts = [
+                        f"- **{entry.get('file_name') or 'Arşiv belgesi'}** — {clip(str(entry['text']), 500)}"
+                        for entry in evidence_entries[:5] if entry.get("text")
+                    ]
+                    if archive_excerpts:
+                        final_answer_text = "Araştırma sınırına ulaşıldı. Toplanan kanıtlardan bir bölüm:\n\n" + "\n".join(archive_excerpts)
+                break
+            planned_tools = {name.strip().lower() for name, _ in parsed_calls}
+            if (
+                scope is not None and review_coverage is None and not delegated_results
+                and not planned_tools.intersection({
+                    "review_archive_scope", "ask_clarification", "run_bulk_archive_research",
+                    "prepare_official_document", "research_person_profiles",
+                })
+            ):
+                parsed_calls.append(("review_archive_scope", {}))
             if parsed_calls:
                 last_step_was_tool = True
                 turn_had_execution = False
@@ -3488,6 +3683,58 @@ class GeneralAssistantService:
 
                 for tool_name, args in parsed_calls:
                     norm_tool = tool_name.strip().lower()
+                    if norm_tool == "review_archive_scope":
+                        if scope is None or review_coverage is not None:
+                            history.append({"role": "SİSTEM", "content": "Yeni bir toplu tarama açılamaz. Mevcut kanıtlarla devam et."})
+                            continue
+                        entries = []
+                        review_started = time.monotonic()
+                        self.task_registry.start_step(active_task_id, "read", input_data={"tool_name": norm_tool, "scope": scope})
+                        for event in stream_review(
+                            self.engine.catalog, question, scope, _extract_archive_group, _is_cancelled,
+                        ):
+                            if "message" in event:
+                                yield {
+                                    "type": "status", "stage": "tool:review_archive_scope",
+                                    "task_id": active_task_id, "message": event["message"],
+                                }
+                            else:
+                                entries = event["quotes"]
+                                review_coverage = event["coverage"]
+                        if archive_budget.deadline:
+                            archive_budget.deadline += time.monotonic() - review_started
+                        if _is_cancelled():
+                            is_cancelled = True
+                            break
+                        archive_tool_called = True
+                        turn_had_execution = True
+                        tool_meta_acc["executed_tools"].append(norm_tool)
+                        model_actions.append({"step": step, "action": "tool_call", "tool": norm_tool, "args": {}, "status": "ok"})
+                        review_sources = []
+                        review_lines = [f"Tarama kapsamı: {json.dumps(review_coverage, ensure_ascii=False)}"]
+                        if not entries:
+                            review_lines.append("Soruyla ilgili doğrulanmış alıntı elde edilemedi.")
+                        for entry in entries:
+                            evidence_entries.append({**entry, "source_type": "archive", "section_id": entry["section_title"] or ""})
+                            review_lines.append(format_quote(entry))
+                            key = f'doc:{entry["doc_id"]}:{entry["chunk_index"]}'
+                            if key not in seen_source_keys:
+                                seen_source_keys.add(key)
+                                review_sources.append({
+                                    **{k: v for k, v in entry.items() if k != "text"},
+                                    "source_type": "archive",
+                                })
+                        sources.extend(enrich_citations(review_sources, self.engine.catalog))
+                        self.task_registry.complete_step(
+                            active_task_id, "read", output_data={"archive_review": review_coverage},
+                            source_versions=review_sources,
+                        )
+                        completed_tool_steps.add("read")
+                        if review_sources:
+                            emitted_sources = True
+                            yield {"type": "sources", "sources": list(sources)}
+                        history.append({"role": "ARAÇ SONUCU (review_archive_scope)", "content": "\n".join(review_lines)})
+                        continue
                     tool_sig = f"{norm_tool}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
                     if tool_sig in seen_tool_sigs or (norm_tool == "run_python" and created_outputs):
                         history.append(
@@ -3499,6 +3746,12 @@ class GeneralAssistantService:
                         continue
                     seen_tool_sigs.add(tool_sig)
                     turn_had_execution = True
+                    if norm_tool in LOOKUP_TOOLS and allow_archive_search and not archive_budget.claim():
+                        history.append({
+                            "role": "SİSTEM",
+                            "content": "Arşiv arama bütçesi doldu. Mevcut kanıtlarla yanıtla ve doğrulanamayan noktaları belirt.",
+                        })
+                        continue
 
                     # 1. Delegated: 010 kişi/profil araştırması
                     if norm_tool == "research_person_profiles":
@@ -3799,6 +4052,7 @@ class GeneralAssistantService:
                         "get_current_time": "read",
                         "search_archive": "search",
                         "search_archive_tables": "search",
+                        "calculate_archive_table": "calculate",
                         "web_search": "search",
                         "read_archive_document": "read",
                         "recall_session_history": "read",
@@ -3811,6 +4065,7 @@ class GeneralAssistantService:
                         "web_search": f"İnternette aranıyor: {args.get('query', '')[:60]}…",
                         "search_archive": f"Arşivde aranıyor: {args.get('query', '')[:60]}…",
                         "search_archive_tables": f"Tablolarda aranıyor: {args.get('query', '')[:60]}…",
+                        "calculate_archive_table": "Hesap tablonun dizinlenmiş hücreleri üzerinden yapılıyor…",
                         "read_archive_document": "Arşiv belgesi okunuyor…",
                         "recall_session_history": "Oturum geçmişi ve kayıtları inceleniyor…",
                         "edit_session_draft": "Oturum taslağı / belgesi güncelleniyor…",
@@ -3853,6 +4108,8 @@ class GeneralAssistantService:
                         session_id=session_id,
                         export_pdf=export_pdf,
                         tool_meta_out=turn_tool_meta,
+                        archive_budget=archive_budget,
+                        local_table_access=provider_name != "cloud_gemini",
                     )
 
                     was_rejected = bool(turn_tool_meta.get("rejected_tool_calls"))
@@ -4010,7 +4267,7 @@ class GeneralAssistantService:
                                 },
                             )
                             completed_tool_steps.add(registry_step)
-                    elif norm_tool in {"web_search", "search_archive", "search_archive_tables", "read_archive_document", "recall_session_history", "edit_session_draft"}:
+                    elif norm_tool in {"web_search", *LOOKUP_TOOLS, "recall_session_history", "edit_session_draft"}:
                         if norm_tool == "web_search" and not was_rejected:
                             web_tool_called = True
                             notes.append(f"YZ internet araması yaptı: {args.get('query', '')}")
@@ -4023,6 +4280,9 @@ class GeneralAssistantService:
                         elif norm_tool == "read_archive_document":
                             archive_tool_called = True
                             notes.append(f"YZ belge okudu: {args.get('doc_id') or args.get('file_name')}")
+                        elif norm_tool == "calculate_archive_table" and len(calculations) > prev_calc_len:
+                            archive_tool_called = True
+                            notes.append("Dizinlenmiş tablo üzerinde hesap yapıldı.")
                         elif norm_tool == "recall_session_history":
                             if new_sources:
                                 archive_tool_called = True
@@ -4161,6 +4421,8 @@ class GeneralAssistantService:
             if provider_name == "cloud_gemini":
                 if self._accepts_kwarg(provider.stream_gemini_api, "cancel_event"):
                     synth_gemini_kw["cancel_event"] = effective_cancel_event
+                if archive_tool_called and self._accepts_kwarg(provider.stream_gemini_api, "deadline"):
+                    synth_gemini_kw["deadline"] = synthesis_deadline or time.monotonic() + SYNTHESIS_SECONDS
             else:
                 if clean_local_model:
                     synth_ollama_kw["model"] = clean_local_model
@@ -4168,6 +4430,8 @@ class GeneralAssistantService:
                     synth_ollama_kw["think_override"] = think_mode
                 if self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
                     synth_ollama_kw["cancel_event"] = effective_cancel_event
+                if archive_tool_called and self._accepts_kwarg(provider.stream_ollama_api, "deadline"):
+                    synth_ollama_kw["deadline"] = synthesis_deadline or time.monotonic() + SYNTHESIS_SECONDS
             synth_tokens: list[str] = []
             try:
                 synth_iter = (
@@ -4228,6 +4492,10 @@ class GeneralAssistantService:
             and not delegated_results
         )
         warnings: list[str] = list(stream_warnings)
+        if archive_budget.limited or archive_budget.hits_limited:
+            warnings.append("Arşiv arama bütçesi doldu. Yanıt toplanan kanıtlarla sınırlı.")
+        if review_coverage is not None and not review_coverage["complete"]:
+            warnings.append("Toplu tarama kısmi tamamlandı. Tarama kapsamı yanıtta belirtilir.")
         last_py = executed_scripts[-1] if executed_scripts else None
         python_recovered_with_output = bool(
             created_outputs
@@ -5136,6 +5404,23 @@ class GeneralAssistantService:
             "task_id": active_task_id,
             "execution_plan": exec_plan,
         }
+        if review_coverage is not None:
+            extra_coverage["archive_review"] = review_coverage
+            if not is_cancelled and not needs_clarification:
+                reviewed = review_coverage["reviewed"]
+                candidates = review_coverage["candidates"]
+                coverage_text = f"**Arşiv taraması:** {candidates} aday belgenin {reviewed} tanesi incelendi."
+                if not review_coverage["discovery_complete"]:
+                    coverage_text += " Aday bulma aşaması tamamlanamadı."
+                if review_coverage["unreadable"]:
+                    coverage_text += f' {review_coverage["unreadable"]} belgede okunabilir dizin metni bulunamadı.'
+                if review_coverage["failed_documents"]:
+                    coverage_text += f' {review_coverage["failed_documents"]} belgenin en az bir kesiti doğrulanamadı.'
+                if review_coverage["omitted_findings"]:
+                    coverage_text += " Alıntı bütçesi nedeniyle yanıt elde edilen bulguların bir bölümünü içeriyor."
+                if not review_coverage["complete"]:
+                    coverage_text += " Tarama kısmi tamamlandı."
+                final_answer_text = "\n\n".join(filter(None, (final_answer_text, coverage_text)))
         if person_cov_res is not None and person_cov_res.get("applicable"):
             extra_coverage["person_request_coverage"] = person_cov_res
         # Devredilen alt servis kapsama alanlarını dış sözleşmeye aktar
@@ -5230,7 +5515,13 @@ class GeneralAssistantService:
         )
         if model_failed:
             contract["status"] = "failed"
-        elif delegated_has_partial and not needs_clarification and not is_cancelled and contract["status"] == "completed":
+        elif (
+            (
+                delegated_has_partial or archive_budget.limited or archive_budget.hits_limited
+                or (review_coverage is not None and not review_coverage["complete"])
+            )
+            and not needs_clarification and not is_cancelled and contract["status"] == "completed"
+        ):
             contract["status"] = "partial"
             contract["coverage"]["verified"] = False
 
