@@ -223,7 +223,7 @@ def _ensure_local_ollama(timeout_sec: float = 15.0) -> Optional[subprocess.Popen
         return None
 
     version_url = f"{base_url}/api/version"
-    if _http_get_ok(version_url, timeout=1.5):
+    if _http_get_ok(version_url, timeout=0.4):
         print(f"Yerel Ollama servisi zaten çalışıyor: {base_url}")
         return None
 
@@ -330,6 +330,7 @@ def build_app(
     *,
     start_watcher: bool = False,
     validate_roots: Optional[bool] = None,
+    defer_vector_connect: bool = False,
 ) -> tuple[Any, Any]:
     from models.settings_model import archive_roots, resolve_runtime_profile
     from viewmodels.main_viewmodel import MainViewModel
@@ -354,6 +355,7 @@ def build_app(
         allow_cloud_for_internal=os.getenv("ISTANBULZEMIN_ALLOW_CLOUD", "1") == "1",
         allow_cloud_for_confidential=os.getenv("ISTANBULZEMIN_ALLOW_CLOUD_CONFIDENTIAL", "1") == "1",
         allow_unrestricted_paths=os.getenv("ISTANBULZEMIN_UNRESTRICTED_PATHS", "1") == "1",
+        defer_vector_connect=defer_vector_connect,
     )
     if start_watcher:
         vm.start_archive_automation(run_startup_reconcile=True)
@@ -476,9 +478,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             os.environ.setdefault("ISTANBULZEMIN_ALLOW_LAN", "1")
 
         ollama_proc = _ensure_local_ollama()
-        print("Arşiv kataloğu ve vektör indeksi yükleniyor (ilk açılış ~25-40 sn sürebilir)...")
+        print("Arşiv kataloğu hazırlanıyor (vektör indeksi arka planda ısınacak)...")
         watch_flag = (not args.no_watcher) and (os.getenv("ISTANBULZEMIN_NO_WATCHER", "0") != "1")
-        vm, fastapi_app = build_app(start_watcher=watch_flag, validate_roots=True)
+        vm, fastapi_app = build_app(
+            start_watcher=watch_flag,
+            validate_roots=True,
+            defer_vector_connect=True,
+        )
         import asyncio
         import contextlib
         import uvicorn

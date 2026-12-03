@@ -1,0 +1,9 @@
+# İstanbulzemin AI — İsteğe bağlı yerel Türkçe sesli okuma (TTS) ve dikte (STT) bağımlılıkları
+# Kurulum:
+#   pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-voice.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+ema-lightning==1.1.2
+sherpa-onnx==2.0.3
+huggingface_hub==2.5.0
+normalizer-tr==0.8.2
+torch==2.15.0+cpu

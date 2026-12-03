@@ -2144,3 +2144,64 @@ def test_profile_switch_skips_closed_and_unrelated_listeners_and_reloads_vm_engi
     finally:
         live_vm.close()
         custom_eng.close()
+
+
+def test_deferred_qdrant_warmup_and_fast_status(tmp_path: Path, monkeypatch):
+    import threading
+    from qdrant_client import QdrantClient
+
+    db_path = tmp_path / "warmup_test.db"
+    qdrant_path = tmp_path / "warmup_test.qdrant"
+    gate = threading.Event()
+    orig_connect = VectorStoreService._connect
+
+    def _gated_connect(self):
+        gate.wait(timeout=5.0)
+        self._client = QdrantClient(path=str(qdrant_path))
+        self._client_lock = threading.RLock()
+        self.enabled = True
+        self.mode = "embedded"
+
+    monkeypatch.setattr(VectorStoreService, "_connect", _gated_connect)
+
+    ready_fired = threading.Event()
+    vs = VectorStoreService(
+        db_path=db_path,
+        qdrant_path=qdrant_path,
+        defer_connect=True,
+        on_ready_callback=lambda: ready_fired.set(),
+    )
+    try:
+        assert vs.is_warming_up() is True
+        st_warming = vs.status(include_level_counts=False)
+        assert st_warming["warming_up"] is True
+        assert st_warming["mode"] == "warming_up"
+        assert st_warming["level_counts"] is None
+        assert vs.total_points() == 0
+        assert vs.collection_dim() is None
+
+        # Arka plan ısınması tamamlandığında bekleyen operasyonel çağrılar gerçek istemciyi kullanabilmeli
+        gate.set()
+        assert vs.ensure_ready(timeout=5.0) is True
+        assert ready_fired.wait(timeout=2.0) is True
+        assert vs.is_warming_up() is False
+        st_ready = vs.status(include_level_counts=False)
+        assert st_ready["warming_up"] is False
+        assert st_ready["enabled"] is True
+        assert st_ready["level_counts"] is None
+    finally:
+        gate.set()
+        monkeypatch.setattr(VectorStoreService, "_connect", orig_connect)
+        vs.close()
+
+    from viewmodels.main_viewmodel import MainViewModel
+
+    vm = MainViewModel(db_path=":memory:", defer_vector_connect=False)
+    try:
+        anon_status = vm.get_system_status(include_archive_details=False)
+        assert anon_status["vector_status_code"] == "restricted"
+        assert anon_status["allowed_roots"] == []
+        assert anon_status["catalog"]["total_documents"] == 0
+    finally:
+        vm.close()
+

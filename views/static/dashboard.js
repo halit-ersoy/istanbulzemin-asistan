@@ -46,6 +46,15 @@ const state = {
  adminUsers: [],
  adminChats: []
 };
+const voiceState = {
+ tts: { state: 'missing', message: 'Sesli okuma modeli henüz indirilmedi · ~34 MB', installed: false, packages_ready: true },
+ stt: { state: 'missing', message: 'Dikte modeli henüz indirilmedi · ~68 MB', installed: false, packages_ready: true },
+ pollTimer: null,
+ audioContext: null,
+ audioUrl: '',
+ playback: null,
+ dictation: null
+};
 function applyUiTheme(themeName){
  const theme=themeName==='cosmic'?'cosmic':'obsidian';
  state.uiTheme=theme;
@@ -267,14 +276,19 @@ async function uploadChatFiles(fileList){
   }
  }
 }
-function updateComposerSubmitState(){
+ function updateComposerSubmitState(){
  const queryInput=$('query'),queryForm=$('query-form'),submitBtn=$('query-submit-btn');
- const attachTrigger=$('composer-attach-trigger'),thinkToggle=$('chat-think-toggle');
+ const attachTrigger=$('composer-attach-trigger'),thinkToggle=$('chat-think-toggle'),micBtn=$('voice-mic-btn');
  if(!queryInput||!queryForm)return;
  const isReadOnly=Boolean(state.activeInspectionSession&&state.activeInspectionSession.is_read_only);
  queryInput.disabled=isReadOnly;
  if(attachTrigger)attachTrigger.disabled=isReadOnly;
  if(thinkToggle&&isReadOnly)thinkToggle.disabled=true;
+ if(micBtn){
+  const isRec=typeof voiceState!=='undefined'&&Boolean(voiceState.dictation);
+  const sttBusy=typeof voiceState!=='undefined'&&['downloading','loading'].includes(String(voiceState.stt?.state||''));
+  micBtn.disabled=Boolean(isReadOnly||(state.chatBusy&&!isRec)||sttBusy);
+ }
  const hasText=Boolean(queryInput.value.trim());
  const files=Array.isArray(state.attachedFiles)?state.attachedFiles:[];
  const readyCount=files.filter(f=>f.status==='ready'&&f.attachment_id).length;
@@ -336,6 +350,10 @@ function createSvgIcon(paths,viewBox='0 0 24 24',size=17){
    const p=document.createElementNS('http://www.w3.org/2000/svg','path');
    p.setAttribute('d',spec);
    svg.append(p);
+  }else if(Array.isArray(spec)&&typeof spec[0]==='string'){
+   const el=document.createElementNS('http://www.w3.org/2000/svg',spec[0]);
+   if(spec[1]&&typeof spec[1]==='object')Object.entries(spec[1]).forEach(([k,v])=>el.setAttribute(k,String(v)));
+   svg.append(el);
   }else if(spec&&typeof spec==='object'){
    const el=document.createElementNS('http://www.w3.org/2000/svg',spec.tag||'path');
    Object.entries(spec).forEach(([k,v])=>{if(k!=='tag')el.setAttribute(k,String(v));});
@@ -1059,21 +1077,29 @@ async function openModelManager(options={}){
  }
  setCloudFeedback('');
  setMailModelSettingsFeedback('');
+ if(typeof setVoiceModelsFeedback==='function')setVoiceModelsFeedback('');
  renderCloudManagerState(state.cloudInfo||{});
  renderInstalledModelsList();
  if(typeof syncMailModelSelectors==='function')syncMailModelSelectors();
+ if(typeof renderVoiceModelsUI==='function')renderVoiceModelsUI();
  const mailCard=$('mail-model-settings-card');
  if(mailCard)mailCard.classList.toggle('is-highlighted',options?.focusSection==='mail-draft-model');
+ const voiceCard=$('voice-model-settings-card');
+ if(voiceCard)voiceCard.classList.toggle('is-highlighted',options?.focusSection==='voice-models');
  try{
   await Promise.all([
    refreshLocalModelsList(),
    refreshCloudModelsSettings({probe:true}),
-   loadMailDraftModelPreference().catch(()=>null)
+   loadMailDraftModelPreference().catch(()=>null),
+   typeof refreshVoiceModelsStatus==='function'?refreshVoiceModelsStatus().catch(()=>null):Promise.resolve(null)
   ]);
+  const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if(options?.focusSection==='mail-draft-model'){
-   const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
    mailCard?.scrollIntoView({behavior:reduced?'instant':'smooth',block:'center'});
    $('mail-draft-model-select')?.focus({preventScroll:true});
+  }else if(options?.focusSection==='voice-models'){
+   voiceCard?.scrollIntoView({behavior:reduced?'instant':'smooth',block:'center'});
+   $('voice-tts-download-btn')?.focus({preventScroll:true});
   }
  }catch(err){notice(err.message,true);}
 }
@@ -1370,11 +1396,18 @@ function applyPermissionUI(){
   if(!archiveOk)mmMailBtn.title='E-posta yanıt modeli seçimi için giriş yapın';
   else mmMailBtn.removeAttribute('title');
  }
+ const mmVoiceBtn=$('settings-voice-models-btn');
+ if(mmVoiceBtn){
+  mmVoiceBtn.classList.toggle('is-locked',!archiveOk);
+  if(!archiveOk)mmVoiceBtn.title='Ses ve dikte modeli kurulumu için giriş yapın';
+  else mmVoiceBtn.removeAttribute('title');
+ }
  if(!archiveOk&&$('settings-mail-model-sub')){
   $('settings-mail-model-sub').textContent='Giriş gerektirir';
  }else if(typeof syncMailModelSelectors==='function'&&typeof mailState!=='undefined'){
   syncMailModelSelectors();
  }
+ if(typeof renderVoiceModelsUI==='function')renderVoiceModelsUI();
  document.querySelectorAll('.model-picker-manage-btn').forEach(btn=>{
   btn.classList.toggle('is-locked',!archiveOk);
  });
@@ -1832,24 +1865,27 @@ function dismissAppSplash(){
  setTimeout(()=>{splash.hidden=true;},240);
 }
 async function bootstrapApp(){
- if(!splashFailsafeTimer)splashFailsafeTimer=setTimeout(dismissAppSplash,6000);
+ if(!splashFailsafeTimer)splashFailsafeTimer=setTimeout(dismissAppSplash,3000);
  try{
   await loadAuthState().catch(()=>{});
   applyPermissionUI();
   const initialHash=location.hash.slice(1)||'research';
   const targetView=(ARCHIVE_GATED_VIEWS.has(initialHash)&&!canAccessArchive())?'research':initialHash;
   show(targetView);
-  await loadChatSessions({restoreActive:true}).catch(()=>{});
-  if(canAccessArchive()){
-   await Promise.race([refresh().catch(()=>{}),new Promise(resolve=>setTimeout(resolve,4000))]);
-   loadOrgProfiles();
-   if(!opsState.initialized)refreshArchiveOperations().catch(()=>{});
-   startLiveProgressStream().catch(()=>{});
-  }else{
-   await refreshPublicSystemInfo().catch(()=>{});
-  }
  }finally{
   dismissAppSplash();
+ }
+ loadChatSessions({restoreActive:true}).catch(()=>{});
+ if(canAccessArchive()){
+  refresh().catch(()=>{});
+  loadOrgProfiles();
+  if(!opsState.initialized)refreshArchiveOperations().catch(()=>{});
+  startLiveProgressStream().catch(()=>{});
+ }else{
+  refreshPublicSystemInfo().catch(()=>{});
+ }
+ if(typeof refreshVoiceModelsStatus==='function'){
+  refreshVoiceModelsStatus().catch(()=>{});
  }
 }
 function show(view){if(!titles[view])view='research';if(ARCHIVE_GATED_VIEWS.has(view)&&!canAccessArchive()){openAuthDialog('Belge ve arşiv bölümüne erişmek için giriş yapın.');if(document.body.dataset.screen!=='research')show('research');return;}document.body.dataset.screen=view;document.querySelectorAll('[data-panel]').forEach(x=>x.hidden=x.dataset.panel!==view);document.querySelectorAll('[data-view]').forEach(x=>{const active=x.dataset.view===view;x.classList.toggle('active',active);if(active)x.setAttribute('aria-current','page');else x.removeAttribute('aria-current');});const [crumb,title,description]=titles[view];$('breadcrumb').textContent=crumb;$('page-title').textContent=title;$('page-description').textContent=description;location.hash=view;renderLiveActivityBanner();if(view==='archive-ops'&&typeof refreshArchiveOperations==='function'){refreshArchiveOperations().catch(()=>{});}if(view==='jobs'&&typeof refreshJobs==='function'){refreshJobs().catch(()=>{});refreshJobsModelPreview().catch(()=>{});}if(view==='hardware'&&typeof refreshHardwareAndCompute==='function'){refreshHardwareAndCompute(false).catch(()=>{});}if(view==='mail')refreshMailFromControls();}
@@ -2443,7 +2479,7 @@ function syncScanComputeSelects(compute){
  if(embSel&&compute.embedding_device)embSel.value=compute.embedding_device;
  if(pdfSel&&compute.pdf_backend)pdfSel.value=compute.pdf_backend;
 }
-async function refresh(){if(state.busy)return;state.busy=true;const refreshBtn=$('refresh');refreshBtn.disabled=true;const connEl=$('connection');try{const [status,docs]=await Promise.all([api('/api/status'),api('/api/archive/documents')]);state.documents=docs;document.querySelectorAll('[data-stat]').forEach(el=>el.textContent=number(status.catalog[el.dataset.stat]));$('ollama-status').textContent=status.ollama_online?`Bağlı (${status.research_model||'yerel'})`:'Çevrimdışı';syncLocalModelUI(status);syncScanComputeSelects(status.compute);const cp=status.cloud_provider||{};const backendNames={antigravity_cli:'Komut Satırı',gemini_rest_api:'Doğrudan API',none:'Hazır değil'};const cpLabel=backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';const fullUnrestricted=Boolean(status.allow_cloud_for_confidential&&status.allow_cloud_for_internal);const permScope=fullUnrestricted?'Tam yetkili (Gizlilik kısıtı yok)':(status.allow_cloud_for_confidential?'Tam izinli (Kurum içi + Gizli)':'Kurum içi izinli');$('cloud-policy-detail').textContent=fullUnrestricted?'Gizlilik kısıtlaması kapalı: Yerel ve bulut modeller arşivdeki tüm belge, tablo ve içerikleri eksiksiz işleyebilir.':status.allow_cloud_for_internal?'Kurum içi içerik için bulut aktarımı açık. Gizli belgeler ve tespit edilen kişisel veriler yerel modele yönlendirilir.':'Kurum içi ve gizli içerik için bulut aktarımı kapalı. Açık belgeler, seçtiğiniz yönteme göre bulutta işlenebilir.';$('cloud-status').textContent=status.allow_cloud_for_internal?(cp.ready?`${cpLabel} · ${permScope}`:`${permScope} · Sağlayıcı yok`):(cp.ready?`Kapalı (${cpLabel} hazır)`:'Kapalı (yalnız yerel)');const searchBackendEl=$('search-backend');if(searchBackendEl)searchBackendEl.textContent=status.vector_backend||'Yerel Arama Dizini';const vv=status.vector_verification||null;const vectorNoteEl=$('vector-note');if(vectorNoteEl)vectorNoteEl.textContent=(vv&&vv.status_code==='activation_pending')?`${vv.status_label||'Etkinleştirme bekleniyor'} · ${status.embedding_model||'vektör'} sürümü arka planda otomatik yeniden denenecek.`:((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) aktif · Vektörleştirme: ${status.embedding_model||'bilinmiyor'} (${status.embedding_ready?'hazır':'yedek özet'})`:'Vektör deposu devre dışı; yerel arama dizini kullanılıyor.');const qdrantPilotEl=$('qdrant-pilot-status');if(qdrantPilotEl)qdrantPilotEl.textContent=(vv&&vv.status_code==='activation_pending')?(vv.status_label||'Etkinleştirme bekleniyor'):((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) + ${status.embedding_model||'vektörleştirme'} aktif`:'Vektör deposu bekleniyor');const relCountEl=$('relations-count');if(relCountEl)relCountEl.textContent=number(status.catalog.total_relations);const allowedRootsEl=$('allowed-roots');allowedRootsEl.replaceChildren();for(const path of status.allowed_roots){const li=document.createElement('li');li.textContent=path;allowedRootsEl.append(li);}const unrestrictedPaths=Boolean(status.allow_unrestricted_paths);const rootsNoteEl=$('allowed-roots-note');if(rootsNoteEl)rootsNoteEl.textContent=unrestrictedPaths?'Tam erişim etkin: Seçtiğiniz tüm yerel ve ağ klasörleri taranabilir; taranan klasörler otomatik izleme listesine eklenir.':'Arşiv taraması bu klasörlerle sınırlıdır.';const scanNoteEl=$('scan-path-note');if(scanNoteEl)scanNoteEl.textContent=unrestrictedPaths?'Seçtiğiniz tüm yerel klasörler ve ağ yolları taranabilir. Tarama arka planda sürer; ilerlemeyi bu ekrandan veya Arşiv işlemleri sekmesinden canlı izleyebilirsiniz.':'Yalnızca yapılandırmada izin verilen kökler taranabilir. Tarama arka planda sürer ve Arşiv işlemleri ekranından canlı izlenir.';const analysisDocEl=$('analysis-doc');const selected=analysisDocEl.value;analysisDocEl.replaceChildren(new Option('Belge seçin',''));docs.filter(d=>d.category==='excel').forEach(d=>analysisDocEl.append(new Option(`${d.file_name} (#${d.id})`,String(d.id))));analysisDocEl.value=selected;if(analysisDocEl.value)await loadAnalyticsTables(analysisDocEl.value);renderDocuments();await Promise.all([refreshJobs(),loadMailDraftModelPreference().catch(()=>null)]);connEl.textContent='Sistem bağlı';connEl.dataset.state='connected';$('updated-at').textContent='Son güncelleme '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});}catch(error){connEl.textContent='Bağlantı hatası';connEl.dataset.state='error';notice(error.message,true);}finally{state.busy=false;refreshBtn.disabled=false;}}
+async function refresh(){if(state.busy)return;state.busy=true;const refreshBtn=$('refresh');refreshBtn.disabled=true;const connEl=$('connection');try{const [status,docs]=await Promise.all([api('/api/status'),api('/api/archive/documents')]);state.documents=docs;connEl.textContent='Sistem bağlı';connEl.dataset.state='connected';$('updated-at').textContent='Son güncelleme '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});document.querySelectorAll('[data-stat]').forEach(el=>el.textContent=number(status.catalog[el.dataset.stat]));$('ollama-status').textContent=status.ollama_online?`Bağlı (${status.research_model||'yerel'})`:'Çevrimdışı';syncLocalModelUI(status);syncScanComputeSelects(status.compute);const cp=status.cloud_provider||{};const backendNames={antigravity_cli:'Komut Satırı',gemini_rest_api:'Doğrudan API',none:'Hazır değil'};const cpLabel=backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';const fullUnrestricted=Boolean(status.allow_cloud_for_confidential&&status.allow_cloud_for_internal);const permScope=fullUnrestricted?'Tam yetkili (Gizlilik kısıtı yok)':(status.allow_cloud_for_confidential?'Tam izinli (Kurum içi + Gizli)':'Kurum içi izinli');$('cloud-policy-detail').textContent=fullUnrestricted?'Gizlilik kısıtlaması kapalı: Yerel ve bulut modeller arşivdeki tüm belge, tablo ve içerikleri eksiksiz işleyebilir.':status.allow_cloud_for_internal?'Kurum içi içerik için bulut aktarımı açık. Gizli belgeler ve tespit edilen kişisel veriler yerel modele yönlendirilir.':'Kurum içi ve gizli içerik için bulut aktarımı kapalı. Açık belgeler, seçtiğiniz yönteme göre bulutta işlenebilir.';$('cloud-status').textContent=status.allow_cloud_for_internal?(cp.ready?`${cpLabel} · ${permScope}`:`${permScope} · Sağlayıcı yok`):(cp.ready?`Kapalı (${cpLabel} hazır)`:'Kapalı (yalnız yerel)');const searchBackendEl=$('search-backend');if(searchBackendEl)searchBackendEl.textContent=status.vector_backend||'Yerel Arama Dizini';const vv=status.vector_verification||null;const isWarmingUp=Boolean(status.vector_store&&status.vector_store.warming_up);const vectorNoteEl=$('vector-note');if(vectorNoteEl)vectorNoteEl.textContent=isWarmingUp?'Qdrant vektör indeksi arka planda hazırlanıyor; kısa süre içinde otomatik etkinleşecek.':((vv&&vv.status_code==='activation_pending')?`${vv.status_label||'Etkinleştirme bekleniyor'} · ${status.embedding_model||'vektör'} sürümü arka planda otomatik yeniden denenecek.`:((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) aktif · Vektörleştirme: ${status.embedding_model||'bilinmiyor'} (${status.embedding_ready?'hazır':'yedek özet'})`:'Vektör deposu devre dışı; yerel arama dizini kullanılıyor.'));const qdrantPilotEl=$('qdrant-pilot-status');if(qdrantPilotEl)qdrantPilotEl.textContent=isWarmingUp?'Vektör indeksi hazırlanıyor...':((vv&&vv.status_code==='activation_pending')?(vv.status_label||'Etkinleştirme bekleniyor'):((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) + ${status.embedding_model||'vektörleştirme'} aktif`:'Vektör deposu bekleniyor'));if(isWarmingUp&&!state.warmupRefreshTimer){state.warmupRefreshTimer=setTimeout(()=>{state.warmupRefreshTimer=null;if(!state.busy)refresh().catch(()=>{});},5000);}const relCountEl=$('relations-count');if(relCountEl)relCountEl.textContent=number(status.catalog.total_relations);const allowedRootsEl=$('allowed-roots');allowedRootsEl.replaceChildren();for(const path of status.allowed_roots){const li=document.createElement('li');li.textContent=path;allowedRootsEl.append(li);}const unrestrictedPaths=Boolean(status.allow_unrestricted_paths);const rootsNoteEl=$('allowed-roots-note');if(rootsNoteEl)rootsNoteEl.textContent=unrestrictedPaths?'Tam erişim etkin: Seçtiğiniz tüm yerel ve ağ klasörleri taranabilir; taranan klasörler otomatik izleme listesine eklenir.':'Arşiv taraması bu klasörlerle sınırlıdır.';const scanNoteEl=$('scan-path-note');if(scanNoteEl)scanNoteEl.textContent=unrestrictedPaths?'Seçtiğiniz tüm yerel klasörler ve ağ yolları taranabilir. Tarama arka planda sürer; ilerlemeyi bu ekrandan veya Arşiv işlemleri sekmesinden canlı izleyebilirsiniz.':'Yalnızca yapılandırmada izin verilen kökler taranabilir. Tarama arka planda sürer ve Arşiv işlemleri ekranından canlı izlenir.';const analysisDocEl=$('analysis-doc');const selected=analysisDocEl.value;analysisDocEl.replaceChildren(new Option('Belge seçin',''));docs.filter(d=>d.category==='excel').forEach(d=>analysisDocEl.append(new Option(`${d.file_name} (#${d.id})`,String(d.id))));analysisDocEl.value=selected;renderDocuments();const secondaryTasks=[refreshJobs().catch(()=>null),loadMailDraftModelPreference().catch(()=>null)];if(analysisDocEl.value)secondaryTasks.push(loadAnalyticsTables(analysisDocEl.value).catch(()=>null));await Promise.all(secondaryTasks);}catch(error){connEl.textContent='Bağlantı hatası';connEl.dataset.state='error';notice(error.message,true);}finally{state.busy=false;refreshBtn.disabled=false;}}
 function renderSources(sources){$('studio-sources').hidden=!sources.length;$('source-count').textContent=String(sources.length);const sourcesEl=$('sources');sourcesEl.replaceChildren();if(!sources.length){sourcesEl.textContent='Bu yanıt için kaynak bulunamadı.';return;}sources.forEach((s,i)=>{const item=document.createElement('div');item.className='source-item';const title=document.createElement('strong');const kind=s.source_type==='web'?'[Web] ':'[Arşiv] ';title.textContent=`${i+1}. ${kind}${s.file_name||s.title||'Kaynak'}`;const location=document.createElement('p');location.textContent=[s.page_number?`Sayfa ${s.page_number}`:'',s.section_title||s.title||'',s.cell_address?`Hücre ${s.cell_address}`:'',s.chunk_index!=null?`Parça ${s.chunk_index}`:'',s.version_id!=null?`Sürüm #${s.version_id}`:'',s.sha256?`SHA ${String(s.sha256).slice(0,8)}`:''].filter(Boolean).join(' · ')||'Konum bilgisi verilmedi';const path=document.createElement('p');path.textContent=s.file_path||s.url||'';item.append(title,location,path);if(s.doc_id){const open=document.createElement('button');open.type='button';open.className='text-button';open.textContent='Kaynağı incele ↗';open.addEventListener('click',()=>openSource(s.doc_id,s.version_id!=null?s.version_id:null));item.append(open);}else if(s.url&&/^https?:\/\//i.test(s.url)){const link=document.createElement('a');link.className='text-button';link.href=s.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Web sayfasını aç ↗';item.append(link);}sourcesEl.append(item);});}
  async function streamNdjson(path,body,onEvent,{signal=null,firstEventTimeoutMs=45000,idleTimeoutMs=240000}={}){
   const internalController=new AbortController();
@@ -4010,6 +4046,11 @@ function startNewChat({focus=true}={}){
   btnCopy.append(createSvgIcon([['rect',{x:'9',y:'9',width:'13',height:'13',rx:'2'}],['path',{d:'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'}]]));
   btnCopy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(answer);notice('Yanıt panoya kopyalandı.');}catch{notice('Panoya kopyalanamadı.',true);}});
   actions.append(btnCopy);
+  const btnSpeak=document.createElement('button');btnSpeak.type='button';btnSpeak.className='answer-icon-btn answer-speak-btn';
+  btnSpeak.setAttribute('aria-label','Yanıtı sesli oku');btnSpeak.setAttribute('aria-pressed','false');btnSpeak.title='Sesli oku';
+  btnSpeak.append(createSvgIcon([['polygon',{points:'11 5 6 9 2 9 2 15 6 15 11 19 11 5'}],['path',{d:'M15.54 8.46a5 5 0 0 1 0 7.07'}],['path',{d:'M19.07 4.93a10 10 0 0 1 0 14.14'}]]));
+  btnSpeak.addEventListener('click',()=>{if(typeof voiceToggleSpeak==='function')voiceToggleSpeak(answer,btnSpeak);});
+  actions.append(btnSpeak);
   if(firstArchive&&!hasPendingCard){
    const btnOpenSrc=document.createElement('button');btnOpenSrc.type='button';btnOpenSrc.className='button secondary';btnOpenSrc.textContent='Kaynağı Aç';
    btnOpenSrc.addEventListener('click',()=>openSource(firstArchive.doc_id,firstArchive.version_id!=null?firstArchive.version_id:null));
@@ -4166,6 +4207,9 @@ function startNewChat({focus=true}={}){
   }
   closeAttachPopover();
   const queryEl=$('query');
+  if(typeof voiceState!=='undefined'&&voiceState.dictation&&voiceState.dictation.targetEl===queryEl&&typeof stopVoiceDictation==='function'){
+   await stopVoiceDictation({skipFocus:true}).catch(()=>{});
+  }
   const q=queryEl.value.trim();
   const readyAtts=(state.attachedFiles||[]).filter(f=>f.status==='ready'&&f.attachment_id);
   const hasUploading=(state.attachedFiles||[]).some(f=>f.status==='uploading');
@@ -4432,7 +4476,14 @@ async function runForm(event,action){event.preventDefault();const button=event.t
   const opened=wm.classList.toggle('is-search-open');
   drawerSearchToggle.setAttribute('aria-expanded',String(opened));
   const cf=$('chat-filter');
-  if(opened&&cf){requestAnimationFrame(()=>{try{cf.focus();}catch{}});}
+  if(opened){
+   const hist=wm.querySelector('.rail-history');
+   if(hist&&!hist.open)hist.open=true;
+   if(cf){requestAnimationFrame(()=>{try{cf.focus();}catch{}});}
+  }else if(cf&&cf.value){
+   cf.value='';
+   renderChatSessionsList();
+  }
  });
  const openSettingsSheet=()=>{
   closeModelPicker();
@@ -4447,14 +4498,14 @@ async function runForm(event,action){event.preventDefault();const button=event.t
   if(sheet&&!sheet.open)sheet.showModal();
  };
  const openSettingsBtn=$('open-settings-sheet-btn'),topbarSettingsBtn=$('topbar-settings-btn');
- const sidebarProfileBtn=$('sidebar-profile-btn'),settingsAccountBtn=$('settings-account-btn'),settingsAdminBtn=$('settings-admin-btn'),settingsAdminOauthBtn=$('settings-admin-oauth-btn'),settingsMailModelBtn=$('settings-mail-model-btn');
+ const sidebarProfileBtn=$('sidebar-profile-btn'),settingsAccountBtn=$('settings-account-btn'),settingsAdminBtn=$('settings-admin-btn'),settingsAdminOauthBtn=$('settings-admin-oauth-btn'),settingsMailModelBtn=$('settings-mail-model-btn'),settingsVoiceModelsBtn=$('settings-voice-models-btn');
  const openAccountTrigger=()=>{if(isAuthenticatedUser())openProfileDialog();else openAuthDialog();};
  if(openSettingsBtn)openSettingsBtn.addEventListener('click',openSettingsSheet);
  if(topbarSettingsBtn)topbarSettingsBtn.addEventListener('click',openAccountTrigger);
  const settingsSheet=$('settings-sheet'),settingsClose=$('settings-sheet-close'),themeToggleBtn=$('theme-toggle-btn');
  if(settingsClose)settingsClose.addEventListener('click',()=>{if(settingsSheet&&settingsSheet.open)settingsSheet.close();});
  if(settingsSheet)settingsSheet.addEventListener('click',event=>{
-  if(event.target===settingsSheet||event.target.closest('[data-view], [data-open-model-manager], #install-app, #settings-account-btn, #settings-admin-btn, #settings-admin-oauth-btn, #settings-mail-model-btn')){
+  if(event.target===settingsSheet||event.target.closest('[data-view], [data-open-model-manager], #install-app, #settings-account-btn, #settings-admin-btn, #settings-admin-oauth-btn, #settings-mail-model-btn, #settings-voice-models-btn')){
    settingsSheet.close();
   }
  });
@@ -4463,6 +4514,7 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  if(settingsAdminBtn)settingsAdminBtn.addEventListener('click',()=>{openAdminDialog('users').catch(()=>{});});
  if(settingsAdminOauthBtn)settingsAdminOauthBtn.addEventListener('click',()=>{openAdminDialog('oauth').catch(()=>{});});
  if(settingsMailModelBtn)settingsMailModelBtn.addEventListener('click',()=>{openModelManager({focusSection:'mail-draft-model'}).catch(()=>{});});
+ if(settingsVoiceModelsBtn)settingsVoiceModelsBtn.addEventListener('click',()=>{openModelManager({focusSection:'voice-models'}).catch(()=>{});});
  const inspectionExitBtn=$('chat-inspection-exit-btn');
  if(inspectionExitBtn)inspectionExitBtn.addEventListener('click',async()=>{
   setInspectionMode(null);
@@ -4600,7 +4652,14 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  const modelMgrClose=$('model-manager-close'),modelMgrRefresh=$('model-manager-refresh-btn'),hfPullForm=$('hf-model-pull-form'),hfPullCancel=$('hf-model-pull-cancel-btn');
  const cloudForm=$('cloud-settings-form'),cloudClearKey=$('cloud-clear-key-btn'),cloudInstallCli=$('cloud-install-cli-btn'),cloudTestBtn=$('cloud-test-btn');
  if(modelMgrClose)modelMgrClose.addEventListener('click',closeModelManager);
- if(modelMgrRefresh)modelMgrRefresh.addEventListener('click',()=>{Promise.all([refreshLocalModelsList(),refreshCloudModelsSettings({probe:true})]).catch(err=>notice(err.message,true));});
+ if(modelMgrRefresh)modelMgrRefresh.addEventListener('click',()=>{Promise.all([refreshLocalModelsList(),refreshCloudModelsSettings({probe:true}),typeof refreshVoiceModelsStatus==='function'?refreshVoiceModelsStatus():Promise.resolve(null)]).catch(err=>notice(err.message,true));});
+ const composerMicBtn=$('voice-mic-btn');
+ if(composerMicBtn)composerMicBtn.addEventListener('click',()=>{
+  const qEl=$('query');
+  if(qEl&&typeof toggleVoiceDictationForTarget==='function'){
+   toggleVoiceDictationForTarget(qEl,{button:composerMicBtn,statusBox:$('voice-mic-status'),statusText:$('voice-mic-status-text')});
+  }
+ });
  if(hfPullForm)hfPullForm.addEventListener('submit',handleModelPullSubmit);
  if(hfPullCancel)hfPullCancel.addEventListener('click',()=>{if(modelPullAbortController){try{modelPullAbortController.abort('user_cancelled');}catch{}}});
  if(cloudForm)cloudForm.addEventListener('submit',handleCloudSettingsSubmit);
@@ -6249,6 +6308,8 @@ function renderMailDrafts(drafts) {
    fields.append(toWrap, ccWrap, subjWrap);
    editor.append(fields);
 
+   const bodyHead = document.createElement('div');
+   bodyHead.className = 'mail-draft-body-head';
    const bodyLbl = document.createElement('label');
    bodyLbl.textContent = 'Yanıt';
    const bodyArea = document.createElement('textarea');
@@ -6256,8 +6317,34 @@ function renderMailDrafts(drafts) {
    bodyLbl.htmlFor = bodyArea.id;
    bodyArea.className = 'mail-draft-textarea';
    bodyArea.value = d.body_text || '';
+   const voiceTools = document.createElement('div');
+   voiceTools.className = 'mail-draft-voice-tools';
+   const micDraftBtn = document.createElement('button');
+   micDraftBtn.type = 'button';
+   micDraftBtn.className = 'mail-draft-voice-btn';
+   micDraftBtn.textContent = 'Sesle yaz';
+   micDraftBtn.title = 'Mikrofon ile taslak metnini yazdır';
+   micDraftBtn.addEventListener('click', () => {
+    if (typeof toggleVoiceDictationForTarget === 'function') {
+     toggleVoiceDictationForTarget(bodyArea, { button: micDraftBtn });
+    }
+   });
+   const speakDraftBtn = document.createElement('button');
+   speakDraftBtn.type = 'button';
+   speakDraftBtn.className = 'mail-draft-voice-btn';
+   speakDraftBtn.dataset.voiceLabel = '1';
+   speakDraftBtn.dataset.idleLabel = 'Sesli oku';
+   speakDraftBtn.textContent = 'Sesli oku';
+   speakDraftBtn.title = 'Taslak yanıtı sesli dinle';
+   speakDraftBtn.addEventListener('click', () => {
+    if (typeof voiceToggleSpeak === 'function') {
+     voiceToggleSpeak(bodyArea.value, speakDraftBtn);
+    }
+   });
+   voiceTools.append(micDraftBtn, speakDraftBtn);
+   bodyHead.append(bodyLbl, voiceTools);
    const bodyField = document.createElement('div');
-   bodyField.append(bodyLbl, bodyArea);
+   bodyField.append(bodyHead, bodyArea);
    editor.append(bodyField);
 
    const cardFeedback = document.createElement('div');
@@ -7157,3 +7244,679 @@ $('mail-google-connect-btn')?.addEventListener('click', async () => {
   setInlineFeedback(fb, err.message || 'Google oturum akışı başlatılamadı.', 'error');
  }
 });
+
+function setVoiceModelsFeedback(message, isError = false) {
+ const el = $('voice-models-feedback');
+ if (!el) return;
+ if (!message) {
+  el.hidden = true;
+  el.textContent = '';
+  el.classList.remove('is-error');
+  return;
+ }
+ el.hidden = false;
+ el.textContent = userFacingIssue(message);
+ el.classList.toggle('is-error', Boolean(isError));
+}
+
+function voiceBadgeInfo(st) {
+ const code = String(st?.state || 'missing');
+ if (code === 'ready' || code === 'speaking') return { text: 'Hazır', cls: 'tag is-ready' };
+ if (code === 'downloading') return { text: 'İndiriliyor…', cls: 'tag is-active' };
+ if (code === 'loading') return { text: 'Yükleniyor…', cls: 'tag is-active' };
+ if (code === 'error') return { text: 'Hata', cls: 'tag is-error' };
+ return { text: 'Kurulu Değil', cls: 'tag' };
+}
+
+function renderVoiceModelsUI() {
+ const tts = voiceState.tts || {};
+ const stt = voiceState.stt || {};
+ const ttsState = String(tts.state || 'missing');
+ const sttState = String(stt.state || 'missing');
+
+ const sumBadge = $('voice-models-summary-badge');
+ if (sumBadge) {
+  const readyCount = (ttsState === 'ready' || ttsState === 'speaking' ? 1 : 0) + (sttState === 'ready' ? 1 : 0);
+  if (['downloading', 'loading'].includes(ttsState) || ['downloading', 'loading'].includes(sttState)) {
+   sumBadge.textContent = 'Hazırlanıyor…';
+   sumBadge.className = 'tag is-active';
+  } else if (readyCount === 2) {
+   sumBadge.textContent = 'Tümü Hazır';
+   sumBadge.className = 'tag is-ready';
+  } else if (readyCount === 1) {
+   sumBadge.textContent = '1 / 2 Hazır';
+   sumBadge.className = 'tag';
+  } else {
+   sumBadge.textContent = 'İndirilmedi';
+   sumBadge.className = 'tag';
+  }
+ }
+
+ const applyCard = (prefix, info) => {
+  const st = String(info.state || 'missing');
+  const badgeEl = $(`${prefix}-badge`);
+  const statusEl = $(`${prefix}-status-text`);
+  const dlBtn = $(`${prefix}-download-btn`);
+  const delBtn = $(`${prefix}-delete-btn`);
+  const bInfo = voiceBadgeInfo(info);
+  if (badgeEl) {
+   badgeEl.textContent = bInfo.text;
+   badgeEl.className = bInfo.cls;
+  }
+  if (statusEl) {
+   statusEl.textContent = info.message || '';
+  }
+  const busy = st === 'downloading' || st === 'loading';
+  const installed = Boolean(info.installed) || st === 'ready' || st === 'speaking';
+  if (dlBtn) {
+   dlBtn.hidden = st === 'ready' || st === 'speaking';
+   dlBtn.disabled = busy;
+   dlBtn.textContent = busy
+    ? (st === 'downloading' ? 'İndiriliyor…' : 'Yükleniyor…')
+    : (st === 'error' ? 'Tekrar Dene' : 'Modeli İndir');
+  }
+  if (delBtn) {
+   delBtn.hidden = !installed || busy;
+   delBtn.disabled = busy || st === 'speaking';
+  }
+ };
+
+ applyCard('voice-tts', tts);
+ applyCard('voice-stt', stt);
+
+ const settingsSub = $('settings-voice-models-sub');
+ if (settingsSub) {
+  if (!canAccessArchive()) {
+   settingsSub.textContent = 'Kurulum için giriş gerektirir';
+  } else if (ttsState === 'ready' && sttState === 'ready') {
+   settingsSub.textContent = 'Sesli okuma ve dikte hazır';
+  } else if (ttsState === 'ready' || ttsState === 'speaking') {
+   settingsSub.textContent = 'Sesli okuma hazır · Dikte kurulu değil';
+  } else if (sttState === 'ready') {
+   settingsSub.textContent = 'Dikte hazır · Sesli okuma kurulu değil';
+  } else if (ttsState === 'downloading' || sttState === 'downloading') {
+   settingsSub.textContent = 'Model indiriliyor…';
+  } else {
+   settingsSub.textContent = 'Sesli okuma ve mikrofon dikte kurulumu';
+  }
+ }
+
+ const micBtn = $('voice-mic-btn');
+ if (micBtn) {
+  const isRec = Boolean(voiceState.dictation && voiceState.dictation.targetEl === $('query'));
+  micBtn.classList.toggle('is-recording', isRec);
+  micBtn.classList.toggle('is-needs-setup', !isRec && sttState !== 'ready' && sttState !== 'downloading' && sttState !== 'loading');
+  micBtn.setAttribute('aria-pressed', String(isRec));
+  if (isRec) {
+   micBtn.title = 'Dikteyi durdur';
+   micBtn.setAttribute('aria-label', 'Dikteyi durdur');
+  } else if (sttState === 'downloading' || sttState === 'loading') {
+   micBtn.title = stt.message || 'Dikte modeli hazırlanıyor…';
+  } else if (sttState !== 'ready') {
+   micBtn.title = 'Sesle yazmak için dikte modelini kurun';
+  } else {
+   micBtn.title = 'Sesle yaz (Dikte)';
+   micBtn.setAttribute('aria-label', 'Sesle yaz');
+  }
+ }
+ updateComposerSubmitState();
+}
+
+function scheduleVoiceStatusPoll() {
+ const busy = ['downloading', 'loading'].includes(String(voiceState.tts?.state || '')) ||
+  ['downloading', 'loading'].includes(String(voiceState.stt?.state || ''));
+ if (busy && !voiceState.pollTimer) {
+  voiceState.pollTimer = setInterval(() => {
+   refreshVoiceModelsStatus().catch(() => {});
+  }, 1100);
+ } else if (!busy && voiceState.pollTimer) {
+  clearInterval(voiceState.pollTimer);
+  voiceState.pollTimer = null;
+ }
+}
+
+async function refreshVoiceModelsStatus() {
+ const data = await api('/api/voice/status');
+ if (data?.tts) voiceState.tts = data.tts;
+ if (data?.stt) voiceState.stt = data.stt;
+ renderVoiceModelsUI();
+ scheduleVoiceStatusPoll();
+ return data;
+}
+
+async function startVoiceModelDownload(role) {
+ if (!canAccessArchive()) {
+  openAuthDialog('Ses modellerini indirmek için giriş yapın.');
+  return;
+ }
+ const endpoint = role === 'tts' ? '/api/voice/tts/download' : '/api/voice/stt/download';
+ setVoiceModelsFeedback('');
+ try {
+  const res = await api(endpoint, {});
+  if (res?.tts) voiceState.tts = res.tts;
+  if (res?.stt) voiceState.stt = res.stt;
+  renderVoiceModelsUI();
+  scheduleVoiceStatusPoll();
+  setVoiceModelsFeedback(role === 'tts' ? 'Sesli okuma modeli indirme/yükleme başlatıldı…' : 'Dikte modeli indirme/yükleme başlatıldı…');
+ } catch (err) {
+  const msg = err.message || 'Model indirilemedi.';
+  setVoiceModelsFeedback(msg, true);
+  notice(msg, true);
+ }
+}
+
+async function removeVoiceModel(role) {
+ const label = role === 'tts' ? 'EMA Lightning (Sesli Okuma)' : 'Mihu Turkish STT (Dikte)';
+ if (!window.confirm(`${label} modelini yerel depodan kaldırmak istiyor musunuz?`)) return;
+ const endpoint = role === 'tts' ? '/api/voice/tts/model' : '/api/voice/stt/model';
+ setVoiceModelsFeedback('');
+ try {
+  const res = await api(endpoint, null, 'DELETE');
+  if (res?.tts) voiceState.tts = res.tts;
+  if (res?.stt) voiceState.stt = res.stt;
+  renderVoiceModelsUI();
+  setVoiceModelsFeedback(`${label} kaldırıldı.`);
+ } catch (err) {
+  const msg = err.message || 'Model kaldırılamadı.';
+  setVoiceModelsFeedback(msg, true);
+  notice(msg, true);
+ }
+}
+
+$('voice-tts-download-btn')?.addEventListener('click', () => startVoiceModelDownload('tts'));
+$('voice-stt-download-btn')?.addEventListener('click', () => startVoiceModelDownload('stt'));
+$('voice-tts-delete-btn')?.addEventListener('click', () => removeVoiceModel('tts'));
+$('voice-stt-delete-btn')?.addEventListener('click', () => removeVoiceModel('stt'));
+
+function openVoiceAudioContext() {
+ try {
+  const AudioEngine = window.AudioContext || window.webkitAudioContext;
+  if (!AudioEngine) return null;
+  voiceState.audioContext ||= new AudioEngine();
+  voiceState.audioContext.resume().catch(() => {});
+  return voiceState.audioContext;
+ } catch {
+  return null;
+ }
+}
+
+function scheduleVoiceAudioChunk(session, context, bytes, sampleRate) {
+ const samples = context.createBuffer(1, bytes.length / 2, sampleRate);
+ const data = samples.getChannelData(0);
+ const pcm = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+ for (let i = 0; i < data.length; i++) {
+  data[i] = pcm.getInt16(i * 2, true) / 32768;
+ }
+ const source = context.createBufferSource();
+ source.buffer = samples;
+ source.connect(context.destination);
+ const now = context.currentTime;
+ const when = session.endTime > now + 0.003 ? session.endTime : now + 0.025;
+ session.endTime = when + samples.duration;
+ session.sources.add(source);
+ session.finished = new Promise(resolve => {
+  source.onended = () => {
+   source.disconnect();
+   session.sources.delete(source);
+   resolve();
+  };
+ });
+ source.start(when);
+}
+
+async function readVoiceAudioStream(response, session, context, sampleRate) {
+ if (!response.body) return [new Uint8Array(await response.arrayBuffer())];
+ const reader = response.body.getReader();
+ const parts = [];
+ let previousByte;
+ try {
+  while (true) {
+   const { done, value } = await reader.read();
+   if (done) break;
+   if (!value || !value.length) continue;
+   parts.push(value);
+   let bytes = value;
+   if (previousByte !== undefined) {
+    bytes = new Uint8Array(value.length + 1);
+    bytes[0] = previousByte;
+    bytes.set(value, 1);
+   }
+   const evenLength = bytes.length - (bytes.length % 2);
+   previousByte = evenLength < bytes.length ? bytes[evenLength] : undefined;
+   if (context && evenLength && !session.controller.signal.aborted) {
+    scheduleVoiceAudioChunk(session, context, bytes.subarray(0, evenLength), sampleRate);
+   }
+  }
+ } finally {
+  reader.releaseLock();
+ }
+ if (previousByte !== undefined) throw new Error('Ses akışı eksik geldi.');
+ return parts;
+}
+
+function makeVoiceWavBlob(parts, sampleRate) {
+ const length = parts.reduce((sum, part) => sum + part.length, 0);
+ if (!length || length % 2) throw new Error('Geçerli ses verisi alınamadı.');
+ const header = new Uint8Array(44);
+ const writeTag = (position, tag) => header.set(new TextEncoder().encode(tag), position);
+ const fields = new DataView(header.buffer);
+ writeTag(0, 'RIFF');
+ fields.setUint32(4, 36 + length, true);
+ writeTag(8, 'WAVEfmt ');
+ fields.setUint32(16, 16, true);
+ fields.setUint16(20, 1, true);
+ fields.setUint16(22, 1, true);
+ fields.setUint32(24, sampleRate, true);
+ fields.setUint32(28, sampleRate * 2, true);
+ fields.setUint16(32, 2, true);
+ fields.setUint16(34, 16, true);
+ writeTag(36, 'data');
+ fields.setUint32(40, length, true);
+ return new Blob([header, ...parts], { type: 'audio/wav' });
+}
+
+function createSpeakSvgIcon(kind) {
+ if (kind === 'stop') {
+  return createSvgIcon(
+   [{ tag: 'rect', x: 6, y: 6, width: 12, height: 12, rx: 2, fill: 'currentColor', stroke: 'none' }],
+   '0 0 24 24',
+   16
+  );
+ }
+ return createSvgIcon(
+  [
+   { tag: 'polygon', points: '11 5 6 9 2 9 2 15 6 15 11 19 11 5' },
+   'M15.54 8.46a5 5 0 0 1 0 7.07',
+   'M19.07 4.93a10 10 0 0 1 0 14.14',
+  ],
+  '0 0 24 24',
+  17
+ );
+}
+
+function setSpeakButtonVisual(btn, mode) {
+ if (!btn) return;
+ const isLabelBtn = btn.dataset?.voiceLabel === '1';
+ if (mode === 'loading' || mode === 'speaking') {
+  btn.classList.toggle('is-loading', mode === 'loading');
+  btn.classList.toggle('is-speaking', mode === 'speaking');
+  btn.setAttribute('aria-pressed', 'true');
+  btn.title = 'Okumayı durdur';
+  btn.setAttribute('aria-label', 'Okumayı durdur');
+  if (isLabelBtn) {
+   btn.textContent = mode === 'loading' ? 'Hazırlanıyor…' : 'Okumayı durdur';
+  } else {
+   btn.replaceChildren(createSpeakSvgIcon('stop'));
+  }
+ } else {
+  btn.classList.remove('is-loading', 'is-speaking');
+  btn.setAttribute('aria-pressed', 'false');
+  btn.title = btn.dataset?.idleTitle || 'Sesli oku';
+  btn.setAttribute('aria-label', btn.dataset?.idleAria || 'Yanıtı sesli oku');
+  if (isLabelBtn) {
+   btn.textContent = btn.dataset.idleLabel || 'Sesli oku';
+  } else {
+   btn.replaceChildren(createSpeakSvgIcon('speaker'));
+  }
+ }
+}
+
+async function stopVoicePlayback() {
+ const session = voiceState.playback;
+ const audioEl = $('voice-tts-audio');
+ if (session) {
+  try { session.controller.abort(); } catch {}
+  for (const src of session.sources) {
+   try { src.stop(); } catch {}
+  }
+  setSpeakButtonVisual(session.button, 'idle');
+  voiceState.playback = null;
+ }
+ if (audioEl) {
+  try { audioEl.pause(); } catch {}
+  audioEl.hidden = true;
+ }
+ if (voiceState.audioUrl) {
+  try { URL.revokeObjectURL(voiceState.audioUrl); } catch {}
+  voiceState.audioUrl = '';
+ }
+}
+
+async function voiceToggleSpeak(rawText, triggerBtn) {
+ const text = String(rawText || '').trim();
+ if (!text) {
+  notice('Seslendirilecek metin bulunamadı.', true);
+  return;
+ }
+ if (voiceState.playback && voiceState.playback.button === triggerBtn) {
+  await stopVoicePlayback();
+  return;
+ }
+ if (voiceState.playback) {
+  await stopVoicePlayback();
+  await new Promise(r => setTimeout(r, 120));
+ }
+ await refreshVoiceModelsStatus().catch(() => {});
+ const ttsState = String(voiceState.tts?.state || 'missing');
+ if (ttsState === 'missing' || ttsState === 'error') {
+  if (canAccessArchive()) {
+   notice('Sesli okuma için önce EMA Lightning modelini Model Yönetimi ekranından indirin.', true);
+   openModelManager({ focusSection: 'voice-models' }).catch(() => {});
+  } else {
+   openAuthDialog('Sesli okuma modelini indirmek için giriş yapın.');
+  }
+  return;
+ }
+ if (ttsState === 'downloading' || ttsState === 'loading') {
+  notice(voiceState.tts?.message || 'Sesli okuma modeli hazırlanıyor, lütfen bekleyin.');
+  return;
+ }
+ if (voiceState.dictation) {
+  await stopVoiceDictation({ skipFocus: true }).catch(() => {});
+ }
+
+ if (triggerBtn && !triggerBtn.dataset.idleTitle) {
+  triggerBtn.dataset.idleTitle = triggerBtn.title || 'Sesli oku';
+  triggerBtn.dataset.idleAria = triggerBtn.getAttribute('aria-label') || 'Yanıtı sesli oku';
+ }
+ const context = openVoiceAudioContext();
+ const session = {
+  controller: new AbortController(),
+  endTime: 0,
+  sources: new Set(),
+  finished: null,
+  button: triggerBtn
+ };
+ voiceState.playback = session;
+ setSpeakButtonVisual(triggerBtn, 'loading');
+ const audioEl = $('voice-tts-audio');
+ if (audioEl) {
+  try { audioEl.pause(); } catch {}
+  audioEl.hidden = true;
+ }
+ if (voiceState.audioUrl) {
+  try { URL.revokeObjectURL(voiceState.audioUrl); } catch {}
+  voiceState.audioUrl = '';
+ }
+
+ try {
+  const resp = await fetch('/api/voice/tts/stream', {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json' },
+   body: JSON.stringify({ text: text.slice(0, 12000) }),
+   signal: session.controller.signal
+  });
+  if (!resp.ok) {
+   let msg = 'Sesli okuma başlatılamadı.';
+   try {
+    const errBody = await resp.json();
+    msg = errBody?.detail || errBody?.error || msg;
+   } catch {}
+   throw new Error(msg);
+  }
+  const sampleRate = Number(resp.headers.get('X-Audio-Sample-Rate'));
+  if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 96000) {
+   throw new Error('Geçersiz ses akışı biçimi.');
+  }
+  setSpeakButtonVisual(triggerBtn, 'speaking');
+  const streamContext = context?.state === 'running' ? context : null;
+  const parts = await readVoiceAudioStream(resp, session, streamContext, sampleRate);
+  voiceState.audioUrl = URL.createObjectURL(makeVoiceWavBlob(parts, sampleRate));
+  if (audioEl) audioEl.src = voiceState.audioUrl;
+  if (session.finished) {
+   await session.finished;
+  } else if (audioEl && !session.controller.signal.aborted) {
+   audioEl.hidden = false;
+   await new Promise(resolve => {
+    audioEl.onended = () => {
+     audioEl.hidden = true;
+     resolve();
+    };
+    audioEl.play().catch(() => resolve());
+   });
+  }
+ } catch (err) {
+  if (!session.controller.signal.aborted) {
+   notice(err?.message || 'Sesli okuma sırasında hata oluştu.', true);
+  }
+ } finally {
+  if (voiceState.playback === session) {
+   voiceState.playback = null;
+  }
+  setSpeakButtonVisual(triggerBtn, 'idle');
+  refreshVoiceModelsStatus().catch(() => {});
+ }
+}
+
+function joinDictatedText(prefix, finalText, partialText) {
+ const spoken = [finalText, partialText].filter(Boolean).join(' ').trim();
+ if (!spoken) return prefix;
+ if (!prefix) return spoken;
+ return /\s$/.test(prefix) ? `${prefix}${spoken}` : `${prefix} ${spoken}`;
+}
+
+function setMicStatusBar(session, message, kind = '') {
+ const box = session?.statusBox || $('voice-mic-status');
+ const txt = session?.statusText || $('voice-mic-status-text');
+ if (!box || !txt) return;
+ if (!message) {
+  box.hidden = true;
+  box.classList.remove('is-recording', 'is-error');
+  txt.textContent = '';
+  return;
+ }
+ box.hidden = false;
+ box.classList.toggle('is-recording', kind === 'recording');
+ box.classList.toggle('is-error', kind === 'error');
+ txt.textContent = message;
+}
+
+function syncDictationTargetValue(session, finalText, partialText) {
+ const el = session?.targetEl;
+ if (!el) return;
+ el.value = joinDictatedText(session.prefix, finalText, partialText);
+ el.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function queueVoiceMicrophoneAudio(session, pcmBytes) {
+ if (!session.id || session.closing || session.queued >= 8) return;
+ session.queued += 1;
+ session.pending = session.pending.then(async () => {
+  if (!session.id || session.closing) return;
+  try {
+   const resp = await fetch('/api/voice/dictation/audio', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Dictation-Session': session.id },
+    body: pcmBytes
+   });
+   const data = await resp.json().catch(() => ({}));
+   if (!resp.ok) throw new Error(data?.detail || data?.error || 'Mikrofon verisi işlenemedi.');
+   syncDictationTargetValue(session, data.final || '', data.partial || '');
+  } catch (err) {
+   session.error ||= err?.message || 'Ses yazıya çevrilemedi.';
+   stopVoiceDictation({ skipFocus: true });
+  }
+ }).finally(() => {
+  session.queued = Math.max(0, session.queued - 1);
+ });
+}
+
+async function stopVoiceDictation(options = {}) {
+ const session = voiceState.dictation;
+ if (!session || session.closing) return;
+ session.closing = true;
+ setMicStatusBar(session, session.id ? 'Son sözcükler tamamlanıyor…' : '', 'recording');
+ if (session.button && session.button !== $('voice-mic-btn')) {
+  session.button.classList.remove('is-active');
+  session.button.textContent = session.idleBtnLabel || 'Sesle yaz';
+ }
+ try {
+  if (session.source) {
+   try { session.source.disconnect(); } catch {}
+  }
+  if (session.node) {
+   await new Promise(resolve => {
+    const timer = setTimeout(resolve, 600);
+    session.flushed = () => {
+     clearTimeout(timer);
+     resolve();
+    };
+    try { session.node.port.postMessage('flush'); } catch {
+     clearTimeout(timer);
+     resolve();
+    }
+   });
+   try { session.node.disconnect(); } catch {}
+  }
+  await session.pending.catch(() => {});
+  if (session.id) {
+   const resp = await fetch('/api/voice/dictation/stop', {
+    method: 'POST',
+    headers: { 'X-Dictation-Session': session.id }
+   });
+   const data = await resp.json().catch(() => ({}));
+   if (resp.ok) {
+    syncDictationTargetValue(session, data.final || '', data.partial || '');
+   } else if (!session.error) {
+    session.error = data?.detail || 'Dikte sonlandırılamadı.';
+   }
+  }
+ } catch (err) {
+  session.error ||= err?.message || 'Dikte durdurulurken hata oluştu.';
+ } finally {
+  try { session.media?.getTracks().forEach(t => t.stop()); } catch {}
+  if (session.context) {
+   await session.context.close().catch(() => {});
+  }
+  const errMsg = session.error || '';
+  const targetEl = session.targetEl;
+  voiceState.dictation = null;
+  if (targetEl) {
+   targetEl.readOnly = false;
+   if (!options?.skipFocus) {
+    try { targetEl.focus(); } catch {}
+   }
+  }
+  if (errMsg) {
+   setMicStatusBar(session, errMsg, 'error');
+   notice(errMsg, true);
+  } else {
+   setMicStatusBar(session, '', '');
+  }
+  renderVoiceModelsUI();
+ }
+}
+
+async function toggleVoiceDictationForTarget(targetEl, options = {}) {
+ if (!targetEl) return;
+ if (voiceState.dictation) {
+  const sameTarget = voiceState.dictation.targetEl === targetEl;
+  await stopVoiceDictation({ skipFocus: !sameTarget });
+  if (sameTarget) return;
+ }
+ if (voiceState.playback) {
+  await stopVoicePlayback();
+ }
+ await refreshVoiceModelsStatus().catch(() => {});
+ const sttState = String(voiceState.stt?.state || 'missing');
+ if (sttState === 'missing' || sttState === 'error') {
+  if (canAccessArchive()) {
+   notice('Sesle yazmak için önce Mihu Turkish STT modelini Model Yönetimi ekranından indirin.', true);
+   openModelManager({ focusSection: 'voice-models' }).catch(() => {});
+  } else {
+   openAuthDialog('Dikte modelini indirmek için giriş yapın.');
+  }
+  return;
+ }
+ if (sttState === 'downloading' || sttState === 'loading') {
+  notice(voiceState.stt?.message || 'Dikte modeli hazırlanıyor, lütfen bekleyin.');
+  return;
+ }
+
+ const session = {
+  targetEl,
+  button: options.button || $('voice-mic-btn'),
+  idleBtnLabel: (options.button && options.button.textContent) || 'Sesle yaz',
+  statusBox: options.statusBox || $('voice-mic-status'),
+  statusText: options.statusText || $('voice-mic-status-text'),
+  prefix: targetEl.value,
+  pending: Promise.resolve(),
+  queued: 0,
+  closing: false,
+  error: ''
+ };
+ voiceState.dictation = session;
+ targetEl.readOnly = true;
+ if (session.button && session.button !== $('voice-mic-btn')) {
+  session.button.classList.add('is-active');
+  session.button.textContent = 'Durdur';
+ }
+ setMicStatusBar(session, 'Mikrofon izni bekleniyor…', 'recording');
+ renderVoiceModelsUI();
+
+ try {
+  if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
+   throw new Error('Bu tarayıcı canlı mikrofon kaydını desteklemiyor.');
+  }
+  const AudioEngine = window.AudioContext || window.webkitAudioContext;
+  if (!AudioEngine) {
+   throw new Error('Tarayıcı Web Audio motorunu desteklemiyor.');
+  }
+  session.context = new AudioEngine();
+  session.context.resume().catch(() => {});
+  session.media = await navigator.mediaDevices.getUserMedia({
+   audio: { channelCount: 1, echoCancellation: true },
+   video: false
+  });
+  setMicStatusBar(session, 'Mikrofon açılıyor…', 'recording');
+  await session.context.audioWorklet.addModule('/static/microphone-worklet.js');
+  session.node = new AudioWorkletNode(session.context, 'microphone-pcm', {
+   channelCount: 1,
+   channelCountMode: 'explicit'
+  });
+  session.node.port.onmessage = ({ data }) => {
+   if (data === 'flushed') session.flushed?.();
+   else queueVoiceMicrophoneAudio(session, data);
+  };
+  session.node.onprocessorerror = () => {
+   session.error = 'Mikrofon sesi alınamadı. Tekrar deneyin.';
+   stopVoiceDictation();
+  };
+  const started = await api('/api/voice/dictation/start', { sample_rate: session.context.sampleRate });
+  session.id = started.session;
+  session.source = session.context.createMediaStreamSource(session.media);
+  session.source.connect(session.node);
+  session.node.connect(session.context.destination);
+  session.media.getAudioTracks().forEach(track => {
+   track.addEventListener('ended', () => stopVoiceDictation(), { once: true });
+  });
+  setMicStatusBar(session, 'Dinleniyor… Konuştukça metin görünecek. Bitirmek için mikrofon simgesine tekrar basın.', 'recording');
+ } catch (err) {
+  const friendlyMap = {
+   NotAllowedError: 'Mikrofon izni verilmedi. Tarayıcıdan izin verip tekrar deneyin.',
+   NotFoundError: 'Kullanılabilir mikrofon bulunamadı.',
+   NotReadableError: 'Mikrofon başka bir uygulama tarafından kullanılıyor veya açılamadı.'
+  };
+  session.error = friendlyMap[err?.name] || err?.message || 'Mikrofon başlatılamadı.';
+  await stopVoiceDictation();
+ }
+}
+
+window.addEventListener('keydown', event => {
+ if (event.key === 'Escape' && voiceState.dictation) {
+  stopVoiceDictation();
+ }
+});
+
+window.addEventListener('pagehide', () => {
+ const session = voiceState.dictation;
+ try { session?.media?.getTracks().forEach(track => track.stop()); } catch {}
+ if (session?.id) {
+  fetch('/api/voice/dictation/stop', {
+   method: 'POST',
+   headers: { 'X-Dictation-Session': session.id },
+   keepalive: true
+  }).catch(() => {});
+ }
+});
+

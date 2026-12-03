@@ -60,6 +60,8 @@ class VectorStoreService:
         qdrant_path: Optional[Path | str] = None,
         embedding_model: Optional[str] = None,
         expected_model_digest: Optional[str] = None,
+        defer_connect: bool = False,
+        on_ready_callback: Optional[Callable[[], None]] = None,
     ) -> None:
         self.db_path = str(db_path)
         self.collection_base = str(collection_name or "istanbulzemin_archive").strip() or "istanbulzemin_archive"
@@ -76,6 +78,9 @@ class VectorStoreService:
         self._shared_registry_key: Optional[str] = None
         self._client: Optional[QdrantClient] = None
         self._client_lock: threading.RLock = threading.RLock()
+        self._ready_event: threading.Event = threading.Event()
+        self._connecting: bool = False
+        self._on_ready_callback = on_ready_callback
         self.enabled: bool = False
         self.mode: str = "unavailable"
         self.error_detail: Optional[str] = None
@@ -86,10 +91,49 @@ class VectorStoreService:
         self._cached_level_counts: dict[tuple[str, int, bool], int] = {}
         self._cached_col_dim: dict[str, Optional[int]] = {}
 
-        self._connect()
-        if self.enabled:
-            self._load_collection_metadata()
-            self._discover_active_collection()
+        if defer_connect and not self.qdrant_url and (self.db_path != ":memory:" or self.storage_path is not None):
+            self._connecting = True
+            self.mode = "warming_up"
+            threading.Thread(
+                target=self._background_connect,
+                name="istanbulzemin-qdrant-warmup",
+                daemon=True,
+            ).start()
+        else:
+            self._connect()
+            if self.enabled:
+                self._load_collection_metadata()
+                self._discover_active_collection()
+            self._ready_event.set()
+
+    def _background_connect(self) -> None:
+        try:
+            self._connect()
+            if self.enabled:
+                self._load_collection_metadata()
+                self._discover_active_collection()
+        finally:
+            self._connecting = False
+            self._ready_event.set()
+        cb = self._on_ready_callback
+        if cb is not None and self.enabled and not self._closed:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _wait_ready(self, timeout: Optional[float] = 60.0) -> bool:
+        if self._ready_event.is_set():
+            return True
+        return self._ready_event.wait(timeout=timeout)
+
+    def is_warming_up(self) -> bool:
+        return bool(self._connecting and not self._ready_event.is_set())
+
+    def ensure_ready(self, timeout: Optional[float] = 60.0) -> bool:
+        if not self._ready_event.is_set():
+            self._wait_ready(timeout=timeout)
+        return bool(self.enabled)
 
     def _sync_cache_gen(self) -> None:
         if self._client is None:
@@ -245,6 +289,8 @@ class VectorStoreService:
         return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"istanbulzemin:L{level}:{record_id}"))
 
     def collection_exists(self) -> bool:
+        if not self._ready_event.is_set():
+            self._wait_ready()
         if not self.enabled or self._client is None:
             return False
         try:
@@ -254,6 +300,8 @@ class VectorStoreService:
             return False
 
     def collection_dim(self) -> Optional[int]:
+        if not self._ready_event.is_set() and self._connecting:
+            return None
         if not self.enabled or self._client is None:
             return None
         try:
@@ -279,6 +327,8 @@ class VectorStoreService:
         meta = self._collection_meta.get(col) or {}
         if meta.get("embedding_model"):
             return str(meta["embedding_model"])
+        if not self._ready_event.is_set() and self._connecting:
+            return None
         if not self.enabled or self._client is None:
             return None
         try:
@@ -335,6 +385,8 @@ class VectorStoreService:
         catalog_digest: Optional[str] = None,
     ) -> None:
         """Aynı boyuttaki farklı modeller ve aynı model etiketi altındaki farklı ağırlık özetleri (digest) dahil model uyumsuzluğunu veya hash kaçağını durdurur."""
+        if not self._ready_event.is_set():
+            self._wait_ready()
         clean_in = str(incoming_model).strip() if incoming_model else None
         if clean_in == "stored":
             clean_in = None
@@ -468,6 +520,8 @@ class VectorStoreService:
         return self.collection_name
 
     def total_points(self, *, exact: bool = False) -> int:
+        if not self._ready_event.is_set() and self._connecting:
+            return 0
         if not self.enabled or self._client is None:
             return 0
         try:
@@ -493,6 +547,8 @@ class VectorStoreService:
             return 0
 
     def count_level_points(self, level: int, active_only: bool = True) -> int:
+        if not self._ready_event.is_set():
+            self._wait_ready()
         if not self.enabled or self._client is None:
             return 0
         try:
@@ -532,6 +588,8 @@ class VectorStoreService:
         query_format: Optional[str] = None,
         document_format: Optional[str] = None,
     ) -> bool:
+        if not self._ready_event.is_set():
+            self._wait_ready()
         if not self.enabled or self._client is None or vector_dim <= 0:
             return False
         with self._client_lock:
@@ -633,7 +691,11 @@ class VectorStoreService:
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> int:
         """Verilen noktaları (Seviye 1/2/3) Qdrant koleksiyonuna yazar."""
-        if not self.enabled or self._client is None or not items:
+        if not items:
+            return 0
+        if not self._ready_event.is_set():
+            self._wait_ready()
+        if not self.enabled or self._client is None:
             return 0
         if cancel_check is not None and cancel_check():
             raise OperationPausedError("Vektör yazımı kullanıcı tarafından duraklatıldı.")
@@ -745,6 +807,8 @@ class VectorStoreService:
         active_only: Optional[bool] = None,
         collection_name: Optional[str] = None,
     ) -> int:
+        if not self._ready_event.is_set():
+            self._wait_ready()
         col = (str(collection_name or "").strip() or self.collection_name)
         if not self.enabled or self._client is None:
             return 0
@@ -773,6 +837,8 @@ class VectorStoreService:
     def verify_doc_version_points(self, doc_id: int, version_id: int, expected_count: int) -> bool:
         if expected_count <= 0:
             return True
+        if not self._ready_event.is_set():
+            self._wait_ready()
         if not self.enabled or self._client is None or not self.collection_exists():
             return False
         return self.count_doc_version_points(doc_id, version_id) == int(expected_count)
@@ -787,6 +853,8 @@ class VectorStoreService:
         """Yeni sürüm noktalarını aktif edip doğrular; eski sürümleri SQLite yayını tamamlanana kadar sorgulanabilir bırakır."""
         if expected_count is not None and int(expected_count) <= 0:
             return
+        if not self._ready_event.is_set():
+            self._wait_ready()
         with self._client_lock:
             if not self.enabled or self._client is None or not self.collection_exists():
                 raise RuntimeError(
@@ -823,6 +891,8 @@ class VectorStoreService:
         *,
         collection_name: Optional[str] = None,
     ) -> bool:
+        if not self._ready_event.is_set():
+            self._wait_ready()
         if not self.enabled or self._client is None:
             return False
         clean_col = str(collection_name or "").strip()
@@ -862,6 +932,8 @@ class VectorStoreService:
         return True
 
     def delete_by_doc(self, doc_id: int) -> None:
+        if not self._ready_event.is_set():
+            self._wait_ready()
         if not self.enabled or self._client is None:
             return
         try:
@@ -882,6 +954,8 @@ class VectorStoreService:
 
     def delete_obsolete_doc_versions(self, doc_id: int, version_id: int) -> None:
         """Retain the newly written version; propagate failures for retry."""
+        if not self._ready_event.is_set():
+            self._wait_ready()
         if not self.enabled or self._client is None:
             return
         with self._client_lock:
@@ -897,7 +971,11 @@ class VectorStoreService:
             self._invalidate_count_cache()
 
     def delete_level_records(self, level: int, record_ids: list[int], version_id: Optional[int] = None) -> None:
-        if not self.enabled or self._client is None or not record_ids:
+        if not record_ids:
+            return
+        if not self._ready_event.is_set():
+            self._wait_ready()
+        if not self.enabled or self._client is None:
             return
         try:
             with self._client_lock:
@@ -938,7 +1016,11 @@ class VectorStoreService:
         min_score: float = 0.0,
         exclude_doc_versions: Optional[Sequence[tuple[int, int]]] = None,
     ) -> list[dict[str, Any]]:
-        if not self.enabled or self._client is None or not query_vector or limit <= 0:
+        if not query_vector or limit <= 0:
+            return []
+        if not self._ready_event.is_set():
+            self._wait_ready()
+        if not self.enabled or self._client is None:
             return []
 
         must: list[models.Condition] = [
@@ -1045,6 +1127,8 @@ class VectorStoreService:
         page_size: int = 256,
     ) -> dict[str, Any]:
         """SQLite katalogundaki aktif 3 seviye vektörleri sayfalı olarak Qdrant ile senkronize eder."""
+        if not self._ready_event.is_set():
+            self._wait_ready()
         if not self.enabled:
             return {"synced": 0, "skipped": 0, "vector_dim": None, "enabled": False}
 
@@ -1166,14 +1250,41 @@ class VectorStoreService:
             "enabled": True,
         }
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, include_level_counts: bool = True) -> dict[str, Any]:
+        if not self._ready_event.is_set() and self._connecting:
+            return {
+                "backend": "qdrant",
+                "enabled": False,
+                "mode": "warming_up",
+                "warming_up": True,
+                "location": str(self.storage_path) if self.storage_path else (self.qdrant_url or ":memory:"),
+                "collection_name": self.collection_name,
+                "vector_dim": None,
+                "embedding_model": self.expected_embedding_model,
+                "model_digest": self.expected_model_digest,
+                "query_format": None,
+                "document_format": None,
+                "points_count": 0,
+                "level_counts": {"level1": 0, "level2": 0, "level3": 0} if include_level_counts else None,
+                "error_detail": None,
+            }
         col_dim = self.collection_dim()
         total = self.total_points()
         meta = self.collection_metadata()
+        level_counts = (
+            {
+                "level1": self.count_level_points(1) if total else 0,
+                "level2": self.count_level_points(2) if total else 0,
+                "level3": self.count_level_points(3) if total else 0,
+            }
+            if include_level_counts
+            else None
+        )
         return {
             "backend": "qdrant",
             "enabled": self.enabled,
             "mode": self.mode,
+            "warming_up": False,
             "location": str(self.storage_path) if self.storage_path else (self.qdrant_url or ":memory:"),
             "collection_name": self.collection_name,
             "vector_dim": col_dim,
@@ -1182,11 +1293,7 @@ class VectorStoreService:
             "query_format": meta.get("query_format"),
             "document_format": meta.get("document_format"),
             "points_count": total,
-            "level_counts": {
-                "level1": self.count_level_points(1) if total else 0,
-                "level2": self.count_level_points(2) if total else 0,
-                "level3": self.count_level_points(3) if total else 0,
-            },
+            "level_counts": level_counts,
             "error_detail": self.error_detail,
         }
 
@@ -1194,6 +1301,8 @@ class VectorStoreService:
         if self._closed:
             return
         self._closed = True
+        if self._connecting and not self._ready_event.is_set():
+            self._ready_event.wait(timeout=15.0)
         if self._shared_registry_key is not None:
             with _REGISTRY_LOCK:
                 entry = _LOCAL_CLIENT_REGISTRY.get(self._shared_registry_key)
@@ -1264,8 +1373,11 @@ def sync_catalog_vectors(
     Büyük kataloglarda veya `resume=True` / `checkpoint_per_batch=True` modunda sayfalayarak
     ve SQLite + Qdrant eşleşmesini her grupta doğrulayarak kesintiden devam edilebilir biçimde çalışır.
     """
-    if vector_store is not None and not vector_store.enabled:
-        raise RuntimeError("Qdrant erişilemiyor; vektör yenileme başlatılmadı.")
+    if vector_store is not None:
+        if hasattr(vector_store, "ensure_ready"):
+            vector_store.ensure_ready()
+        if not vector_store.enabled:
+            raise RuntimeError("Qdrant erişilemiyor; vektör yenileme başlatılmadı.")
 
     is_eg2 = OllamaModel.is_embeddinggemma2_model(getattr(ollama, "embedding_model", ""))
     effective_require_dense = bool(require_dense or is_eg2)

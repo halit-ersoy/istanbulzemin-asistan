@@ -72,6 +72,7 @@ class EngineModel:
         collection_name: Optional[str] = None,
         embedding_model: Optional[str] = None,
         profile_name: Optional[str] = None,
+        defer_vector_connect: bool = False,
     ) -> None:
         from models.settings_model import resolve_runtime_profile
 
@@ -136,25 +137,37 @@ class EngineModel:
             embedding_model=effective_model,
             expected_model_digest=expected_digest,
         )
+
+        def _on_vector_store_ready() -> None:
+            if getattr(self, "_closed", False) or not getattr(self, "vector_store", None) or not self.vector_store.enabled:
+                return
+            if hasattr(self.catalog, "has_pending_staged_vector_cleanups"):
+                if self.catalog.has_pending_staged_vector_cleanups():
+                    try:
+                        self.catalog.run_pending_staged_vector_cleanups(self.vector_store, due_only=False)
+                    except Exception:
+                        pass
+            if not self.vector_store.collection_exists():
+                try:
+                    if self.catalog._conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone():
+                        self.vector_store.sync_from_catalog(self.catalog)
+                except Exception:
+                    pass
+
         self.vector_store = VectorStoreService(
             db_path=effective_db,
             collection_name=effective_collection,
             qdrant_path=effective_qdrant,
             embedding_model=effective_model,
             expected_model_digest=expected_digest,
+            defer_connect=defer_vector_connect,
+            on_ready_callback=_on_vector_store_ready if defer_vector_connect else None,
         )
         self.catalog.register_close_hook(self.vector_store.close)
         if hasattr(self.catalog, "attach_vector_store"):
             self.catalog.attach_vector_store(self.vector_store)
-        if self.vector_store.enabled and hasattr(self.catalog, "has_pending_staged_vector_cleanups"):
-            if self.catalog.has_pending_staged_vector_cleanups():
-                try:
-                    self.catalog.run_pending_staged_vector_cleanups(self.vector_store, due_only=False)
-                except Exception:
-                    pass
-        if self.vector_store.enabled and not self.vector_store.collection_exists():
-            if self.catalog._conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone():
-                self.vector_store.sync_from_catalog(self.catalog)
+        if not defer_vector_connect:
+            _on_vector_store_ready()
         self.profile_service = DocumentProfileService(catalog=self.catalog, ollama=self.ollama)
         self.deep_index_service = DeepIndexService(
             catalog=self.catalog,
@@ -546,6 +559,8 @@ class EngineModel:
                 q_vec = self.ollama.embed_text(query)
         q_model = self.retrieval_service._infer_query_model(q_vec)
 
+        if getattr(self.vector_store, "is_warming_up", lambda: False)():
+            self.vector_store.ensure_ready()
         has_qdrant = (
             self.vector_store.enabled
             and self.vector_store.total_points() > 0

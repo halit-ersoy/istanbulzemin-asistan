@@ -192,6 +192,8 @@ class IngestionService:
             is_active=not stage_as_inactive,
         )
         expected_count = len(points)
+        if self.vector_store is not None and getattr(self.vector_store, "is_warming_up", lambda: False)():
+            self.vector_store.ensure_ready()
         if not self.vector_store or not self.vector_store.enabled:
             err_msg = (
                 getattr(self.vector_store, "error_detail", None)
@@ -386,6 +388,8 @@ class IngestionService:
                 "pending": int(staged_res.get("pending") or 0),
                 "errors": list(staged_res.get("errors") or []),
             }
+        if self.vector_store is not None and getattr(self.vector_store, "is_warming_up", lambda: False)():
+            self.vector_store.ensure_ready()
         if not self.vector_store or not self.vector_store.enabled:
             pending = self.catalog.list_pending_vector_cleanup_jobs(doc_id=doc_id, limit=limit, due_only=due_only)
             return {
@@ -720,6 +724,8 @@ class IngestionService:
         with file_lock:
             _check_cancelled()
             _emit("inspecting")
+            if self.vector_store is not None and getattr(self.vector_store, "is_warming_up", lambda: False)():
+                self.vector_store.ensure_ready()
             record = record or self.filesystem.inspect_file(path, deep_check=False)
             old = self.catalog._conn.execute("SELECT * FROM documents WHERE file_path=?", (str(path),)).fetchone()
             resolved_source_id = source_id or (

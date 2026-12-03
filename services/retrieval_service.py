@@ -212,6 +212,8 @@ class RetrievalService:
             "expected_digest": None,
             "index_dim": None,
         }
+        if self.vector_store is not None and getattr(self.vector_store, "is_warming_up", lambda: False)():
+            self.vector_store.ensure_ready()
         if self.vector_store is None or not self.vector_store.enabled or not self.vector_store.collection_exists():
             return False, query_vector, status
         if self.vector_store.total_points() <= 0:
@@ -691,6 +693,8 @@ class RetrievalService:
     ) -> list[MultiLevelSearchResult]:
         """Seviye 1: Belge Anlam Kartlarında Lexical + Qdrant/Kayıtlı Vektör araması."""
         qdrant_scores: dict[int, float] = {}
+        if self.vector_store is not None and getattr(self.vector_store, "is_warming_up", lambda: False)():
+            self.vector_store.ensure_ready()
         has_qdrant = (
             self.vector_store is not None
             and self.vector_store.enabled
@@ -820,6 +824,8 @@ class RetrievalService:
     ) -> list[MultiLevelSearchResult]:
         """Seviye 2: Bölüm Anlam Kartlarında Lexical + Qdrant/Kayıtlı Vektör araması."""
         qdrant_scores: dict[int, float] = {}
+        if self.vector_store is not None and getattr(self.vector_store, "is_warming_up", lambda: False)():
+            self.vector_store.ensure_ready()
         has_qdrant = (
             self.vector_store is not None
             and self.vector_store.enabled
@@ -962,6 +968,8 @@ class RetrievalService:
         fts_hits = self.catalog.search_fts5(query, top_k=limit)
 
         vector_candidates: list[tuple[float, dict[str, Any]]] = []
+        if self.vector_store is not None and getattr(self.vector_store, "is_warming_up", lambda: False)():
+            self.vector_store.ensure_ready()
         has_qdrant = (
             self.vector_store is not None
             and self.vector_store.enabled

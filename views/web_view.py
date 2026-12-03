@@ -386,6 +386,14 @@ class GoogleOAuthStartRequest(BaseModel):
     draft_model: Optional[str] = Field(default=None, max_length=160)
 
 
+class VoiceSpeakRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=12000)
+
+
+class DictationStartRequest(BaseModel):
+    sample_rate: int = Field(ge=8000, le=192000)
+
+
 
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "testserver"}
 
@@ -490,7 +498,7 @@ class _LocalAccessSecurityMiddleware:
             b"referrer-policy": b"same-origin",
             b"content-security-policy": (
                 b"default-src 'self'; script-src 'self'; style-src 'self'; "
-                b"img-src 'self' data:; frame-ancestors 'none'"
+                b"img-src 'self' data:; media-src 'self' blob:; worker-src 'self'; frame-ancestors 'none'"
             ),
         }
         req_path = str(scope.get("path") or "")
@@ -796,6 +804,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             headers={"Cache-Control": "no-cache"},
         )
 
+    _index_cache: dict[str, Any] = {"sig": None, "html": ""}
+
     @app.get("/", response_class=HTMLResponse)
     def index_dashboard() -> HTMLResponse:
         import hashlib
@@ -803,14 +813,26 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         template_path = Path(__file__).parent / "templates" / "index.html"
         static_dir = Path(__file__).parent / "static"
         if template_path.exists():
-            html = template_path.read_text(encoding="utf-8")
-            for asset_name in ("dashboard.css", "dashboard.js", "install.js"):
-                asset_path = static_dir / asset_name
-                if asset_path.exists():
-                    digest = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:12]
-                    html = html.replace(f"/static/{asset_name}", f"/static/{asset_name}?v={digest}")
+            asset_names = ("dashboard.css", "dashboard.js", "install.js")
+            sig_parts: list[tuple[str, int, int]] = []
+            for p in (template_path, *(static_dir / name for name in asset_names)):
+                if p.exists():
+                    st = p.stat()
+                    sig_parts.append((p.name, int(st.st_mtime_ns), int(st.st_size)))
+                else:
+                    sig_parts.append((p.name, -1, -1))
+            sig = tuple(sig_parts)
+            if _index_cache.get("sig") != sig:
+                html = template_path.read_text(encoding="utf-8")
+                for asset_name in asset_names:
+                    asset_path = static_dir / asset_name
+                    if asset_path.exists():
+                        digest = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:12]
+                        html = html.replace(f"/static/{asset_name}", f"/static/{asset_name}?v={digest}")
+                _index_cache["sig"] = sig
+                _index_cache["html"] = html
             return HTMLResponse(
-                content=html,
+                content=_index_cache["html"],
                 headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
             )
         return HTMLResponse(content="<h1>İstanbulzemin AI — Sistem Yönetim Merkezi</h1>")
@@ -977,12 +999,12 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.get("/api/status")
     def get_status(request: Request) -> dict[str, Any]:
-        status = main_vm.get_system_status()
         if not auth_enforced:
-            return status
+            return main_vm.get_system_status()
         user, _, _ = _resolve_auth_context(request)
         if user is not None:
-            return status
+            return main_vm.get_system_status()
+        status = main_vm.get_system_status(include_archive_details=False)
         sanitized = dict(status)
         sanitized["db_path"] = ""
         sanitized["qdrant_path"] = ""
@@ -1130,6 +1152,182 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def test_cloud_connection(request: Request) -> dict[str, Any]:
         _require_user(request)
         return main_vm.test_cloud_connection()
+
+    @app.get("/api/voice/status")
+    def get_voice_status() -> dict[str, Any]:
+        return main_vm.get_voice_status()
+
+    @app.post("/api/voice/tts/download", status_code=202)
+    def download_voice_tts_model(request: Request) -> dict[str, Any]:
+        _require_user(request)
+        try:
+            return main_vm.prepare_voice_tts()
+        except Exception as exc:
+            from services.voice_service import VoiceError
+            if isinstance(exc, VoiceError):
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            raise HTTPException(status_code=500, detail=str(exc) or "Sesli okuma modeli indirilemedi.") from exc
+
+    @app.delete("/api/voice/tts/model")
+    def delete_voice_tts_model(request: Request) -> dict[str, Any]:
+        _require_user(request)
+        from services.voice_service import VoiceError
+        try:
+            return main_vm.delete_voice_tts()
+        except VoiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @app.post("/api/voice/stt/download", status_code=202)
+    def download_voice_stt_model(request: Request) -> dict[str, Any]:
+        _require_user(request)
+        from services.voice_service import VoiceError
+        try:
+            return main_vm.prepare_voice_stt()
+        except VoiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc) or "Dikte modeli indirilemedi.") from exc
+
+    @app.delete("/api/voice/stt/model")
+    def delete_voice_stt_model(request: Request) -> dict[str, Any]:
+        _require_user(request)
+        from services.voice_service import VoiceError
+        try:
+            return main_vm.delete_voice_stt()
+        except VoiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @app.post("/api/voice/tts/stream")
+    async def stream_voice_tts(req: VoiceSpeakRequest, request: Request) -> StreamingResponse:
+        from services.voice_service import TTS_SAMPLE_RATE, VoiceError
+
+        try:
+            chunks_iter = main_vm.stream_voice_tts(req.text)
+        except VoiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        stop_ev = threading.Event()
+
+        def _worker() -> None:
+            try:
+                for chunk in chunks_iter:
+                    if stop_ev.is_set():
+                        break
+                    try:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("chunk", chunk))
+                    except RuntimeError:
+                        break
+                if not stop_ev.is_set():
+                    try:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("eof", None))
+                    except RuntimeError:
+                        pass
+            except Exception as exc:
+                if not stop_ev.is_set():
+                    try:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
+                    except RuntimeError:
+                        pass
+            finally:
+                close_fn = getattr(chunks_iter, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+        worker = threading.Thread(target=_worker, name="iz-voice-tts-stream", daemon=True)
+        worker.start()
+
+        kind, first_payload = await queue.get()
+        if kind == "error":
+            stop_ev.set()
+            if isinstance(first_payload, VoiceError):
+                raise HTTPException(status_code=first_payload.status_code, detail=str(first_payload)) from first_payload
+            raise HTTPException(status_code=500, detail="Ses üretilemedi.") from first_payload
+        if kind == "eof" or not first_payload:
+            stop_ev.set()
+            raise HTTPException(status_code=422, detail="Metin seslendirilemedi.")
+
+        async def _audio_body():
+            try:
+                yield first_payload
+                while True:
+                    try:
+                        if await request.is_disconnected():
+                            stop_ev.set()
+                            break
+                    except Exception:
+                        pass
+                    item_kind, item_payload = await queue.get()
+                    if item_kind == "chunk":
+                        yield item_payload
+                    elif item_kind == "eof":
+                        break
+                    elif item_kind == "error":
+                        break
+            finally:
+                stop_ev.set()
+
+        return StreamingResponse(
+            _audio_body(),
+            media_type="application/octet-stream",
+            headers={
+                "X-Audio-Sample-Rate": str(TTS_SAMPLE_RATE),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.post("/api/voice/tts/speak")
+    def speak_voice_tts_wav(req: VoiceSpeakRequest) -> Response:
+        from services.voice_service import VoiceError
+        try:
+            body = main_vm.speak_voice_tts_wav(req.text)
+        except VoiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail="Ses üretilemedi.") from exc
+        return Response(
+            content=body,
+            media_type="audio/wav",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.post("/api/voice/dictation/start", status_code=201)
+    def start_voice_dictation(req: DictationStartRequest) -> dict[str, str]:
+        from services.voice_service import VoiceError
+        try:
+            return main_vm.start_voice_dictation(req.sample_rate)
+        except VoiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @app.post("/api/voice/dictation/audio")
+    async def transcribe_voice_dictation_audio(request: Request) -> dict[str, str]:
+        from services.voice_service import VoiceError
+        session_key = request.headers.get("X-Dictation-Session")
+        pcm = await request.body()
+        if len(pcm) > 262_144 or len(pcm) < 2 or len(pcm) % 2:
+            raise HTTPException(status_code=400, detail="Geçersiz mikrofon ses verisi.")
+        try:
+            return main_vm.transcribe_voice_dictation(session_key, pcm)
+        except VoiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail="Dikte işlemi tamamlanamadı.") from exc
+
+    @app.post("/api/voice/dictation/stop")
+    async def stop_voice_dictation(request: Request) -> dict[str, str]:
+        from services.voice_service import VoiceError
+        session_key = request.headers.get("X-Dictation-Session")
+        try:
+            return main_vm.transcribe_voice_dictation(session_key, None)
+        except VoiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail="Dikte oturumu kapatılamadı.") from exc
 
     def _assert_chat_and_attachments_access(
         scope: dict[str, Any],

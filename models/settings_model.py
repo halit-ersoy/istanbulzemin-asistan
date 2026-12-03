@@ -40,6 +40,18 @@ def resolve_docling_cache_dir() -> Path:
     return resolve_ollama_models_dir() / "docling-cache"
 
 
+def resolve_voice_models_dir() -> Path:
+    """Yerel Türkçe sesli okuma (TTS) ve sesli yazma (STT) modellerinin dizinini çözer."""
+    explicit = os.getenv("ISTANBULZEMIN_VOICE_MODELS_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    if os.getenv("PYTEST_CURRENT_TEST") and not (
+        os.getenv("OLLAMA_MODELS", "").strip() or os.getenv("ISTANBULZEMIN_MODELS_DIR", "").strip()
+    ):
+        return PROJECT_ROOT / "work" / "test-voice-models"
+    return resolve_ollama_models_dir() / "voice"
+
+
 def archive_roots(validate_isolation: bool = False) -> list[Path]:
     configured = os.getenv("ISTANBULZEMIN_ARCHIVE_ROOTS")
     if configured is not None:
