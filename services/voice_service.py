@@ -8,17 +8,21 @@ import importlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
 import secrets
 import shutil
+import site
+import subprocess
+import sys
 import threading
 import time
 import traceback
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 import wave
 
-from models.settings_model import resolve_voice_models_dir
+from models.settings_model import PROJECT_ROOT, resolve_voice_models_dir
 
 TTS_REPO_ID = "canberkkkkkk/ema-lightning"
 TTS_MODEL_FILES = ("config.json", "ema.pt", "decoder.pt")
@@ -39,6 +43,8 @@ STT_SAMPLE_RATE = 16000
 STT_SIZE_HINT_MB = 68
 
 _DICTATION_SESSION_TTL_SEC = 20.0
+_PACKAGE_INSTALL_LOCK = threading.Lock()
+_TRUSTSTORE_APPLIED = False
 
 
 class VoiceError(RuntimeError):
@@ -51,6 +57,92 @@ class VoiceError(RuntimeError):
 
 def _packages_available(*names: str) -> bool:
     return all(importlib.util.find_spec(name) is not None for name in names)
+
+
+def _missing_packages(*names: str) -> list[str]:
+    return [name for name in names if not _packages_available(name)]
+
+
+def _short_error_detail(error: BaseException, limit: int = 160) -> str:
+    raw = " ".join(str(error or type(error).__name__).split())
+    if not raw:
+        raw = type(error).__name__
+    return raw if len(raw) <= limit else raw[: limit - 1].rstrip() + "…"
+
+
+def _prepare_hf_environment(cache_base: Path) -> None:
+    global _TRUSTSTORE_APPLIED
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    cache_dir = Path(cache_base) / ".hf-cache"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("HF_HOME", str(cache_dir))
+    except OSError:
+        pass
+    if not _TRUSTSTORE_APPLIED:
+        _TRUSTSTORE_APPLIED = True
+        try:
+            importlib.import_module("truststore").inject_into_ssl()
+        except Exception:
+            pass
+
+
+def _ensure_voice_packages(
+    required_modules: tuple[str, ...],
+    *,
+    status_callback: Optional[Callable[[str], None]] = None,
+) -> None:
+    missing = _missing_packages(*required_modules)
+    if not missing:
+        return
+
+    with _PACKAGE_INSTALL_LOCK:
+        missing = _missing_packages(*required_modules)
+        if not missing:
+            return
+        if status_callback is not None:
+            status_callback(
+                f"Ses Python paketleri kuruluyor ({', '.join(missing)})… İlk kurulum 1-2 dk sürebilir."
+            )
+
+        req_voice = PROJECT_ROOT / "requirements-voice.txt"
+        cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-input"]
+        if req_voice.is_file():
+            cmd.extend(["-r", str(req_voice)])
+        else:
+            cmd.extend(
+                [
+                    "--extra-index-url",
+                    "https://download.pytorch.org/whl/cpu",
+                    "ema-lightning==1.1.2",
+                    "sherpa-onnx==2.0.3",
+                    "huggingface_hub==2.5.0",
+                    "normalizer-tr==0.8.2",
+                    "torch==2.15.0+cpu",
+                ]
+            )
+        proc = subprocess.run(
+            cmd,
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=900,
+        )
+        importlib.invalidate_caches()
+        try:
+            site.main()
+        except Exception:
+            pass
+        if proc.returncode != 0:
+            lines = [ln.strip() for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
+            tail = lines[-1] if lines else f"pip çıkış kodu {proc.returncode}"
+            raise RuntimeError(f"Paket kurulumu başarısız ({tail})")
+
+        still_missing = _missing_packages(*required_modules)
+        if still_missing:
+            raise ModuleNotFoundError(", ".join(still_missing))
 
 
 def _dir_size_bytes(directory: Path) -> int:
@@ -234,12 +326,21 @@ class SpeechModel:
         }
 
     def _prepare_worker(self, needs_download: bool) -> None:
+        def _set_download_msg(msg: str) -> None:
+            with self.lock:
+                self.status = {"state": "downloading", "message": msg}
+
         try:
-            if not _packages_available("ema_lightning", "torch", "normalizer_tr", "numpy"):
-                raise ModuleNotFoundError("ema_lightning")
+            req_pkgs: tuple[str, ...] = (
+                ("ema_lightning", "torch", "normalizer_tr", "numpy", "huggingface_hub")
+                if needs_download
+                else ("ema_lightning", "torch", "normalizer_tr", "numpy")
+            )
+            _ensure_voice_packages(req_pkgs, status_callback=_set_download_msg)
+
             if needs_download:
-                if not _packages_available("huggingface_hub"):
-                    raise ModuleNotFoundError("huggingface_hub")
+                _set_download_msg(f"Sesli okuma modeli indiriliyor… (~{TTS_SIZE_HINT_MB} MB)")
+                _prepare_hf_environment(self.model_dir.parent)
                 snapshot_download = importlib.import_module("huggingface_hub").snapshot_download
 
                 self.model_dir.mkdir(parents=True, exist_ok=True)
@@ -256,7 +357,10 @@ class SpeechModel:
             torch = importlib.import_module("torch")
             ema_api = importlib.import_module("ema_lightning.api")
 
-            torch.set_num_threads(min(8, torch.get_num_threads()))
+            try:
+                torch.set_num_threads(min(8, torch.get_num_threads()))
+            except Exception:
+                pass
 
             def _local_file(repo_id: str, filename: str) -> str:
                 if repo_id != TTS_REPO_ID or filename not in TTS_MODEL_FILES:
@@ -278,13 +382,14 @@ class SpeechModel:
                 self.status = {"state": "ready", "message": "Sesli okuma hazır · CPU"}
         except Exception as error:
             traceback.print_exc()
+            detail = _short_error_detail(error)
             with self.lock:
                 if isinstance(error, ImportError):
-                    message = "Sesli okuma paketleri (ema-lightning / torch) eksik."
+                    message = f"Sesli okuma paketleri eksik ({detail})."
                 elif self.status.get("state") == "downloading":
-                    message = "Sesli okuma modeli indirilemedi. Tekrar deneyebilirsiniz."
+                    message = f"Sesli okuma modeli indirilemedi: {detail}"
                 else:
-                    message = "Sesli okuma modeli yüklenemedi. Ayrıntılar sunucu günlüğünde."
+                    message = f"Sesli okuma modeli yüklenemedi: {detail}"
                 self.status = {"state": "error", "message": message}
 
     def delete(self) -> dict[str, Any]:
@@ -425,14 +530,22 @@ class DictationModel:
             return self.status_snapshot_locked()
 
     def _prepare_worker(self, needs_download: bool) -> None:
+        def _set_download_msg(msg: str) -> None:
+            with self.lock:
+                self.status = {"state": "downloading", "message": msg}
+
         try:
-            if not _packages_available("sherpa_onnx", "numpy"):
-                raise ModuleNotFoundError("sherpa_onnx")
+            req_pkgs: tuple[str, ...] = (
+                ("sherpa_onnx", "numpy", "huggingface_hub")
+                if needs_download
+                else ("sherpa_onnx", "numpy")
+            )
+            _ensure_voice_packages(req_pkgs, status_callback=_set_download_msg)
             sherpa_onnx = importlib.import_module("sherpa_onnx")
 
             if needs_download:
-                if not _packages_available("huggingface_hub"):
-                    raise ModuleNotFoundError("huggingface_hub")
+                _set_download_msg(f"Dikte modeli indiriliyor… (~{STT_SIZE_HINT_MB} MB)")
+                _prepare_hf_environment(self.directory.parent)
                 snapshot_download = importlib.import_module("huggingface_hub").snapshot_download
 
                 self.directory.mkdir(parents=True, exist_ok=True)
@@ -466,13 +579,14 @@ class DictationModel:
                 self.status = {"state": "ready", "message": "Dikte hazır · CPU"}
         except Exception as error:
             traceback.print_exc()
+            detail = _short_error_detail(error)
             with self.lock:
                 if isinstance(error, ImportError):
-                    message = "Dikte paketleri (sherpa-onnx) eksik."
+                    message = f"Dikte paketleri eksik ({detail})."
                 elif self.status.get("state") == "downloading":
-                    message = "Dikte modeli indirilemedi. Tekrar deneyebilirsiniz."
+                    message = f"Dikte modeli indirilemedi: {detail}"
                 else:
-                    message = "Dikte modeli yüklenemedi. Ayrıntılar sunucu günlüğünde."
+                    message = f"Dikte modeli yüklenemedi: {detail}"
                 self.status = {"state": "error", "message": message}
 
     def delete(self) -> dict[str, Any]:

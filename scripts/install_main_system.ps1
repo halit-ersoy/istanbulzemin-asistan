@@ -111,6 +111,14 @@ if (-not $SkipDeps) {
         & $venvPy -m pip install --upgrade pip
         & $venvPy -m pip install -r $reqLock
         if ($LASTEXITCODE -ne 0) { throw "pip install basarisiz oldu." }
+        $reqVoice = Join-Path $resolvedApp 'requirements-voice.txt'
+        if (Test-Path -LiteralPath $reqVoice) {
+            Write-Host "[2b/5] Sesli okuma ve dikte bagimliliklari yukleniyor (requirements-voice.txt)..."
+            & $venvPy -m pip install -r $reqVoice
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "requirements-voice.txt kurulumu tamamlanamadi; ses modelleri ilk kullanimda tekrar kurulacaktir."
+            }
+        }
         & $venvPy -m pip check
         if ($LASTEXITCODE -ne 0) { throw "pip check tutarsizlik bildirdi." }
     }

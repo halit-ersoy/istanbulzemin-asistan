@@ -465,22 +465,47 @@ def default_wait_health(health_url: str, timeout_seconds: float, logger: _FileLo
     return False
 
 
+def _requirements_signature(repo_dir: Path) -> tuple[Optional[str], Optional[str]]:
+    return (
+        _sha256_file(repo_dir / "requirements-lock.txt"),
+        _sha256_file(repo_dir / "requirements-voice.txt"),
+    )
+
+
 def default_install_deps(repo_dir: Path, python_exe: Path, logger: _FileLogger) -> None:
     req = repo_dir / "requirements-lock.txt"
-    if not req.is_file():
-        return
-    logger.log("INFO", "requirements-lock.txt değişti; bağımlılıklar güncelleniyor...")
-    proc = subprocess.run(
-        [str(python_exe), "-m", "pip", "install", "-r", str(req)],
-        cwd=str(repo_dir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=600,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"pip install başarısız: {(proc.stderr or proc.stdout).strip()}")
+    if req.is_file():
+        logger.log("INFO", "requirements-lock.txt değişti; bağımlılıklar güncelleniyor...")
+        proc = subprocess.run(
+            [str(python_exe), "-m", "pip", "install", "-r", str(req)],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=600,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"pip install başarısız: {(proc.stderr or proc.stdout).strip()}")
+
+    req_voice = repo_dir / "requirements-voice.txt"
+    if req_voice.is_file():
+        logger.log("INFO", "requirements-voice.txt bağımlılıkları kontrol ediliyor/güncelleniyor...")
+        v_proc = subprocess.run(
+            [str(python_exe), "-m", "pip", "install", "-r", str(req_voice)],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=900,
+        )
+        if v_proc.returncode != 0:
+            logger.log(
+                "WARN",
+                f"requirements-voice.txt kurulumu tamamlanamadı (ses ekranından tekrar denenebilir): {(v_proc.stderr or v_proc.stdout).strip()}",
+            )
+
     chk = subprocess.run(
         [str(python_exe), "-m", "pip", "check"],
         cwd=str(repo_dir),
@@ -664,7 +689,7 @@ def check_and_apply_live_update(
     do_deps = deps_fn or (lambda: default_install_deps(repo_dir, py_exe, logger))
     do_smoke = smoke_fn or (lambda: default_smoke_check(repo_dir, py_exe, logger))
 
-    prev_req_hash = _sha256_file(repo_dir / "requirements-lock.txt")
+    prev_req_sig = _requirements_signature(repo_dir)
 
     if not do_stop():
         msg = "Çalışan uygulama güvenli şekilde durdurulamadı; güncelleme ertelendi."
@@ -673,8 +698,8 @@ def check_and_apply_live_update(
 
     try:
         _checkout_target_commit(repo_dir, branch, live.sha)
-        new_req_hash = _sha256_file(repo_dir / "requirements-lock.txt")
-        if (not skip_deps) and new_req_hash and new_req_hash != prev_req_hash:
+        new_req_sig = _requirements_signature(repo_dir)
+        if (not skip_deps) and any(new_req_sig) and new_req_sig != prev_req_sig:
             do_deps()
         do_smoke()
         if not do_start():
@@ -689,8 +714,8 @@ def check_and_apply_live_update(
         except Exception:
             pass
         run_git(repo_dir, ["checkout", "-B", branch, head_sha], check=True)
-        restored_req_hash = _sha256_file(repo_dir / "requirements-lock.txt")
-        if (not skip_deps) and prev_req_hash and restored_req_hash == prev_req_hash:
+        restored_req_sig = _requirements_signature(repo_dir)
+        if (not skip_deps) and any(prev_req_sig) and restored_req_sig == prev_req_sig:
             try:
                 do_deps()
             except Exception as dep_exc:

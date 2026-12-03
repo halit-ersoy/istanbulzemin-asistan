@@ -357,5 +357,24 @@ def test_run_live_updater_powershell_dry_run_with_hyphen_marker(tmp_path: Path):
     assert state["marker"] == "-live-"
 
 
-
-
+def test_voice_requirements_change_triggers_deps(tmp_path: Path):
+    _, dev_dir, prod_dir, _ = _init_bare_and_clone(tmp_path)
+    _commit_and_push(
+        dev_dir,
+        {"requirements-voice.txt": "ema-lightning==1.1.2\nsherpa-onnx==2.0.3\n"},
+        "feat: ses paketleri -live-",
+    )
+    events: list[str] = []
+    res = check_and_apply_live_update(
+        repo_dir=prod_dir,
+        branch="main",
+        state_file=tmp_path / "state.json",
+        log_file=tmp_path / "updater.log",
+        stop_fn=lambda: True,
+        deps_fn=lambda: events.append("deps"),
+        smoke_fn=lambda: None,
+        start_fn=lambda: True,
+        health_fn=lambda: True,
+    )
+    assert res["last_status"] == "updated"
+    assert events == ["deps"]

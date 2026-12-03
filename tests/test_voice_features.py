@@ -320,3 +320,51 @@ def test_voice_api_endpoints_and_csp(monkeypatch, tmp_path: Path) -> None:
         assert err_resp.status_code == 409
     finally:
         vm.close()
+
+
+def test_voice_auto_installs_missing_packages_and_surfaces_pip_error(monkeypatch, tmp_path: Path) -> None:
+    import subprocess
+    import services.voice_service as vs
+
+    # 1. Başarılı otomatik pip kurulumu akışı
+    state = {"installed": False}
+    pip_calls: list[list[str]] = []
+    status_updates: list[str] = []
+
+    def fake_packages_available(*names: str) -> bool:
+        _ = names
+        return state["installed"]
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        pip_calls.append(cmd)
+        state["installed"] = True
+        return subprocess.CompletedProcess(cmd, 0, stdout="Successfully installed", stderr="")
+
+    monkeypatch.setattr("services.voice_service._packages_available", fake_packages_available)
+    monkeypatch.setattr("services.voice_service.subprocess.run", fake_run)
+
+    vs._ensure_voice_packages(
+        ("sherpa_onnx", "huggingface_hub"),
+        status_callback=status_updates.append,
+    )
+    assert len(pip_calls) == 1
+    assert any("requirements-voice.txt" in arg for arg in pip_calls[0])
+    assert status_updates and "kuruluyor" in status_updates[0]
+
+    # 2. pip hatası kullanıcıya net biçimde aktarılmalı
+    state["installed"] = False
+
+    def fake_fail_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: Could not find a version")
+
+    monkeypatch.setattr("services.voice_service.subprocess.run", fake_fail_run)
+    svc = VoiceService(models_dir=tmp_path, auto_load=False)
+    svc.prepare_stt()
+    for _ in range(200):
+        if svc.get_status()["stt"]["state"] in ("ready", "error"):
+            break
+        time.sleep(0.02)
+    stt_err = svc.get_status()["stt"]
+    assert stt_err["state"] == "error"
+    assert "Could not find a version" in stt_err["message"]
+
