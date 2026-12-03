@@ -388,9 +388,17 @@ class MainViewModel:
         """Yerel sesli okuma (TTS) ve dikte (STT) model durumlarını döner."""
         return self.voice_service.get_status()
 
-    def prepare_voice_tts(self) -> dict[str, Any]:
-        """Sesli okuma (EMA Lightning) modelini indirir veya yükler."""
-        return self.voice_service.prepare_tts()
+    def set_voice_tts_gender(self, voice_gender: str) -> dict[str, Any]:
+        """Sesli okuma tonunu (kadın/erkek) kaydeder ve güncellenmiş durumu döner."""
+        return self.voice_service.set_tts_voice(voice_gender)
+
+    def get_voice_tts_sample_rate(self, voice: Optional[str] = None) -> int:
+        """Seçili sesli okuma modelinin Hz örnekleme hızını döner."""
+        return self.voice_service.get_tts_sample_rate(voice)
+
+    def prepare_voice_tts(self, *, voice: Optional[str] = None) -> dict[str, Any]:
+        """Sesli okuma modelini (Kadın: EMA / Clarvia, Erkek: Clarvia) indirir veya yükler."""
+        return self.voice_service.prepare_tts(voice=voice)
 
     def delete_voice_tts(self) -> dict[str, Any]:
         """Yerel sesli okuma modelini kaldırır."""
@@ -404,13 +412,13 @@ class MainViewModel:
         """Yerel dikte modelini kaldırır."""
         return self.voice_service.delete_stt()
 
-    def stream_voice_tts(self, text: str) -> Iterator[bytes]:
-        """Metni 48 kHz 16-bit mono PCM akışı olarak seslendirir."""
-        return self.voice_service.stream_tts(text)
+    def stream_voice_tts(self, text: str, *, voice: Optional[str] = None) -> Iterator[bytes]:
+        """Metni 16-bit mono PCM akışı olarak seslendirir."""
+        return self.voice_service.stream_tts(text, voice=voice)
 
-    def speak_voice_tts_wav(self, text: str) -> bytes:
+    def speak_voice_tts_wav(self, text: str, *, voice: Optional[str] = None) -> bytes:
         """Metni WAV (audio/wav) baytları olarak seslendirir."""
-        return self.voice_service.speak_tts_wav(text)
+        return self.voice_service.speak_tts_wav(text, voice=voice)
 
     def start_voice_dictation(self, sample_rate: int) -> dict[str, str]:
         """Yeni mikrofon dikte oturumu başlatır."""

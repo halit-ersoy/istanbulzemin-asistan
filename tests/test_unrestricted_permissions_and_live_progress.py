@@ -277,6 +277,64 @@ def test_live_progress_chunks_elapsed_and_ndjson_stream(tmp_path: Path):
         vm.close()
 
 
+def test_active_timing_excludes_pause_and_live_eta_degrades_on_slow_file():
+    from datetime import datetime, timedelta, timezone
+    from services.archive_watcher_service import compute_run_active_timing
+
+    now = datetime.now(timezone.utc)
+    # 120s önce başlamış ama 45s duraklatılmış bir çalışma -> toplam etkin süre ~75s olmalı
+    started = (now - timedelta(seconds=120)).isoformat()
+    proc_started = (now - timedelta(seconds=90)).isoformat()
+    paused_since = (now - timedelta(seconds=15)).isoformat()
+    paused_run = {
+        "status": "paused",
+        "started_at": started,
+        "summary": {
+            "timing": {
+                "paused_total_sec": 45.0,
+                "paused_since": paused_since,
+                "processing_started_at": proc_started,
+                "paused_before_proc_sec": 10.0,
+            }
+        },
+    }
+    tot_el, proc_el, eff_paused = compute_run_active_timing(paused_run, now_dt=now)
+    # ref_dt paused_since (now-15s) olarak sabitlenmeli -> 105s - 45s = 60s
+    assert tot_el == 60.0
+    assert proc_el == 40.0
+    assert eff_paused == 45.0
+
+    paused_enriched = _enrich_run(paused_run)
+    assert paused_enriched is not None
+    assert paused_enriched["elapsed_seconds"] == 60.0
+
+    # Aktif çalışmada son dosya çok uzun sürdüğünde (stored_spd=2.0 dosya/sn iken son ilerlemeden beri 12s geçmiş)
+    # _enrich_run hızı aşağı çekip kalan süreyi dinamik olarak büyütmeli
+    running_slow = {
+        "status": "running",
+        "discovery_complete": True,
+        "started_at": (now - timedelta(seconds=20)).isoformat(),
+        "total_files": 20,
+        "processed_files": 10,
+        "speed_files_per_sec": 2.0,
+        "eta_seconds": 5.0,
+        "eta_measured": True,
+        "eta_note": "~5 sn (ölçülen hıza göre)",
+        "summary": {
+            "timing": {
+                "processing_started_at": (now - timedelta(seconds=17)).isoformat(),
+                "last_progress_at": (now - timedelta(seconds=12)).isoformat(),
+            }
+        },
+    }
+    slow_enriched = _enrich_run(running_slow)
+    assert slow_enriched is not None
+    assert slow_enriched["speed_files_per_sec"] < 2.0
+    assert slow_enriched["eta_seconds"] > 5.0
+    assert slow_enriched["eta_measured"] is True
+    assert "ölçülen hıza göre" in slow_enriched["eta_note"]
+
+
 def test_dashboard_static_ids_and_live_elements_consistent():
     html = Path("views/templates/index.html").read_text(encoding="utf-8")
     js = Path("views/static/dashboard.js").read_text(encoding="utf-8")
@@ -294,6 +352,7 @@ def test_dashboard_static_ids_and_live_elements_consistent():
         "live-activity-sub-progress",
         "live-activity-open-btn",
         "archive-live-card",
+        "archive-live-telemetry",
         "archive-live-title",
         "archive-live-badge",
         "archive-live-meta",
@@ -305,12 +364,17 @@ def test_dashboard_static_ids_and_live_elements_consistent():
         "archive-live-vec-pct",
         "archive-live-vec-progress",
         "archive-live-inflight",
+        "ops-run-telemetry",
         "topbar-live-progress",
         "topbar-live-fill",
         "topbar-live-label",
         "topbar-live-pct",
+        "topbar-live-meta",
         "allowed-roots-note",
         "scan-path-note",
+        "voice-tts-title",
+        "voice-tts-meta",
+        "settings-voice-gender-sub",
     ]
     for elem_id in required_ids:
         assert f'id="{elem_id}"' in html, f"index.html içinde eksik id: {elem_id}"
@@ -325,6 +389,9 @@ def test_dashboard_static_ids_and_live_elements_consistent():
     css = Path("views/static/dashboard.css").read_text(encoding="utf-8")
     assert "color-scheme: dark;" in css
     assert ".topbar-live-pill" in css
+    assert ".topbar-live-meta" in css
+    assert ".archive-live-telemetry" in css
+    assert ".voice-gender-toggle" in css
     assert "@keyframes panel-enter" in css
     assert ".composer-send-btn" in css
     assert ".composer-stop-btn" in css

@@ -368,3 +368,164 @@ def test_voice_auto_installs_missing_packages_and_surfaces_pip_error(monkeypatch
     assert stt_err["state"] == "error"
     assert "Could not find a version" in stt_err["message"]
 
+
+def test_voice_gender_preference_clarvia_and_sample_rate(monkeypatch, tmp_path: Path) -> None:
+    import sys
+    from services.voice_service import (
+        CLARVIA_MODEL_FILES,
+        CLARVIA_PHONEMIZER_REPO_ID,
+        CLARVIA_REPO_ID,
+        CLARVIA_SAMPLE_RATE,
+        CLARVIA_VOICE_MAP,
+        TTS_SAMPLE_RATE,
+    )
+
+    seen_voice_indices: list[int] = []
+
+    def fake_snapshot_download(*, repo_id: str, revision: str, local_dir: str, allow_patterns: list[str] | None = None) -> str:
+        target = Path(local_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        if repo_id == CLARVIA_REPO_ID:
+            onnx_file = target / "onnx" / "model.onnx"
+            onnx_file.parent.mkdir(parents=True, exist_ok=True)
+            onnx_file.write_bytes(b"stub-clarvia-onnx")
+            (target / "config.json").write_text(
+                json.dumps(
+                    {
+                        "sample_rate": CLARVIA_SAMPLE_RATE,
+                        "max_tokens": 512,
+                        "voices": ["female_1", "female_2", "male_1", "male_2"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert set(CLARVIA_MODEL_FILES) == {"config.json", "onnx/model.onnx"}
+        elif repo_id == CLARVIA_PHONEMIZER_REPO_ID:
+            pkg_dir = target / "clarvia_phonemizer"
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            (pkg_dir / "__init__.py").write_text(
+                "import types\n"
+                "def phonemize(sentence):\n"
+                "    return types.SimpleNamespace(ids=[1, 2, 3, 4], stress=[0, 0, 0, 0])\n",
+                encoding="utf-8",
+            )
+        return str(target)
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.intra_op_num_threads = 1
+
+    class _FakeOnnxSession:
+        def __init__(self, path: str, options: Any = None, providers: list[str] | None = None) -> None:
+            self.path = path
+            self.options = options
+            self.providers = providers or []
+
+        def run(self, outputs: Any, feeds: dict[str, Any]) -> tuple[np.ndarray, None]:
+            seen_voice_indices.append(int(np.asarray(feeds["voice"]).reshape(-1)[0]))
+            audio = np.array([0.0, 0.2, -0.2, 0.4, -0.4, 0.1], dtype=np.float32)
+            return audio, None
+
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.snapshot_download = fake_snapshot_download
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.SessionOptions = _FakeSessionOptions
+    fake_ort.InferenceSession = _FakeOnnxSession
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setattr(
+        "services.voice_service._packages_available",
+        lambda *names: all(n in {"onnxruntime", "numpy", "huggingface_hub"} for n in names),
+    )
+
+    store_dir = tmp_path / "clarvia-store"
+    svc = VoiceService(models_dir=store_dir, auto_load=False)
+    assert svc.get_status()["tts_voice"] == "female"
+
+    # Erkek sesine geçiş tercih dosyasına yazılmalı
+    pref_res = svc.set_tts_voice("male")
+    assert pref_res["tts_voice"] == "male"
+    assert pref_res["tts"]["voice_gender"] == "male"
+    assert pref_res["tts"]["backend"] == "clarvia-tts"
+    assert (store_dir / "voice-preferences.json").is_file()
+
+    # Clarvia yalnızca onnxruntime + numpy + huggingface_hub ile indirilebilmeli (torch/ema_lightning gerekmez)
+    svc.prepare_tts(voice="male")
+    for _ in range(200):
+        if svc.get_status()["tts"]["state"] in ("ready", "error"):
+            break
+        time.sleep(0.02)
+
+    st_male = svc.get_status()["tts"]
+    assert st_male["state"] == "ready", st_male
+    assert st_male["installed"] is True
+    assert st_male["backend"] == "clarvia-tts"
+    assert st_male["sample_rate"] == CLARVIA_SAMPLE_RATE
+    assert svc.get_tts_sample_rate("male") == CLARVIA_SAMPLE_RATE
+
+    wav_male = svc.speak_tts_wav("Merhaba erkek ses testi.", voice="male")
+    with wave.open(io.BytesIO(wav_male), "rb") as wf:
+        assert wf.getframerate() == CLARVIA_SAMPLE_RATE
+        assert wf.getnchannels() == 1
+        assert wf.getnframes() == 6
+
+    # Yeni VoiceService örneği kayıtlı "male" tercihini okumalı ve yüklü Clarvia modelini otomatik yüklemeli
+    svc2 = VoiceService(models_dir=store_dir, auto_load=True)
+    assert svc2.get_status()["tts_voice"] == "male"
+    assert svc2.get_status()["tts"]["backend"] == "clarvia-tts"
+    assert svc2.get_status()["tts"]["installed"] is True
+
+    # Kadın sesine Clarvia üzerinden seslendirme geçişi (EMA kurulu değilken fallback)
+    for _ in range(200):
+        if svc2.get_status()["tts"]["state"] in ("ready", "error"):
+            break
+        time.sleep(0.02)
+    wav_female = svc2.speak_tts_wav("Merhaba kadın ses testi.", voice="female")
+    with wave.open(io.BytesIO(wav_female), "rb") as wf:
+        assert wf.getframerate() == CLARVIA_SAMPLE_RATE
+    # voices = ["female_1", "female_2", "male_1", "male_2"] -> male_2=3, female_2=1
+    assert seen_voice_indices[:2] == [3, 1]
+    assert CLARVIA_VOICE_MAP["male"] == "male_2"
+    assert CLARVIA_VOICE_MAP["female"] == "female_2"
+
+    # Web API tercih + dinamik X-Audio-Sample-Rate kontrolü
+    monkeypatch.setenv("ISTANBULZEMIN_VOICE_MODELS_DIR", str(tmp_path / "web-voice"))
+    vm = MainViewModel(db_path=":memory:")
+    try:
+        app = create_app(vm, enforce_auth=True)
+        client = TestClient(app)
+        home = client.get("/")
+        assert home.status_code == 200
+        assert "voice-tts-gender-group" in home.text
+        assert "settings-voice-gender-male" in home.text
+        assert "settings-voice-gender-female" in home.text
+
+        assert client.put("/api/voice/preferences", json={"tts_voice": "male"}).status_code == 401
+        _login_admin(client, vm)
+        upd = client.put("/api/voice/preferences", json={"tts_voice": "male"})
+        assert upd.status_code == 200
+        assert upd.json()["tts_voice"] == "male"
+        assert vm.voice_service.get_tts_sample_rate() == CLARVIA_SAMPLE_RATE
+
+        speech_model: SpeechModel = vm.voice_service.speech
+        monkeypatch.setattr(
+            speech_model,
+            "stream",
+            lambda text, voice=None: iter([b"\x01\x00\x02\x00"]),
+        )
+        male_stream = client.post("/api/voice/tts/stream", json={"text": "Deneme", "voice": "male"})
+        assert male_stream.status_code == 200
+        assert male_stream.headers.get("x-audio-sample-rate") == str(CLARVIA_SAMPLE_RATE)
+
+        speech_model.model_dir.mkdir(parents=True, exist_ok=True)
+        (speech_model.model_dir / ".download-complete").touch()
+        for f in TTS_MODEL_FILES:
+            (speech_model.model_dir / f).write_bytes(b"ok")
+        female_stream = client.post("/api/voice/tts/stream", json={"text": "Deneme", "voice": "female"})
+        assert female_stream.status_code == 200
+        assert female_stream.headers.get("x-audio-sample-rate") == str(TTS_SAMPLE_RATE)
+    finally:
+        vm.close()
+
+

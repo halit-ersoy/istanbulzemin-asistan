@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
@@ -372,6 +373,85 @@ RUN_KIND_LABELS = {
 }
 
 
+def _parse_utc_iso(raw: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def format_eta_note_tr(eta_seconds: Optional[float]) -> str:
+    if eta_seconds is None:
+        return "Henüz ölçülmedi"
+    sec = max(0, int(round(float(eta_seconds))))
+    if sec < 60:
+        return f"~{sec} sn"
+    mins, rem_s = divmod(sec, 60)
+    if mins < 60:
+        return f"~{mins} dk {rem_s} sn" if rem_s else f"~{mins} dk"
+    hrs, rem_m = divmod(mins, 60)
+    return f"~{hrs} sa {rem_m} dk" if rem_m else f"~{hrs} sa"
+
+
+def _extract_run_summary_dict(run: dict[str, Any]) -> dict[str, Any]:
+    raw_sum = run.get("summary")
+    if isinstance(raw_sum, dict):
+        return dict(raw_sum)
+    raw_json = run.get("summary_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def compute_run_active_timing(
+    run: dict[str, Any],
+    *,
+    now_dt: Optional[datetime] = None,
+) -> tuple[Optional[float], Optional[float], float]:
+    """Duraklatılan süreleri hariç tutarak toplam ve işleme etkin sürelerini (saniye) döner."""
+    started_dt = _parse_utc_iso(run.get("started_at"))
+    if started_dt is None:
+        return None, None, 0.0
+
+    summary = _extract_run_summary_dict(run)
+    timing = summary.get("timing") if isinstance(summary.get("timing"), dict) else {}
+    paused_total = max(0.0, float(timing.get("paused_total_sec") or 0.0))
+    paused_since_dt = _parse_utc_iso(timing.get("paused_since"))
+    finished_dt = _parse_utc_iso(run.get("finished_at"))
+
+    if finished_dt is not None:
+        ref_dt = finished_dt
+    elif str(run.get("status") or "") == "paused" and paused_since_dt is not None:
+        ref_dt = paused_since_dt
+    else:
+        ref_dt = now_dt or datetime.now(timezone.utc)
+
+    effective_paused = paused_total
+    if paused_since_dt is not None and ref_dt > paused_since_dt:
+        effective_paused += (ref_dt - paused_since_dt).total_seconds()
+
+    total_elapsed = max(0.0, round((ref_dt - started_dt).total_seconds() - effective_paused, 1))
+
+    proc_started_dt = _parse_utc_iso(timing.get("processing_started_at"))
+    if proc_started_dt is not None:
+        paused_before_proc = max(0.0, float(timing.get("paused_before_proc_sec") or 0.0))
+        proc_paused = max(0.0, effective_paused - paused_before_proc)
+        proc_elapsed = max(0.0, round((ref_dt - proc_started_dt).total_seconds() - proc_paused, 3))
+    else:
+        proc_elapsed = total_elapsed
+    return total_elapsed, proc_elapsed, effective_paused
+
+
 class WorkerLockConflictError(RuntimeError):
     """Başka bir süreç veya durdurulmakta olan işçi arşiv yazma sahipliğini elinde tutuyor."""
 
@@ -435,6 +515,7 @@ class ArchiveWatcherService:
         self._stop_logged_once: bool = False
         self._active_job_info: Optional[dict[str, Any]] = None
         self._reconcile_needed_sources: set[str] = set()
+        self._run_rate_samples: dict[str, deque[tuple[float, int]]] = {}
         self._progress_seq: int = 0
         self._progress_cond = threading.Condition()
 
@@ -1879,6 +1960,7 @@ class ArchiveWatcherService:
                 if self._pause_event.is_set() and not (self._stop_event.is_set() or self._stop_requested):
                     cur_run = cat.get_archive_run(str(run_id))
                     if cur_run and cur_run.get("status") in {"discovering", "running"}:
+                        self._run_rate_samples.pop(str(run_id), None)
                         cat.update_archive_run(
                             str(run_id),
                             status="paused",
@@ -1887,6 +1969,7 @@ class ArchiveWatcherService:
                             eta_measured=False,
                             eta_seconds=None,
                             eta_note="Kullanıcı tarafından duraklatıldı",
+                            summary_json=self._paused_summary_json(cat, str(run_id), cur_run),
                             finished_at=None,
                         )
                         self._bump_progress()
@@ -1916,6 +1999,7 @@ class ArchiveWatcherService:
                 cat.recalculate_archive_run_counters(str(run_id))
                 cur_run = cat.get_archive_run(str(run_id))
                 if cur_run and cur_run.get("status") in {"discovering", "running", "paused"}:
+                    self._run_rate_samples.pop(str(run_id), None)
                     cat.update_archive_run(
                         str(run_id),
                         status="paused",
@@ -1924,6 +2008,7 @@ class ArchiveWatcherService:
                         eta_measured=False,
                         eta_seconds=None,
                         eta_note="Kullanıcı tarafından duraklatıldı",
+                        summary_json=self._paused_summary_json(cat, str(run_id), cur_run),
                         finished_at=None,
                     )
             self._bump_progress()
@@ -1997,6 +2082,50 @@ class ArchiveWatcherService:
                     self._worker_status = "paused"
             self._bump_progress()
 
+    @staticmethod
+    def _merge_run_timing(run_or_summary: Optional[dict[str, Any]], **timing_updates: Any) -> dict[str, Any]:
+        summary = _extract_run_summary_dict(run_or_summary or {})
+        timing = dict(summary.get("timing") or {}) if isinstance(summary.get("timing"), dict) else {}
+        for key, val in timing_updates.items():
+            if val is None:
+                timing.pop(key, None)
+            else:
+                timing[key] = val
+        summary["timing"] = timing
+        return summary
+
+    def _paused_summary_json(
+        self,
+        cat: CatalogModel,
+        run_id: str,
+        cur_run: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        run_obj = cur_run or cat.get_archive_run(str(run_id)) or {}
+        summary = _extract_run_summary_dict(run_obj)
+        timing = dict(summary.get("timing") or {}) if isinstance(summary.get("timing"), dict) else {}
+        if not timing.get("paused_since"):
+            timing["paused_since"] = datetime.now(timezone.utc).isoformat()
+        summary["timing"] = timing
+        return summary
+
+    def _resumed_summary_json(
+        self,
+        run_obj: Optional[dict[str, Any]],
+        now_dt: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        run_data = run_obj or {}
+        summary = _extract_run_summary_dict(run_data)
+        timing = dict(summary.get("timing") or {}) if isinstance(summary.get("timing"), dict) else {}
+        paused_total = max(0.0, float(timing.get("paused_total_sec") or 0.0))
+        paused_since_dt = _parse_utc_iso(timing.get("paused_since"))
+        ref_dt = now_dt or datetime.now(timezone.utc)
+        if paused_since_dt is not None and ref_dt > paused_since_dt:
+            paused_total += (ref_dt - paused_since_dt).total_seconds()
+        timing["paused_total_sec"] = round(paused_total, 3)
+        timing.pop("paused_since", None)
+        summary["timing"] = timing
+        return summary
+
     def _maybe_finalize_run(self, cat: CatalogModel, run_id: str) -> None:
         run = cat.recalculate_archive_run_counters(run_id)
         if not run:
@@ -2012,24 +2141,48 @@ class ArchiveWatcherService:
         ).fetchone()
         discovery_failed = int(discovery_failed_row["cnt"]) if discovery_failed_row else 0
 
-        try:
-            started_dt = datetime.fromisoformat(str(run["started_at"]))
-            if started_dt.tzinfo is None:
-                started_dt = started_dt.replace(tzinfo=timezone.utc)
-            elapsed = max(0.01, (datetime.now(timezone.utc) - started_dt).total_seconds())
-        except Exception:
-            elapsed = 0.01
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        elapsed_total, proc_elapsed, _ = compute_run_active_timing(run, now_dt=now_dt)
+        eff_elapsed = max(0.02, float(proc_elapsed if proc_elapsed is not None else (elapsed_total or 0.02)))
 
         patch: dict[str, Any] = {}
-        if processed > 0 and elapsed >= 0.02:
-            spd = round(processed / elapsed, 3)
+        if processed > 0:
+            now_m = time.monotonic()
+            samples = self._run_rate_samples.setdefault(run_id, deque(maxlen=40))
+            if not samples or samples[-1][1] != processed:
+                samples.append((now_m, processed))
+            while len(samples) > 2 and (now_m - samples[0][0]) > 45.0:
+                samples.popleft()
+
+            overall_rate = processed / eff_elapsed
+            summary_cur = _extract_run_summary_dict(run)
+            timing_cur = summary_cur.get("timing") if isinstance(summary_cur.get("timing"), dict) else {}
+            prev_ema = float(timing_cur.get("ema_rate_fps") or 0.0)
+
+            if len(samples) >= 2 and (samples[-1][0] - samples[0][0]) >= 0.35 and (samples[-1][1] - samples[0][1]) >= 1:
+                win_dt = samples[-1][0] - samples[0][0]
+                win_files = samples[-1][1] - samples[0][1]
+                recent_rate = win_files / win_dt
+                blended = 0.65 * recent_rate + 0.35 * overall_rate
+            elif prev_ema > 0 and overall_rate > 0:
+                blended = 0.55 * overall_rate + 0.45 * prev_ema
+            else:
+                blended = overall_rate
+
+            spd = round(max(0.00001, blended), 5)
             patch["speed_files_per_sec"] = spd
+            patch["summary_json"] = self._merge_run_timing(
+                run,
+                last_progress_at=now_iso,
+                ema_rate_fps=round(spd, 6),
+            )
             rem = max(0, total - processed)
             if rem > 0 and spd > 0:
                 eta = round(rem / spd, 1)
                 patch["eta_seconds"] = eta
                 patch["eta_measured"] = True
-                patch["eta_note"] = f"~{int(eta)} sn (ölçülen hıza göre)"
+                patch["eta_note"] = f"{format_eta_note_tr(eta)} (ölçülen hıza göre)"
             elif rem == 0:
                 patch["eta_seconds"] = 0.0
                 patch["eta_measured"] = True
@@ -2037,10 +2190,10 @@ class ArchiveWatcherService:
         else:
             patch["eta_measured"] = False
             patch["eta_seconds"] = None
-            patch["eta_note"] = "Henüz ölçülmedi"
+            patch["eta_note"] = "İşlem hızı ölçülüyor…" if run.get("discovery_complete") else "Henüz ölçülmedi"
 
         if run.get("discovery_complete") and processed >= total and retry_pending == 0:
-            now_iso = datetime.now(timezone.utc).isoformat()
+            self._run_rate_samples.pop(run_id, None)
             vs = self.engine.vector_store
             v_sum = cat.get_vector_verification_summary(
                 expected_model=getattr(self.engine.ollama, "embedding_model", None),
@@ -2167,7 +2320,12 @@ class ArchiveWatcherService:
             offline_errors: list[dict[str, str]] = []
             seen: set[str] = set()
             try:
-                cat.update_archive_run(run_id, status="discovering", current_stage="discovery", finished_at=None)
+                disc_run_meta = cat.update_archive_run(
+                    run_id,
+                    status="discovering",
+                    current_stage="discovery",
+                    finished_at=None,
+                ) or (cat.get_archive_run(run_id) or {})
                 self._bump_progress()
                 last_walk_emit = [0.0]
                 for rt in roots:
@@ -2191,11 +2349,16 @@ class ArchiveWatcherService:
                         now_m = time.monotonic()
                         if walked_count == 1 or walked_count % 10 == 0 or (now_m - last_walk_emit[0]) >= 0.25:
                             last_walk_emit[0] = now_m
+                            disc_count = base_count + walked_count
+                            active_el, _, _ = compute_run_active_timing(disc_run_meta)
+                            disc_spd = round(disc_count / max(0.05, float(active_el or 0.05)), 2)
                             cat.update_archive_run(
                                 run_id,
-                                discovered_files=base_count + walked_count,
+                                discovered_files=disc_count,
                                 current_file=Path(res_fp).name,
                                 current_stage="discovery",
+                                speed_files_per_sec=disc_spd,
+                                eta_note="Klasörler taranıyor (hız ölçülüyor)",
                             )
                             self._bump_progress()
 
@@ -2245,6 +2408,7 @@ class ArchiveWatcherService:
                         eta_measured=False,
                         eta_seconds=None,
                         eta_note="Kullanıcı tarafından duraklatıldı",
+                        summary_json=self._paused_summary_json(cat, run_id, disc_run_meta),
                         finished_at=None,
                     )
                     self._bump_progress()
@@ -2297,10 +2461,14 @@ class ArchiveWatcherService:
                     now_m = time.monotonic()
                     if idx == 1 or idx % 25 == 0 or (now_m - last_q_emit[0]) >= 0.25:
                         last_q_emit[0] = now_m
+                        active_el, _, _ = compute_run_active_timing(disc_run_meta)
+                        q_spd = round(idx / max(0.05, float(active_el or 0.05)), 2)
                         cat.update_archive_run(
                             run_id,
                             current_stage="queuing",
                             current_file=f"({idx}/{total}) {Path(fpath).name}",
+                            speed_files_per_sec=q_spd,
+                            eta_note=f"Kuyruğa alınıyor ({idx}/{total})",
                         )
                         self._bump_progress()
 
@@ -2325,12 +2493,14 @@ class ArchiveWatcherService:
                         eta_measured=False,
                         eta_seconds=None,
                         eta_note="Kullanıcı tarafından duraklatıldı",
+                        summary_json=self._paused_summary_json(cat, run_id, disc_run_meta),
                         finished_at=None,
                     )
                     self._bump_progress()
                     return
 
-                now_iso = datetime.now(timezone.utc).isoformat()
+                now_dt = datetime.now(timezone.utc)
+                now_iso = now_dt.isoformat()
                 has_discovery_errors = bool(all_walk_errors or offline_errors)
                 if total == 0:
                     if has_discovery_errors:
@@ -2371,11 +2541,25 @@ class ArchiveWatcherService:
                                 cat.update_archive_source_state(sid, last_scan_at=now_iso, last_success_scan_at=now_iso)
                     self._bump_progress()
                 else:
+                    cur_run_disc = cat.get_archive_run(run_id) or disc_run_meta
+                    _, _, eff_paused_now = compute_run_active_timing(cur_run_disc, now_dt=now_dt)
+                    is_paused_now = bool(self._pause_event.is_set())
+                    timing_updates: dict[str, Any] = {
+                        "processing_started_at": now_iso,
+                        "paused_before_proc_sec": round(eff_paused_now, 3),
+                    }
+                    if is_paused_now:
+                        timing_updates["paused_since"] = now_iso
                     run_patch: dict[str, Any] = {
-                        "status": "paused" if self._pause_event.is_set() else "running",
+                        "status": "paused" if is_paused_now else "running",
                         "discovery_complete": 1,
                         "discovered_files": total,
-                        "current_stage": "paused" if self._pause_event.is_set() else "queued",
+                        "current_stage": "paused" if is_paused_now else "queued",
+                        "speed_files_per_sec": None,
+                        "eta_seconds": None,
+                        "eta_measured": False,
+                        "eta_note": "Kullanıcı tarafından duraklatıldı" if is_paused_now else "İşlem hızı ölçülüyor…",
+                        "summary_json": self._merge_run_timing(cur_run_disc, **timing_updates),
                     }
                     if has_discovery_errors:
                         run_patch["error_message"] = (all_walk_errors or offline_errors)[0]["error"]
@@ -2402,6 +2586,7 @@ class ArchiveWatcherService:
                         eta_measured=False,
                         eta_seconds=None,
                         eta_note="Kullanıcı tarafından duraklatıldı",
+                        summary_json=self._paused_summary_json(cat, run_id),
                         finished_at=None,
                     )
                 self._bump_progress()
@@ -2508,6 +2693,7 @@ class ArchiveWatcherService:
                 )
                 cat._conn.commit()
                 cat.recalculate_archive_run_counters(rid)
+                self._run_rate_samples.pop(rid, None)
                 cat.update_archive_run(
                     rid,
                     status="paused",
@@ -2516,6 +2702,7 @@ class ArchiveWatcherService:
                     eta_measured=False,
                     eta_seconds=None,
                     eta_note="Kullanıcı tarafından duraklatıldı",
+                    summary_json=self._paused_summary_json(cat, rid),
                     finished_at=None,
                 )
             self._bump_progress()
@@ -2550,13 +2737,16 @@ class ArchiveWatcherService:
         resumed_runs: list[str] = []
         try:
             paused_rows = cat._conn.execute(
-                "SELECT run_id, run_kind, discovery_complete, roots_json FROM archive_runs WHERE status = 'paused' ORDER BY started_at"
+                "SELECT run_id, run_kind, discovery_complete, roots_json, summary_json FROM archive_runs WHERE status = 'paused' ORDER BY started_at"
             ).fetchall()
-            now_iso = datetime.now(timezone.utc).isoformat()
+            now_dt = datetime.now(timezone.utc)
+            now_iso = now_dt.isoformat()
             for pr in paused_rows:
                 rid = str(pr["run_id"])
                 rkind = str(pr["run_kind"] or "initial_scan")
                 resumed_runs.append(rid)
+                self._run_rate_samples.pop(rid, None)
+                resumed_summary = self._resumed_summary_json(dict(pr), now_dt=now_dt)
                 if not int(pr["discovery_complete"] or 0):
                     try:
                         roots = [Path(rp).expanduser().resolve() for rp in json.loads(pr["roots_json"] or "[]")]
@@ -2569,6 +2759,7 @@ class ArchiveWatcherService:
                         status="discovering",
                         current_stage="discovery",
                         eta_note="Yeniden keşfediliyor...",
+                        summary_json=resumed_summary,
                         finished_at=None,
                     )
                     self._start_discovery_worker(rid, roots, rkind, wait_for_discovery=False)
@@ -2634,6 +2825,7 @@ class ArchiveWatcherService:
                         status="running",
                         current_stage="queued",
                         eta_note="Devam ediliyor",
+                        summary_json=resumed_summary,
                         finished_at=None,
                     )
                     self._maybe_finalize_run(cat, rid)

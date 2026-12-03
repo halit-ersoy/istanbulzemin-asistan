@@ -388,6 +388,15 @@ class GoogleOAuthStartRequest(BaseModel):
 
 class VoiceSpeakRequest(BaseModel):
     text: str = Field(min_length=1, max_length=12000)
+    voice: Optional[Literal["female", "male"]] = None
+
+
+class VoiceDownloadRequest(BaseModel):
+    voice: Optional[Literal["female", "male"]] = None
+
+
+class VoicePreferencesRequest(BaseModel):
+    tts_voice: Literal["female", "male"]
 
 
 class DictationStartRequest(BaseModel):
@@ -1157,11 +1166,24 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def get_voice_status() -> dict[str, Any]:
         return main_vm.get_voice_status()
 
+    @app.put("/api/voice/preferences")
+    def update_voice_preferences(req: VoicePreferencesRequest, request: Request) -> dict[str, Any]:
+        _require_user(request)
+        from services.voice_service import VoiceError
+        try:
+            return main_vm.set_voice_tts_gender(req.tts_voice)
+        except VoiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
     @app.post("/api/voice/tts/download", status_code=202)
-    def download_voice_tts_model(request: Request) -> dict[str, Any]:
+    def download_voice_tts_model(
+        request: Request,
+        req: Optional[VoiceDownloadRequest] = Body(default=None),
+    ) -> dict[str, Any]:
         _require_user(request)
         try:
-            return main_vm.prepare_voice_tts()
+            voice = req.voice if req is not None else None
+            return main_vm.prepare_voice_tts(voice=voice)
         except Exception as exc:
             from services.voice_service import VoiceError
             if isinstance(exc, VoiceError):
@@ -1199,10 +1221,11 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.post("/api/voice/tts/stream")
     async def stream_voice_tts(req: VoiceSpeakRequest, request: Request) -> StreamingResponse:
-        from services.voice_service import TTS_SAMPLE_RATE, VoiceError
+        from services.voice_service import VoiceError
 
+        sample_rate = main_vm.get_voice_tts_sample_rate(req.voice)
         try:
-            chunks_iter = main_vm.stream_voice_tts(req.text)
+            chunks_iter = main_vm.stream_voice_tts(req.text, voice=req.voice)
         except VoiceError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
@@ -1275,7 +1298,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             _audio_body(),
             media_type="application/octet-stream",
             headers={
-                "X-Audio-Sample-Rate": str(TTS_SAMPLE_RATE),
+                "X-Audio-Sample-Rate": str(sample_rate),
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             },
@@ -1285,7 +1308,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def speak_voice_tts_wav(req: VoiceSpeakRequest) -> Response:
         from services.voice_service import VoiceError
         try:
-            body = main_vm.speak_voice_tts_wav(req.text)
+            body = main_vm.speak_voice_tts_wav(req.text, voice=req.voice)
         except VoiceError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         except Exception as exc:

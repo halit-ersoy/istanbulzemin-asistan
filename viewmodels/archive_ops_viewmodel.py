@@ -8,7 +8,14 @@ from typing import Any, Optional
 
 from models.engine_model import EngineModel
 from models.settings_model import validate_archive_root_isolation
-from services.archive_watcher_service import ArchiveWatcherService, RUN_KIND_LABELS
+from services.archive_watcher_service import (
+    ArchiveWatcherService,
+    RUN_KIND_LABELS,
+    _extract_run_summary_dict,
+    _parse_utc_iso,
+    compute_run_active_timing,
+    format_eta_note_tr,
+)
 
 
 def _enrich_run(run: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -25,24 +32,40 @@ def _enrich_run(run: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     c_exp = int(d.get("chunks_expected") or 0)
     c_wr = int(d.get("chunks_written") or 0)
     d["chunks_percent"] = min(100.0, round((c_wr / c_exp) * 100, 1)) if c_exp > 0 else 0.0
-    elapsed_sec: Optional[float] = None
-    try:
-        st_raw = d.get("started_at")
-        if st_raw:
-            st_dt = datetime.fromisoformat(str(st_raw))
-            if st_dt.tzinfo is None:
-                st_dt = st_dt.replace(tzinfo=timezone.utc)
-            end_raw = d.get("finished_at")
-            if end_raw:
-                end_dt = datetime.fromisoformat(str(end_raw))
-                if end_dt.tzinfo is None:
-                    end_dt = end_dt.replace(tzinfo=timezone.utc)
-            else:
-                end_dt = datetime.now(timezone.utc)
-            elapsed_sec = max(0.0, round((end_dt - st_dt).total_seconds(), 1))
-    except Exception:
-        elapsed_sec = None
+
+    now_dt = datetime.now(timezone.utc)
+    elapsed_sec, proc_elapsed, _ = compute_run_active_timing(d, now_dt=now_dt)
     d["elapsed_seconds"] = elapsed_sec
+
+    status_str = str(d.get("status") or "")
+    total = int(d.get("total_files") or 0)
+    processed = int(d.get("processed_files") or 0)
+    if status_str == "running" and bool(d.get("discovery_complete")) and processed > 0 and total > processed:
+        summary = _extract_run_summary_dict(d)
+        timing = summary.get("timing") if isinstance(summary.get("timing"), dict) else {}
+        stored_spd = float(d.get("speed_files_per_sec") or 0.0)
+        stored_eta = d.get("eta_seconds")
+        last_prog_dt = _parse_utc_iso(timing.get("last_progress_at"))
+        if last_prog_dt is not None and stored_spd > 0:
+            since_last = max(0.0, (now_dt - last_prog_dt).total_seconds())
+            expected_interval = 1.0 / stored_spd
+            if since_last > max(1.5, expected_interval * 1.25):
+                eff_proc = max(0.05, float(proc_elapsed if proc_elapsed is not None else (elapsed_sec or 0.05)))
+                overall_with_wait = processed / eff_proc
+                live_spd = round(max(0.00001, min(stored_spd, 0.55 * overall_with_wait + 0.45 * stored_spd)), 5)
+                live_eta = round((total - processed) / live_spd, 1)
+                d["speed_files_per_sec"] = live_spd
+                d["eta_seconds"] = live_eta
+                d["eta_measured"] = True
+                d["eta_note"] = f"{format_eta_note_tr(live_eta)} (ölçülen hıza göre)"
+            elif stored_eta is not None and float(stored_eta) > 0:
+                live_eta = round(max(1.0, float(stored_eta) * 0.65, float(stored_eta) - since_last), 1)
+                d["eta_seconds"] = live_eta
+                d["eta_note"] = f"{format_eta_note_tr(live_eta)} (ölçülen hıza göre)"
+    elif status_str == "discovering":
+        if not d.get("eta_note") or d.get("eta_note") == "Henüz ölçülmedi":
+            d["eta_note"] = "Klasörler taranıyor (hız ölçülüyor)"
+
     if not d.get("eta_note"):
         d["eta_note"] = "Henüz ölçülmedi"
     return d

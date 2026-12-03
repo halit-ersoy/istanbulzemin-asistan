@@ -47,8 +47,9 @@ const state = {
  adminChats: []
 };
 const voiceState = {
- tts: { state: 'missing', message: 'Sesli okuma modeli henüz indirilmedi · ~34 MB', installed: false, packages_ready: true },
+ tts: { state: 'missing', message: 'Sesli okuma modeli henüz indirilmedi · ~34 MB', installed: false, packages_ready: true, voice_gender: 'female', backend: 'ema' },
  stt: { state: 'missing', message: 'Dikte modeli henüz indirilmedi · ~68 MB', installed: false, packages_ready: true },
+ ttsVoice: (() => { try { return localStorage.getItem('iz_tts_voice') === 'male' ? 'male' : 'female'; } catch { return 'female'; } })(),
  pollTimer: null,
  audioContext: null,
  audioUrl: '',
@@ -318,6 +319,51 @@ function formatDurationTr(seconds){
  if(mins<60)return secs>0?`${mins} dk ${secs} sn`:`${mins} dk`;
  const hrs=Math.floor(mins/60),remMins=mins%60;
  return remMins>0?`${hrs} sa ${remMins} dk`:`${hrs} sa`;
+}
+function formatScanSpeedTr(spd){
+ if(spd==null||Number.isNaN(Number(spd)))return '';
+ const n=Number(spd);
+ if(n<=0)return '';
+ if(n>=10)return `${Math.round(n).toLocaleString('tr-TR')} dosya/sn`;
+ if(n>=1)return `${n.toLocaleString('tr-TR',{minimumFractionDigits:1,maximumFractionDigits:1})} dosya/sn`;
+ const perMin=n*60;
+ if(perMin>=10)return `${perMin.toLocaleString('tr-TR',{maximumFractionDigits:1})} dosya/dk`;
+ if(perMin>=1)return `${perMin.toLocaleString('tr-TR',{minimumFractionDigits:1,maximumFractionDigits:1})} dosya/dk`;
+ return `${perMin.toLocaleString('tr-TR',{minimumFractionDigits:2,maximumFractionDigits:2})} dosya/dk`;
+}
+function renderScanTelemetryBar(host,run,{isPaused=false,isDiscovering=false}={}){
+ if(!host)return;
+ host.replaceChildren();
+ if(!run){host.hidden=true;return;}
+ const items=[];
+ const spdLabel=formatScanSpeedTr(run.speed_files_per_sec);
+ if(!isPaused&&spdLabel){
+  items.push([isDiscovering?'Keşif hızı':'İlerleme hızı',spdLabel]);
+ }else if(!isPaused&&!isDiscovering&&['running','discovering'].includes(String(run.status||''))){
+  items.push(['İlerleme hızı','Ölçülüyor…']);
+ }
+ if(isPaused){
+  items.push(['Tahmini kalan süre','Duraklatıldı']);
+ }else if(run.eta_measured&&run.eta_seconds!=null){
+  items.push(['Tahmini kalan süre',formatDurationTr(run.eta_seconds)]);
+ }else if(run.eta_note){
+  items.push(['Tahmini kalan süre',String(run.eta_note)]);
+ }
+ if(run.elapsed_seconds!=null){
+  items.push(['Geçen süre',formatDurationTr(run.elapsed_seconds)]);
+ }
+ if(!items.length){host.hidden=true;return;}
+ host.hidden=false;
+ for(const [lbl,val] of items){
+  const chip=document.createElement('div');
+  chip.className='telemetry-chip';
+  const sp=document.createElement('span');
+  sp.textContent=lbl;
+  const st=document.createElement('strong');
+  st.textContent=val;
+  chip.append(sp,st);
+  host.append(chip);
+ }
 }
 function formatModelMeta(m){
  const parts=[];
@@ -1929,6 +1975,7 @@ function renderLiveActivityBanner(){
  const liveFill=$('topbar-live-fill');
  const liveLbl=$('topbar-live-label');
  const livePct=$('topbar-live-pct');
+ const liveMeta=$('topbar-live-meta');
  if(banner)banner.hidden=true;
  const opsData=liveBannerState.opsData;
  const jobsData=liveBannerState.jobsData;
@@ -1943,6 +1990,7 @@ function renderLiveActivityBanner(){
  const jobsActive=Boolean(jobsData&&(jobsData.is_running||jobsData.stop_requested));
  if(!opsActive&&!isWorkerPaused&&!jobsActive){
   if(livePill){livePill.hidden=true;livePill.classList.remove('is-indeterminate','is-paused');}
+  if(liveMeta){liveMeta.hidden=true;liveMeta.textContent='';}
   return;
  }
  const titleEl=$('live-activity-title'),badgeEl=$('live-activity-badge'),detailEl=$('live-activity-detail');
@@ -1957,7 +2005,8 @@ function renderLiveActivityBanner(){
   if(badgeEl){badgeEl.textContent=isWorkerPausing?'DURAKLATILIYOR':'CANLI';badgeEl.className='tag '+(isWorkerPausing?'is-paused':'is-active');}
   const elTxt=activeRun.elapsed_seconds!=null?`Geçen süre: ${formatDurationTr(activeRun.elapsed_seconds)}`:'';
   const etaTxt=activeRun.eta_measured&&activeRun.eta_seconds!=null?`Kalan: ${formatDurationTr(activeRun.eta_seconds)}`:(activeRun.eta_note||'Ölçülüyor');
-  const spdTxt=activeRun.speed_files_per_sec?`Hız: ${activeRun.speed_files_per_sec} dosya/sn`:'';
+  const spdLabel=formatScanSpeedTr(activeRun.speed_files_per_sec);
+  const spdTxt=spdLabel?`Hız: ${spdLabel}`:'';
   const curFileTxt=activeRun.current_file?`Dosya: ${activeRun.current_file}`:'';
   const detailLine=[curFileTxt,elTxt,spdTxt,etaTxt].filter(Boolean).join(' · ');
   if(detailEl)detailEl.textContent=detailLine;
@@ -1971,8 +2020,10 @@ function renderLiveActivityBanner(){
     livePill.classList.toggle('is-paused',isWorkerPausing);
     if(liveFill)liveFill.style.width='100%';
     if(liveLbl)liveLbl.textContent=isWorkerPausing?'Duraklatılıyor':'Keşif';
-    if(livePct)livePct.textContent='%…';
-    livePill.title=`${rKind} · ${number(activeRun.discovered_files||0)} dosya bulundu`;
+    if(livePct)livePct.textContent=`${number(activeRun.discovered_files||0)} dosya`;
+    const metaTxt=spdLabel?`${spdLabel} · Keşif`:'Keşfediliyor…';
+    if(liveMeta){liveMeta.textContent=metaTxt;liveMeta.hidden=!metaTxt;}
+    livePill.title=`${rKind} · ${number(activeRun.discovered_files||0)} dosya bulundu`+(spdTxt?` · ${spdTxt}`:'');
    }
   }else{
    const pct=Math.max(0,Math.min(100,Number(activeRun.completion_percent||0)));
@@ -1988,6 +2039,9 @@ function renderLiveActivityBanner(){
     if(liveFill)liveFill.style.width=`${pct}%`;
     if(liveLbl)liveLbl.textContent=isWorkerPausing?'Duraklatılıyor':(activeRun.run_kind==='reconcile'?'Eşitleme':'Tarama');
     if(livePct)livePct.textContent=`%${pct}`;
+    const etaShort=activeRun.eta_measured&&activeRun.eta_seconds!=null?formatDurationTr(activeRun.eta_seconds):'';
+    const metaTxt=[spdLabel,etaShort].filter(Boolean).join(' · ')||(isWorkerPausing?'':'Hız ölçülüyor…');
+    if(liveMeta){liveMeta.textContent=metaTxt;liveMeta.hidden=!metaTxt;}
     livePill.title=`${rKind} · %${pct} (${number(activeRun.processed_files||0)}/${number(activeRun.total_files||0)} dosya)`+(detailLine?` · ${detailLine}`:'');
    }
   }
@@ -2022,6 +2076,7 @@ function renderLiveActivityBanner(){
    if(liveFill)liveFill.style.width='100%';
    if(liveLbl)liveLbl.textContent='Kuyruk';
    if(livePct)livePct.textContent=`${number(pend)}`;
+   if(liveMeta){liveMeta.hidden=true;liveMeta.textContent='';}
    livePill.title=`Arşiv dosya kuyruğu işleniyor (${number(pend)} dosya)`;
   }
   return;
@@ -2032,7 +2087,8 @@ function renderLiveActivityBanner(){
   if(titleEl)titleEl.textContent=jobsData.stop_requested?'Derin analiz durduruluyor…':'Derin analiz çalışıyor';
   if(badgeEl){badgeEl.textContent=jobsData.stop_requested?'DURDURULUYOR':'CANLI';badgeEl.className='tag '+(jobsData.stop_requested?'is-paused':'is-active');}
   const pct=Math.max(0,Math.min(100,Number(jobsData.progress_percent||0)));
-  const etaTxt=jobsData.estimated_remaining_seconds!=null?`Kalan: ${formatDurationTr(jobsData.estimated_remaining_seconds)}`:'';
+  const etaShort=jobsData.estimated_remaining_seconds!=null?formatDurationTr(jobsData.estimated_remaining_seconds):'';
+  const etaTxt=etaShort?`Kalan: ${etaShort}`:'';
   const jobDetail=[curJob?`Belge: ${curJob.file_name}`:(jobsData.live_status?.phase_label||'Analiz sürüyor'),etaTxt].filter(Boolean).join(' · ');
   if(detailEl)detailEl.textContent=jobDetail;
   if(bar)bar.value=pct;
@@ -2046,6 +2102,7 @@ function renderLiveActivityBanner(){
    if(liveFill)liveFill.style.width=`${pct}%`;
    if(liveLbl)liveLbl.textContent=jobsData.stop_requested?'Durduruluyor':'Derin analiz';
    if(livePct)livePct.textContent=`%${pct}`;
+   if(liveMeta){liveMeta.textContent=etaShort;liveMeta.hidden=!etaShort;}
    livePill.title=`Derin analiz %${pct} (${number(jobsData.completed_count||0)}/${number(jobsData.total_jobs||0)})`+(jobDetail?` · ${jobDetail}`:'');
   }
   return;
@@ -2059,6 +2116,7 @@ function renderLiveActivityBanner(){
   if(liveFill)liveFill.style.width=`${pct}%`;
   if(liveLbl)liveLbl.textContent='Duraklatıldı';
   if(livePct)livePct.textContent=pausedRun&&pausedRun.discovery_complete?`%${pct}`:'Durak.';
+  if(liveMeta){liveMeta.hidden=true;liveMeta.textContent='';}
   livePill.title='Arşiv işlemi duraklatıldı · Devam ettirmek veya kaynak aramak için tıklayın';
  }
 }
@@ -4794,8 +4852,10 @@ function renderArchiveLiveCard(data){
  }
  const elPart=run.elapsed_seconds!=null?`Geçen süre: ${formatDurationTr(run.elapsed_seconds)}`:'';
  const etaPart=isPaused?'':(run.eta_measured&&run.eta_seconds!=null?`Kalan: ${formatDurationTr(run.eta_seconds)}`:(run.eta_note||'Ölçülüyor'));
- const spdPart=!isPaused&&run.speed_files_per_sec?`Hız: ${run.speed_files_per_sec} dosya/sn`:'';
+ const spdLabel=formatScanSpeedTr(run.speed_files_per_sec);
+ const spdPart=!isPaused&&spdLabel?`Hız: ${spdLabel}`:'';
  if(metaEl)metaEl.textContent=[elPart,spdPart,etaPart].filter(Boolean).join(' · ');
+ renderScanTelemetryBar($('archive-live-telemetry'),run,{isPaused,isDiscovering:!run.discovery_complete});
  const breakdown=$('archive-live-breakdown');
  breakdown.hidden=!run.discovery_complete;
  if(!run.discovery_complete){
@@ -4901,6 +4961,7 @@ function renderArchiveLiveCard(data){
    progressWrap.hidden=!run;
    readyLabel.hidden=!run?.discovery_complete;
    if(!run){
+    renderScanTelemetryBar($('ops-run-telemetry'),null);
     if(runTitle)runTitle.textContent='Tarama durumu';
     if(runSub)runSub.textContent='Henüz kayıtlı tarama veya otomatik güncelleme çalışması yok.';
     if(prog){prog.value=0;}
@@ -4916,9 +4977,11 @@ function renderArchiveLiveCard(data){
     if(runTitle)runTitle.textContent=badge?.textContent===rStat?rKind:`${rKind} · ${rStat}`;
     const elapsedPart=run.elapsed_seconds!=null?` · Geçen süre: ${formatDurationTr(run.elapsed_seconds)}`:'';
     const etaPart=runIsPaused?'':(run.eta_measured&&run.eta_seconds!=null?`Tahmini kalan süre: ${formatDurationTr(run.eta_seconds)}`:(run.eta_note||'Henüz ölçülmedi'));
-    const speedPart=!runIsPaused&&run.speed_files_per_sec?` · Hız: ${run.speed_files_per_sec} dosya/sn`:'';
+    const spdLabel=formatScanSpeedTr(run.speed_files_per_sec);
+    const speedPart=!runIsPaused&&spdLabel?` · Hız: ${spdLabel}`:'';
     const latePart=run.late_added_files?` · Tarama sırasında yeni eklenen: ${number(run.late_added_files)}`:'';
     if(runSub)runSub.textContent=`Başlangıç: ${formatShortTime(run.started_at)||'—'}${elapsedPart}${etaPart?' · '+etaPart:''}${speedPart}${latePart}`;
+    renderScanTelemetryBar($('ops-run-telemetry'),run,{isPaused:runIsPaused,isDiscovering:!run.discovery_complete});
     if(!run.discovery_complete){
      if(prog){
       if(runIsPaused){prog.value=0;}else{prog.removeAttribute('value');}
@@ -7268,11 +7331,55 @@ function voiceBadgeInfo(st) {
  return { text: 'Kurulu Değil', cls: 'tag' };
 }
 
+function normalizeVoiceGender(raw) {
+ return String(raw || '').toLowerCase() === 'male' ? 'male' : 'female';
+}
+
+function syncVoiceGenderButtons(gender) {
+ const g = normalizeVoiceGender(gender);
+ document.querySelectorAll('[data-voice-gender]').forEach(btn => {
+  const active = btn.dataset.voiceGender === g;
+  btn.classList.toggle('is-active', active);
+  btn.setAttribute('aria-checked', String(active));
+ });
+ const sub = $('settings-voice-gender-sub');
+ if (sub) {
+  sub.textContent = g === 'male' ? 'Erkek sesi seçili' : 'Kadın sesi seçili';
+ }
+}
+
+function applyVoiceStatusPayload(data) {
+ if (!data || typeof data !== 'object') return;
+ if (data.tts) voiceState.tts = data.tts;
+ if (data.stt) voiceState.stt = data.stt;
+ const serverVoice = data.tts_voice || data.tts?.voice_gender;
+ if (serverVoice) {
+  voiceState.ttsVoice = normalizeVoiceGender(serverVoice);
+  try { localStorage.setItem('iz_tts_voice', voiceState.ttsVoice); } catch {}
+ }
+}
+
 function renderVoiceModelsUI() {
  const tts = voiceState.tts || {};
  const stt = voiceState.stt || {};
  const ttsState = String(tts.state || 'missing');
  const sttState = String(stt.state || 'missing');
+ const activeVoice = normalizeVoiceGender(tts.voice_gender || voiceState.ttsVoice);
+ voiceState.ttsVoice = activeVoice;
+ syncVoiceGenderButtons(activeVoice);
+
+ const ttsTitle = $('voice-tts-title');
+ const ttsMeta = $('voice-tts-meta');
+ if (activeVoice === 'male') {
+  if (ttsTitle) ttsTitle.textContent = 'Clarvia TTS · Türkçe Erkek Sesi';
+  if (ttsMeta) ttsMeta.textContent = 'Doğal Türkçe erkek sesi · CPU · ~20 MB';
+ } else if (tts.backend === 'clarvia') {
+  if (ttsTitle) ttsTitle.textContent = 'Clarvia TTS · Türkçe Kadın Sesi';
+  if (ttsMeta) ttsMeta.textContent = 'Asistan yanıtlarını seslendirir · CPU · ~20 MB';
+ } else {
+  if (ttsTitle) ttsTitle.textContent = 'EMA Lightning · Türkçe Kadın Sesi';
+  if (ttsMeta) ttsMeta.textContent = 'Asistan yanıtlarını ve taslakları seslendirir · CPU · ~34 MB';
+ }
 
  const sumBadge = $('voice-models-summary-badge');
  if (sumBadge) {
@@ -7326,18 +7433,19 @@ function renderVoiceModelsUI() {
 
  const settingsSub = $('settings-voice-models-sub');
  if (settingsSub) {
+  const vLbl = activeVoice === 'male' ? 'Erkek' : 'Kadın';
   if (!canAccessArchive()) {
    settingsSub.textContent = 'Kurulum için giriş gerektirir';
   } else if (ttsState === 'ready' && sttState === 'ready') {
-   settingsSub.textContent = 'Sesli okuma ve dikte hazır';
+   settingsSub.textContent = `Sesli okuma (${vLbl}) ve dikte hazır`;
   } else if (ttsState === 'ready' || ttsState === 'speaking') {
-   settingsSub.textContent = 'Sesli okuma hazır · Dikte kurulu değil';
+   settingsSub.textContent = `Sesli okuma (${vLbl}) hazır · Dikte kurulu değil`;
   } else if (sttState === 'ready') {
-   settingsSub.textContent = 'Dikte hazır · Sesli okuma kurulu değil';
+   settingsSub.textContent = `Dikte hazır · Sesli okuma (${vLbl}) kurulu değil`;
   } else if (ttsState === 'downloading' || sttState === 'downloading') {
    settingsSub.textContent = 'Model indiriliyor…';
   } else {
-   settingsSub.textContent = 'Sesli okuma ve mikrofon dikte kurulumu';
+   settingsSub.textContent = `Sesli okuma (${vLbl}) ve mikrofon dikte kurulumu`;
   }
  }
 
@@ -7377,11 +7485,30 @@ function scheduleVoiceStatusPoll() {
 
 async function refreshVoiceModelsStatus() {
  const data = await api('/api/voice/status');
- if (data?.tts) voiceState.tts = data.tts;
- if (data?.stt) voiceState.stt = data.stt;
+ applyVoiceStatusPayload(data);
  renderVoiceModelsUI();
  scheduleVoiceStatusPoll();
  return data;
+}
+
+async function setVoiceGenderPreference(gender) {
+ const g = normalizeVoiceGender(gender);
+ voiceState.ttsVoice = g;
+ try { localStorage.setItem('iz_tts_voice', g); } catch {}
+ syncVoiceGenderButtons(g);
+ setVoiceModelsFeedback('');
+ if (canAccessArchive()) {
+  try {
+   const res = await api('/api/voice/preferences', { tts_voice: g }, 'PUT');
+   applyVoiceStatusPayload(res);
+  } catch (err) {
+   const msg = err?.message || 'Ses tercihi kaydedilemedi.';
+   setVoiceModelsFeedback(msg, true);
+   notice(msg, true);
+  }
+ }
+ renderVoiceModelsUI();
+ scheduleVoiceStatusPoll();
 }
 
 async function startVoiceModelDownload(role) {
@@ -7390,11 +7517,11 @@ async function startVoiceModelDownload(role) {
   return;
  }
  const endpoint = role === 'tts' ? '/api/voice/tts/download' : '/api/voice/stt/download';
+ const body = role === 'tts' ? { voice: normalizeVoiceGender(voiceState.ttsVoice) } : {};
  setVoiceModelsFeedback('');
  try {
-  const res = await api(endpoint, {});
-  if (res?.tts) voiceState.tts = res.tts;
-  if (res?.stt) voiceState.stt = res.stt;
+  const res = await api(endpoint, body);
+  applyVoiceStatusPayload(res);
   renderVoiceModelsUI();
   scheduleVoiceStatusPoll();
   setVoiceModelsFeedback(role === 'tts' ? 'Sesli okuma modeli indirme/yükleme başlatıldı…' : 'Dikte modeli indirme/yükleme başlatıldı…');
@@ -7406,14 +7533,15 @@ async function startVoiceModelDownload(role) {
 }
 
 async function removeVoiceModel(role) {
- const label = role === 'tts' ? 'EMA Lightning (Sesli Okuma)' : 'Mihu Turkish STT (Dikte)';
+ const label = role === 'tts'
+  ? (voiceState.ttsVoice === 'male' ? 'Clarvia TTS (Erkek Sesli Okuma)' : (voiceState.tts?.backend === 'clarvia' ? 'Clarvia TTS (Sesli Okuma)' : 'EMA Lightning (Sesli Okuma)'))
+  : 'Mihu Turkish STT (Dikte)';
  if (!window.confirm(`${label} modelini yerel depodan kaldırmak istiyor musunuz?`)) return;
  const endpoint = role === 'tts' ? '/api/voice/tts/model' : '/api/voice/stt/model';
  setVoiceModelsFeedback('');
  try {
   const res = await api(endpoint, null, 'DELETE');
-  if (res?.tts) voiceState.tts = res.tts;
-  if (res?.stt) voiceState.stt = res.stt;
+  applyVoiceStatusPayload(res);
   renderVoiceModelsUI();
   setVoiceModelsFeedback(`${label} kaldırıldı.`);
  } catch (err) {
@@ -7427,6 +7555,10 @@ $('voice-tts-download-btn')?.addEventListener('click', () => startVoiceModelDown
 $('voice-stt-download-btn')?.addEventListener('click', () => startVoiceModelDownload('stt'));
 $('voice-tts-delete-btn')?.addEventListener('click', () => removeVoiceModel('tts'));
 $('voice-stt-delete-btn')?.addEventListener('click', () => removeVoiceModel('stt'));
+document.querySelectorAll('[data-voice-gender]').forEach(btn => {
+ btn.addEventListener('click', () => setVoiceGenderPreference(btn.dataset.voiceGender));
+});
+syncVoiceGenderButtons(voiceState.ttsVoice);
 
 function openVoiceAudioContext() {
  try {
@@ -7600,7 +7732,7 @@ async function voiceToggleSpeak(rawText, triggerBtn) {
  const ttsState = String(voiceState.tts?.state || 'missing');
  if (ttsState === 'missing' || ttsState === 'error') {
   if (canAccessArchive()) {
-   notice('Sesli okuma için önce EMA Lightning modelini Model Yönetimi ekranından indirin.', true);
+   notice('Sesli okuma için önce ses modelini Model Yönetimi ekranından indirin.', true);
    openModelManager({ focusSection: 'voice-models' }).catch(() => {});
   } else {
    openAuthDialog('Sesli okuma modelini indirmek için giriş yapın.');
@@ -7643,7 +7775,10 @@ async function voiceToggleSpeak(rawText, triggerBtn) {
   const resp = await fetch('/api/voice/tts/stream', {
    method: 'POST',
    headers: { 'Content-Type': 'application/json' },
-   body: JSON.stringify({ text: text.slice(0, 12000) }),
+   body: JSON.stringify({
+    text: text.slice(0, 12000),
+    voice: normalizeVoiceGender(voiceState.ttsVoice)
+   }),
    signal: session.controller.signal
   });
   if (!resp.ok) {
@@ -7755,17 +7890,21 @@ async function stopVoiceDictation(options = {}) {
    try { session.source.disconnect(); } catch {}
   }
   if (session.node) {
-   await new Promise(resolve => {
-    const timer = setTimeout(resolve, 600);
-    session.flushed = () => {
-     clearTimeout(timer);
-     resolve();
-    };
-    try { session.node.port.postMessage('flush'); } catch {
-     clearTimeout(timer);
-     resolve();
-    }
-   });
+   if (session.node.port) {
+    await new Promise(resolve => {
+     const timer = setTimeout(resolve, 600);
+     session.flushed = () => {
+      clearTimeout(timer);
+      resolve();
+     };
+     try { session.node.port.postMessage('flush'); } catch {
+      clearTimeout(timer);
+      resolve();
+     }
+    });
+   } else {
+    session.node.onaudioprocess = null;
+   }
    try { session.node.disconnect(); } catch {}
   }
   await session.pending.catch(() => {});
@@ -7855,7 +7994,10 @@ async function toggleVoiceDictationForTarget(targetEl, options = {}) {
  renderVoiceModelsUI();
 
  try {
-  if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
+  if (!window.isSecureContext) {
+   throw new Error('Canlı mikrofon kaydı tarayıcı güvenliği gereği yalnızca HTTPS (https://) veya localhost/127.0.0.1 üzerinden çalışır.');
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
    throw new Error('Bu tarayıcı canlı mikrofon kaydını desteklemiyor.');
   }
   const AudioEngine = window.AudioContext || window.webkitAudioContext;
@@ -7869,19 +8011,37 @@ async function toggleVoiceDictationForTarget(targetEl, options = {}) {
    video: false
   });
   setMicStatusBar(session, 'Mikrofon açılıyor…', 'recording');
-  await session.context.audioWorklet.addModule('/static/microphone-worklet.js');
-  session.node = new AudioWorkletNode(session.context, 'microphone-pcm', {
-   channelCount: 1,
-   channelCountMode: 'explicit'
-  });
-  session.node.port.onmessage = ({ data }) => {
-   if (data === 'flushed') session.flushed?.();
-   else queueVoiceMicrophoneAudio(session, data);
-  };
-  session.node.onprocessorerror = () => {
-   session.error = 'Mikrofon sesi alınamadı. Tekrar deneyin.';
-   stopVoiceDictation();
-  };
+  if (window.AudioWorkletNode && session.context.audioWorklet) {
+   await session.context.audioWorklet.addModule('/static/microphone-worklet.js');
+   session.node = new AudioWorkletNode(session.context, 'microphone-pcm', {
+    channelCount: 1,
+    channelCountMode: 'explicit'
+   });
+   session.node.port.onmessage = ({ data }) => {
+    if (data === 'flushed') session.flushed?.();
+    else queueVoiceMicrophoneAudio(session, data);
+   };
+   session.node.onprocessorerror = () => {
+    session.error = 'Mikrofon sesi alınamadı. Tekrar deneyin.';
+    stopVoiceDictation();
+   };
+  } else if (typeof session.context.createScriptProcessor === 'function') {
+   session.node = session.context.createScriptProcessor(4096, 1, 1);
+   session.node.onaudioprocess = ev => {
+    if (!session.id || session.closing) return;
+    const input = ev.inputBuffer?.getChannelData(0);
+    if (!input || !input.length) return;
+    const pcm = new ArrayBuffer(input.length * 2);
+    const view = new DataView(pcm);
+    for (let i = 0; i < input.length; i++) {
+     const v = Math.max(-1, Math.min(1, input[i]));
+     view.setInt16(i * 2, v < 0 ? v * 32768 : v * 32767, true);
+    }
+    queueVoiceMicrophoneAudio(session, pcm);
+   };
+  } else {
+   throw new Error('Bu tarayıcı canlı mikrofon işleme özelliğini desteklemiyor.');
+  }
   const started = await api('/api/voice/dictation/start', { sample_rate: session.context.sampleRate });
   session.id = started.session;
   session.source = session.context.createMediaStreamSource(session.media);

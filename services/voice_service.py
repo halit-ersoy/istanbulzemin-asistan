@@ -31,6 +31,18 @@ TTS_CHUNK_MAX_CHARS = 1500
 TTS_MAX_REQUEST_CHARS = 12000
 TTS_SIZE_HINT_MB = 34
 
+CLARVIA_REPO_ID = "wite-tech/clarvia-tts-tiny"
+CLARVIA_MODEL_FILES = ("config.json", "onnx/model.onnx")
+CLARVIA_PHONEMIZER_REPO_ID = "wite-tech/clarvia-phonemizer"
+CLARVIA_SAMPLE_RATE = 24000
+CLARVIA_SIZE_HINT_MB = 20
+CLARVIA_VOICE_MAP = {"female": "female_2", "male": "male_2"}
+CLARVIA_PEAK = 0.99
+
+DEFAULT_TTS_VOICE = "female"
+TTS_VOICE_LABELS = {"female": "Kadın", "male": "Erkek"}
+_CLARVIA_SENTENCE_END = re.compile(r"(?<=[.!?…])\s+(?=[\"'(\[]?[A-ZÇĞİÖŞÜ0-9])")
+
 STT_REPO_ID = "mihuai/turkish-stt-66m-v2"
 STT_MODEL_FILES = (
     "config.json",
@@ -258,77 +270,340 @@ def chunk_text_for_speech(text: str, max_chars: int = TTS_CHUNK_MAX_CHARS) -> li
     return chunks
 
 
+def _clarvia_sentences(text: str) -> list[str]:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if cleaned and not re.search(r"[.!?…,;:][\"'”’)\]»]*$", cleaned):
+        cleaned += "."
+    return [part for part in _CLARVIA_SENTENCE_END.split(cleaned) if re.search(r"\w", part)]
+
+
+def normalize_tts_voice(voice: Optional[str]) -> str:
+    val = str(voice or "").strip().lower()
+    if val in ("male", "erkek", "m"):
+        return "male"
+    return "female"
+
+
 class SpeechModel:
-    """EMA Lightning ile yerel CPU Türkçe sesli okuma (TTS) modeli."""
+    """Yerel CPU Türkçe sesli okuma (TTS) modeli (EMA Lightning · Kadın ve Clarvia TTS · Erkek/Kadın)."""
 
     def __init__(self, models_dir: Path, *, auto_load: bool = True) -> None:
-        self.model_dir = Path(models_dir) / "ema"
+        self.models_root = Path(models_dir)
+        self.model_dir = self.models_root / "ema"
+        self.clarvia_dir = self.models_root / "clarvia-tts"
+        self.prefs_path = self.models_root / "voice-preferences.json"
         self.lock = threading.Lock()
+        self.voice_gender: str = self._load_voice_preference()
         self.model: Any = None
-        self.status: dict[str, str] = {
+        self.clarvia_session: Any = None
+        self.clarvia_config: dict[str, Any] = {}
+        self.clarvia_phonemizer: Any = None
+        self._ema_status: dict[str, str] = {
             "state": "missing",
             "message": f"Sesli okuma modeli henüz indirilmedi · ~{TTS_SIZE_HINT_MB} MB",
         }
-        if auto_load and self.has_files() and self.packages_ready():
-            self.prepare()
+        self._clarvia_status: dict[str, str] = {
+            "state": "missing",
+            "message": f"Erkek sesi modeli henüz indirilmedi · ~{CLARVIA_SIZE_HINT_MB} MB",
+        }
+        self.status: dict[str, str] = dict(
+            self._clarvia_status if self.voice_gender == "male" else self._ema_status
+        )
+        if auto_load:
+            if self.has_ema_files() and self.ema_packages_ready():
+                self.prepare(voice="female")
+            if self.has_clarvia_files() and self.clarvia_packages_ready():
+                if self.voice_gender == "male" or not self.has_ema_files():
+                    self.prepare(voice="male")
 
-    def packages_ready(self) -> bool:
+    def _load_voice_preference(self) -> str:
+        try:
+            if self.prefs_path.is_file():
+                data = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and str(data.get("tts_voice") or "").strip().lower() in {"female", "male"}:
+                    return str(data["tts_voice"]).strip().lower()
+        except Exception:
+            pass
+        return DEFAULT_TTS_VOICE
+
+    def _save_voice_preference(self, voice_gender: str) -> None:
+        try:
+            self.prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            self.prefs_path.write_text(
+                json.dumps({"tts_voice": voice_gender}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def packages_ready(self, backend: Optional[str] = None) -> bool:
+        target = backend or self._resolve_backend(self.voice_gender)
+        if target == "clarvia":
+            return self.clarvia_packages_ready()
+        return self.ema_packages_ready()
+
+    def ema_packages_ready(self) -> bool:
         return _packages_available("ema_lightning", "torch", "normalizer_tr", "huggingface_hub", "numpy")
 
-    def has_files(self) -> bool:
+    def clarvia_packages_ready(self) -> bool:
+        return _packages_available("onnxruntime", "numpy", "huggingface_hub")
+
+    def has_files(self, backend: Optional[str] = None) -> bool:
+        target = backend or self._resolve_backend(self.voice_gender)
+        if target == "clarvia":
+            return self.has_clarvia_files()
+        return self.has_ema_files()
+
+    def has_ema_files(self) -> bool:
         return (self.model_dir / ".download-complete").is_file() and all(
             (self.model_dir / filename).is_file() for filename in TTS_MODEL_FILES
         )
 
+    def has_clarvia_files(self) -> bool:
+        return (
+            (self.clarvia_dir / ".download-complete").is_file()
+            and all((self.clarvia_dir / filename).is_file() for filename in CLARVIA_MODEL_FILES)
+            and (self.clarvia_dir / "phonemizer" / "clarvia_phonemizer" / "__init__.py").is_file()
+        )
+
+    def _resolve_backend(self, voice_gender: Optional[str] = None) -> str:
+        gender = normalize_tts_voice(voice_gender or self.voice_gender)
+        if gender == "male":
+            return "clarvia"
+        if self.has_ema_files():
+            return "ema"
+        if self.has_clarvia_files():
+            return "clarvia"
+        if self.ema_packages_ready():
+            return "ema"
+        return "ema"
+
+    def get_sample_rate(self, voice: Optional[str] = None) -> int:
+        backend = self._resolve_backend(voice or self.voice_gender)
+        if backend == "clarvia":
+            cfg_sr = int(self.clarvia_config.get("sample_rate") or CLARVIA_SAMPLE_RATE) if self.clarvia_config else CLARVIA_SAMPLE_RATE
+            return cfg_sr
+        return TTS_SAMPLE_RATE
+
+    def set_voice_gender(self, voice_gender: str) -> dict[str, Any]:
+        clean = str(voice_gender or "").strip().lower()
+        if clean not in TTS_VOICE_LABELS:
+            raise VoiceError(400, "Geçersiz ses tonu. 'female' (Kadın) veya 'male' (Erkek) seçilebilir.")
+        should_autoload_backend: Optional[str] = None
+        with self.lock:
+            self.voice_gender = clean
+            self._save_voice_preference(clean)
+            backend = self._resolve_backend(clean)
+            if backend == "clarvia":
+                if self.clarvia_session is not None:
+                    self._clarvia_status = {
+                        "state": "ready",
+                        "message": f"Sesli okuma hazır ({TTS_VOICE_LABELS[clean]}) · CPU",
+                    }
+                elif self.has_clarvia_files() and self._clarvia_status.get("state") not in ("downloading", "loading"):
+                    should_autoload_backend = "clarvia"
+                elif self._clarvia_status.get("state") == "missing":
+                    self._clarvia_status = {
+                        "state": "missing",
+                        "message": f"{TTS_VOICE_LABELS[clean]} sesi için Clarvia TTS henüz indirilmedi · ~{CLARVIA_SIZE_HINT_MB} MB",
+                    }
+                self.status = dict(self._clarvia_status)
+            else:
+                if self.model is not None:
+                    self._ema_status = {
+                        "state": "ready",
+                        "message": "Sesli okuma hazır (Kadın) · CPU",
+                    }
+                elif self.has_ema_files() and self._ema_status.get("state") not in ("downloading", "loading"):
+                    should_autoload_backend = "ema"
+                self.status = dict(self._ema_status)
+        if should_autoload_backend is not None:
+            self.prepare(voice=clean)
+        return self.status_snapshot()
+
     def status_snapshot(self) -> dict[str, Any]:
         with self.lock:
-            snap = dict(self.status)
-        installed = self.has_files()
+            return self.status_snapshot_locked()
+
+    def status_snapshot_locked(self) -> dict[str, Any]:
+        gender = self.voice_gender
+        backend = self._resolve_backend(gender)
+        ema_inst = self.has_ema_files()
+        clarvia_inst = self.has_clarvia_files()
+        if backend == "clarvia":
+            cur_status = dict(self._clarvia_status)
+            if cur_status.get("state") == "ready":
+                cur_status["message"] = f"Sesli okuma hazır ({TTS_VOICE_LABELS[gender]}) · CPU"
+            elif cur_status.get("state") == "missing":
+                cur_status["message"] = f"{TTS_VOICE_LABELS[gender]} sesi henüz indirilmedi · ~{CLARVIA_SIZE_HINT_MB} MB"
+            self.status = cur_status
+            return {
+                "id": "clarvia-tts-tiny",
+                "backend": "clarvia-tts",
+                "name": f"Clarvia TTS · Türkçe {TTS_VOICE_LABELS[gender]} Sesi",
+                "role": "tts",
+                "repo_id": CLARVIA_REPO_ID,
+                "size_mb": CLARVIA_SIZE_HINT_MB,
+                "sample_rate": int(self.clarvia_config.get("sample_rate") or CLARVIA_SAMPLE_RATE) if self.clarvia_config else CLARVIA_SAMPLE_RATE,
+                "installed": clarvia_inst,
+                "any_installed": ema_inst or clarvia_inst,
+                "ema_installed": ema_inst,
+                "clarvia_installed": clarvia_inst,
+                "disk_bytes": (_dir_size_bytes(self.model_dir) if self.model_dir.exists() else 0)
+                + (_dir_size_bytes(self.clarvia_dir) if self.clarvia_dir.exists() else 0),
+                "packages_ready": self.clarvia_packages_ready(),
+                "voice_gender": gender,
+                "voice_label": TTS_VOICE_LABELS[gender],
+                "available_voices": [
+                    {"id": "female", "label": "Kadın"},
+                    {"id": "male", "label": "Erkek"},
+                ],
+                **cur_status,
+            }
+
+        cur_status = dict(self._ema_status)
+        if cur_status.get("state") == "ready":
+            cur_status["message"] = "Sesli okuma hazır (Kadın) · CPU"
+        self.status = cur_status
         return {
             "id": "ema-lightning",
-            "name": "EMA Lightning · Türkçe Sesli Okuma",
+            "backend": "ema-lightning",
+            "name": "EMA Lightning · Türkçe Kadın Sesi",
             "role": "tts",
             "repo_id": TTS_REPO_ID,
             "size_mb": TTS_SIZE_HINT_MB,
             "sample_rate": TTS_SAMPLE_RATE,
-            "installed": installed,
-            "disk_bytes": _dir_size_bytes(self.model_dir) if self.model_dir.exists() else 0,
-            "packages_ready": self.packages_ready(),
-            **snap,
+            "installed": ema_inst,
+            "any_installed": ema_inst or clarvia_inst,
+            "ema_installed": ema_inst,
+            "clarvia_installed": clarvia_inst,
+            "disk_bytes": (_dir_size_bytes(self.model_dir) if self.model_dir.exists() else 0)
+            + (_dir_size_bytes(self.clarvia_dir) if self.clarvia_dir.exists() else 0),
+            "packages_ready": self.ema_packages_ready(),
+            "voice_gender": gender,
+            "voice_label": TTS_VOICE_LABELS[gender],
+            "available_voices": [
+                {"id": "female", "label": "Kadın"},
+                {"id": "male", "label": "Erkek"},
+            ],
+            **cur_status,
         }
 
-    def prepare(self) -> dict[str, Any]:
+    def prepare(self, *, voice: Optional[str] = None) -> dict[str, Any]:
         with self.lock:
-            if self.status["state"] in ("downloading", "loading", "ready", "speaking"):
+            target_gender = normalize_tts_voice(voice or self.voice_gender)
+            backend = "clarvia" if target_gender == "male" else (
+                "clarvia" if (self.has_clarvia_files() and not self.has_ema_files()) else "ema"
+            )
+            if backend == "clarvia":
+                if self._clarvia_status.get("state") in ("downloading", "loading", "ready", "speaking"):
+                    return self.status_snapshot_locked()
+                needs_download = not self.has_clarvia_files()
+                self._clarvia_status = (
+                    {"state": "downloading", "message": f"{TTS_VOICE_LABELS[target_gender]} sesi indiriliyor… (~{CLARVIA_SIZE_HINT_MB} MB)"}
+                    if needs_download
+                    else {"state": "loading", "message": f"{TTS_VOICE_LABELS[target_gender]} sesi belleğe yükleniyor…"}
+                )
+                if self._resolve_backend(self.voice_gender) == "clarvia":
+                    self.status = dict(self._clarvia_status)
+                threading.Thread(
+                    target=self._prepare_clarvia_worker,
+                    args=(needs_download,),
+                    daemon=True,
+                ).start()
                 return self.status_snapshot_locked()
-            needs_download = not self.has_files()
-            self.status = (
+
+            if self._ema_status.get("state") in ("downloading", "loading", "ready", "speaking"):
+                return self.status_snapshot_locked()
+            needs_download = not self.has_ema_files()
+            self._ema_status = (
                 {"state": "downloading", "message": f"Sesli okuma modeli indiriliyor… (~{TTS_SIZE_HINT_MB} MB)"}
                 if needs_download
                 else {"state": "loading", "message": "Sesli okuma modeli belleğe yükleniyor…"}
             )
+            if self._resolve_backend(self.voice_gender) == "ema":
+                self.status = dict(self._ema_status)
             threading.Thread(target=self._prepare_worker, args=(needs_download,), daemon=True).start()
             return self.status_snapshot_locked()
 
-    def status_snapshot_locked(self) -> dict[str, Any]:
-        installed = self.has_files()
-        return {
-            "id": "ema-lightning",
-            "name": "EMA Lightning · Türkçe Sesli Okuma",
-            "role": "tts",
-            "repo_id": TTS_REPO_ID,
-            "size_mb": TTS_SIZE_HINT_MB,
-            "sample_rate": TTS_SAMPLE_RATE,
-            "installed": installed,
-            "disk_bytes": _dir_size_bytes(self.model_dir) if self.model_dir.exists() else 0,
-            "packages_ready": self.packages_ready(),
-            **self.status,
-        }
+    def _prepare_clarvia_worker(self, needs_download: bool) -> None:
+        def _set_msg(state: str, msg: str) -> None:
+            with self.lock:
+                self._clarvia_status = {"state": state, "message": msg}
+                if self._resolve_backend(self.voice_gender) == "clarvia":
+                    self.status = dict(self._clarvia_status)
+
+        try:
+            _ensure_voice_packages(
+                ("onnxruntime", "numpy", "huggingface_hub") if needs_download else ("onnxruntime", "numpy"),
+                status_callback=lambda m: _set_msg("downloading", m),
+            )
+            if needs_download:
+                _set_msg("downloading", f"Erkek/Kadın sesi modeli indiriliyor… (~{CLARVIA_SIZE_HINT_MB} MB)")
+                _prepare_hf_environment(self.models_root)
+                snapshot_download = importlib.import_module("huggingface_hub").snapshot_download
+
+                self.clarvia_dir.mkdir(parents=True, exist_ok=True)
+                snapshot_download(
+                    repo_id=CLARVIA_REPO_ID,
+                    revision="main",
+                    local_dir=str(self.clarvia_dir),
+                    allow_patterns=list(CLARVIA_MODEL_FILES),
+                )
+                phon_dir = self.clarvia_dir / "phonemizer"
+                phon_dir.mkdir(parents=True, exist_ok=True)
+                snapshot_download(
+                    repo_id=CLARVIA_PHONEMIZER_REPO_ID,
+                    revision="main",
+                    local_dir=str(phon_dir),
+                    allow_patterns=["clarvia_phonemizer/**"],
+                )
+                (self.clarvia_dir / ".download-complete").touch()
+                _set_msg("loading", "Sesli okuma modeli belleğe yükleniyor…")
+
+            phon_path = str(self.clarvia_dir / "phonemizer")
+            if phon_path not in sys.path:
+                sys.path.insert(0, phon_path)
+            importlib.invalidate_caches()
+            phonemizer = importlib.import_module("clarvia_phonemizer")
+            ort = importlib.import_module("onnxruntime")
+
+            cfg = json.loads((self.clarvia_dir / "config.json").read_text(encoding="utf-8"))
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = min(4, max(1, os.cpu_count() or 2))
+            session = ort.InferenceSession(
+                str(self.clarvia_dir / "onnx" / "model.onnx"),
+                options,
+                providers=["CPUExecutionProvider"],
+            )
+            with self.lock:
+                self.clarvia_config = cfg
+                self.clarvia_phonemizer = phonemizer
+                self.clarvia_session = session
+                label = TTS_VOICE_LABELS.get(self.voice_gender, "Erkek")
+                self._clarvia_status = {"state": "ready", "message": f"Sesli okuma hazır ({label}) · CPU"}
+                if self._resolve_backend(self.voice_gender) == "clarvia":
+                    self.status = dict(self._clarvia_status)
+        except Exception as error:
+            traceback.print_exc()
+            detail = _short_error_detail(error)
+            with self.lock:
+                if isinstance(error, ImportError):
+                    message = f"Clarvia ses paketleri eksik ({detail})."
+                elif self._clarvia_status.get("state") == "downloading":
+                    message = f"Clarvia ses modeli indirilemedi: {detail}"
+                else:
+                    message = f"Clarvia ses modeli yüklenemedi: {detail}"
+                self._clarvia_status = {"state": "error", "message": message}
+                if self._resolve_backend(self.voice_gender) == "clarvia":
+                    self.status = dict(self._clarvia_status)
 
     def _prepare_worker(self, needs_download: bool) -> None:
         def _set_download_msg(msg: str) -> None:
             with self.lock:
-                self.status = {"state": "downloading", "message": msg}
+                self._ema_status = {"state": "downloading", "message": msg}
+                if self._resolve_backend(self.voice_gender) == "ema":
+                    self.status = dict(self._ema_status)
 
         try:
             req_pkgs: tuple[str, ...] = (
@@ -352,7 +627,9 @@ class SpeechModel:
                 )
                 (self.model_dir / ".download-complete").touch()
                 with self.lock:
-                    self.status = {"state": "loading", "message": "Sesli okuma modeli belleğe yükleniyor…"}
+                    self._ema_status = {"state": "loading", "message": "Sesli okuma modeli belleğe yükleniyor…"}
+                    if self._resolve_backend(self.voice_gender) == "ema":
+                        self.status = dict(self._ema_status)
 
             torch = importlib.import_module("torch")
             ema_api = importlib.import_module("ema_lightning.api")
@@ -379,53 +656,164 @@ class SpeechModel:
                     delattr(ema_api, "hf_hub_download")
             with self.lock:
                 self.model = model
-                self.status = {"state": "ready", "message": "Sesli okuma hazır · CPU"}
+                self._ema_status = {"state": "ready", "message": "Sesli okuma hazır (Kadın) · CPU"}
+                if self._resolve_backend(self.voice_gender) == "ema":
+                    self.status = dict(self._ema_status)
         except Exception as error:
             traceback.print_exc()
             detail = _short_error_detail(error)
             with self.lock:
                 if isinstance(error, ImportError):
                     message = f"Sesli okuma paketleri eksik ({detail})."
-                elif self.status.get("state") == "downloading":
+                elif self._ema_status.get("state") == "downloading":
                     message = f"Sesli okuma modeli indirilemedi: {detail}"
                 else:
                     message = f"Sesli okuma modeli yüklenemedi: {detail}"
-                self.status = {"state": "error", "message": message}
+                self._ema_status = {"state": "error", "message": message}
+                if self._resolve_backend(self.voice_gender) == "ema":
+                    self.status = dict(self._ema_status)
 
     def delete(self) -> dict[str, Any]:
         with self.lock:
-            cur_state = self.status.get("state")
-            if cur_state in ("downloading", "loading"):
-                raise VoiceError(409, "Model şu anda indiriliyor veya yükleniyor, lütfen tamamlanmasını bekleyin.")
-            if cur_state == "speaking":
-                raise VoiceError(409, "Sesli okuma devam ederken model kaldırılamaz.")
+            for st in (self._ema_status.get("state"), self._clarvia_status.get("state")):
+                if st in ("downloading", "loading"):
+                    raise VoiceError(409, "Model şu anda indiriliyor veya yükleniyor, lütfen tamamlanmasını bekleyin.")
+                if st == "speaking":
+                    raise VoiceError(409, "Sesli okuma devam ederken model kaldırılamaz.")
             self.model = None
+            self.clarvia_session = None
+            self.clarvia_config = {}
+            self.clarvia_phonemizer = None
             if self.model_dir.exists():
                 shutil.rmtree(self.model_dir, ignore_errors=True)
-            self.status = {
+            if self.clarvia_dir.exists():
+                shutil.rmtree(self.clarvia_dir, ignore_errors=True)
+            self._ema_status = {
                 "state": "missing",
                 "message": f"Sesli okuma modeli henüz indirilmedi · ~{TTS_SIZE_HINT_MB} MB",
             }
+            self._clarvia_status = {
+                "state": "missing",
+                "message": f"{TTS_VOICE_LABELS.get(self.voice_gender, 'Erkek')} sesi henüz indirilmedi · ~{CLARVIA_SIZE_HINT_MB} MB",
+            }
             return self.status_snapshot_locked()
 
-    def stream(self, raw_text: str) -> Iterator[bytes]:
+    def stream(self, raw_text: str, *, voice: Optional[str] = None) -> Iterator[bytes]:
         clean_text = prepare_text_for_speech(raw_text)
         if not clean_text:
             raise VoiceError(422, "Seslendirilebilir metin bulunamadı.")
+
+        target_gender = normalize_tts_voice(voice or self.voice_gender)
+        backend = self._resolve_backend(target_gender)
+
+        if backend == "clarvia":
+            with self.lock:
+                cur_state = self._clarvia_status.get("state")
+                if cur_state == "speaking" or self._ema_status.get("state") == "speaking":
+                    raise VoiceError(409, "Başka bir metin zaten seslendiriliyor.")
+                if self.clarvia_session is None or self.clarvia_phonemizer is None:
+                    if cur_state in ("downloading", "loading"):
+                        raise VoiceError(409, "Sesli okuma modeli hazırlanıyor, lütfen birkaç saniye bekleyin.")
+                    raise VoiceError(
+                        409,
+                        f"{TTS_VOICE_LABELS[target_gender]} sesi kurulu değil. Ayarlar → Ses ve Dikte Modelleri bölümünden indirebilirsiniz.",
+                    )
+                session = self.clarvia_session
+                phonemizer = self.clarvia_phonemizer
+                cfg = dict(self.clarvia_config)
+                self._clarvia_status = {"state": "speaking", "message": "Ses hazırlanıyor…"}
+                if self._resolve_backend(self.voice_gender) == "clarvia":
+                    self.status = dict(self._clarvia_status)
+
+            voices_list = list(cfg.get("voices") or [])
+            desired_name = CLARVIA_VOICE_MAP.get(target_gender, "male_2")
+            if desired_name not in voices_list:
+                desired_name = "male_1" if target_gender == "male" else "female_1"
+            if desired_name not in voices_list:
+                raise VoiceError(500, "Clarvia ses yapılandırmasında uygun konuşmacı bulunamadı.")
+            voice_idx = voices_list.index(desired_name)
+            max_tokens = int(cfg.get("max_tokens") or 512)
+            pending = _clarvia_sentences(clean_text)
+            if not pending:
+                with self.lock:
+                    self._clarvia_status = {"state": "ready", "message": f"Sesli okuma hazır ({TTS_VOICE_LABELS[self.voice_gender]}) · CPU"}
+                    if self._resolve_backend(self.voice_gender) == "clarvia":
+                        self.status = dict(self._clarvia_status)
+                raise VoiceError(422, "Seslendirilebilir metin bulunamadı.")
+
+            def _clarvia_gen() -> Iterator[bytes]:
+                try:
+                    np = importlib.import_module("numpy")
+                    queue = list(pending)
+                    while queue:
+                        sentence = queue.pop(0)
+                        try:
+                            phones = phonemizer.phonemize(sentence)
+                        except ValueError:
+                            continue
+                        if len(phones.ids) > max_tokens - 12:
+                            parts = re.split(r"(?<=[,;:])\s+", sentence)
+                            if len(parts) == 1:
+                                words = sentence.split()
+                                parts = (
+                                    [" ".join(words[: len(words) // 2]), " ".join(words[len(words) // 2 :])]
+                                    if len(words) > 1
+                                    else []
+                                )
+                            queue = parts + queue
+                            continue
+                        audio_out, _ = session.run(
+                            None,
+                            {
+                                "tokens": np.asarray([phones.ids], dtype=np.int64),
+                                "stress": np.asarray([phones.stress], dtype=np.int64),
+                                "voice": np.asarray([voice_idx], dtype=np.int64),
+                                "speed": np.asarray([1.0], dtype=np.float32),
+                                "pitch_shift": np.asarray([0.0], dtype=np.float32),
+                                "pitch_range": np.asarray([1.0], dtype=np.float32),
+                            },
+                        )
+                        samples = np.asarray(audio_out).reshape(-1)
+                        if not np.isfinite(samples).all():
+                            raise ValueError("Model geçerli ses örneği üretmedi.")
+                        if samples.size:
+                            loudest = float(np.abs(samples).max())
+                            if loudest > CLARVIA_PEAK:
+                                samples = samples * (CLARVIA_PEAK / loudest)
+                            yield (samples.clip(-1, 1) * 32767).astype("<i2").tobytes()
+                finally:
+                    with self.lock:
+                        if self.clarvia_session is not None:
+                            self._clarvia_status = {
+                                "state": "ready",
+                                "message": f"Sesli okuma hazır ({TTS_VOICE_LABELS[self.voice_gender]}) · CPU",
+                            }
+                        else:
+                            self._clarvia_status = {
+                                "state": "missing",
+                                "message": f"{TTS_VOICE_LABELS.get(self.voice_gender, 'Erkek')} sesi henüz indirilmedi · ~{CLARVIA_SIZE_HINT_MB} MB",
+                            }
+                        if self._resolve_backend(self.voice_gender) == "clarvia":
+                            self.status = dict(self._clarvia_status)
+
+            return _clarvia_gen()
+
         chunks_text = chunk_text_for_speech(clean_text, max_chars=TTS_CHUNK_MAX_CHARS)
         if not chunks_text:
             raise VoiceError(422, "Seslendirilebilir metin bulunamadı.")
 
         with self.lock:
-            cur_state = self.status.get("state")
-            if cur_state == "speaking":
+            cur_state = self._ema_status.get("state")
+            if cur_state == "speaking" or self._clarvia_status.get("state") == "speaking":
                 raise VoiceError(409, "Başka bir metin zaten seslendiriliyor.")
             if self.model is None:
                 if cur_state in ("downloading", "loading"):
                     raise VoiceError(409, "Sesli okuma modeli hazırlanıyor, lütfen birkaç saniye bekleyin.")
                 raise VoiceError(409, "Sesli okuma modeli kurulu değil. Model Ayarları bölümünden indirebilirsiniz.")
             model = self.model
-            self.status = {"state": "speaking", "message": "Ses hazırlanıyor…"}
+            self._ema_status = {"state": "speaking", "message": "Ses hazırlanıyor…"}
+            if self._resolve_backend(self.voice_gender) == "ema":
+                self.status = dict(self._ema_status)
 
         def _gen() -> Iterator[bytes]:
             try:
@@ -442,23 +830,27 @@ class SpeechModel:
             finally:
                 with self.lock:
                     if self.model is not None:
-                        self.status = {"state": "ready", "message": "Sesli okuma hazır · CPU"}
+                        self._ema_status = {"state": "ready", "message": "Sesli okuma hazır (Kadın) · CPU"}
                     else:
-                        self.status = {
+                        self._ema_status = {
                             "state": "missing",
                             "message": f"Sesli okuma modeli henüz indirilmedi · ~{TTS_SIZE_HINT_MB} MB",
                         }
+                    if self._resolve_backend(self.voice_gender) == "ema":
+                        self.status = dict(self._ema_status)
 
         return _gen()
 
-    def speak_wav(self, raw_text: str) -> bytes:
+    def speak_wav(self, raw_text: str, *, voice: Optional[str] = None) -> bytes:
         buffer = io.BytesIO()
-        with closing(self.stream(raw_text)) as chunks:
+        sample_rate = self.get_sample_rate(voice)
+        stream_iter = self.stream(raw_text) if voice is None else self.stream(raw_text, voice=voice)
+        with closing(stream_iter) as chunks:
             first = next(chunks, None)
             if first is None:
                 raise VoiceError(422, "Metin seslendirilemedi.")
             with wave.open(buffer, "wb") as sound:
-                sound.setparams((1, 2, TTS_SAMPLE_RATE, 0, "NONE", "not compressed"))
+                sound.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
                 sound.writeframesraw(first)
                 for chunk in chunks:
                     sound.writeframesraw(chunk)
@@ -677,14 +1069,22 @@ class VoiceService:
             "models_dir": str(self.models_dir),
             "tts": tts,
             "stt": stt,
+            "tts_voice": tts.get("voice_gender", DEFAULT_TTS_VOICE),
             "packages_available": {
                 "tts": bool(tts.get("packages_ready")),
                 "stt": bool(stt.get("packages_ready")),
             },
         }
 
-    def prepare_tts(self) -> dict[str, Any]:
-        tts = self.speech.prepare()
+    def set_tts_voice(self, voice_gender: str) -> dict[str, Any]:
+        tts = self.speech.set_voice_gender(voice_gender)
+        return {**self.get_status(), "tts": tts, "tts_voice": tts.get("voice_gender", DEFAULT_TTS_VOICE)}
+
+    def get_tts_sample_rate(self, voice: Optional[str] = None) -> int:
+        return self.speech.get_sample_rate(voice)
+
+    def prepare_tts(self, *, voice: Optional[str] = None) -> dict[str, Any]:
+        tts = self.speech.prepare() if voice is None else self.speech.prepare(voice=voice)
         return {**self.get_status(), "target": "tts", "tts": tts}
 
     def delete_tts(self) -> dict[str, Any]:
@@ -699,11 +1099,15 @@ class VoiceService:
         stt = self.dictation.delete()
         return {**self.get_status(), "target": "stt", "deleted": True, "stt": stt}
 
-    def stream_tts(self, text: str) -> Iterator[bytes]:
-        return self.speech.stream(text)
+    def stream_tts(self, text: str, *, voice: Optional[str] = None) -> Iterator[bytes]:
+        if voice is None:
+            return self.speech.stream(text)
+        return self.speech.stream(text, voice=voice)
 
-    def speak_tts_wav(self, text: str) -> bytes:
-        return self.speech.speak_wav(text)
+    def speak_tts_wav(self, text: str, *, voice: Optional[str] = None) -> bytes:
+        if voice is None:
+            return self.speech.speak_wav(text)
+        return self.speech.speak_wav(text, voice=voice)
 
     def start_dictation(self, sample_rate: int) -> dict[str, str]:
         return self.dictation.start(sample_rate)
@@ -714,3 +1118,4 @@ class VoiceService:
     def close(self) -> None:
         with self.dictation.lock:
             self.dictation.session = None
+
