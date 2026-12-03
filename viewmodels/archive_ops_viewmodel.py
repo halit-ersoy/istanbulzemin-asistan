@@ -226,6 +226,28 @@ class ArchiveOpsViewModel:
         run = self.engine.catalog.get_archive_run(run_id, include_files=True)
         return _enrich_run(run)
 
+    def get_progress_summary(self) -> dict[str, Any]:
+        cat = self.engine.catalog
+        recent_runs = cat.list_archive_runs(limit=15)
+        active_run = next((run for run in recent_runs if run.get("status") in {"discovering", "running"}), None)
+        paused_run = next((run for run in recent_runs if run.get("status") == "paused"), None)
+        queued = cat._conn.execute(
+            "SELECT 1 FROM archive_ingestion_queue WHERE status IN ('pending', 'waiting_stable', 'processing') LIMIT 1"
+        ).fetchone()
+        return {
+            "worker": self.watcher.get_worker_state(),
+            "active_run": _enrich_run(active_run),
+            "paused_run": _enrich_run(paused_run),
+            "has_queued": queued is not None,
+        }
+
+    def get_document_progress_counts(self) -> dict[str, int]:
+        row = self.engine.catalog._conn.execute(
+            "SELECT COUNT(*) AS total_documents, COUNT(CASE WHEN is_indexed = 1 THEN 1 END) "
+            "AS indexed_documents FROM documents WHERE is_deleted = 0"
+        ).fetchone()
+        return dict(row)
+
     def get_operations_overview(self) -> dict[str, Any]:
         cat = self.engine.catalog
         sources = self.watcher.build_readonly_sources_snapshot(cat)

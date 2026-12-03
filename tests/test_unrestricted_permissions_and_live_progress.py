@@ -277,6 +277,49 @@ def test_live_progress_chunks_elapsed_and_ndjson_stream(tmp_path: Path):
         vm.close()
 
 
+def test_workspace_models_and_summary_avoid_expensive_dashboard_work(tmp_path, monkeypatch):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    vm = MainViewModel(
+        allowed_roots=[archive], db_path=tmp_path / "startup.db", qdrant_path=tmp_path / "qdrant",
+    )
+    tags_calls = []
+
+    def list_tags(timeout):
+        tags_calls.append(timeout)
+        return [{"name": "qwen3:8b", "details": {"family": "qwen3"}}]
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Hafif açılış ayrıntılı sistem sorgusu yaptı.")
+
+    monkeypatch.setattr(vm.engine.ollama, "_fetch_tags", list_tags)
+    monkeypatch.setattr(vm.engine.ollama, "get_model_max_context", unexpected)
+    monkeypatch.setattr(vm.engine.catalog, "get_catalog_stats", unexpected)
+    monkeypatch.setattr(vm.archive_ops_vm, "get_operations_overview", unexpected)
+    monkeypatch.setattr(vm.engine.catalog, "get_deep_analysis_document_queue", unexpected)
+    try:
+        with TestClient(create_app(vm)) as client:
+            response = client.get("/api/workspace/models")
+            assert response.status_code == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.json()["ollama_online"]
+            assert any(model["name"] == "qwen3:8b" for model in response.json()["models"])
+            assert tags_calls == [1.5]
+            assert "antigravity_cli_path" not in response.json()["cloud_provider"]
+
+            response = client.get("/api/live/progress/stream?scope=summary&max_events=1")
+            assert response.status_code == 200
+            event = json.loads(response.text)
+            assert event["type"] == "progress"
+            assert event["scope"] == "summary"
+            assert event["catalog"] == {}
+            assert "queue_items" not in event["archive_ops"]
+            assert "documents" not in event["jobs"]
+            assert tags_calls == [1.5]
+    finally:
+        vm.close()
+
+
 def test_active_timing_excludes_pause_and_live_eta_degrades_on_slow_file():
     from datetime import datetime, timedelta, timezone
     from services.archive_watcher_service import compute_run_active_timing

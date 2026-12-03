@@ -1067,6 +1067,16 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             "active_work": active_desc or "boşta",
         }
 
+    @app.get("/api/workspace/models")
+    def get_workspace_models(request: Request) -> JSONResponse:
+        payload = main_vm.get_workspace_models()
+        if not auth_enforced or _resolve_auth_context(request)[0] is not None:
+            prefs = main_vm.compute_service.preferences.to_dict()
+            payload["scan_preferences"] = {
+                key: prefs[key] for key in ("ocr_device", "embedding_device", "pdf_backend") if key in prefs
+            }
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/models/local")
     def get_local_models() -> dict[str, Any]:
         return main_vm.get_local_models_state()
@@ -1438,6 +1448,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         max_events: Optional[int] = None,
         doc_limit: int = 120,
         doc_filter: Optional[str] = None,
+        scope: Literal["full", "summary", "documents", "archive", "jobs"] = "full",
     ) -> StreamingResponse:
         _require_user(request)
         import time
@@ -1454,9 +1465,24 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 if max_events is not None and emitted >= max_events:
                     break
                 try:
-                    archive_ops = main_vm.archive_ops_vm.get_operations_overview()
-                    jobs = main_vm.jobs_vm.get_queue_overview(doc_limit=doc_limit, doc_filter=doc_filter)
-                    catalog = main_vm.engine.catalog.get_catalog_stats()
+                    detailed_archive = scope in {"full", "archive"}
+                    detailed_jobs = scope in {"full", "jobs"}
+                    archive_ops = (
+                        main_vm.archive_ops_vm.get_operations_overview() if detailed_archive
+                        else main_vm.archive_ops_vm.get_progress_summary()
+                    )
+                    jobs = main_vm.jobs_vm.get_queue_overview(
+                        doc_limit=doc_limit,
+                        doc_filter=doc_filter,
+                        summary_only=not detailed_jobs,
+                        include_models=scope == "full",
+                    )
+                    if scope == "full":
+                        catalog = main_vm.engine.catalog.get_catalog_stats()
+                    elif scope == "documents":
+                        catalog = main_vm.archive_ops_vm.get_document_progress_counts()
+                    else:
+                        catalog = {}
                 except Exception as exc:
                     yield {
                         "type": "status",
@@ -1473,7 +1499,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 paused_run = archive_ops.get("paused_run")
                 worker_state = archive_ops.get("worker") or {}
                 sources = archive_ops.get("sources") or []
-                has_queued = any(
+                has_queued = bool(archive_ops.get("has_queued")) or any(
                     int(s.get("pending_count") or 0) > 0 or int(s.get("processing_count") or 0) > 0
                     for s in sources
                 )
@@ -1484,7 +1510,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                     or bool(jobs.get("is_running"))
                     or bool(jobs.get("stop_requested"))
                 )
-                focus_run = archive_ops.get("focus_run") or {}
+                focus_run = archive_ops.get("focus_run") or active_run or paused_run or {}
                 live_job = (jobs.get("live_status") or {}).get("current_job") or {}
                 seq_now = int(getattr(watcher, "_progress_seq", 0) or 0) if watcher is not None else 0
                 sig = json.dumps(
@@ -1494,6 +1520,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                             worker_state.get("status"),
                             bool(worker_state.get("is_paused")),
                             bool(worker_state.get("pause_requested")),
+                            has_queued,
                         ],
                         "paused_run_id": paused_run.get("run_id") if isinstance(paused_run, dict) else None,
                         "run": [
@@ -1543,6 +1570,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                     last_emit_at = now_m
                     yield {
                         "type": "progress",
+                        "scope": scope,
                         "generated_at": datetime.now(timezone.utc).isoformat(),
                         "active": any_active,
                         "archive_ops": archive_ops,
@@ -1553,8 +1581,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                     if max_events is not None and emitted >= max_events:
                         break
 
-                wait_sec = 0.35 if any_active else 1.5
-                if watcher is not None:
+                wait_sec = (0.6 if any_active else 3.0) if scope != "full" else (0.35 if any_active else 1.5)
+                if watcher is not None and scope in {"full", "archive"}:
                     watcher.wait_for_progress(last_seq, timeout=wait_sec)
                 else:
                     cancel_event.wait(timeout=wait_sec)

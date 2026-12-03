@@ -5963,6 +5963,9 @@ dialog.admin-dialog::backdrop {
 body.is-booting {
   overflow: hidden;
 }
+body.is-booting > :not(#app-splash) {
+  visibility: hidden;
+}
 .app-splash {
   position: fixed;
   inset: 0;
@@ -6020,6 +6023,27 @@ body[data-theme="obsidian"] .app-splash .prism-star.app-splash-star,
   font-weight: 450;
   letter-spacing: -0.01em;
   color: #eef1f7;
+}
+.app-splash-detail {
+  margin: 7px 0 0;
+  color: #aab3ca;
+  font-size: 14px;
+}
+.app-splash-retry {
+  padding: 10px 20px;
+  border: 1px solid #485778;
+  border-radius: 999px;
+  background: #1b243a;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.app-splash-retry:is(:hover, :focus-visible) {
+  background: #263450;
+}
+.app-splash[data-state="error"]::before,
+.app-splash[data-state="error"] .app-splash-star i {
+  animation: none;
 }
 @media (prefers-reduced-motion: reduce) {
   .app-splash,

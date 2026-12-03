@@ -1231,12 +1231,12 @@ async function handleModelPullSubmit(event){
   if(cancelBtn){cancelBtn.hidden=true;cancelBtn.disabled=false;}
  }
 }
-async function refreshJobsModelPreview(targetModel){
+async function refreshJobsModelPreview(targetModel,signal){
  const box=$('jobs-model-preview');
  if(!box)return null;
  try{
   const qs=targetModel?`?model=${encodeURIComponent(targetModel)}`:'';
-  const prev=await api('/api/jobs/model/preview'+qs);
+  const prev=await api('/api/jobs/model/preview'+qs,undefined,undefined,{signal});
   if(prev&&prev.needs_migration){
    box.hidden=false;
    box.textContent=`Geçiş önizlemesi (yazmasız): ${prev.target_model||'yerel'} için ${number(prev.affected_sections_count)} bölüm ve ${number(prev.affected_documents_count)} belge yeniden işlenecek · ${number(prev.preserved_valid_documents_during_transition)} geçerli belge yeni sürüm hazır olana kadar korunur.`;
@@ -1247,7 +1247,8 @@ async function refreshJobsModelPreview(targetModel){
    box.hidden=true;
   }
   return prev;
- }catch{
+ }catch(error){
+  if(signal)throw error;
   box.hidden=true;
   return null;
  }
@@ -1269,9 +1270,9 @@ async function applyJobsModelSettings({model, thinkEnabled}){
   notice(error.message,true);
  }
 }
-async function api(path, body, method){
+async function api(path, body, method, {signal}={}){
  const resolvedMethod=method||(body===undefined?'GET':'POST');
- const init={method:resolvedMethod};
+ const init={method:resolvedMethod,signal};
  if(body!==undefined){init.headers={'Content-Type':'application/json'};init.body=JSON.stringify(body);}
  const response=await fetch(path,init);
  let data;try{data=await response.json();}catch{
@@ -1469,22 +1470,23 @@ function applyPermissionUI(){
   updateMailProviderFields();
  }
 }
-async function loadAuthState(){
- const data=await api('/api/auth/me');
+async function loadAuthState(signal){
+ const data=await api('/api/auth/me',undefined,undefined,{signal});
  state.auth=data||{auth_enforced:true,authenticated:false,user:null,permissions:{}};
  return state.auth;
+}
+async function refreshWorkspaceModels(signal){
+ const models=await api('/api/workspace/models',undefined,undefined,{signal});
+ syncLocalModelUI(models);
+ if(canAccessArchive())syncScanComputeSelects(models.scan_preferences);
+ const connEl=$('connection');
+ connEl.textContent=canAccessArchive()?'Sistem bağlı':'Anonim Mod';
+ connEl.dataset.state='connected';
 }
 async function refreshPublicSystemInfo(){
  const connEl=$('connection');
  try{
-  const [status,localInfo,cloudInfo]=await Promise.all([
-   api('/api/status'),
-   api('/api/models/local'),
-   api('/api/models/cloud')
-  ]);
-  syncLocalModelUI({...localInfo,...status,cloud_provider:cloudInfo||status.cloud_provider});
-  renderCloudManagerState(cloudInfo||{});
-  if(connEl){connEl.textContent='Anonim Mod';connEl.dataset.state='connected';}
+  await refreshWorkspaceModels();
   const upd=$('updated-at');
   if(upd)upd.textContent='Anonim oturum · '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});
  }catch{
@@ -1545,12 +1547,12 @@ async function switchAccountCleanly({forceView='research'}={}){
   ]);
   return;
  }
- show(forceView&&titles[forceView]?forceView:'research');
- await loadChatSessions({restoreActive:false}).catch(()=>{});
- await refresh().catch(()=>{});
- loadOrgProfiles();
- refreshArchiveOperations().catch(()=>{});
- startLiveProgressStream().catch(()=>{});
+ await Promise.allSettled([
+  show(forceView&&titles[forceView]?forceView:'research'),
+  loadChatSessions(),
+  refreshWorkspaceModels()
+ ]);
+ syncLiveProgressScope();
 }
 async function handleAuthLoginSubmit(event){
  event.preventDefault();
@@ -1900,9 +1902,8 @@ async function openAdminInspectChat(sessionId){
   notice(error.message||'Sohbet yüklenemedi.',true);
  }
 }
-let splashFailsafeTimer=null;
+let startupPending=false;
 function dismissAppSplash(){
- if(splashFailsafeTimer){clearTimeout(splashFailsafeTimer);splashFailsafeTimer=null;}
  document.body.classList.remove('is-booting');
  const splash=$('app-splash');
  if(!splash||splash.dataset.dismissed==='1')return;
@@ -1911,30 +1912,90 @@ function dismissAppSplash(){
  setTimeout(()=>{splash.hidden=true;},240);
 }
 async function bootstrapApp(){
- if(!splashFailsafeTimer)splashFailsafeTimer=setTimeout(dismissAppSplash,3000);
+ if(startupPending)return;
+ startupPending=true;
+ const splash=$('app-splash');
+ const title=$('app-splash-title');
+ const subtitle=$('app-splash-detail');
+ const retry=$('app-splash-retry');
+ const controller=new AbortController();
+ const signal=controller.signal;
+ const timeout=setTimeout(()=>controller.abort(),20000);
+ splash.dataset.state='loading';
+ retry.hidden=true;
+ title.textContent='İstanbulzemin hazırlanıyor';
+ subtitle.textContent='Oturum kontrol ediliyor…';
  try{
-  await loadAuthState().catch(()=>{});
+  await loadAuthState(signal);
   applyPermissionUI();
   const initialHash=location.hash.slice(1)||'research';
-  const targetView=(ARCHIVE_GATED_VIEWS.has(initialHash)&&!canAccessArchive())?'research':initialHash;
-  show(targetView);
- }finally{
+  const targetView=(!titles[initialHash]||ARCHIVE_GATED_VIEWS.has(initialHash)&&!canAccessArchive())?'research':initialHash;
+  show(targetView,{load:false});
+  subtitle.textContent=targetView==='research'
+   ? 'Sohbetler ve model seçenekleri yükleniyor…'
+   : titles[targetView][0]+' hazırlanıyor…';
+  await Promise.all([
+   refreshWorkspaceModels(signal),
+   loadChatSessions({restoreActive:true,signal}),
+   loadViewData(targetView,signal)
+  ]);
   dismissAppSplash();
- }
- loadChatSessions({restoreActive:true}).catch(()=>{});
- if(canAccessArchive()){
-  refresh().catch(()=>{});
-  loadOrgProfiles();
-  if(!opsState.initialized)refreshArchiveOperations().catch(()=>{});
-  startLiveProgressStream().catch(()=>{});
- }else{
-  refreshPublicSystemInfo().catch(()=>{});
- }
- if(typeof refreshVoiceModelsStatus==='function'){
-  refreshVoiceModelsStatus().catch(()=>{});
+  syncLiveProgressScope();
+ }catch(error){
+  const timedOut=signal.aborted;
+  controller.abort();
+  splash.dataset.state='error';
+  title.textContent='Uygulama açılamadı';
+  subtitle.textContent=timedOut
+   ? 'Sunucu zamanında yanıt vermedi.'
+   : (error.message||'Bağlantı kurulamadı.');
+  retry.hidden=false;
+  retry.focus({preventScroll:true});
+ }finally{
+  clearTimeout(timeout);
+  startupPending=false;
  }
 }
-function show(view){if(!titles[view])view='research';if(ARCHIVE_GATED_VIEWS.has(view)&&!canAccessArchive()){openAuthDialog('Belge ve arşiv bölümüne erişmek için giriş yapın.');if(document.body.dataset.screen!=='research')show('research');return;}document.body.dataset.screen=view;document.querySelectorAll('[data-panel]').forEach(x=>x.hidden=x.dataset.panel!==view);document.querySelectorAll('[data-view]').forEach(x=>{const active=x.dataset.view===view;x.classList.toggle('active',active);if(active)x.setAttribute('aria-current','page');else x.removeAttribute('aria-current');});const [crumb,title,description]=titles[view];$('breadcrumb').textContent=crumb;$('page-title').textContent=title;$('page-description').textContent=description;location.hash=view;renderLiveActivityBanner();if(view==='archive-ops'&&typeof refreshArchiveOperations==='function'){refreshArchiveOperations().catch(()=>{});}if(view==='jobs'&&typeof refreshJobs==='function'){refreshJobs().catch(()=>{});refreshJobsModelPreview().catch(()=>{});}if(view==='hardware'&&typeof refreshHardwareAndCompute==='function'){refreshHardwareAndCompute(false).catch(()=>{});}if(view==='mail')refreshMailFromControls();}
+async function loadViewData(view,signal){
+ switch(view){
+  case 'archive':
+  case 'analytics': return refreshDocuments(signal);
+  case 'overview':
+  case 'quality': return refreshSystemDetails(signal);
+  case 'security': return Promise.all([refreshSystemDetails(signal),loadOrgProfiles(signal)]);
+  case 'archive-ops': return refreshArchiveOperations(signal);
+  case 'jobs': return Promise.all([refreshJobs(signal),refreshJobsModelPreview(undefined,signal)]);
+  case 'hardware': return refreshHardwareAndCompute(false,signal);
+  case 'mail': return refreshMailAssistant(signal);
+ }
+}
+function show(view,{load=true}={}){
+ if(!titles[view])view='research';
+ if(ARCHIVE_GATED_VIEWS.has(view)&&!canAccessArchive()){
+  openAuthDialog('Belge ve arşiv bölümüne erişmek için giriş yapın.');
+  if(document.body.dataset.screen!=='research')show('research');
+  return;
+ }
+ document.body.dataset.screen=view;
+ document.querySelectorAll('[data-panel]').forEach(panel=>{panel.hidden=panel.dataset.panel!==view;});
+ document.querySelectorAll('[data-view]').forEach(item=>{
+  const active=item.dataset.view===view;
+  item.classList.toggle('active',active);
+  if(active)item.setAttribute('aria-current','page');
+  else item.removeAttribute('aria-current');
+ });
+ const [crumb,title,description]=titles[view];
+ $('breadcrumb').textContent=crumb;
+ $('page-title').textContent=title;
+ $('page-description').textContent=description;
+ location.hash=view;
+ renderLiveActivityBanner();
+ if(!load)return;
+ syncLiveProgressScope();
+ return loadViewData(view).catch(error=>{
+  if(document.body.dataset.screen===view)notice(error.message,true);
+ });
+}
 const health={healthy:'Sağlıklı',partial_ocr:'OCR gerekli',empty:'Boş',corrupted:'Bozuk',encrypted:'Şifreli',unsupported:'Desteklenmiyor',access_denied:'Erişim yok'};
 const confidentiality={internal:'Kurum içi',public:'Açık',confidential:'Gizli'};
 function cell(text){const td=document.createElement('td');td.textContent=text;return td;}
@@ -1968,7 +2029,7 @@ function renderDocuments(){
 }
 
 const liveBannerState={opsData:null,jobsData:null,targetView:'archive-ops'};
-const liveStreamState={connected:false,abortController:null,retryMs:1000,reconnectTimer:null,lastDocSyncAt:0,lastDocKey:''};
+const liveStreamState={connected:false,abortController:null,scope:null,retryMs:1000,reconnectTimer:null,lastDocSyncAt:0,lastDocKey:''};
 function renderLiveActivityBanner(){
  const banner=$('live-activity-banner');
  const livePill=$('topbar-live-progress');
@@ -1985,7 +2046,7 @@ function renderLiveActivityBanner(){
  const isWorkerPausing=Boolean(worker.pause_requested||worker.status==='pausing');
  const isWorkerPaused=Boolean((worker.is_paused||worker.status==='paused'||pausedRun)&&!activeRun&&!isWorkerPausing);
  const sources=Array.isArray(opsData?.sources)?opsData.sources:[];
- const hasQueued=!isWorkerPaused&&sources.some(s=>Number(s.pending_count||0)>0||Number(s.processing_count||0)>0);
+ const hasQueued=!isWorkerPaused&&(opsData?.has_queued||sources.some(s=>Number(s.pending_count||0)>0||Number(s.processing_count||0)>0));
  const opsActive=Boolean(activeRun)||hasQueued;
  const jobsActive=Boolean(jobsData&&(jobsData.is_running||jobsData.stop_requested));
  if(!opsActive&&!isWorkerPaused&&!jobsActive){
@@ -2144,11 +2205,11 @@ function formatJobSpeed(speedVal){
 }
 function scheduleJobsPoll(delayMs){
  if(jobsState.timerId){clearTimeout(jobsState.timerId);jobsState.timerId=null;}
- if(document.hidden||liveStreamState.connected||!canAccessArchive())return;
+ if(document.hidden||liveStreamState.connected||!canAccessArchive()||document.body.dataset.screen!=='jobs')return;
  jobsState.timerId=setTimeout(()=>{
   if(!document.hidden&&!liveStreamState.connected&&canAccessArchive()){
    const screen=document.body.dataset.screen;
-   if(screen==='jobs'||jobsState.wasRunning){
+   if(screen==='jobs'){
     refreshJobs().catch(()=>{});
    }else{
     scheduleJobsPoll(6000);
@@ -2470,7 +2531,7 @@ function renderJobsOverview(data){
   }
  }
 }
-async function refreshJobs(){
+async function refreshJobs(signal){
  if(jobsState.inFlight){
   jobsState.queuedRefresh=true;
   return null;
@@ -2479,7 +2540,7 @@ async function refreshJobs(){
  try{
   const params=new URLSearchParams({doc_limit:String(jobsState.docLimit)});
   if(jobsState.docFilter&&jobsState.docFilter!=='all')params.set('doc_filter',jobsState.docFilter);
-  const data=await api('/api/jobs/overview?'+params.toString());
+  const data=await api('/api/jobs/overview?'+params.toString(),undefined,undefined,{signal});
   renderJobsOverview(data);
   jobsState.lastErrorCount=0;
   jobsState.wasRunning=Boolean(data.is_running||data.stop_requested);
@@ -2516,19 +2577,22 @@ function updateColumnHints(){
  const sheets=tables.map(t=>t.sheet_name);
  $('analysis-hint').textContent=tables.length?`Sayfalar (${tables.length}): ${sheets.join(', ')} · Sütunlar: ${preview.slice(0,12).join(', ')}${preview.length>12?' …':''}`:'Bu belgede yapısal Excel hücresi bulunamadı.';
 }
-async function loadAnalyticsTables(docId){
+async function loadAnalyticsTables(docId,signal){
  state.analyticsTables=[];
  const sheetList=$('sheet-list'),columnList=$('column-list'),hintEl=$('analysis-hint');
  sheetList.replaceChildren();columnList.replaceChildren();
  if(!docId){hintEl.textContent='Excel belgesi seçildiğinde sayfa ve sütun önerileri burada görüntülenir.';return;}
  try{
-  const tables=await api(`/api/analytics/tables/${docId}`);
+  const tables=await api(`/api/analytics/tables/${docId}`,undefined,undefined,{signal});
   state.analyticsTables=tables;
   tables.forEach(t=>{const opt=document.createElement('option');opt.value=t.sheet_name;sheetList.append(opt);});
   const sheetInput=$('analysis-sheet');
   if(tables.length===1&&!sheetInput.value){sheetInput.value=tables[0].sheet_name;}
   updateColumnHints();
- }catch{ hintEl.textContent='Tablo şeması alınamadı.'; }
+ }catch(error){
+  hintEl.textContent='Tablo şeması alınamadı.';
+  if(signal)throw error;
+ }
 }
 function syncScanComputeSelects(compute){
  if(!compute||typeof compute!=='object')return;
@@ -2537,7 +2601,90 @@ function syncScanComputeSelects(compute){
  if(embSel&&compute.embedding_device)embSel.value=compute.embedding_device;
  if(pdfSel&&compute.pdf_backend)pdfSel.value=compute.pdf_backend;
 }
-async function refresh(){if(state.busy)return;state.busy=true;const refreshBtn=$('refresh');refreshBtn.disabled=true;const connEl=$('connection');try{const [status,docs]=await Promise.all([api('/api/status'),api('/api/archive/documents')]);state.documents=docs;connEl.textContent='Sistem bağlı';connEl.dataset.state='connected';$('updated-at').textContent='Son güncelleme '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});document.querySelectorAll('[data-stat]').forEach(el=>el.textContent=number(status.catalog[el.dataset.stat]));$('ollama-status').textContent=status.ollama_online?`Bağlı (${status.research_model||'yerel'})`:'Çevrimdışı';syncLocalModelUI(status);syncScanComputeSelects(status.compute);const cp=status.cloud_provider||{};const backendNames={antigravity_cli:'Komut Satırı',gemini_rest_api:'Doğrudan API',none:'Hazır değil'};const cpLabel=backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';const fullUnrestricted=Boolean(status.allow_cloud_for_confidential&&status.allow_cloud_for_internal);const permScope=fullUnrestricted?'Tam yetkili (Gizlilik kısıtı yok)':(status.allow_cloud_for_confidential?'Tam izinli (Kurum içi + Gizli)':'Kurum içi izinli');$('cloud-policy-detail').textContent=fullUnrestricted?'Gizlilik kısıtlaması kapalı: Yerel ve bulut modeller arşivdeki tüm belge, tablo ve içerikleri eksiksiz işleyebilir.':status.allow_cloud_for_internal?'Kurum içi içerik için bulut aktarımı açık. Gizli belgeler ve tespit edilen kişisel veriler yerel modele yönlendirilir.':'Kurum içi ve gizli içerik için bulut aktarımı kapalı. Açık belgeler, seçtiğiniz yönteme göre bulutta işlenebilir.';$('cloud-status').textContent=status.allow_cloud_for_internal?(cp.ready?`${cpLabel} · ${permScope}`:`${permScope} · Sağlayıcı yok`):(cp.ready?`Kapalı (${cpLabel} hazır)`:'Kapalı (yalnız yerel)');const searchBackendEl=$('search-backend');if(searchBackendEl)searchBackendEl.textContent=status.vector_backend||'Yerel Arama Dizini';const vv=status.vector_verification||null;const isWarmingUp=Boolean(status.vector_store&&status.vector_store.warming_up);const vectorNoteEl=$('vector-note');if(vectorNoteEl)vectorNoteEl.textContent=isWarmingUp?'Qdrant vektör indeksi arka planda hazırlanıyor; kısa süre içinde otomatik etkinleşecek.':((vv&&vv.status_code==='activation_pending')?`${vv.status_label||'Etkinleştirme bekleniyor'} · ${status.embedding_model||'vektör'} sürümü arka planda otomatik yeniden denenecek.`:((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) aktif · Vektörleştirme: ${status.embedding_model||'bilinmiyor'} (${status.embedding_ready?'hazır':'yedek özet'})`:'Vektör deposu devre dışı; yerel arama dizini kullanılıyor.'));const qdrantPilotEl=$('qdrant-pilot-status');if(qdrantPilotEl)qdrantPilotEl.textContent=isWarmingUp?'Vektör indeksi hazırlanıyor...':((vv&&vv.status_code==='activation_pending')?(vv.status_label||'Etkinleştirme bekleniyor'):((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) + ${status.embedding_model||'vektörleştirme'} aktif`:'Vektör deposu bekleniyor'));if(isWarmingUp&&!state.warmupRefreshTimer){state.warmupRefreshTimer=setTimeout(()=>{state.warmupRefreshTimer=null;if(!state.busy)refresh().catch(()=>{});},5000);}const relCountEl=$('relations-count');if(relCountEl)relCountEl.textContent=number(status.catalog.total_relations);const allowedRootsEl=$('allowed-roots');allowedRootsEl.replaceChildren();for(const path of status.allowed_roots){const li=document.createElement('li');li.textContent=path;allowedRootsEl.append(li);}const unrestrictedPaths=Boolean(status.allow_unrestricted_paths);const rootsNoteEl=$('allowed-roots-note');if(rootsNoteEl)rootsNoteEl.textContent=unrestrictedPaths?'Tam erişim etkin: Seçtiğiniz tüm yerel ve ağ klasörleri taranabilir; taranan klasörler otomatik izleme listesine eklenir.':'Arşiv taraması bu klasörlerle sınırlıdır.';const scanNoteEl=$('scan-path-note');if(scanNoteEl)scanNoteEl.textContent=unrestrictedPaths?'Seçtiğiniz tüm yerel klasörler ve ağ yolları taranabilir. Tarama arka planda sürer; ilerlemeyi bu ekrandan veya Arşiv işlemleri sekmesinden canlı izleyebilirsiniz.':'Yalnızca yapılandırmada izin verilen kökler taranabilir. Tarama arka planda sürer ve Arşiv işlemleri ekranından canlı izlenir.';const analysisDocEl=$('analysis-doc');const selected=analysisDocEl.value;analysisDocEl.replaceChildren(new Option('Belge seçin',''));docs.filter(d=>d.category==='excel').forEach(d=>analysisDocEl.append(new Option(`${d.file_name} (#${d.id})`,String(d.id))));analysisDocEl.value=selected;renderDocuments();const secondaryTasks=[refreshJobs().catch(()=>null),loadMailDraftModelPreference().catch(()=>null)];if(analysisDocEl.value)secondaryTasks.push(loadAnalyticsTables(analysisDocEl.value).catch(()=>null));await Promise.all(secondaryTasks);}catch(error){connEl.textContent='Bağlantı hatası';connEl.dataset.state='error';notice(error.message,true);}finally{state.busy=false;refreshBtn.disabled=false;}}
+async function refreshSystemDetails(signal){
+ const status=await api('/api/status',undefined,undefined,{signal});
+ document.querySelectorAll('[data-stat]').forEach(el=>el.textContent=number(status.catalog[el.dataset.stat]));
+ $('ollama-status').textContent=status.ollama_online?`Bağlı (${status.research_model||'yerel'})`:'Çevrimdışı';
+ syncLocalModelUI(status);
+ syncScanComputeSelects(status.compute);
+ const cp=status.cloud_provider||{};
+ const backendNames={antigravity_cli:'Komut Satırı',gemini_rest_api:'Doğrudan API',none:'Hazır değil'};
+ const cpLabel=backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';
+ const fullUnrestricted=Boolean(status.allow_cloud_for_confidential&&status.allow_cloud_for_internal);
+ const permScope=fullUnrestricted?'Tam yetkili (Gizlilik kısıtı yok)':(status.allow_cloud_for_confidential?'Tam izinli (Kurum içi + Gizli)':'Kurum içi izinli');
+ $('cloud-policy-detail').textContent=fullUnrestricted?'Gizlilik kısıtlaması kapalı: Yerel ve bulut modeller arşivdeki tüm belge, tablo ve içerikleri eksiksiz işleyebilir.':status.allow_cloud_for_internal?'Kurum içi içerik için bulut aktarımı açık. Gizli belgeler ve tespit edilen kişisel veriler yerel modele yönlendirilir.':'Kurum içi ve gizli içerik için bulut aktarımı kapalı. Açık belgeler, seçtiğiniz yönteme göre bulutta işlenebilir.';
+ $('cloud-status').textContent=status.allow_cloud_for_internal?(cp.ready?`${cpLabel} · ${permScope}`:`${permScope} · Sağlayıcı yok`):(cp.ready?`Kapalı (${cpLabel} hazır)`:'Kapalı (yalnız yerel)');
+ const searchBackendEl=$('search-backend');
+ if(searchBackendEl)searchBackendEl.textContent=status.vector_backend||'Yerel Arama Dizini';
+ const vv=status.vector_verification||null;
+ const isWarmingUp=Boolean(status.vector_store&&status.vector_store.warming_up);
+ const vectorNoteEl=$('vector-note');
+ if(vectorNoteEl)vectorNoteEl.textContent=isWarmingUp?'Qdrant vektör indeksi arka planda hazırlanıyor; kısa süre içinde otomatik etkinleşecek.':((vv&&vv.status_code==='activation_pending')?`${vv.status_label||'Etkinleştirme bekleniyor'} · ${status.embedding_model||'vektör'} sürümü arka planda otomatik yeniden denenecek.`:((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) aktif · Vektörleştirme: ${status.embedding_model||'bilinmiyor'} (${status.embedding_ready?'hazır':'yedek özet'})`:'Vektör deposu devre dışı; yerel arama dizini kullanılıyor.'));
+ const qdrantPilotEl=$('qdrant-pilot-status');
+ if(qdrantPilotEl)qdrantPilotEl.textContent=isWarmingUp?'Vektör indeksi hazırlanıyor...':((vv&&vv.status_code==='activation_pending')?(vv.status_label||'Etkinleştirme bekleniyor'):((status.vector_store&&status.vector_store.enabled)?`Qdrant (${status.vector_store.mode}) + ${status.embedding_model||'vektörleştirme'} aktif`:'Vektör deposu bekleniyor'));
+ const relCountEl=$('relations-count');
+ if(relCountEl)relCountEl.textContent=number(status.catalog.total_relations);
+ const allowedRootsEl=$('allowed-roots');
+ allowedRootsEl.replaceChildren();
+ for(const path of status.allowed_roots){
+  const li=document.createElement('li');
+  li.textContent=path;
+  allowedRootsEl.append(li);
+ }
+ const unrestrictedPaths=Boolean(status.allow_unrestricted_paths);
+ const rootsNoteEl=$('allowed-roots-note');
+ if(rootsNoteEl)rootsNoteEl.textContent=unrestrictedPaths?'Tam erişim etkin: Seçtiğiniz tüm yerel ve ağ klasörleri taranabilir; taranan klasörler otomatik izleme listesine eklenir.':'Arşiv taraması bu klasörlerle sınırlıdır.';
+ const scanNoteEl=$('scan-path-note');
+ if(scanNoteEl)scanNoteEl.textContent=unrestrictedPaths?'Seçtiğiniz tüm yerel klasörler ve ağ yolları taranabilir. Tarama arka planda sürer; ilerlemeyi bu ekrandan veya Arşiv işlemleri sekmesinden canlı izleyebilirsiniz.':'Yalnızca yapılandırmada izin verilen kökler taranabilir. Tarama arka planda sürer ve Arşiv işlemleri ekranından canlı izlenir.';
+ if(isWarmingUp&&!state.warmupRefreshTimer){
+  state.warmupRefreshTimer=setTimeout(()=>{
+   state.warmupRefreshTimer=null;
+   if(['overview','quality'].includes(document.body.dataset.screen)&&!document.hidden){
+    refreshSystemDetails().catch(()=>{});
+   }
+  },5000);
+ }
+ return status;
+}
+let documentsRequest=null;
+async function refreshDocuments(signal){
+ if(!canAccessArchive())return;
+ if(documentsRequest&&!documentsRequest.signal?.aborted) return documentsRequest.promise;
+ const request={signal};
+ documentsRequest=request;
+ request.promise=(async()=>{
+  const docs=await api('/api/archive/documents',undefined,undefined,{signal});
+  state.documents=docs;
+  const analysisDocEl=$('analysis-doc');
+  const selected=analysisDocEl.value;
+  analysisDocEl.replaceChildren(new Option('Belge seçin',''));
+  docs.filter(d=>d.category==='excel').forEach(d=>analysisDocEl.append(new Option(`${d.file_name} (#${d.id})`,String(d.id))));
+  analysisDocEl.value=selected;
+  renderDocuments();
+  if(document.body.dataset.screen==='analytics'&&analysisDocEl.value){
+   await loadAnalyticsTables(analysisDocEl.value,signal);
+  }
+ })();
+ try{return await request.promise;}
+ finally{if(documentsRequest===request)documentsRequest=null;}
+}
+async function refresh(){
+ if(state.busy)return;
+ state.busy=true;
+ const button=$('refresh');
+ button.disabled=true;
+ try{
+  const view=document.body.dataset.screen;
+  if(view==='research')await refreshWorkspaceModels();
+  else await loadViewData(view);
+  $('updated-at').textContent='Son güncelleme '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});
+ }catch(error){
+  notice(error.message,true);
+ }finally{
+  state.busy=false;
+  button.disabled=false;
+ }
+}
 function renderSources(sources){$('studio-sources').hidden=!sources.length;$('source-count').textContent=String(sources.length);const sourcesEl=$('sources');sourcesEl.replaceChildren();if(!sources.length){sourcesEl.textContent='Bu yanıt için kaynak bulunamadı.';return;}sources.forEach((s,i)=>{const item=document.createElement('div');item.className='source-item';const title=document.createElement('strong');const kind=s.source_type==='web'?'[Web] ':'[Arşiv] ';title.textContent=`${i+1}. ${kind}${s.file_name||s.title||'Kaynak'}`;const location=document.createElement('p');location.textContent=[s.page_number?`Sayfa ${s.page_number}`:'',s.section_title||s.title||'',s.cell_address?`Hücre ${s.cell_address}`:'',s.chunk_index!=null?`Parça ${s.chunk_index}`:'',s.version_id!=null?`Sürüm #${s.version_id}`:'',s.sha256?`SHA ${String(s.sha256).slice(0,8)}`:''].filter(Boolean).join(' · ')||'Konum bilgisi verilmedi';const path=document.createElement('p');path.textContent=s.file_path||s.url||'';item.append(title,location,path);if(s.doc_id){const open=document.createElement('button');open.type='button';open.className='text-button';open.textContent='Kaynağı incele ↗';open.addEventListener('click',()=>openSource(s.doc_id,s.version_id!=null?s.version_id:null));item.append(open);}else if(s.url&&/^https?:\/\//i.test(s.url)){const link=document.createElement('a');link.className='text-button';link.href=s.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Web sayfasını aç ↗';item.append(link);}sourcesEl.append(item);});}
  async function streamNdjson(path,body,onEvent,{signal=null,firstEventTimeoutMs=45000,idleTimeoutMs=240000}={}){
   const internalController=new AbortController();
@@ -3310,17 +3457,19 @@ function renderOrgProfiles(){
   host.append(item);
  });
 }
-async function loadOrgProfiles(){
+async function loadOrgProfiles(signal){
  if(!canAccessArchive()){
   state.orgProfiles=[];
   renderOrgProfiles();
   return;
  }
  try{
-  const list=await api('/api/org-profiles');
+  const list=await api('/api/org-profiles',undefined,undefined,{signal});
   state.orgProfiles=Array.isArray(list)?list:[];
   renderOrgProfiles();
- }catch{}
+ }catch(error){
+  if(signal)throw error;
+ }
 }
 const welcomeContent = document.querySelector('#answer .empty-state').cloneNode(true);
 function createEmptyStateEl(){
@@ -3493,18 +3642,19 @@ function renderChatSessionsList(){
   listEl.append(item);
  });
 }
-async function loadChatSessions({restoreActive=false}={}){
+async function loadChatSessions({restoreActive=false,signal}={}){
  try{
-  const sessions=await api('/api/chats');
+  const sessions=await api('/api/chats',undefined,undefined,{signal});
   state.chatSessions=Array.isArray(sessions)?sessions:[];
   if(restoreActive&&state.activeSessionId){
    const exists=state.chatSessions.some(s=>s.id===state.activeSessionId);
-   if(exists)await openChatSession(state.activeSessionId,{navigate:false});
+   if(exists)await openChatSession(state.activeSessionId,{navigate:false,signal});
    else startNewChat({focus:false});
   }else{
    renderChatSessionsList();
   }
  }catch(error){
+  if(signal)throw error;
   const listEl=$('chat-sessions-list');
   if(listEl&&!state.chatSessions.length){
    const p=document.createElement('p');p.className='muted small';p.textContent='Sohbet geçmişi yüklenemedi.';
@@ -3512,16 +3662,18 @@ async function loadChatSessions({restoreActive=false}={}){
   }
  }
 }
-async function syncPendingPersonTableTurn(session,taskId,thread,ans,fallbackQuestion){
+async function syncPendingPersonTableTurn(session,taskId,thread,ans,fallbackQuestion,signal){
  if(!taskId||!thread)return;
  try{
-  let info=await api(`/api/person-table/${encodeURIComponent(taskId)}`).catch(()=>null);
+  const path=`/api/person-table/${encodeURIComponent(taskId)}`;
+  let info=await api(path,undefined,undefined,{signal}).catch(()=>null);
   let tries=0;
-  while(info&&(info.status==='running'||!(info.payload&&info.payload.answer_text))&&tries<20){
+  while(!signal?.aborted&&info&&(info.status==='running'||!(info.payload&&info.payload.answer_text))&&tries<20){
    tries++;
    await new Promise(r=>setTimeout(r,250));
-   info=await api(`/api/person-table/${encodeURIComponent(taskId)}`).catch(()=>info);
+   info=await api(path,undefined,undefined,{signal}).catch(()=>info);
   }
+  if(signal?.aborted||state.activeSessionId!==session.id)return;
   if(!info||(!info.task_id&&!info.found)||!info.payload||!info.payload.answer_text)return;
   const p=info.payload;
   const st=String(p.status||info.status||'partial').toLowerCase();
@@ -3555,7 +3707,7 @@ async function syncPendingPersonTableTurn(session,taskId,thread,ans,fallbackQues
   });
  }catch{}
 }
-async function renderSessionIntoThread(session,{readOnly=false}={}){
+async function renderSessionIntoThread(session,{readOnly=false,signal}={}){
  if(!session)return;
  const messages=Array.isArray(session.messages)?session.messages:[];
  if(readOnly){
@@ -3616,17 +3768,19 @@ async function renderSessionIntoThread(session,{readOnly=false}={}){
   const storedTaskId=(storedPft&&(!storedPft.sessionId||storedPft.sessionId===session.id))?storedPft.taskId:null;
   const syncTaskId=msgTaskId||session.pending_person_table_task_id||storedTaskId;
   if(syncTaskId){
-   await syncPendingPersonTableTurn(session,syncTaskId,thread,ans,lastUserPrompt||(storedPft&&storedPft.question)||'');
+   await syncPendingPersonTableTurn(session,syncTaskId,thread,ans,lastUserPrompt||(storedPft&&storedPft.question)||'',signal);
   }
  }
 }
-async function openChatSession(sessionId,{navigate=true}={}){
+async function openChatSession(sessionId,{navigate=true,signal}={}){
  if(state.chatBusy){notice('Yanıt tamamlanırken sohbet değiştirilemez.',true);return;}
  try{
-  const session=await api(`/api/chats/${encodeURIComponent(sessionId)}`);
+  const session=await api(`/api/chats/${encodeURIComponent(sessionId)}`,undefined,undefined,{signal});
   if(navigate)show('research');
-  await renderSessionIntoThread(session,{readOnly:Boolean(session.is_read_only)});
+  await renderSessionIntoThread(session,{readOnly:Boolean(session.is_read_only),signal});
+  signal?.throwIfAborted();
  }catch(error){
+  if(signal)throw error;
   notice(error.message,true);
  }
 }
@@ -4745,6 +4899,8 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  document.querySelectorAll('[data-doc-filter]').forEach(btn=>btn.addEventListener('click',()=>{
   jobsState.docFilter=btn.dataset.docFilter||'all';
   document.querySelectorAll('[data-doc-filter]').forEach(x=>x.classList.toggle('is-active',x===btn));
+  stopLiveProgressStream();
+  syncLiveProgressScope();
   refreshJobs().catch(()=>{});
  }));
  $('analytics-form').addEventListener('submit',e=>runForm(e,async()=>{const data=await api('/api/analytics/calculate',{doc_id:Number(analysisDoc.value),target_column:$('analysis-column').value.trim(),sheet_name:analysisSheet.value.trim()||null,operation:$('analysis-operation').value});$('analysis-result').textContent=`Sonuç: ${number(data.result_value)} ${data.currency_or_unit||''}\nKatkı veren kayıt: ${number(data.row_count)}\n\n`+(data.contributing_cells||[]).map(c=>`${c.file_name} · ${c.sheet_name}!${c.cell_address}: ${c.raw_value}`).join('\n');}));
@@ -4757,7 +4913,7 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  if(backupVerifyForm)backupVerifyForm.addEventListener('submit',e=>runForm(e,async()=>{const mpath=backupManifestEl.value.trim();const data=await api('/api/backup/verify',{manifest_path:mpath});backupResultEl.textContent=`Doğrulama: ${data.valid?'GEÇERLİ':'GEÇERSİZ'}\n${data.message||''}`;}));
 })();
 
-const opsState={timerId:null,inFlight:false,queuedRefresh:false,initialized:false,wasActive:false,lastSuccessAt:null,lastErrorCount:0};
+ const opsState={timerId:null,inFlight:false,queuedRefresh:false,wasActive:false,lastSuccessAt:null,lastErrorCount:0};
 const opsStageLabels={
  discovery:'Klasör keşfi',
  queuing:'Dosyalar kuyruğa ekleniyor',
@@ -4802,7 +4958,7 @@ const opsRunStatusLabels={
 };
 function scheduleArchiveOpsPoll(delayMs){
  if(opsState.timerId){clearTimeout(opsState.timerId);opsState.timerId=null;}
- if(document.hidden||liveStreamState.connected||!canAccessArchive())return;
+ if(document.hidden||liveStreamState.connected||!canAccessArchive()||document.body.dataset.screen!=='archive-ops')return;
  opsState.timerId=setTimeout(()=>{
   if(!document.hidden&&!liveStreamState.connected&&canAccessArchive()){
    const screen=document.body.dataset.screen;
@@ -4823,7 +4979,7 @@ function renderArchiveLiveCard(data){
  const isPausing=Boolean(worker.pause_requested||worker.status==='pausing');
  const isPaused=Boolean((worker.is_paused||worker.status==='paused'||pausedRun)&&!activeRun&&!isPausing);
  const sources=Array.isArray(data?.sources)?data.sources:[];
- const hasQueued=!isPaused&&sources.some(s=>Number(s.pending_count||0)>0||Number(s.processing_count||0)>0);
+ const hasQueued=!isPaused&&(data?.has_queued||sources.some(s=>Number(s.pending_count||0)>0||Number(s.processing_count||0)>0));
  const isRunning=Boolean(activeRun)||hasQueued;
  const run=activeRun||pausedRun||null;
  if(!run||(!isRunning&&!isPaused)){
@@ -5140,8 +5296,7 @@ function renderArchiveLiveCard(data){
   }
  }
 }
-async function refreshArchiveOperations(){
- opsState.initialized=true;
+async function refreshArchiveOperations(signal){
  if(opsState.inFlight){
   opsState.queuedRefresh=true;
   return null;
@@ -5149,7 +5304,7 @@ async function refreshArchiveOperations(){
  opsState.inFlight=true;
  const metaEl=$('ops-refresh-meta');
  try{
-  const data=await api('/api/archive/operations');
+  const data=await api('/api/archive/operations',undefined,undefined,{signal});
   renderArchiveOperations(data);
   opsState.lastErrorCount=0;
   opsState.lastSuccessAt=data.generated_at||new Date().toISOString();
@@ -5198,12 +5353,31 @@ function stopLiveProgressStream(){
   liveStreamState.abortController=null;
  }
  liveStreamState.connected=false;
+ liveStreamState.scope=null;
+}
+function getLiveProgressScope(){
+ switch(document.body.dataset.screen){
+  case 'archive-ops': return 'archive';
+  case 'archive': return 'documents';
+  case 'jobs': return 'jobs';
+  default: return 'summary';
+ }
+}
+function syncLiveProgressScope(){
+ if(document.body.classList.contains('is-booting')||!canAccessArchive()||document.hidden)return;
+ const scope=getLiveProgressScope();
+ if(liveStreamState.scope!==scope)stopLiveProgressStream();
+ startLiveProgressStream().catch(()=>{});
 }
 function handleLiveProgressEvent(ev){
  if(!ev||ev.type!=='progress')return;
  if(ev.archive_ops){
-  renderArchiveOperations(ev.archive_ops);
-  opsState.initialized=true;
+  if(ev.scope==='archive'||ev.scope==='full'){
+   renderArchiveOperations(ev.archive_ops);
+  }else{
+   liveBannerState.opsData=ev.archive_ops;
+   if(document.body.dataset.screen==='archive')renderArchiveLiveCard(ev.archive_ops);
+  }
   opsState.lastErrorCount=0;
   opsState.lastSuccessAt=ev.archive_ops.generated_at||ev.generated_at||new Date().toISOString();
   const metaEl=$('ops-refresh-meta');
@@ -5214,18 +5388,20 @@ function handleLiveProgressEvent(ev){
   const w=ev.archive_ops.worker||{};
   const isPaused=Boolean((w.is_paused||w.status==='paused'||ev.archive_ops.paused_run)&&!ev.archive_ops.active_run&&!w.pause_requested);
   const srcs=Array.isArray(ev.archive_ops.sources)?ev.archive_ops.sources:[];
-  const hasQueued=!isPaused&&srcs.some(s=>Number(s.pending_count||0)>0||Number(s.processing_count||0)>0);
+  const hasQueued=!isPaused&&(ev.archive_ops.has_queued||srcs.some(s=>Number(s.pending_count||0)>0||Number(s.processing_count||0)>0));
   const nowOpsActive=Boolean(ev.archive_ops.active_run)||hasQueued;
-  if(opsState.wasActive&&!nowOpsActive){
+  if(opsState.wasActive&&!nowOpsActive&&['archive','overview','analytics','quality'].includes(document.body.dataset.screen)){
    refresh().catch(()=>{});
   }
   opsState.wasActive=nowOpsActive;
  }
  if(ev.jobs){
-  renderJobsOverview(ev.jobs);
+  if(ev.scope==='jobs'||ev.scope==='full')renderJobsOverview(ev.jobs);
+  else liveBannerState.jobsData=ev.jobs;
   jobsState.wasRunning=Boolean(ev.jobs.is_running||ev.jobs.stop_requested);
  }
- if(ev.catalog){
+ renderLiveActivityBanner();
+ if(ev.catalog&&Object.keys(ev.catalog).length){
   document.querySelectorAll('[data-stat]').forEach(el=>{
    const val=ev.catalog[el.dataset.stat];
    if(val!==undefined)el.textContent=number(val);
@@ -5234,23 +5410,28 @@ function handleLiveProgressEvent(ev){
   if(relCountEl&&ev.catalog.total_relations!==undefined)relCountEl.textContent=number(ev.catalog.total_relations);
   const docKey=`${ev.catalog.total_documents||0}:${ev.catalog.indexed_documents||0}`;
   const nowMs=Date.now();
-  if(liveStreamState.lastDocKey&&liveStreamState.lastDocKey!==docKey&&(nowMs-liveStreamState.lastDocSyncAt)>=1800&&!state.busy){
+  if(document.body.dataset.screen==='archive'&&liveStreamState.lastDocKey&&liveStreamState.lastDocKey!==docKey&&(nowMs-liveStreamState.lastDocSyncAt)>=1800&&!state.busy){
    liveStreamState.lastDocSyncAt=nowMs;
-   api('/api/archive/documents').then(docs=>{state.documents=docs;renderDocuments();}).catch(()=>{});
+   refreshDocuments().catch(()=>{});
   }
   liveStreamState.lastDocKey=docKey;
  }
 }
 async function startLiveProgressStream(){
- if(document.hidden||liveStreamState.abortController||!canAccessArchive())return;
+ if(document.hidden||liveStreamState.abortController||!canAccessArchive()||document.body.classList.contains('is-booting'))return;
  if(liveStreamState.reconnectTimer){clearTimeout(liveStreamState.reconnectTimer);liveStreamState.reconnectTimer=null;}
  const controller=new AbortController();
  liveStreamState.abortController=controller;
+ const scope=getLiveProgressScope();
+ liveStreamState.scope=scope;
  try{
-  const params=new URLSearchParams({doc_limit:String(jobsState.docLimit)});
-  if(jobsState.docFilter&&jobsState.docFilter!=='all')params.set('doc_filter',jobsState.docFilter);
+  const params=new URLSearchParams({scope});
+  if(scope==='jobs'){
+   params.set('doc_limit',String(jobsState.docLimit));
+   if(jobsState.docFilter&&jobsState.docFilter!=='all')params.set('doc_filter',jobsState.docFilter);
+  }
   const resp=await fetch('/api/live/progress/stream?'+params.toString(),{signal:controller.signal});
-  if(!resp.ok||!resp.body)return;
+  if(!resp.ok||!resp.body||controller.signal.aborted)return;
   liveStreamState.connected=true;
   liveStreamState.retryMs=1000;
   if(opsState.timerId){clearTimeout(opsState.timerId);opsState.timerId=null;}
@@ -5260,6 +5441,7 @@ async function startLiveProgressStream(){
   let buf='';
   while(true){
    const {value,done}=await reader.read();
+   if(controller.signal.aborted)return;
    if(value)buf+=decoder.decode(value,{stream:true});
    const lines=buf.split('\n');buf=lines.pop()||'';
    for(const line of lines){
@@ -5274,27 +5456,27 @@ async function startLiveProgressStream(){
  }finally{
   if(liveStreamState.abortController===controller){
    liveStreamState.abortController=null;
-  }
-  liveStreamState.connected=false;
-  if(!document.hidden&&!state.pageUnloading&&canAccessArchive()){
-   scheduleArchiveOpsPoll(opsState.wasActive?1500:5000);
-   scheduleJobsPoll(jobsState.wasRunning?1200:6000);
-   const waitMs=liveStreamState.retryMs;
-   liveStreamState.retryMs=Math.min(10000,Math.round(liveStreamState.retryMs*1.6));
-   liveStreamState.reconnectTimer=setTimeout(()=>{startLiveProgressStream().catch(()=>{});},waitMs);
+   liveStreamState.connected=false;
+   if(!document.hidden&&!state.pageUnloading&&canAccessArchive()){
+    scheduleArchiveOpsPoll(opsState.wasActive?1500:5000);
+    scheduleJobsPoll(jobsState.wasRunning?1200:6000);
+    const waitMs=liveStreamState.retryMs;
+    liveStreamState.retryMs=Math.min(10000,Math.round(liveStreamState.retryMs*1.6));
+    liveStreamState.reconnectTimer=setTimeout(()=>{syncLiveProgressScope();},waitMs);
+   }
   }
  }
 }
 document.addEventListener('visibilitychange',()=>{
  if(document.hidden){
   stopLiveProgressStream();
- }else if(canAccessArchive()){
-  startLiveProgressStream().catch(()=>{});
+ }else if(canAccessArchive()&&!document.body.classList.contains('is-booting')){
+  syncLiveProgressScope();
   const screen=document.body.dataset.screen;
-  if(screen==='archive-ops'||opsState.wasActive){
+  if(screen==='archive-ops'){
    refreshArchiveOperations().catch(()=>{});
   }
-  if(screen==='jobs'||jobsState.wasRunning){
+  if(screen==='jobs'){
    refreshJobs().catch(()=>{});
   }
  }
@@ -5453,7 +5635,7 @@ async function resumeArchiveOperations(){
    syncQdrantVisibility();
   }
  }
- async function refreshHardwareAndCompute(forceRefresh=false){
+ async function refreshHardwareAndCompute(forceRefresh=false,signal){
   if(hardwareState.loading)return hardwareState.data;
   hardwareState.loading=true;
   const scanBtn=$('hw-scan-btn');
@@ -5461,7 +5643,7 @@ async function resumeArchiveOperations(){
   try{
    const data=forceRefresh
     ? await api('/api/system/hardware/scan',{})
-    : await api('/api/system/hardware');
+    : await api('/api/system/hardware',undefined,undefined,{signal});
    renderHardwareAndCompute(data);
    if(forceRefresh)notice('Sistem donanımı yeniden tarandı.');
    return data;
@@ -5512,7 +5694,8 @@ async function resumeArchiveOperations(){
  })();
 
  if(window.matchMedia('(max-width:720px)').matches)document.querySelector('.rail-history').open=false;
- bootstrapApp().catch(()=>{});
+ $('app-splash-retry').addEventListener('click',bootstrapApp);
+ bootstrapApp();
 
 
 let sourceDocumentId=null,sourceRequest=0,activeSourceQuestionCtx=null;
@@ -6897,7 +7080,7 @@ function renderMailAccounts(accounts) {
  });
 }
 
-async function refreshMailAssistant() {
+async function refreshMailAssistant(signal) {
  if (!canAccessArchive()) return;
  const stFilter = $('mail-drafts-status-filter')?.value || 'pending_approval';
  const drAcc = $('mail-drafts-account-filter')?.value || '';
@@ -6909,12 +7092,13 @@ async function refreshMailAssistant() {
  const msgQs = new URLSearchParams({ folder_role: hiFolder, limit: '80' });
  if (hiAcc) msgQs.set('account_id', hiAcc);
 
+ const get = path => api(path,undefined,undefined,{signal});
  const [overview, accounts, drafts, messages, googleCfg] = await Promise.all([
-  api('/api/mail/overview'),
-  api('/api/mail/accounts'),
-  api('/api/mail/drafts?' + draftQs.toString()),
-  mailState.searchResults ? Promise.resolve(mailState.searchResults) : api('/api/mail/messages?' + msgQs.toString()),
-  api('/api/mail/google/oauth/config').catch(() => null)
+  get('/api/mail/overview'),
+  get('/api/mail/accounts'),
+  get('/api/mail/drafts?' + draftQs.toString()),
+  mailState.searchResults ? Promise.resolve(mailState.searchResults) : get('/api/mail/messages?' + msgQs.toString()),
+  get('/api/mail/google/oauth/config').catch(() => null)
  ]);
 
  mailState.overview = overview;

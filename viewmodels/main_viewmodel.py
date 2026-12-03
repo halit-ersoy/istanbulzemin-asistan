@@ -253,6 +253,29 @@ class MainViewModel:
             "catalog": catalog_stats,
         }
 
+    def get_workspace_models(self) -> dict[str, Any]:
+        ollama = self.engine.ollama
+        provider = self.engine.provider
+        inventory = getattr(ollama, "get_startup_model_inventory", None)
+        if callable(inventory):
+            online, models = inventory()
+        else:
+            online, models = ollama.is_available(), ollama.list_local_llm_models()
+        cloud = provider.cloud_readiness() if callable(getattr(provider, "cloud_readiness", None)) else {}
+        return {
+            "active_model": provider.ollama_model,
+            "think_enabled": provider.get_think_enabled(),
+            "deep_model": ollama.llm_model,
+            "deep_think_enabled": bool(getattr(ollama, "deep_think_enabled", False)),
+            "ollama_online": online,
+            "models": models,
+            "cloud_provider": {
+                key: cloud[key] for key in
+                ("ready", "active_backend", "model", "gemini_model", "agy_model", "configured_backend")
+                if key in cloud
+            },
+        }
+
     def get_local_models_state(self) -> dict[str, Any]:
         """Yerel Ollama sohbet modellerini ve aktif model/düşünme ayarını döner."""
         return {

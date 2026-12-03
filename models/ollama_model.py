@@ -528,11 +528,28 @@ class OllamaModel:
     def list_local_llm_models(self) -> list[dict[str, Any]]:
         """Yerel Ollama'da kurulu sohbet/akıl yürütme modellerini (embedding ve bulut hariç) listeler."""
         raw_models = self._fetch_tags(timeout=2.5)
+        return self._describe_local_llm_models(raw_models, probe_context=True)
+
+    def get_startup_model_inventory(self) -> tuple[bool, list[dict[str, Any]]]:
+        raw_models = self._fetch_tags(timeout=1.5)
+        return raw_models is not None, self._describe_local_llm_models(raw_models, probe_context=False)
+
+    def _describe_local_llm_models(
+        self, raw_models: Optional[list[dict[str, Any]]], *, probe_context: bool,
+    ) -> list[dict[str, Any]]:
         if raw_models is None:
             return self.fallback_local_llm_models()
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
-        use_live_show = (not os.getenv("PYTEST_CURRENT_TEST")) or (httpx.post is not _ORIGINAL_HTTPX_POST)
+        use_live_show = probe_context and (
+            not os.getenv("PYTEST_CURRENT_TEST") or httpx.post is not _ORIGINAL_HTTPX_POST
+        )
+        if use_live_show:
+            describe_context = self.get_model_max_context
+        elif probe_context:
+            describe_context = self._resolve_model_max_context_runtime
+        else:
+            describe_context = self.infer_family_max_context
         if raw_models:
             for entry in raw_models:
                 if not isinstance(entry, dict) or not self._is_chat_llm_entry(entry):
@@ -549,9 +566,9 @@ class OllamaModel:
                     try:
                         max_ctx = max(2048, int(entry_ctx))
                     except (TypeError, ValueError):
-                        max_ctx = self.get_model_max_context(name) if use_live_show else self._resolve_model_max_context_runtime(name)
+                        max_ctx = describe_context(name)
                 else:
-                    max_ctx = self.get_model_max_context(name) if use_live_show else self._resolve_model_max_context_runtime(name)
+                    max_ctx = describe_context(name)
                 items.append(
                     {
                         "name": name,
@@ -566,7 +583,10 @@ class OllamaModel:
                     }
                 )
         if self.llm_model and self.llm_model not in seen and "cloud" not in self.llm_model.lower():
-            fallback_ctx = self._resolve_model_max_context_runtime(self.llm_model)
+            fallback_ctx = (
+                self._resolve_model_max_context_runtime(self.llm_model) if probe_context
+                else self.infer_family_max_context(self.llm_model)
+            )
             items.append(
                 {
                     "name": self.llm_model,

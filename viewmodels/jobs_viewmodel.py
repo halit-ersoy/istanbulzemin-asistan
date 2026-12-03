@@ -163,12 +163,14 @@ class JobsViewModel:
         self,
         doc_limit: int = 120,
         doc_filter: Optional[str] = None,
+        summary_only: bool = False,
+        include_models: bool = True,
     ) -> dict[str, Any]:
         """Kuyruk durumunu, canlı ilerlemeyi, aşamaları, belge sırasını ve kalan tahmini süreyi döndürür."""
+        is_running = bool(self._thread and self._thread.is_alive()) or self.worker.is_running
+        if summary_only and not is_running:
+            return {"is_running": False, "stop_requested": False}
         counts = self.engine.catalog.get_job_counts(active_only=True)
-        legacy_count = self.engine.catalog._conn.execute(
-            "SELECT COUNT(*) FROM processing_jobs WHERE status='completed' AND attempt_count=0"
-        ).fetchone()[0]
         pending = counts.get("pending", 0)
         running = counts.get("running", 0)
         completed = counts.get("completed", 0)
@@ -177,7 +179,6 @@ class JobsViewModel:
         total = pending + running + completed + failed + skipped
 
         progress_percent = round((completed / total * 100), 1) if total > 0 else 0.0
-        is_running = bool(self._thread and self._thread.is_alive()) or self.worker.is_running
         live_status: dict[str, Any] = (
             self.worker.get_live_status()
             if hasattr(self.worker, "get_live_status")
@@ -190,6 +191,24 @@ class JobsViewModel:
                 or live_status.get("stop_requested")
             )
         )
+        if summary_only:
+            current_job = live_status.get("current_job") or {}
+            return {
+                "is_running": is_running,
+                "stop_requested": stop_requested,
+                "total_jobs": total,
+                "pending_count": pending,
+                "completed_count": completed,
+                "failed_count": failed,
+                "progress_percent": progress_percent,
+                "live_status": {
+                    "phase_label": live_status.get("phase_label"),
+                    "current_job": {key: current_job[key] for key in ("id", "stage", "file_name") if key in current_job},
+                },
+            }
+        legacy_count = self.engine.catalog._conn.execute(
+            "SELECT COUNT(*) FROM processing_jobs WHERE status='completed' AND attempt_count=0"
+        ).fetchone()[0]
 
         # Çalışırken canlı hızı, bitince son döngü hızını kullan; ölçüm yoksa açıkça belirt
         queue_by_type = self.engine.catalog.get_job_counts_by_type(active_only=True)
@@ -336,7 +355,7 @@ class JobsViewModel:
             "stop_requested": stop_requested,
             "deep_model": self.engine.ollama.llm_model,
             "deep_think_enabled": bool(getattr(self.engine.ollama, "deep_think_enabled", False)),
-            "local_models": self.engine.ollama.list_local_llm_models(),
+            **({"local_models": self.engine.ollama.list_local_llm_models()} if include_models else {}),
             "skipped_count": skipped,
             "last_error": self.last_error,
             "last_stop_message": self.last_stop_message,
