@@ -170,10 +170,11 @@ def test_worker_pins_lan_http_to_private_dns_result(monkeypatch):
     import pytest
 
     monkeypatch.setattr(shared_model_worker.socket, "getaddrinfo", lambda *a, **kw: [
+        (23, 1, 6, "", ("fe80::1", 80, 0, 18)),
         (2, 1, 6, "", ("192.168.2.143", 80)),
     ])
-    assert shared_model_worker._pin_lan_http("http://Yakup/api/models/shared/offers") == (
-        "http://192.168.2.143:80/api/models/shared/offers", "Yakup",
+    assert shared_model_worker._pin_lan_http("http://Yakup.local/api/models/shared/offers") == (
+        "http://192.168.2.143:80/api/models/shared/offers", "Yakup.local",
     )
     monkeypatch.setattr(shared_model_worker.socket, "getaddrinfo", lambda *a, **kw: [
         (2, 1, 6, "", ("8.8.8.8", 80)),

@@ -49,11 +49,10 @@ def _pin_lan_http(url):
         address = ipaddress.ip_address(result[4][0].split("%", 1)[0])
         if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
             address = address.ipv4_mapped
-        if not address.is_loopback and not any(address in network for network in PRIVATE_NETWORKS):
-            raise PermissionError("HTTP paylaşımı yalnız yerel ağ adresleriyle çalışır.")
-        approved.append(address)
+        if address.is_loopback or any(address in network for network in PRIVATE_NETWORKS):
+            approved.append(address)
     if not approved:
-        raise OSError("Yerel sunucu adresi çözülemedi.")
+        raise PermissionError("HTTP paylaşımı yalnız yerel ağ adresleriyle çalışır.")
     address = min(approved, key=lambda value: value.version)
     authority = f"[{address}]:{port}" if address.version == 6 else f"{address}:{port}"
     return urlunsplit(parsed._replace(netloc=authority)), parsed.netloc
