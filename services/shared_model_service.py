@@ -134,15 +134,22 @@ class SharedModelService:
                 raise PermissionError("Paylaşım anahtarı geçersiz.")
             return {"share_id": offer.id if offer.claimed else None}
 
-    def withdraw_offer(self, code: str, token: str):
+    def withdraw_offer(self, code: str, token: str, *, disconnect: bool = False):
         normalized = code.strip().replace("-", "").upper()
         with self._changed:
             self._prune_offers()
             offer = self._offers.get(normalized)
             if offer and not hmac.compare_digest(offer.digest, _digest(token)):
                 raise PermissionError("Paylaşım anahtarı geçersiz.")
-            if offer and not offer.claimed:
+            if offer and (not offer.claimed or disconnect):
+                if offer.claimed:
+                    self.revoke(offer.id)
                 self._offers.pop(normalized)
+
+    def disconnect(self, share_id: str, token: str):
+        with self._changed:
+            self._check_worker(share_id, token)
+            self.revoke(share_id)
 
     def revoke(self, share_id: str):
         with self._changed:

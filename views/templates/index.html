@@ -704,7 +704,12 @@
     <h2 id="model-manager-title">Model Yönetimi</h2>
     <button id="model-manager-close" type="button" class="icon-btn" aria-label="Model yönetimini kapat"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
   </header>
+  <nav id="model-manager-nav" class="model-manager-nav" aria-label="Model yönetimi bölümleri" hidden>
+    <button id="model-manager-settings-view" type="button" aria-controls="model-settings-content" aria-pressed="true">Ayarlar</button>
+    <button id="model-manager-sharing-view" type="button" aria-controls="shared-models-card" aria-pressed="false">Model paylaşımı</button>
+  </nav>
   <div class="management-content">
+    <div id="model-settings-content">
     <section class="cloud-manager-card" aria-labelledby="cloud-manager-title">
       <div class="cloud-manager-head">
         <div>
@@ -837,26 +842,6 @@
       </div>
       <p id="voice-models-feedback" class="muted small cloud-mgr-feedback" role="status" aria-live="polite" hidden></p>
     </section>
-    <section id="shared-models-card" class="cloud-manager-card" aria-labelledby="shared-models-title" hidden>
-      <div class="card-heading">
-        <div><h3 id="shared-models-title">Model Paylaşımı</h3><p class="muted small">Sunucu belge aramasını yapar. Seçtiğiniz bilgisayar sohbet yanıtını üretir.</p></div>
-        <button type="button" id="shared-model-refresh" class="button secondary small-cta">Yenile</button>
-      </div>
-      <form id="shared-model-form">
-        <h4>Bu bilgisayardan paylaş</h4>
-        <p class="muted small">Windows uygulamasını modelin kurulu olduğu bilgisayarda açın. Ollama çalışırken modeli seçip Paylaş’a tıklayın.</p>
-        <button type="button" id="shared-model-download" class="button secondary small-cta">Windows paylaşım uygulamasını indir</button>
-        <h4>Sunucuya bağla</h4>
-        <p class="muted small">Bilgisayarda görünen kodu girin. Bağlanan model, oturum açan kullanıcıların sohbet menüsünde görünür.</p>
-        <div class="inline-form">
-          <label class="sr-only" for="shared-model-code">Eşleştirme kodu</label>
-          <input id="shared-model-code" name="code" maxlength="18" placeholder="XXXX-XXXX-XXXX" autocomplete="off" required>
-          <button class="button small-cta" type="submit">Bağlan</button>
-        </div>
-      </form>
-      <p id="shared-model-feedback" class="muted small" role="status"></p>
-      <div id="shared-model-list" class="shared-model-list"></div>
-    </section>
     <section class="management-local-models" aria-labelledby="local-models-title">
       <h3 id="local-models-title">Yerel modeller</h3>
       <form id="hf-model-pull-form" class="model-pull-form">
@@ -878,6 +863,48 @@
       </div>
       <div id="installed-models-list" class="installed-models-list" aria-live="polite">
         <p class="muted small">Modeller yükleniyor…</p>
+      </div>
+    </section>
+    </div>
+    <section id="shared-models-card" class="model-sharing-panel" aria-label="Model paylaşımı" hidden>
+      <div id="local-sharing-panel" hidden>
+        <h3>Bu bilgisayardan paylaş</h3>
+        <p class="muted small">Yerel Ollama modelinizi seçin. Asistan çalıştığı sürece paylaşım arka planda devam eder.</p>
+        <form id="local-share-form" class="model-sharing-form">
+          <label for="local-share-model">Paylaşılacak model</label>
+          <div class="model-sharing-controls">
+            <select id="local-share-model" name="model" required disabled><option value="">Modeller yükleniyor…</option></select>
+            <button id="local-share-start" class="button" type="submit" disabled>Paylaş</button>
+            <button id="local-share-stop" class="button secondary" type="button" hidden>Durdur</button>
+          </div>
+          <button id="local-share-refresh" class="text-button" type="button">Model listesini yenile</button>
+        </form>
+        <p id="local-share-feedback" class="muted small" role="status"></p>
+        <div id="local-share-code-row" class="model-sharing-code" hidden>
+          <label for="local-share-code">Eşleştirme kodu</label>
+          <div class="model-sharing-controls">
+            <input id="local-share-code" readonly>
+            <button id="local-share-copy" class="button secondary" type="button">Kopyala</button>
+          </div>
+          <a id="local-share-server" class="text-button" target="_blank" rel="noopener">Sunucuda Model Paylaşımı’nı aç</a>
+        </div>
+      </div>
+      <div id="server-sharing-panel" hidden>
+        <h3>Paylaşılan modeli bağla</h3>
+        <p class="muted small">Modelin kurulu olduğu bilgisayarda yerel Asistan’ı açın ve Model Paylaşımı’ndan aldığınız kodu girin.</p>
+        <form id="shared-model-form" class="model-sharing-form">
+          <label for="shared-model-code">Eşleştirme kodu</label>
+          <div class="model-sharing-controls">
+            <input id="shared-model-code" name="code" maxlength="18" placeholder="XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" required>
+            <button class="button" type="submit">Bağlan</button>
+          </div>
+        </form>
+        <p id="shared-model-feedback" class="muted small" role="status"></p>
+        <div class="model-sharing-list-head">
+          <h4>Bağlanan modeller</h4>
+          <button type="button" id="shared-model-refresh" class="text-button">Listeyi yenile</button>
+        </div>
+        <div id="shared-model-list" class="shared-model-list"></div>
       </div>
     </section>
   </div>

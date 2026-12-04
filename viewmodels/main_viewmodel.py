@@ -465,6 +465,8 @@ class MainViewModel:
 
     def close(self) -> None:
         self._closed = True
+        if getattr(self, "local_model_sharing", None) is not None:
+            self.local_model_sharing.stop()
         try:
             from services.profile_switch_service import unregister_profile_switch_listener
             unregister_profile_switch_listener(self)

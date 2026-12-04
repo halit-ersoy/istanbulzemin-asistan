@@ -7,7 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from urllib.error import HTTPError
 
+from services import local_model_sharing
 from tests.test_auth_and_permissions import _build_env
 from views.static import shared_model_worker
 
@@ -181,3 +183,59 @@ def test_worker_pins_lan_http_to_private_dns_result(monkeypatch):
     ])
     with pytest.raises(PermissionError):
         shared_model_worker._pin_lan_http("http://not-local.example/api/models/shared/offers")
+
+
+def test_workstation_app_shares_model_in_background(tmp_path, monkeypatch):
+    monkeypatch.setenv("ISTANBULZEMIN_ALLOWED_HOSTS", "yakup.local")
+    monkeypatch.setenv("ISTANBULZEMIN_SHARED_MODEL_SERVER_URL", "http://yakup.local")
+    model = "qwen3.5:4b"
+    monkeypatch.setattr(shared_model_worker, "local_models", lambda: ["nomic-embed-text", model])
+    vm, app, _ = _build_env(tmp_path)
+    login = {"email": "admin@istanbulzemin.com", "password": "12345678"}
+    sharing = "/api/models/local/share"
+
+    def wait_for(client, expected):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status = client.get(sharing).json()
+            if status["state"] in {expected, "error"}:
+                assert status["state"] == expected, status
+                return status
+            time.sleep(0.05)
+        raise AssertionError(f"Paylaşım {expected} durumuna geçmedi.")
+
+    try:
+        with (
+            TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as local,
+            TestClient(app, base_url="http://yakup.local", client=("192.168.2.20", 50000)) as office,
+            TestClient(app, base_url="http://127.0.0.1", client=("192.168.2.20", 50001)) as lan,
+        ):
+            def exchange(url, body, token=None):
+                headers = {"Authorization": f"Bearer {token}"} if token else {}
+                reply = office.post(url, json=body, headers=headers)
+                if not reply.is_success:
+                    raise HTTPError(url, reply.status_code, reply.text, None, None)
+                return reply.json()
+
+            monkeypatch.setattr(local_model_sharing, "_exchange", exchange)
+            assert local.get(sharing).status_code == 401
+            for client in (local, office, lan):
+                assert client.post("/api/auth/login", json=login).status_code == 200
+            assert local.get(sharing + "?include_models=true").json()["models"] == [model]
+            assert office.post(sharing, json={"model": model}).status_code == 403
+            assert lan.post(sharing, json={"model": model}).status_code == 403
+            assert local.post(sharing, json={"model": model}).status_code == 202
+            pending = wait_for(local, "waiting")
+            assert pending["server"] == "http://yakup.local"
+            assert "token" not in pending
+            assert local.post(sharing, json={"model": model}).status_code == 409
+            share = office.post("/api/models/shared/claim", json={"code": pending["code"]})
+            assert share.status_code == 200
+            assert "code" not in wait_for(local, "connected")
+            assert office.post(f"/api/models/shared/{share.json()['id']}/disconnect", json={}).status_code == 401
+            assert office.get("/api/models/shared").json()[0]["online"]
+            assert local.delete(sharing).status_code == 200
+            wait_for(local, "idle")
+            assert office.get("/api/models/shared").json() == []
+    finally:
+        vm.close()

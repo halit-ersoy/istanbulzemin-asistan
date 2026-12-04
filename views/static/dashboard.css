@@ -6750,6 +6750,67 @@ dialog.management-dialog::backdrop { background: #000a; backdrop-filter: blur(5p
   background: transparent;
   box-shadow: none;
 }
+#model-manager-dialog {
+  width: min(780px, calc(100vw - 24px));
+  height: fit-content;
+  min-height: 0;
+  margin: auto;
+}
+#model-manager-dialog .management-content {
+  padding-block: 14px 22px;
+  scrollbar-width: thin;
+}
+.model-manager-nav {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  padding: 2px var(--management-padding) 10px;
+  border-bottom: 1px solid var(--management-line);
+}
+.model-manager-nav button {
+  padding: 8px 14px;
+  min-height: 36px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.model-manager-nav button:is(:hover, [aria-pressed="true"]) {
+  background: var(--management-active);
+  color: var(--ink);
+}
+.model-sharing-panel h3,
+.model-sharing-panel h4,
+.model-sharing-panel p { margin: 0; }
+.model-sharing-panel h3 { margin-bottom: 6px; }
+.model-sharing-form { margin-top: 16px; }
+.model-sharing-form label,
+.model-sharing-code label { display: block; margin-bottom: 6px; }
+.model-sharing-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.model-sharing-controls :is(input, select) { width: 100%; }
+.model-sharing-panel .text-button { min-height: 32px; }
+.model-sharing-panel p[role="status"]:not(:empty) { margin-top: 10px; }
+.model-sharing-code,
+.model-sharing-list-head {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--management-line);
+}
+.model-sharing-code a { display: inline-block; margin-top: 10px; }
+.model-sharing-list-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
 .shared-model-list {
   display: grid;
   gap: 8px;
@@ -6766,7 +6827,8 @@ dialog.management-dialog::backdrop { background: #000a; backdrop-filter: blur(5p
 #shared-models-card h4 {
   margin: 6px 0;
 }
-#shared-model-code {
+#shared-model-code,
+#local-share-code {
   font-family: ui-monospace, monospace;
   text-transform: uppercase;
 }

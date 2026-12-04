@@ -143,6 +143,10 @@ class SharedModelCode(BaseModel):
     code: str = Field(min_length=12, max_length=18)
 
 
+class SharedModelWithdrawal(SharedModelCode):
+    disconnect: bool = False
+
+
 class SharedModelEvent(BaseModel):
     type: Literal["token", "thinking", "error"]
     delta: str = Field(default="", max_length=8000)
@@ -754,9 +758,12 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     )
     app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
     app.add_middleware(_LocalAccessSecurityMiddleware)
+    from services.local_model_sharing import LocalModelSharing, available_models, sharing_server
     from services.shared_model_service import MODEL_PREFIX, SharedModelService
 
     shared_models = SharedModelService(main_vm.engine.catalog)
+    local_model_sharing = LocalModelSharing()
+    main_vm.local_model_sharing = local_model_sharing
     main_vm.query_vm.assistant_service.shared_model_service = shared_models
 
     def _cookie_secure(request: Request) -> bool:
@@ -1272,9 +1279,17 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/models/shared/offers/withdraw")
-    def withdraw_shared_model_offer(req: SharedModelCode, request: Request) -> dict[str, bool]:
+    def withdraw_shared_model_offer(req: SharedModelWithdrawal, request: Request) -> dict[str, bool]:
         try:
-            shared_models.withdraw_offer(req.code, _shared_worker_token(request))
+            shared_models.withdraw_offer(req.code, _shared_worker_token(request), disconnect=req.disconnect)
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        return {"ok": True}
+
+    @app.post("/api/models/shared/{share_id}/disconnect")
+    def disconnect_shared_model(share_id: str, request: Request) -> dict[str, bool]:
+        try:
+            shared_models.disconnect(share_id, _shared_worker_token(request))
         except PermissionError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         return {"ok": True}
@@ -1308,6 +1323,43 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         except PermissionError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         return {"accepted": accepted}
+
+    def _require_workstation(request: Request) -> None:
+        loopback = {"127.0.0.1", "localhost", "::1"}
+        if request.url.hostname not in loopback or request.client is None or request.client.host not in loopback:
+            raise HTTPException(status_code=403, detail="Paylaşımı modelin kurulu olduğu bilgisayarda, yerel Asistan ekranından başlatın.")
+        _require_admin(request)
+
+    @app.get("/api/models/local/share")
+    def get_local_model_share(request: Request, include_models: bool = False) -> JSONResponse:
+        _require_workstation(request)
+        payload = local_model_sharing.status()
+        if include_models:
+            try:
+                payload["server"] = sharing_server()
+                payload["models"] = available_models()
+            except OSError:
+                payload["models"] = []
+                payload["model_error"] = "Ollama’ya ulaşılamadı. Ollama’yı açıp listeyi yenileyin."
+            except ValueError as exc:
+                payload["models"] = []
+                payload["model_error"] = str(exc)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/models/local/share", status_code=202)
+    def start_local_model_share(req: SharedModelPoll, request: Request) -> dict[str, Any]:
+        _require_workstation(request)
+        try:
+            return local_model_sharing.start(req.model)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete("/api/models/local/share")
+    def stop_local_model_share(request: Request) -> dict[str, Any]:
+        _require_workstation(request)
+        return local_model_sharing.stop()
 
     @app.get("/api/models/local")
     def get_local_models() -> dict[str, Any]:

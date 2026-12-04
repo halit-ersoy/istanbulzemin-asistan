@@ -1200,9 +1200,25 @@ async function openModelManager(options={}){
  }
  const dlg=$('model-manager-dialog');
  if(!dlg)return;
+ const sharing=options?.focusSection==='shared-models'&&canManageSharedModels();
+ $('model-manager-nav').hidden=!canManageSharedModels();
+ $('model-settings-content').hidden=sharing;
+ $('shared-models-card').hidden=!sharing;
+ $('model-manager-settings-view').setAttribute('aria-pressed',String(!sharing));
+ $('model-manager-sharing-view').setAttribute('aria-pressed',String(sharing));
  if(!dlg.open){
   dlg.showModal();
-  dlg.querySelector('.management-content').scrollTop=0;
+ }
+ dlg.querySelector('.management-content').scrollTop=0;
+ clearTimeout(localShareTimer);
+ const visit=++localShareVisit;
+ if(sharing){
+  const local=isWorkstationView();
+  $('local-sharing-panel').hidden=!local;
+  $('server-sharing-panel').hidden=local;
+  if(local)refreshLocalSharing(true,visit);
+  else refreshSharedModels().catch(showSharedModelError);
+  return;
  }
  setCloudFeedback('');
  setMailModelSettingsFeedback('');
@@ -1214,21 +1230,15 @@ async function openModelManager(options={}){
  const mailCard=$('mail-model-settings-card');
  if(mailCard)mailCard.classList.toggle('is-highlighted',options?.focusSection==='mail-draft-model');
  const voiceCard=$('voice-model-settings-card');
- const sharedCard=$('shared-models-card');
- if(sharedCard)sharedCard.hidden=!canManageSharedModels();
- if(options?.focusSection==='shared-models'&&sharedCard&&!sharedCard.hidden){
-  sharedCard.scrollIntoView({block:'start'});
-  refreshSharedModels().catch(showSharedModelError);
- }
  if(voiceCard)voiceCard.classList.toggle('is-highlighted',options?.focusSection==='voice-models');
  try{
   await Promise.all([
    refreshLocalModelsList(),
    refreshCloudModelsSettings({probe:true}),
    loadMailDraftModelPreference().catch(()=>null),
-   canManageSharedModels()&&options?.focusSection!=='shared-models'?refreshSharedModels().catch(()=>null):Promise.resolve(null),
    typeof refreshVoiceModelsStatus==='function'?refreshVoiceModelsStatus().catch(()=>null):Promise.resolve(null)
   ]);
+  if(!dlg.open||visit!==localShareVisit)return;
   const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if(options?.focusSection==='mail-draft-model'){
    mailCard?.scrollIntoView({behavior:reduced?'instant':'smooth',block:'center'});
@@ -1240,38 +1250,98 @@ async function openModelManager(options={}){
  }catch(err){notice(err.message,true);}
 }
 function canManageSharedModels(){
- return Boolean(state.auth?.auth_enforced&&isAdminUser());
+ return state.auth?.auth_enforced?isAdminUser():isWorkstationView();
+}
+function isWorkstationView(){
+ return ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
+}
+function openSharedModelLink(){
+ const url=new URL(location.href);
+ if(!url.searchParams.has('model-sharing'))return;
+ if(state.auth?.auth_enforced&&!state.auth.authenticated){
+  openAuthDialog('Modeli bağlamak için yönetici hesabınızla giriş yapın.');
+  return;
+ }
+ url.searchParams.delete('model-sharing');
+ history.replaceState(history.state,'',url);
+ if(canManageSharedModels())openModelManager({focusSection:'shared-models'});
+ else notice('Model paylaşımı için yönetici yetkisi gerekiyor.',true);
 }
 function showSharedModelError(error){
  $('shared-model-feedback').textContent=error.message;
 }
-async function downloadSharedModelLauncher(event){
- const button=event.currentTarget;
- button.disabled=true;
- $('shared-model-feedback').textContent='Windows uygulaması hazırlanıyor…';
+const localSharePath='/api/models/local/share';
+let localShareVisit=0,localShareTimer=0,localShareChange=null,localShareRevision=0;
+const localShareMessages={
+ starting:'Sunucudan eşleştirme kodu alınıyor…',
+ waiting:'Kodu sunucuya girin. Kod 5 dakika geçerlidir.',
+ connected:'Model bağlı. Paylaşım arka planda sürüyor.',
+ reconnecting:'Sunucu bağlantısı yeniden kuruluyor…',
+ stopping:'Paylaşım durduruluyor…'
+};
+function renderLocalSharing(data){
+ const select=$('local-share-model');
+ if(Array.isArray(data.models)){
+  const preferred=data.model||select.value;
+  select.replaceChildren(...data.models.map(model=>new Option(model,model)));
+  if(!data.models.length)select.add(new Option('Ollama modeli bulunamadı',''));
+  if(data.models.includes(preferred))select.value=preferred;
+  $('local-share-feedback').dataset.modelError=data.model_error||'';
+ }
+ if(data.model&&Array.from(select.options).some(option=>option.value===data.model))select.value=data.model;
+ const active=Boolean(localShareMessages[data.state]);
+ select.disabled=active||!select.value;
+ $('local-share-start').disabled=select.disabled;
+ $('local-share-start').hidden=active;
+ $('local-share-stop').hidden=!active;
+ $('local-share-stop').disabled=data.state==='stopping';
+ $('local-share-feedback').textContent=data.message||localShareMessages[data.state]||$('local-share-feedback').dataset.modelError||'';
+ $('local-share-code-row').hidden=data.state!=='waiting';
+ $('local-share-code').value=data.code||'';
+ if(data.state==='waiting'){
+  const url=new URL(data.server);
+  url.searchParams.set('model-sharing','');
+  $('local-share-server').href=url.href;
+ }
+}
+async function refreshLocalSharing(includeModels=false,visit=localShareVisit){
+ if(visit!==localShareVisit||!$('model-manager-dialog').open||$('shared-models-card').hidden)return;
+ clearTimeout(localShareTimer);
+ if(localShareChange)return;
  try{
-  const response=await fetch('/api/models/shared/windows-launcher',{cache:'no-store'});
-  if(response.status===404||response.status===405){
-   throw new Error('İndirme adresi çalışan sunucuda bulunamadı. Sunucuyu yeni sürümle başlatıp sayfayı yenileyin.');
-  }
-  if(!response.ok){
-   const data=await response.json().catch(()=>null);
-   throw new Error(typeof data?.detail==='string'?data.detail:'Windows uygulaması indirilemedi.');
-  }
-  const file=await response.blob();
-  const header=new Uint8Array(await file.slice(0,2).arrayBuffer());
-  if(header[0]!==0x4d||header[1]!==0x5a)throw new Error('Sunucu geçerli bir Windows uygulaması döndürmedi.');
-  const link=document.createElement('a');
-  const url=URL.createObjectURL(file);
-  link.href=url;
-  link.download='Istanbulzemin-Model-Paylas.exe';
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(()=>URL.revokeObjectURL(url),30000);
-  $('shared-model-feedback').textContent='';
- }catch(error){showSharedModelError(error);}
- finally{button.disabled=false;}
+  const revision=localShareRevision;
+  const data=await api(localSharePath+(includeModels?'?include_models=true':''));
+  if(visit!==localShareVisit||!$('model-manager-dialog').open||localShareRevision!==revision)return;
+  renderLocalSharing(data);
+  if(localShareMessages[data.state])localShareTimer=setTimeout(()=>refreshLocalSharing(false,visit),1000);
+ }catch(error){
+  if(visit!==localShareVisit||!$('model-manager-dialog').open)return;
+  $('local-share-feedback').textContent=error.message;
+  if(!error.status||error.status>=500)localShareTimer=setTimeout(()=>refreshLocalSharing(includeModels,visit),3000);
+ }
+}
+async function changeLocalSharing(model){
+ if(localShareChange)return;
+ const button=$(model?'local-share-start':'local-share-stop');
+ button.disabled=true;
+ const task=api(localSharePath,model?{model}:undefined,model?'POST':'DELETE');
+ localShareChange=task;
+ localShareRevision++;
+ clearTimeout(localShareTimer);
+ try{
+  const data=await task;
+  renderLocalSharing(data);
+ }catch(error){
+  $('local-share-feedback').textContent=error.message;
+  button.disabled=false;
+  return;
+ }finally{localShareChange=null;}
+ refreshLocalSharing();
+}
+async function copyLocalShareCode(){
+ const code=$('local-share-code');
+ try{await navigator.clipboard.writeText(code.value);}
+ catch{code.focus();code.select();}
 }
 async function refreshSharedModels(){
  const models=await api('/api/models/shared');
@@ -1280,6 +1350,12 @@ async function refreshSharedModels(){
  const host=$('shared-model-list');
  if(!host||!canManageSharedModels())return;
  host.replaceChildren();
+ if(!models.length){
+  const empty=document.createElement('p');
+  empty.className='muted small';
+  empty.textContent='Henüz bağlı model yok.';
+  host.append(empty);
+ }
  models.forEach(model=>{
   const row=document.createElement('div');
   row.className='shared-model-row';
@@ -1743,6 +1819,7 @@ async function handleAuthLoginSubmit(event){
   if(pwEl)pwEl.value='';
   closeAuthDialog();
   await switchAccountCleanly({forceView:'research'});
+  openSharedModelLink();
   notice(`Hoş geldiniz, ${(data.user&&data.user.full_name)||email}.`);
  }catch(error){
   if(errEl){
@@ -2117,6 +2194,7 @@ async function bootstrapApp(){
   ]);
   dismissAppSplash();
   syncLiveProgressScope();
+  openSharedModelLink();
  }catch(error){
   const timedOut=signal.aborted;
   controller.abort();
@@ -5038,7 +5116,21 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  if(jobsThinkTgl)jobsThinkTgl.addEventListener('change',()=>applyJobsModelSettings({thinkEnabled:jobsThinkTgl.checked}));
  document.querySelectorAll('[data-open-model-manager]').forEach(b=>b.addEventListener('click',()=>{closeModelPicker();openModelManager({focusSection:b.dataset.modelSection});}));
  $('shared-model-form').addEventListener('submit',connectSharedModel);
- $('shared-model-download').addEventListener('click',downloadSharedModelLauncher);
+ $('model-manager-settings-view').addEventListener('click',()=>openModelManager());
+ $('model-manager-sharing-view').addEventListener('click',()=>openModelManager({focusSection:'shared-models'}));
+ $('model-manager-dialog').addEventListener('close',()=>{
+  if($('model-manager-dialog').open)return;
+  localShareVisit++;
+  clearTimeout(localShareTimer);
+ });
+ $('local-share-form').addEventListener('submit',event=>{
+  event.preventDefault();
+  const model=$('local-share-model').value;
+  if(model)changeLocalSharing(model);
+ });
+ $('local-share-stop').addEventListener('click',()=>changeLocalSharing());
+ $('local-share-refresh').addEventListener('click',()=>refreshLocalSharing(true));
+ $('local-share-copy').addEventListener('click',copyLocalShareCode);
  $('shared-model-refresh').addEventListener('click',()=>refreshSharedModels().catch(showSharedModelError));
  const modelMgrClose=$('model-manager-close'),modelMgrRefresh=$('model-manager-refresh-btn'),hfPullForm=$('hf-model-pull-form'),hfPullCancel=$('hf-model-pull-cancel-btn');
  const cloudForm=$('cloud-settings-form'),cloudClearKey=$('cloud-clear-key-btn'),cloudInstallCli=$('cloud-install-cli-btn'),cloudTestBtn=$('cloud-test-btn');
