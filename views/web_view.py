@@ -13,8 +13,11 @@ import json
 import os
 import secrets
 import socket
+import subprocess
+import tempfile
 import threading
 import zipfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -27,6 +30,37 @@ from typing import Literal
 from urllib.parse import unquote, urlsplit
 
 from viewmodels.main_viewmodel import MainViewModel
+
+
+def _build_shared_worker_bundle(server: str) -> bytes:
+    root = Path(__file__).resolve().parent
+    bundle = io.BytesIO()
+    bundle.write(b"#!/usr/bin/env python3\n")
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(root / "static" / "shared_model_worker.py", "shared_model_worker.py")
+        archive.write(root.parent / "scripts" / "shared_model_window.py", "shared_model_window.py")
+        archive.writestr("__main__.py", f"from shared_model_window import main\nmain({server!r})\n")
+    return bundle.getvalue()
+
+
+@lru_cache(maxsize=8)
+def _build_shared_windows_launcher(server: str, compiler: str) -> bytes:
+    root = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory(prefix="iz_shared_window_") as folder:
+        directory = Path(folder)
+        package = directory / "model_share.pyw"
+        app = directory / "Istanbulzemin-Model-Paylas.exe"
+        package.write_bytes(_build_shared_worker_bundle(server))
+        subprocess.run(
+            [compiler, "/nologo", "/target:winexe", "/reference:System.Windows.Forms.dll",
+             f"/resource:{package},ModelPaylas", f"/out:{app}",
+             str(root.parent / "scripts" / "shared_model_launcher.cs")],
+            timeout=20,
+            check=True,
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return app.read_bytes()
 
 
 class ScanRequest(BaseModel):
@@ -1157,16 +1191,29 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         _require_user(request)
         _require_shared_https(request)
         server = f"https://{request.url.netloc}"
-        root = Path(__file__).parent
-        bundle = io.BytesIO()
-        bundle.write(b"#!/usr/bin/env python3\n")
-        with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.write(root / "static" / "shared_model_worker.py", "shared_model_worker.py")
-            archive.write(root.parent / "scripts" / "shared_model_window.py", "shared_model_window.py")
-            archive.writestr("__main__.py", f"from shared_model_window import main\nmain({server!r})\n")
         return Response(
-            content=bundle.getvalue(), media_type="application/octet-stream",
+            content=_build_shared_worker_bundle(server), media_type="application/octet-stream",
             headers={"Content-Disposition": 'attachment; filename="Istanbulzemin-Model-Paylas.pyw"',
+                     "Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/models/shared/windows-launcher")
+    def download_shared_model_launcher(request: Request) -> Response:
+        _require_admin(request)
+        _require_shared_https(request)
+        windows = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        compilers = (windows / "Microsoft.NET" / arch / "v4.0.30319" / "csc.exe"
+                     for arch in ("Framework64", "Framework"))
+        compiler = next((path for path in compilers if path.is_file()), None)
+        if compiler is None:
+            raise HTTPException(status_code=503, detail="Windows başlatıcısı bu sunucuda hazırlanamadı.")
+        try:
+            content = _build_shared_windows_launcher(f"https://{request.url.netloc}", str(compiler))
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HTTPException(status_code=503, detail="Windows başlatıcısı hazırlanamadı.") from exc
+        return Response(
+            content=content, media_type="application/octet-stream",
+            headers={"Content-Disposition": 'attachment; filename="Istanbulzemin-Model-Paylas.exe"',
                      "Cache-Control": "no-store"},
         )
 

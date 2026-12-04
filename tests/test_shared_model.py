@@ -1,8 +1,10 @@
 import json
 import io
+import os
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -103,6 +105,12 @@ def test_workstation_starts_pairing_and_admin_claims_code_once(tmp_path):
             with zipfile.ZipFile(io.BytesIO(bundle.content)) as archive:
                 assert set(archive.namelist()) == {"__main__.py", "shared_model_window.py", "shared_model_worker.py"}
                 assert b"https://testserver" in archive.read("__main__.py")
+            compiler = Path(os.environ.get("SystemRoot", "C:/Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+            if compiler.is_file():
+                launcher = admin.get(base + "/windows-launcher")
+                assert launcher.status_code == 200
+                assert launcher.content.startswith(b"MZ")
+                assert b"PK" in launcher.content
             linked = admin.post(base + "/claim", json=code).json()
             assert "token" not in linked
             assert linked["model"] == "qwen3:8b"
