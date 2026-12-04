@@ -12,6 +12,7 @@ const state = {
  deepModel: '',
  deepThinkEnabled: false,
  localModels: [],
+ sharedModels: [],
  chatSessions: [],
  orgProfiles: [],
  activeTaskId: null,
@@ -477,16 +478,17 @@ function getActiveModelSummary(){
   };
  }
  const localName=selectedVal||state.activeModel||'Yerel model';
+ const shared=state.sharedModels.find(model=>model.choice===selectedVal);
  const thinkOn=Boolean(state.chatThinkPreference ?? state.thinkEnabled);
  return {
   isCloud:false,
   backend:'ollama',
   parsed:null,
-  brand:'Yerel',
-  variant:localName,
+  brand:shared?'Paylaşılan':'Yerel',
+  variant:shared?.label||localName,
   thinkPill:thinkOn?'Düşünme':'',
   thinkCurrent:thinkOn?'Açık · Derin düşünme':'Kapalı · Hızlı',
-  badgeText:`Yerel · ${localName}`
+  badgeText:shared?`Paylaşılan · ${shared.label}`:`Yerel · ${localName}`
  };
 }
 function updateStudioModelDisplay(){
@@ -766,6 +768,26 @@ function renderModelPickerPopover(){
   });
  }
 
+ if(state.sharedModels.length){
+  const heading=document.createElement('div');
+  heading.className='model-picker-section-label';
+  heading.textContent='Paylaşılan Modeller';
+  listEl.append(heading);
+  state.sharedModels.forEach(model=>{
+   listEl.append(makeOptionRow({
+    title:model.label,
+    sub:model.model+(model.online?' · Bağlı':' · Çevrimdışı'),
+    active:selectedVal===model.choice,
+    locked:!model.online,
+    onClick:()=>{
+     if(!model.online){notice('Bilgisayardaki model bağlayıcısını başlatın.',true);return;}
+     select.value=model.choice;
+     select.dispatchEvent(new Event('change',{bubbles:true}));
+     closeModelPicker();
+    }
+   }));
+  });
+ }
  const locals=[...(Array.isArray(state.localModels)?state.localModels:[])];
  if(state.activeModel&&!locals.some(m=>m.name===state.activeModel)){
   locals.unshift({name:state.activeModel});
@@ -805,6 +827,7 @@ function openModelPicker(){
  renderModelPickerPopover();
  pop.hidden=false;
  trigger.setAttribute('aria-expanded','true');
+ if(canAccessArchive()&&location.protocol==='https:')refreshSharedModels().catch(()=>{});
 }
 function closeModelPicker(){
  closeThinkingFlyout();
@@ -837,6 +860,7 @@ function syncLocalModelUI(info={}){
  if(typeof info.think_enabled==='boolean')state.thinkEnabled=info.think_enabled;
  if(Array.isArray(info.local_models))state.localModels=info.local_models;
  else if(Array.isArray(info.models))state.localModels=info.models;
+ if(Array.isArray(info.shared_models))state.sharedModels=location.protocol==='https:'?info.shared_models:[];
  const select=$('local-model-select');
  if(select){
   const list=state.localModels.length?[...state.localModels]:(state.activeModel?[{name:state.activeModel}]:[]);
@@ -850,6 +874,7 @@ function syncLocalModelUI(info={}){
    if(meta)opt.title=meta;
    select.append(opt);
   });
+  state.sharedModels.forEach(model=>select.append(new Option(model.label,model.choice)));
   const cp=info.cloud_provider||((info&&typeof info==='object'&&('ready' in info||'active_backend' in info))?info:null);
   if(cp)state.cloudInfo=cp;
   if(state.cloudInfo?.ready){
@@ -1189,12 +1214,19 @@ async function openModelManager(options={}){
  const mailCard=$('mail-model-settings-card');
  if(mailCard)mailCard.classList.toggle('is-highlighted',options?.focusSection==='mail-draft-model');
  const voiceCard=$('voice-model-settings-card');
+ const sharedCard=$('shared-models-card');
+ if(sharedCard)sharedCard.hidden=!canManageSharedModels();
+ if(options?.focusSection==='shared-models'&&sharedCard&&!sharedCard.hidden){
+  sharedCard.scrollIntoView({block:'start'});
+  refreshSharedModels().catch(showSharedModelError);
+ }
  if(voiceCard)voiceCard.classList.toggle('is-highlighted',options?.focusSection==='voice-models');
  try{
   await Promise.all([
    refreshLocalModelsList(),
    refreshCloudModelsSettings({probe:true}),
    loadMailDraftModelPreference().catch(()=>null),
+   canManageSharedModels()&&options?.focusSection!=='shared-models'?refreshSharedModels().catch(()=>null):Promise.resolve(null),
    typeof refreshVoiceModelsStatus==='function'?refreshVoiceModelsStatus().catch(()=>null):Promise.resolve(null)
   ]);
   const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -1206,6 +1238,70 @@ async function openModelManager(options={}){
    $('voice-tts-download-btn')?.focus({preventScroll:true});
   }
  }catch(err){notice(err.message,true);}
+}
+function canManageSharedModels(){
+ return Boolean(state.auth?.auth_enforced&&isAdminUser());
+}
+function showSharedModelError(error){
+ $('shared-model-feedback').textContent=error.message;
+}
+async function refreshSharedModels(){
+ const models=await api('/api/models/shared');
+ if(!canAccessArchive())return;
+ syncLocalModelUI({shared_models:models});
+ const host=$('shared-model-list');
+ if(!host||!canManageSharedModels())return;
+ host.replaceChildren();
+ models.forEach(model=>{
+  const row=document.createElement('div');
+  row.className='shared-model-row';
+  const description=document.createElement('div');
+  const name=document.createElement('strong');
+  name.textContent=model.label;
+  const detail=document.createElement('p');
+  detail.className='muted small';
+  detail.textContent=model.model+(model.online?' · Bağlı':' · Çevrimdışı');
+  description.append(name,detail);
+  const revoke=document.createElement('button');
+  revoke.type='button';
+  revoke.className='button secondary danger-ghost small-cta';
+  revoke.textContent='Bağlantıyı kaldır';
+  revoke.addEventListener('click',async()=>{
+   if(!window.confirm(model.label+' paylaşımı kaldırılsın mı?'))return;
+   try{
+    await api('/api/models/shared/'+encodeURIComponent(model.id),undefined,'DELETE');
+    clearSharedModelSetup();
+    await refreshSharedModels();
+   }catch(error){showSharedModelError(error);}
+  });
+  row.append(description,revoke);
+  host.append(row);
+ });
+}
+function clearSharedModelSetup(){
+ $('shared-model-setup').hidden=true;
+ $('shared-model-command').value='';
+ $('shared-model-token').value='';
+}
+async function registerSharedModel(event){
+ event.preventDefault();
+ const form=event.currentTarget;
+ const button=form.querySelector('button[type=submit]');
+ button.disabled=true;
+ const feedback=$('shared-model-feedback');
+ feedback.textContent='';
+ try{
+  if(location.protocol!=='https:')throw new Error('Model paylaşımı için uygulamayı HTTPS üzerinden açın.');
+  const fields=new FormData(form);
+  const pair=await api('/api/models/shared',{label:fields.get('label'),model:fields.get('model')});
+  $('shared-model-command').value='py -3 .\\shared_model_worker.py --server "'+location.origin+'" --share-id '+pair.id+' --model "'+pair.model+'"';
+  $('shared-model-token').value=pair.token;
+  $('shared-model-setup').hidden=false;
+  feedback.textContent='Bağlantı oluşturuldu. Bağlayıcı açılınca model sohbet menüsünde seçilebilir.';
+  form.reset();
+  await refreshSharedModels();
+ }catch(error){showSharedModelError(error);}
+ finally{button.disabled=false;}
 }
 function closeModelManager(){
  const dlg=$('model-manager-dialog');
@@ -1490,6 +1586,7 @@ function applyPermissionUI(){
   else if(el.title==='Bu bölüm için giriş yapın')el.removeAttribute('title');
  });
  const mmBtn=$('open-model-manager-btn');
+ if($('settings-shared-models-btn'))$('settings-shared-models-btn').hidden=!canManageSharedModels();
  if(mmBtn){
   mmBtn.classList.toggle('is-locked',!archiveOk);
   if(!archiveOk)mmBtn.title='Model yönetimi için giriş yapın';
@@ -1581,6 +1678,8 @@ async function switchAccountCleanly({forceView='research'}={}){
  setActiveSessionId(null);
  state.activeInspectionSession=null;
  state.documents=[];
+ state.sharedModels=[];
+ clearSharedModelSetup();
  state.orgProfiles=[];
  state.chatSessions=[];
  state.attachedFiles=[];
@@ -4918,7 +5017,10 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  const jobsModelSel=$('jobs-model-select'),jobsThinkTgl=$('jobs-think-toggle');
  if(jobsModelSel)jobsModelSel.addEventListener('change',()=>applyJobsModelSettings({model:jobsModelSel.value}));
  if(jobsThinkTgl)jobsThinkTgl.addEventListener('change',()=>applyJobsModelSettings({thinkEnabled:jobsThinkTgl.checked}));
- document.querySelectorAll('[data-open-model-manager]').forEach(b=>b.addEventListener('click',()=>{closeModelPicker();openModelManager();}));
+ document.querySelectorAll('[data-open-model-manager]').forEach(b=>b.addEventListener('click',()=>{closeModelPicker();openModelManager({focusSection:b.dataset.modelSection});}));
+ $('shared-model-form').addEventListener('submit',registerSharedModel);
+ $('shared-model-refresh').addEventListener('click',()=>refreshSharedModels().catch(showSharedModelError));
+ $('model-manager-dialog').addEventListener('close',clearSharedModelSetup);
  const modelMgrClose=$('model-manager-close'),modelMgrRefresh=$('model-manager-refresh-btn'),hfPullForm=$('hf-model-pull-form'),hfPullCancel=$('hf-model-pull-cancel-btn');
  const cloudForm=$('cloud-settings-form'),cloudClearKey=$('cloud-clear-key-btn'),cloudInstallCli=$('cloud-install-cli-btn'),cloudTestBtn=$('cloud-test-btn');
  if(modelMgrClose)modelMgrClose.addEventListener('click',closeModelManager);

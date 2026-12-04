@@ -94,6 +94,27 @@ class LocalModelConfigRequest(BaseModel):
     think_enabled: Optional[bool] = None
 
 
+class SharedModelRegistration(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    model: str = Field(min_length=1, max_length=160)
+
+
+class SharedModelPoll(BaseModel):
+    model: str = Field(min_length=1, max_length=160)
+
+
+class SharedModelEvent(BaseModel):
+    type: Literal["token", "thinking", "error"]
+    delta: str = Field(default="", max_length=8000)
+    message: str = Field(default="", max_length=300)
+
+
+class SharedModelReport(BaseModel):
+    job_id: str = Field(min_length=32, max_length=32)
+    events: list[SharedModelEvent] = Field(default_factory=list, max_length=48)
+    finished: bool = False
+
+
 class LocalModelPullRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     reference: str = Field(min_length=1, max_length=600)
@@ -671,6 +692,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     )
     app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
     app.add_middleware(_LocalAccessSecurityMiddleware)
+    from services.shared_model_service import MODEL_PREFIX, SharedModelService
+
+    shared_models = SharedModelService(main_vm.engine.catalog)
+    main_vm.query_vm.assistant_service.shared_model_service = shared_models
 
     def _cookie_secure(request: Request) -> bool:
         try:
@@ -1079,11 +1104,68 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def get_workspace_models(request: Request) -> JSONResponse:
         payload = main_vm.get_workspace_models()
         if not auth_enforced or _resolve_auth_context(request)[0] is not None:
+            if auth_enforced and request.url.scheme == "https":
+                payload["shared_models"] = shared_models.list_models()
             prefs = main_vm.compute_service.preferences.to_dict()
             payload["scan_preferences"] = {
                 key: prefs[key] for key in ("ocr_device", "embedding_device", "pdf_backend") if key in prefs
             }
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    def _require_shared_https(request: Request) -> None:
+        if not auth_enforced or request.url.scheme != "https":
+            raise HTTPException(status_code=403, detail="Model paylaşımı için oturum korumalı HTTPS bağlantısı gerekiyor.")
+
+    @app.get("/api/models/shared")
+    def get_shared_models(request: Request) -> list[dict[str, Any]]:
+        _require_user(request)
+        _require_shared_https(request)
+        return shared_models.list_models()
+
+    @app.post("/api/models/shared", status_code=201)
+    def register_shared_model(req: SharedModelRegistration, request: Request) -> JSONResponse:
+        _require_admin(request)
+        _require_shared_https(request)
+        try:
+            data = shared_models.register(req.label, req.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return JSONResponse(data, status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/models/shared/{share_id}")
+    def revoke_shared_model(share_id: str, request: Request) -> dict[str, bool]:
+        _require_admin(request)
+        _require_shared_https(request)
+        shared_models.revoke(share_id)
+        return {"revoked": True}
+
+    def _shared_worker_token(request: Request) -> str:
+        _require_shared_https(request)
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not 24 <= len(token) <= 100:
+            raise HTTPException(status_code=401, detail="Paylaşım anahtarı gerekiyor.")
+        return token
+
+    @app.post("/api/models/shared/{share_id}/poll")
+    def poll_shared_model(share_id: str, req: SharedModelPoll, request: Request) -> JSONResponse:
+        try:
+            job = shared_models.poll(share_id, _shared_worker_token(request), req.model)
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JSONResponse({"job": job}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/models/shared/{share_id}/report")
+    def report_shared_model(share_id: str, req: SharedModelReport, request: Request) -> dict[str, bool]:
+        try:
+            accepted = shared_models.publish(
+                share_id, _shared_worker_token(request), req.job_id,
+                [event.model_dump() for event in req.events], req.finished,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        return {"accepted": accepted}
 
     @app.get("/api/models/local")
     def get_local_models() -> dict[str, Any]:
@@ -1797,6 +1879,9 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         scope, new_anon = _chat_scope(request)
         _assert_chat_and_attachments_access(scope, req.session_id, req.attachment_ids)
         is_anon = auth_enforced and scope["owner_user_id"] is None
+        if (req.local_model or "").strip().startswith(MODEL_PREFIX):
+            _require_user(request)
+            _require_shared_https(request)
         eff_allow_archive = False if is_anon else req.allow_archive_search
         eff_allow_official = False if is_anon else True
         eff_save_desktop = False if is_anon else req.save_to_desktop
@@ -1830,6 +1915,9 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         scope, new_anon = _chat_scope(request)
         _assert_chat_and_attachments_access(scope, req.session_id, req.attachment_ids)
         is_anon = auth_enforced and scope["owner_user_id"] is None
+        if (req.local_model or "").strip().startswith(MODEL_PREFIX):
+            _require_user(request)
+            _require_shared_https(request)
         eff_allow_archive = False if is_anon else req.allow_archive_search
         eff_allow_official = False if is_anon else True
         eff_save_desktop = False if is_anon else req.save_to_desktop

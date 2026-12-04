@@ -50,6 +50,11 @@
           <button type="button" id="open-model-manager-btn" class="settings-row-btn" data-open-model-manager><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z"/></svg><span class="settings-row-label">Modelleri Yönet<small id="settings-model-sub">Bulut ve Yerel Modeller</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
           <button type="button" id="settings-mail-model-btn" class="settings-row-btn"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><polyline points="22,6 12,13 2,6"/></svg><span class="settings-row-label">E-posta Yanıt Modeli<small id="settings-mail-model-sub">Otomatik (Bulut → Yerel)</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
           <button type="button" id="settings-voice-models-btn" class="settings-row-btn"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg><span class="settings-row-label">Ses ve Dikte Modelleri<small id="settings-voice-models-sub">Sesli okuma ve mikrofon dikte kurulumu</small></span><span class="settings-row-chevron" aria-hidden="true">›</span></button>
+          <button type="button" id="settings-shared-models-btn" class="settings-row-btn" data-open-model-manager data-model-section="shared-models" hidden>
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="3" width="14" height="12" rx="2"/><path d="M12 15v6m-4 0h8"/></svg>
+            <span class="settings-row-label">Model Paylaşımı<small>Bir bilgisayarın Ollama modelini bağlayın</small></span>
+            <span class="settings-row-chevron" aria-hidden="true">›</span>
+          </button>
           <div class="settings-inline-row" id="settings-voice-gender-row">
             <span class="settings-inline-label">Sesli Okuma Tonu<small id="settings-voice-gender-sub">Kadın sesi seçili</small></span>
             <div class="voice-gender-toggle" role="radiogroup" aria-label="Sesli okuma cinsiyeti">
@@ -831,6 +836,33 @@
         </article>
       </div>
       <p id="voice-models-feedback" class="muted small cloud-mgr-feedback" role="status" aria-live="polite" hidden></p>
+    </section>
+    <section id="shared-models-card" class="cloud-manager-card" aria-labelledby="shared-models-title" hidden>
+      <div class="card-heading">
+        <div><h3 id="shared-models-title">Model Paylaşımı</h3><p class="muted small">Sunucu belge aramasını yapar. Seçtiğiniz bilgisayar sohbet yanıtını üretir.</p></div>
+        <button type="button" id="shared-model-refresh" class="button secondary small-cta">Yenile</button>
+      </div>
+      <form id="shared-model-form">
+        <h4>Sunucuda model tanımla</h4>
+        <p class="muted small">Bağlı model, giriş yapan kullanıcıların sohbet menüsünde görünür. Sorular ve ilgili belge kesitleri modelin çalıştığı bilgisayara gönderilir.</p>
+        <div class="cloud-form-grid">
+          <label>Sohbette görünecek ad<input name="label" maxlength="80" placeholder="Örn. Halit’in bilgisayarı" required></label>
+          <label>Ollama model adı<input name="model" maxlength="160" placeholder="Örn. qwen3.5:9b" required></label>
+        </div>
+        <p class="muted small">Paylaşılacak bilgisayarda <code>ollama list</code> ile modelin tam adını kontrol edin.</p>
+        <button class="button small-cta" type="submit">Bağlantı oluştur</button>
+      </form>
+      <div id="shared-model-setup" class="management-disclosure" hidden>
+        <h4>Bu bilgisayardan paylaş</h4>
+        <p class="muted small">Bağlayıcıyı Ollama ve Python kurulu bilgisayara indirin. İndirilen klasörde PowerShell açıp komutu çalıştırın. Ardından anahtarı terminale girin.</p>
+        <a class="button secondary small-cta" href="/static/shared_model_worker.py" download>Windows bağlayıcısını indir (.py)</a>
+        <label for="shared-model-command">PowerShell komutu</label>
+        <textarea id="shared-model-command" rows="2" readonly></textarea>
+        <label for="shared-model-token">Paylaşım anahtarı · bir kez gösterilir</label>
+        <input id="shared-model-token" readonly autocomplete="off">
+      </div>
+      <p id="shared-model-feedback" class="muted small" role="status"></p>
+      <div id="shared-model-list" class="shared-model-list"></div>
     </section>
     <section class="management-local-models" aria-labelledby="local-models-title">
       <h3 id="local-models-title">Yerel modeller</h3>

@@ -2975,6 +2975,19 @@ class GeneralAssistantService:
         run_started_t = time.perf_counter()
         provider = self.engine.provider
         clean_local_model = (local_model or "").strip() or None
+        shared_choice = clean_local_model if (clean_local_model or "").startswith("shared:") else None
+        shared_service = getattr(self, "shared_model_service", None)
+
+        def stream_local_model(prompt, **kwargs):
+            if not shared_choice:
+                yield from provider.stream_ollama_api(prompt, **kwargs)
+            elif shared_service is None:
+                yield {"type": "error", "message": "Paylaşılan model bu sunucuda etkin değil."}
+            else:
+                yield from shared_service.stream(
+                    shared_choice, prompt, think=kwargs.get("think_override", False),
+                    cancel_event=kwargs.get("cancel_event"), deadline=kwargs.get("deadline"),
+                )
         if clean_local_model and "cloud" in clean_local_model.lower():
             raise ValueError("Yerel asistan çağrısı için bulut modeli seçilemez.")
         scope = review_scope(question) if allow_archive_search else None
@@ -2989,7 +3002,7 @@ class GeneralAssistantService:
             and getattr(policy, "allow_cloud_for_confidential", False)
         )
         provider_name = self._select_model_provider(
-            prefer_cloud=prefer_cloud and (scope is None or wide_cloud_allowed),
+            prefer_cloud=prefer_cloud and shared_choice is None and (scope is None or wide_cloud_allowed),
         )
         archive_budget = LookupBudget()
         review_coverage = None
@@ -3027,7 +3040,7 @@ class GeneralAssistantService:
                 stream_group = provider.stream_gemini_api
                 kwargs: dict[str, Any] = {}
             else:
-                stream_group = provider.stream_ollama_api
+                stream_group = stream_local_model if shared_choice else provider.stream_ollama_api
                 kwargs = {"think_override": False}
                 if clean_local_model:
                     kwargs["model"] = clean_local_model
@@ -3527,9 +3540,9 @@ class GeneralAssistantService:
                     ollama_kw["model"] = clean_local_model
                 if think_mode is not None:
                     ollama_kw["think_override"] = think_mode
-                if self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
+                if shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
                     ollama_kw["cancel_event"] = effective_cancel_event
-                if self._accepts_kwarg(provider.stream_ollama_api, "deadline"):
+                if shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "deadline"):
                     if synthesis_deadline is not None:
                         ollama_kw["deadline"] = synthesis_deadline
                     elif archive_budget.deadline and scope is None:
@@ -3549,7 +3562,7 @@ class GeneralAssistantService:
                 stream_iter = (
                     provider.stream_gemini_api(prompt, **gemini_kw)
                     if provider_name == "cloud_gemini"
-                    else provider.stream_ollama_api(prompt, **ollama_kw)
+                    else stream_local_model(prompt, **ollama_kw)
                 )
                 for ev in stream_iter:
                     if _is_cancelled() or ev.get("type") == "cancelled":
@@ -4428,16 +4441,16 @@ class GeneralAssistantService:
                     synth_ollama_kw["model"] = clean_local_model
                 if think_mode is not None:
                     synth_ollama_kw["think_override"] = think_mode
-                if self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
+                if shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
                     synth_ollama_kw["cancel_event"] = effective_cancel_event
-                if archive_tool_called and self._accepts_kwarg(provider.stream_ollama_api, "deadline"):
+                if archive_tool_called and (shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "deadline")):
                     synth_ollama_kw["deadline"] = synthesis_deadline or time.monotonic() + SYNTHESIS_SECONDS
             synth_tokens: list[str] = []
             try:
                 synth_iter = (
                     provider.stream_gemini_api(synth_prompt, **synth_gemini_kw)
                     if provider_name == "cloud_gemini"
-                    else provider.stream_ollama_api(synth_prompt, **synth_ollama_kw)
+                    else stream_local_model(synth_prompt, **synth_ollama_kw)
                 )
                 for ev in synth_iter:
                     if _is_cancelled() or ev.get("type") == "cancelled":
