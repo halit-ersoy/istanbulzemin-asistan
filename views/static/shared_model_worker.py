@@ -4,6 +4,7 @@ import argparse
 import getpass
 import json
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -138,6 +139,9 @@ def main():
 
 
 if __name__ == "__main__":
+    for terminal in (sys.stdout, sys.stderr):
+        if hasattr(terminal, "reconfigure"):
+            terminal.reconfigure(encoding="utf-8", errors="replace")
     try:
         main()
     except KeyboardInterrupt:
