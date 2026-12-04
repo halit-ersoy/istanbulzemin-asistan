@@ -16,6 +16,7 @@ from typing import Any
 
 MODEL_PREFIX = "shared:"
 HEARTBEAT_SECONDS = 18
+OFFER_SECONDS = 300
 MAX_PROMPT_CHARS = 160_000
 MAX_OUTPUT_CHARS = 80_000
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}")
@@ -37,12 +38,24 @@ class _Job:
     events: deque[dict[str, Any]] = field(default_factory=deque)
 
 
+@dataclass
+class _Offer:
+    id: str
+    label: str
+    model: str
+    digest: str
+    peer: str
+    deadline: float
+    claimed: bool = False
+
+
 class SharedModelService:
     def __init__(self, catalog):
         self.catalog = catalog
         self._changed = threading.Condition()
         self._seen: dict[str, float] = {}
         self._jobs: dict[str, _Job] = {}
+        self._offers: dict[str, _Offer] = {}
         with catalog.atomic("shared_model_schema"):
             catalog._conn.execute("""
                 CREATE TABLE IF NOT EXISTS shared_models (
@@ -74,6 +87,62 @@ class SharedModelService:
                 (share_id, label, model, _digest(secret)),
             )
         return {"id": share_id, "label": label, "model": model, "token": secret}
+
+    def _prune_offers(self):
+        now = time.monotonic()
+        self._offers = {code: offer for code, offer in self._offers.items() if offer.deadline > now}
+
+    def offer(self, label: str, model: str, peer: str):
+        label, model = label.strip(), model.strip()
+        if not label or not MODEL_NAME.fullmatch(model) or "cloud" in model.lower():
+            raise ValueError("Geçerli bir yerel Ollama modeli seçin.")
+        code, token = secrets.token_hex(6).upper(), secrets.token_urlsafe(32)
+        with self._changed:
+            self._prune_offers()
+            if len(self._offers) >= 128 or sum(o.peer == peer for o in self._offers.values()) >= 6:
+                raise OverflowError("Bu bilgisayardan çok sayıda eşleştirme açıldı. Birkaç dakika sonra deneyin.")
+            while code in self._offers:
+                code = secrets.token_hex(6).upper()
+            self._offers[code] = _Offer(
+                uuid.uuid4().hex, label, model, _digest(token), peer, time.monotonic() + OFFER_SECONDS,
+            )
+        return {"code": "-".join(code[i:i + 4] for i in range(0, 12, 4)),
+                "token": token, "expires_in": OFFER_SECONDS}
+
+    def claim_offer(self, code: str):
+        normalized = code.strip().replace("-", "").upper()
+        with self._changed:
+            self._prune_offers()
+            offer = self._offers.get(normalized)
+            if not offer or offer.claimed:
+                raise LookupError("Eşleştirme kodu geçersiz, kullanılmış veya süresi dolmuş.")
+            with self.catalog.atomic("shared_model_claim"):
+                self.catalog._conn.execute(
+                    "INSERT INTO shared_models (id, label, model, secret_digest) VALUES (?, ?, ?, ?)",
+                    (offer.id, offer.label, offer.model, offer.digest),
+                )
+            offer.claimed = True
+            return {"id": offer.id, "label": offer.label, "model": offer.model}
+
+    def offer_status(self, code: str, token: str):
+        with self._changed:
+            self._prune_offers()
+            offer = self._offers.get(code.strip().replace("-", "").upper())
+            if not offer:
+                raise LookupError("Eşleştirme kodunun süresi doldu.")
+            if not token or not hmac.compare_digest(offer.digest, _digest(token)):
+                raise PermissionError("Paylaşım anahtarı geçersiz.")
+            return {"share_id": offer.id if offer.claimed else None}
+
+    def withdraw_offer(self, code: str, token: str):
+        normalized = code.strip().replace("-", "").upper()
+        with self._changed:
+            self._prune_offers()
+            offer = self._offers.get(normalized)
+            if offer and not hmac.compare_digest(offer.digest, _digest(token)):
+                raise PermissionError("Paylaşım anahtarı geçersiz.")
+            if offer and not offer.claimed:
+                self._offers.pop(normalized)
 
     def revoke(self, share_id: str):
         with self._changed:

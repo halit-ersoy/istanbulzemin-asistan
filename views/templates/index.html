@@ -843,24 +843,17 @@
         <button type="button" id="shared-model-refresh" class="button secondary small-cta">Yenile</button>
       </div>
       <form id="shared-model-form">
-        <h4>Sunucuda model tanımla</h4>
-        <p class="muted small">Bağlı model, giriş yapan kullanıcıların sohbet menüsünde görünür. Sorular ve ilgili belge kesitleri modelin çalıştığı bilgisayara gönderilir.</p>
-        <div class="cloud-form-grid">
-          <label>Sohbette görünecek ad<input name="label" maxlength="80" placeholder="Örn. Halit’in bilgisayarı" required></label>
-          <label>Ollama model adı<input name="model" maxlength="160" placeholder="Örn. qwen3.5:9b" required></label>
-        </div>
-        <p class="muted small">Paylaşılacak bilgisayarda <code>ollama list</code> ile modelin tam adını kontrol edin.</p>
-        <button class="button small-cta" type="submit">Bağlantı oluştur</button>
-      </form>
-      <div id="shared-model-setup" class="management-disclosure" hidden>
         <h4>Bu bilgisayardan paylaş</h4>
-        <p class="muted small">Bağlayıcıyı Ollama ve Python kurulu bilgisayara indirin. İndirilen klasörde PowerShell açıp komutu çalıştırın. Ardından anahtarı terminale girin.</p>
-        <a class="button secondary small-cta" href="/static/shared_model_worker.py" download>Windows bağlayıcısını indir (.py)</a>
-        <label for="shared-model-command">PowerShell komutu</label>
-        <textarea id="shared-model-command" rows="2" readonly></textarea>
-        <label for="shared-model-token">Paylaşım anahtarı · bir kez gösterilir</label>
-        <input id="shared-model-token" readonly autocomplete="off">
-      </div>
+        <p class="muted small">Windows uygulamasını modelin kurulu olduğu bilgisayarda açın. Ollama çalışırken modeli seçip Paylaş’a tıklayın.</p>
+        <a class="button secondary small-cta" href="/api/models/shared/windows" download>Windows paylaşım uygulamasını indir</a>
+        <h4>Sunucuya bağla</h4>
+        <p class="muted small">Bilgisayarda görünen kodu girin. Bağlanan model, oturum açan kullanıcıların sohbet menüsünde görünür.</p>
+        <div class="inline-form">
+          <label class="sr-only" for="shared-model-code">Eşleştirme kodu</label>
+          <input id="shared-model-code" name="code" maxlength="18" placeholder="XXXX-XXXX-XXXX" autocomplete="off" required>
+          <button class="button small-cta" type="submit">Bağlan</button>
+        </div>
+      </form>
       <p id="shared-model-feedback" class="muted small" role="status"></p>
       <div id="shared-model-list" class="shared-model-list"></div>
     </section>

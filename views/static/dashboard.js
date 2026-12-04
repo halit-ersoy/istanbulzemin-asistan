@@ -1270,7 +1270,6 @@ async function refreshSharedModels(){
    if(!window.confirm(model.label+' paylaşımı kaldırılsın mı?'))return;
    try{
     await api('/api/models/shared/'+encodeURIComponent(model.id),undefined,'DELETE');
-    clearSharedModelSetup();
     await refreshSharedModels();
    }catch(error){showSharedModelError(error);}
   });
@@ -1278,12 +1277,7 @@ async function refreshSharedModels(){
   host.append(row);
  });
 }
-function clearSharedModelSetup(){
- $('shared-model-setup').hidden=true;
- $('shared-model-command').value='';
- $('shared-model-token').value='';
-}
-async function registerSharedModel(event){
+async function connectSharedModel(event){
  event.preventDefault();
  const form=event.currentTarget;
  const button=form.querySelector('button[type=submit]');
@@ -1292,14 +1286,13 @@ async function registerSharedModel(event){
  feedback.textContent='';
  try{
   if(location.protocol!=='https:')throw new Error('Model paylaşımı için uygulamayı HTTPS üzerinden açın.');
-  const fields=new FormData(form);
-  const pair=await api('/api/models/shared',{label:fields.get('label'),model:fields.get('model')});
-  $('shared-model-command').value='py -3 .\\shared_model_worker.py --server "'+location.origin+'" --share-id '+pair.id+' --model "'+pair.model+'"';
-  $('shared-model-token').value=pair.token;
-  $('shared-model-setup').hidden=false;
-  feedback.textContent='Bağlantı oluşturuldu. Bağlayıcı açılınca model sohbet menüsünde seçilebilir.';
+  const code=String(new FormData(form).get('code')||'').trim().toUpperCase();
+  if(!/^[A-F0-9]{4}-?[A-F0-9]{4}-?[A-F0-9]{4}$/.test(code))throw new Error('Bilgisayarda görünen 12 karakterli kodu yazın.');
+  const pair=await api('/api/models/shared/claim',{code});
+  feedback.textContent=pair.label+' eşleştirildi. Modelin bağlı durumu birkaç saniye içinde görünecek.';
   form.reset();
   await refreshSharedModels();
+  setTimeout(()=>{if($('model-manager-dialog').open)refreshSharedModels().catch(()=>{});},2500);
  }catch(error){showSharedModelError(error);}
  finally{button.disabled=false;}
 }
@@ -1679,7 +1672,6 @@ async function switchAccountCleanly({forceView='research'}={}){
  state.activeInspectionSession=null;
  state.documents=[];
  state.sharedModels=[];
- clearSharedModelSetup();
  state.orgProfiles=[];
  state.chatSessions=[];
  state.attachedFiles=[];
@@ -5018,9 +5010,8 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  if(jobsModelSel)jobsModelSel.addEventListener('change',()=>applyJobsModelSettings({model:jobsModelSel.value}));
  if(jobsThinkTgl)jobsThinkTgl.addEventListener('change',()=>applyJobsModelSettings({thinkEnabled:jobsThinkTgl.checked}));
  document.querySelectorAll('[data-open-model-manager]').forEach(b=>b.addEventListener('click',()=>{closeModelPicker();openModelManager({focusSection:b.dataset.modelSection});}));
- $('shared-model-form').addEventListener('submit',registerSharedModel);
+ $('shared-model-form').addEventListener('submit',connectSharedModel);
  $('shared-model-refresh').addEventListener('click',()=>refreshSharedModels().catch(showSharedModelError));
- $('model-manager-dialog').addEventListener('close',clearSharedModelSetup);
  const modelMgrClose=$('model-manager-close'),modelMgrRefresh=$('model-manager-refresh-btn'),hfPullForm=$('hf-model-pull-form'),hfPullCancel=$('hf-model-pull-cancel-btn');
  const cloudForm=$('cloud-settings-form'),cloudClearKey=$('cloud-clear-key-btn'),cloudInstallCli=$('cloud-install-cli-btn'),cloudTestBtn=$('cloud-test-btn');
  if(modelMgrClose)modelMgrClose.addEventListener('click',closeModelManager);

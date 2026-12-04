@@ -29,15 +29,22 @@ def request(url, payload=None, token=None, timeout=10):
     return CLIENT.open(urllib.request.Request(url, data=body, headers=headers), timeout=timeout)
 
 
-def installed(model):
+def local_models():
     with request(f"{OLLAMA_URL}/api/tags") as response:
         models = json.load(response).get("models") or []
-    return any(item.get("name") == model or item.get("model") == model for item in models)
+    return [str(item.get("name") or item.get("model")) for item in models if item.get("name") or item.get("model")]
 
 
-def run_job(endpoint, token, model, job):
+def installed(model):
+    return model in local_models()
+
+
+def run_job(endpoint, token, model, job, stop_event=None):
     stopped = threading.Event()
     finished = threading.Event()
+
+    def stopping():
+        return stopped.is_set() or (stop_event is not None and stop_event.is_set())
 
     def report(events, complete=False):
         payload = {"job_id": job["id"], "events": events, "finished": complete}
@@ -52,7 +59,7 @@ def run_job(endpoint, token, model, job):
                 report([])
             except OSError:
                 stopped.set()
-            if stopped.is_set():
+            if stopping():
                 return
 
     monitor = threading.Thread(target=keepalive, daemon=True)
@@ -68,7 +75,7 @@ def run_job(endpoint, token, model, job):
         }
         with request(f"{OLLAMA_URL}/api/generate", payload, timeout=85) as stream:
             for line in stream:
-                if stopped.is_set():
+                if stopping():
                     return
                 item = json.loads(line)
                 if item.get("error"):
@@ -92,7 +99,7 @@ def run_job(endpoint, token, model, job):
         pass
     finally:
         finished.set()
-    if not stopped.is_set():
+    if not stopping():
         if not complete:
             batch.append({"type": "error", "message": "Bilgisayardaki Ollama yanıtı tamamlayamadı."})
         report(batch, complete=True)

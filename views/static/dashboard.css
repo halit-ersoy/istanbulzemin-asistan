@@ -6766,14 +6766,9 @@ dialog.management-dialog::backdrop { background: #000a; backdrop-filter: blur(5p
 #shared-models-card h4 {
   margin: 6px 0;
 }
-#shared-model-setup {
-  margin-top: 14px;
-  display: grid;
-  gap: 8px;
-}
-#shared-model-setup :is(input, textarea) {
-  width: 100%;
+#shared-model-code {
   font-family: ui-monospace, monospace;
+  text-transform: uppercase;
 }
 .management-dialog :is(.cloud-manager-card + .cloud-manager-card, .management-local-models, .admin-card + .admin-card) {
   padding-top: 15px;

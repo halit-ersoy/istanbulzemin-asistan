@@ -7,12 +7,14 @@ import base64
 import hashlib
 import html
 import inspect
+import io
 import ipaddress
 import json
 import os
 import secrets
 import socket
 import threading
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -101,6 +103,10 @@ class SharedModelRegistration(BaseModel):
 
 class SharedModelPoll(BaseModel):
     model: str = Field(min_length=1, max_length=160)
+
+
+class SharedModelCode(BaseModel):
+    code: str = Field(min_length=12, max_length=18)
 
 
 class SharedModelEvent(BaseModel):
@@ -1145,6 +1151,63 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         if scheme.lower() != "bearer" or not 24 <= len(token) <= 100:
             raise HTTPException(status_code=401, detail="Paylaşım anahtarı gerekiyor.")
         return token
+
+    @app.get("/api/models/shared/windows")
+    def download_shared_model_window(request: Request) -> Response:
+        _require_user(request)
+        _require_shared_https(request)
+        server = f"https://{request.url.netloc}"
+        root = Path(__file__).parent
+        bundle = io.BytesIO()
+        bundle.write(b"#!/usr/bin/env python3\n")
+        with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.write(root / "static" / "shared_model_worker.py", "shared_model_worker.py")
+            archive.write(root.parent / "scripts" / "shared_model_window.py", "shared_model_window.py")
+            archive.writestr("__main__.py", f"from shared_model_window import main\nmain({server!r})\n")
+        return Response(
+            content=bundle.getvalue(), media_type="application/octet-stream",
+            headers={"Content-Disposition": 'attachment; filename="Istanbulzemin-Model-Paylas.pyw"',
+                     "Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/models/shared/offers", status_code=201)
+    def create_shared_model_offer(req: SharedModelRegistration, request: Request) -> JSONResponse:
+        _require_shared_https(request)
+        peer = request.client.host if request.client else ""
+        try:
+            data = shared_models.offer(req.label, req.model, peer)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except OverflowError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        return JSONResponse(data, status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/models/shared/offers/status")
+    def shared_model_offer_status(req: SharedModelCode, request: Request) -> JSONResponse:
+        try:
+            data = shared_models.offer_status(req.code, _shared_worker_token(request))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/models/shared/offers/withdraw")
+    def withdraw_shared_model_offer(req: SharedModelCode, request: Request) -> dict[str, bool]:
+        try:
+            shared_models.withdraw_offer(req.code, _shared_worker_token(request))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        return {"ok": True}
+
+    @app.post("/api/models/shared/claim")
+    def claim_shared_model(req: SharedModelCode, request: Request) -> dict[str, str]:
+        _require_admin(request)
+        _require_shared_https(request)
+        try:
+            return shared_models.claim_offer(req.code)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/models/shared/{share_id}/poll")
     def poll_shared_model(share_id: str, req: SharedModelPoll, request: Request) -> JSONResponse:

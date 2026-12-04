@@ -1,5 +1,7 @@
 import json
+import io
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi.testclient import TestClient
@@ -74,5 +76,46 @@ def test_shared_model_pairing_and_server_archive_search(tmp_path):
             assert workstation.post(root + "/poll", headers=headers, json={"model": "qwen3:8b"}).status_code == 401
             offline = admin.post("/api/assistant/stream", json=query)
             assert "çevrimdışı" in offline.text
+    finally:
+        vm.close()
+
+
+def test_workstation_starts_pairing_and_admin_claims_code_once(tmp_path):
+    vm, app, _ = _build_env(tmp_path)
+    try:
+        with TestClient(app, base_url="https://testserver") as worker, TestClient(app, base_url="https://testserver") as admin:
+            base = "/api/models/shared"
+            created = worker.post(base + "/offers", json={"label": "Test PC", "model": "qwen3:8b"})
+            assert created.status_code == 201
+            offer = created.json()
+            code = {"code": offer["code"]}
+            bearer = {"Authorization": "Bearer " + offer["token"]}
+            assert worker.post(base + "/claim", json=code).status_code == 401
+            assert worker.post(base + "/offers/status", json=code).status_code == 401
+            assert worker.post(base + "/offers/status", json=code, headers=bearer).json() == {"share_id": None}
+            assert admin.post("/api/auth/login", json={
+                "email": "admin@istanbulzemin.com", "password": "12345678",
+            }).status_code == 200
+            bundle = admin.get(base + "/windows")
+            assert bundle.status_code == 200
+            assert bundle.headers["Content-Disposition"].endswith('.pyw"')
+            assert bundle.content.startswith(b"#!/usr/bin/env python3\n")
+            with zipfile.ZipFile(io.BytesIO(bundle.content)) as archive:
+                assert set(archive.namelist()) == {"__main__.py", "shared_model_window.py", "shared_model_worker.py"}
+                assert b"https://testserver" in archive.read("__main__.py")
+            linked = admin.post(base + "/claim", json=code).json()
+            assert "token" not in linked
+            assert linked["model"] == "qwen3:8b"
+            assert admin.post(base + "/claim", json=code).status_code == 404
+            assert worker.post(base + "/offers/status", json=code, headers=bearer).json() == {"share_id": linked["id"]}
+            assert worker.post(base + "/" + linked["id"] + "/poll", json={
+                "model": "qwen3:8b",
+            }, headers=bearer).json() == {"job": None}
+            assert admin.get(base).json()[0]["online"]
+            second = worker.post(base + "/offers", json={"label": "Second PC", "model": "qwen3:8b"}).json()
+            assert worker.post(base + "/offers/withdraw", json={"code": second["code"]}, headers={
+                "Authorization": "Bearer " + second["token"],
+            }).json()["ok"]
+            assert admin.post(base + "/claim", json={"code": second["code"]}).status_code == 404
     finally:
         vm.close()
