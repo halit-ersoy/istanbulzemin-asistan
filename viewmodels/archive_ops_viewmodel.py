@@ -11,6 +11,7 @@ from models.settings_model import validate_archive_root_isolation
 from services.archive_watcher_service import (
     ArchiveWatcherService,
     RUN_KIND_LABELS,
+    RUN_RATE_WINDOW_SECONDS,
     _extract_run_summary_dict,
     _parse_utc_iso,
     compute_run_active_timing,
@@ -18,7 +19,9 @@ from services.archive_watcher_service import (
 )
 
 
-def _enrich_run(run: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+def _enrich_run(
+    run: Optional[dict[str, Any]], worker: Optional[dict[str, Any]] = None
+) -> Optional[dict[str, Any]]:
     if not run:
         return None
     d = dict(run)
@@ -34,31 +37,39 @@ def _enrich_run(run: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     d["chunks_percent"] = min(100.0, round((c_wr / c_exp) * 100, 1)) if c_exp > 0 else 0.0
 
     now_dt = datetime.now(timezone.utc)
-    elapsed_sec, proc_elapsed, _ = compute_run_active_timing(d, now_dt=now_dt)
+    elapsed_sec, _, _ = compute_run_active_timing(d, now_dt=now_dt)
     d["elapsed_seconds"] = elapsed_sec
 
     status_str = str(d.get("status") or "")
     total = int(d.get("total_files") or 0)
     processed = int(d.get("processed_files") or 0)
-    if status_str == "running" and bool(d.get("discovery_complete")) and processed > 0 and total > processed:
+    if status_str == "running" and d.get("discovery_complete") and total > processed:
         summary = _extract_run_summary_dict(d)
         timing = summary.get("timing") if isinstance(summary.get("timing"), dict) else {}
         stored_spd = float(d.get("speed_files_per_sec") or 0.0)
         stored_eta = d.get("eta_seconds")
         last_prog_dt = _parse_utc_iso(timing.get("last_progress_at"))
-        if last_prog_dt is not None and stored_spd > 0:
-            since_last = max(0.0, (now_dt - last_prog_dt).total_seconds())
+        since_last = max(0.0, (now_dt - last_prog_dt).total_seconds()) if last_prog_dt else float("inf")
+        job = (worker or {}).get("active_job")
+        queued = worker is not None and (
+            (job and job.get("run_id") != d.get("run_id"))
+            or (not job and (not worker.get("is_running") or since_last > RUN_RATE_WINDOW_SECONDS))
+        )
+        if queued or since_last > RUN_RATE_WINDOW_SECONDS or stored_spd < 1 / RUN_RATE_WINDOW_SECONDS or stored_eta is None:
+            d.update(speed_files_per_sec=None, eta_seconds=None, eta_measured=False)
+            d["eta_note"] = "Sırada bekliyor" if queued else "İşlem hızı ölçülüyor…"
+            if queued:
+                d["queue_state"] = "waiting"
+                d["current_file"] = None
+        else:
             expected_interval = 1.0 / stored_spd
             if since_last > max(1.5, expected_interval * 1.25):
-                eff_proc = max(0.05, float(proc_elapsed if proc_elapsed is not None else (elapsed_sec or 0.05)))
-                overall_with_wait = processed / eff_proc
-                live_spd = round(max(0.00001, min(stored_spd, 0.55 * overall_with_wait + 0.45 * stored_spd)), 5)
-                live_eta = round((total - processed) / live_spd, 1)
-                d["speed_files_per_sec"] = live_spd
+                live_eta = round(float(stored_eta) + since_last - expected_interval, 1)
+                d["speed_files_per_sec"] = 0.5 * (stored_spd + 1.0 / since_last)
                 d["eta_seconds"] = live_eta
                 d["eta_measured"] = True
                 d["eta_note"] = f"{format_eta_note_tr(live_eta)} (ölçülen hıza göre)"
-            elif stored_eta is not None and float(stored_eta) > 0:
+            elif float(stored_eta) > 0:
                 live_eta = round(max(1.0, float(stored_eta) * 0.65, float(stored_eta) - since_last), 1)
                 d["eta_seconds"] = live_eta
                 d["eta_note"] = f"{format_eta_note_tr(live_eta)} (ölçülen hıza göre)"
@@ -69,6 +80,12 @@ def _enrich_run(run: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     if not d.get("eta_note"):
         d["eta_note"] = "Henüz ölçülmedi"
     return d
+
+
+def _active_archive_run(runs, worker):
+    current_id = (worker.get("active_job") or {}).get("run_id")
+    active = [run for run in runs if run.get("status") in {"discovering", "running"}]
+    return next((run for run in active if run.get("run_id") == current_id), active[0] if active else None)
 
 
 class ArchiveOpsViewModel:
@@ -224,21 +241,23 @@ class ArchiveOpsViewModel:
 
     def get_run_detail(self, run_id: str) -> Optional[dict[str, Any]]:
         run = self.engine.catalog.get_archive_run(run_id, include_files=True)
-        return _enrich_run(run)
+        return _enrich_run(run, self.watcher.get_worker_state())
 
     def get_progress_summary(self) -> dict[str, Any]:
         cat = self.engine.catalog
         recent_runs = cat.list_archive_runs(limit=15)
-        active_run = next((run for run in recent_runs if run.get("status") in {"discovering", "running"}), None)
+        worker = self.watcher.get_worker_state()
+        active_run = _active_archive_run(recent_runs, worker)
         paused_run = next((run for run in recent_runs if run.get("status") == "paused"), None)
         queued = cat._conn.execute(
-            "SELECT 1 FROM archive_ingestion_queue WHERE status IN ('pending', 'waiting_stable', 'processing') LIMIT 1"
+            "SELECT COUNT(*) FROM archive_ingestion_queue WHERE status IN ('pending', 'waiting_stable', 'processing', 'retry_wait')"
         ).fetchone()
         return {
-            "worker": self.watcher.get_worker_state(),
-            "active_run": _enrich_run(active_run),
+            "worker": worker,
+            "active_run": _enrich_run(active_run, worker),
             "paused_run": _enrich_run(paused_run),
-            "has_queued": queued is not None,
+            "has_queued": bool(queued[0]),
+            "queue_count": int(queued[0]),
         }
 
     def get_document_progress_counts(self) -> dict[str, int]:
@@ -353,11 +372,9 @@ class ArchiveOpsViewModel:
             })
 
         raw_runs = cat.list_archive_runs(limit=15)
-        recent_runs = [_enrich_run(r) for r in raw_runs if r]
-        active_run = next(
-            (r for r in recent_runs if r and r.get("status") in {"discovering", "running"}),
-            None,
-        )
+        worker = self.watcher.get_worker_state()
+        recent_runs = [_enrich_run(r, worker) for r in raw_runs if r]
+        active_run = _active_archive_run(recent_runs, worker)
         paused_run = next(
             (r for r in recent_runs if r and r.get("status") == "paused"),
             None,
@@ -415,10 +432,17 @@ class ArchiveOpsViewModel:
 
         telemetry_fn = getattr(cat, "get_write_lock_telemetry", None)
         write_lock_telemetry = telemetry_fn() if callable(telemetry_fn) else {}
+        queue_count = sum(
+            counts.get(status, 0)
+            for counts in q_by_source.values()
+            for status in ("pending", "waiting_stable", "processing", "retry_wait")
+        )
 
         return {
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "worker": self.watcher.get_worker_state(),
+            "worker": worker,
+            "has_queued": bool(queue_count),
+            "queue_count": queue_count,
             "write_lock_telemetry": write_lock_telemetry,
             "subsystems": {
                 "catalog_fts": {

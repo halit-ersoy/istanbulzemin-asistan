@@ -328,6 +328,7 @@ function formatScanSpeedTr(spd){
  if(n>=10)return `${Math.round(n).toLocaleString('tr-TR')} dosya/sn`;
  if(n>=1)return `${n.toLocaleString('tr-TR',{minimumFractionDigits:1,maximumFractionDigits:1})} dosya/sn`;
  const perMin=n*60;
+ if(perMin<0.01)return '<0,01 dosya/dk';
  if(perMin>=10)return `${perMin.toLocaleString('tr-TR',{maximumFractionDigits:1})} dosya/dk`;
  if(perMin>=1)return `${perMin.toLocaleString('tr-TR',{minimumFractionDigits:1,maximumFractionDigits:1})} dosya/dk`;
  return `${perMin.toLocaleString('tr-TR',{minimumFractionDigits:2,maximumFractionDigits:2})} dosya/dk`;
@@ -337,14 +338,17 @@ function renderScanTelemetryBar(host,run,{isPaused=false,isDiscovering=false}={}
  host.replaceChildren();
  if(!run){host.hidden=true;return;}
  const items=[];
+ const isWaiting=!isPaused&&run.queue_state==='waiting';
  const spdLabel=formatScanSpeedTr(run.speed_files_per_sec);
  if(!isPaused&&spdLabel){
   items.push([isDiscovering?'Keşif hızı':'İlerleme hızı',spdLabel]);
- }else if(!isPaused&&!isDiscovering&&['running','discovering'].includes(String(run.status||''))){
+ }else if(!isPaused&&!isWaiting&&!isDiscovering&&['running','discovering'].includes(String(run.status||''))){
   items.push(['İlerleme hızı','Ölçülüyor…']);
  }
  if(isPaused){
   items.push(['Tahmini kalan süre','Duraklatıldı']);
+ }else if(isWaiting){
+  items.push(['Durum','Sırada bekliyor']);
  }else if(run.eta_measured&&run.eta_seconds!=null){
   items.push(['Tahmini kalan süre',formatDurationTr(run.eta_seconds)]);
  }else if(run.eta_note){
@@ -2312,7 +2316,7 @@ function renderLiveActivityBanner(){
  const fileLbl=$('live-activity-file-label'),pctEl=$('live-activity-pct'),bar=$('live-activity-progress');
  const subWrap=$('live-activity-sub-wrap'),subLbl=$('live-activity-sub-label'),subPct=$('live-activity-sub-pct'),subBar=$('live-activity-sub-progress');
  const openBtn=$('live-activity-open-btn');
- if(opsActive&&activeRun){
+ if(opsActive&&activeRun&&(activeRun.queue_state!=='waiting'||!hasQueued)){
   liveBannerState.targetView='archive-ops';
   const rKind=activeRun.run_kind_label||activeRun.run_kind||'Arşiv taraması';
   const stageLbl=(typeof opsStageLabels!=='undefined'&&opsStageLabels[activeRun.current_stage])||activeRun.current_stage||'İşleniyor';
@@ -2375,7 +2379,7 @@ function renderLiveActivityBanner(){
  }
  if(opsActive){
   liveBannerState.targetView='archive-ops';
-  const pend=sources.reduce((acc,s)=>acc+Number(s.pending_count||0)+Number(s.processing_count||0),0);
+  const pend=Number(opsData?.queue_count??sources.reduce((acc,s)=>acc+Number(s.pending_count||0)+Number(s.processing_count||0),0));
   if(titleEl)titleEl.textContent='Arşiv dosya kuyruğu işleniyor';
   if(badgeEl){badgeEl.textContent='CANLI';badgeEl.className='tag is-active';}
   if(detailEl)detailEl.textContent=`Sırada / işlemde ${number(pend)} dosya var.`;
@@ -5264,9 +5268,10 @@ function renderArchiveLiveCard(data){
  const inflightEl=$('archive-live-inflight');
  const pauseBtn=$('archive-live-pause-btn'),resumeBtn=$('archive-live-resume-btn');
  const rKind=run.run_kind_label||run.run_kind||'Tarama';
+ const isWaiting=!isPaused&&!isPausing&&run.queue_state==='waiting';
  if(titleEl)titleEl.textContent=rKind;
  if(badgeEl){
-  badgeEl.textContent=isPausing?'DURAKLATILIYOR':(isPaused?'DURAKLATILDI':'CANLI');
+  badgeEl.textContent=isPausing?'DURAKLATILIYOR':(isPaused?'DURAKLATILDI':(isWaiting?'SIRADA':'CANLI'));
   badgeEl.className='tag '+((isPausing||isPaused)?'is-paused':'is-active');
  }
  if(pauseBtn){
@@ -5281,7 +5286,7 @@ function renderArchiveLiveCard(data){
  const etaPart=isPaused?'':(run.eta_measured&&run.eta_seconds!=null?`Kalan: ${formatDurationTr(run.eta_seconds)}`:(run.eta_note||'Ölçülüyor'));
  const spdLabel=formatScanSpeedTr(run.speed_files_per_sec);
  const spdPart=!isPaused&&spdLabel?`Hız: ${spdLabel}`:'';
- if(metaEl)metaEl.textContent=[elPart,spdPart,etaPart].filter(Boolean).join(' · ');
+ if(metaEl)metaEl.textContent=[elPart,spdPart,isWaiting?'':etaPart].filter(Boolean).join(' · ');
  renderScanTelemetryBar($('archive-live-telemetry'),run,{isPaused,isDiscovering:!run.discovery_complete});
  const breakdown=$('archive-live-breakdown');
  breakdown.hidden=!run.discovery_complete;
@@ -5305,7 +5310,7 @@ function renderArchiveLiveCard(data){
    if(!isPaused&&(cExp>0||['embed','qdrant_sync','embedding_vector'].includes(String(run.current_stage||'')))){
     vecWrap.hidden=false;
     const vPct=cExp>0?Math.min(100,Math.round((cWr/cExp)*1000)/10):0;
-    if(vecLbl)vecLbl.textContent=`Vektör yazımı ${number(cWr)}/${number(cExp)} parça`;
+    if(vecLbl)vecLbl.textContent=`İncelenen dosyaların vektörleri ${number(cWr)}/${number(cExp)} parça`;
     if(vecPct)vecPct.textContent=`%${vPct}`;
     if(vecBar)vecBar.value=vPct;
    }else{vecWrap.hidden=true;}
@@ -5315,6 +5320,8 @@ function renderArchiveLiveCard(data){
     inflightEl.textContent=run.current_file?`Duraklatılıyor (${run.current_file})… Güvenli noktada bekletilecek.`:'Arşiv işlemi güvenli noktada duraklatılıyor…';
    }else if(isPaused){
     inflightEl.textContent='Tarama kaldığı yerden devam eder. Bu sırada arşivde araştırma yapabilirsiniz.';
+   }else if(isWaiting){
+    inflightEl.textContent=`Bu çalışma sırada. Genel kuyrukta ${number(data.queue_count||0)} dosya var.`;
    }else{
     inflightEl.textContent=run.current_file?`Şu an: ${run.current_file} · Aşama: ${opsStageLabels[run.current_stage]||run.current_stage||'—'}`:'Kuyruk işleniyor…';
    }
@@ -5400,10 +5407,11 @@ function renderArchiveLiveCard(data){
    }else{
     const runIsPaused=Boolean(run.status==='paused'||(isWorkerPaused&&!['completed','completed_with_errors','failed','interrupted'].includes(String(run.status||''))));
     const rKind=run.run_kind_label||run.run_kind||'Tarama';
-    const rStat=isWorkerPausing&&!runIsPaused?'Duraklatılıyor':(opsRunStatusLabels[run.status]||run.status||'—');
+    const runIsWaiting=!runIsPaused&&!isWorkerPausing&&run.queue_state==='waiting';
+    const rStat=isWorkerPausing&&!runIsPaused?'Duraklatılıyor':(runIsWaiting?'Sırada bekliyor':(opsRunStatusLabels[run.status]||run.status||'—'));
     if(runTitle)runTitle.textContent=badge?.textContent===rStat?rKind:`${rKind} · ${rStat}`;
     const elapsedPart=run.elapsed_seconds!=null?` · Geçen süre: ${formatDurationTr(run.elapsed_seconds)}`:'';
-    const etaPart=runIsPaused?'':(run.eta_measured&&run.eta_seconds!=null?`Tahmini kalan süre: ${formatDurationTr(run.eta_seconds)}`:(run.eta_note||'Henüz ölçülmedi'));
+    const etaPart=runIsPaused||runIsWaiting?'':(run.eta_measured&&run.eta_seconds!=null?`Tahmini kalan süre: ${formatDurationTr(run.eta_seconds)}`:(run.eta_note||'Henüz ölçülmedi'));
     const spdLabel=formatScanSpeedTr(run.speed_files_per_sec);
     const speedPart=!runIsPaused&&spdLabel?` · Hız: ${spdLabel}`:'';
     const latePart=run.late_added_files?` · Tarama sırasında yeni eklenen: ${number(run.late_added_files)}`:'';
@@ -5427,7 +5435,7 @@ function renderArchiveLiveCard(data){
      if(!runIsPaused&&(cExp>0||['embed','qdrant_sync','embedding_vector'].includes(String(run.current_stage||'')))){
       vecWrap.hidden=false;
       const vPct=cExp>0?Math.min(100,Math.round((cWr/cExp)*1000)/10):0;
-      if(vecLbl)vecLbl.textContent=`vektör yazımı ${number(cWr)}/${number(cExp)} parça`;
+      if(vecLbl)vecLbl.textContent=`İncelenen dosyaların vektörleri ${number(cWr)}/${number(cExp)} parça`;
       if(vecPct)vecPct.textContent=`${vPct}%`;
       if(vecProg)vecProg.value=vPct;
      }else{
@@ -5453,6 +5461,8 @@ function renderArchiveLiveCard(data){
       inflightEl.textContent=run.current_file?`Duraklatılıyor (${run.current_file})… Güvenli noktada duraklatılacak.`:'Arşiv işlemi güvenli noktada duraklatılıyor…';
      }else if(runIsPaused){
       inflightEl.textContent='Tarama kaldığı yerden devam eder. Bu sırada arşivde araştırma yapabilirsiniz.';
+     }else if(runIsWaiting){
+      inflightEl.textContent=`Bu çalışma sırada. Genel kuyrukta ${number(data.queue_count||0)} dosya var.`;
      }else if(run.current_file){
       inflightEl.textContent=`Şu an: ${run.current_file} · Aşama: ${opsStageLabels[run.current_stage]||run.current_stage||'—'}`;
      }else if(run.error_message){

@@ -398,6 +398,9 @@ def format_eta_note_tr(eta_seconds: Optional[float]) -> str:
     return f"~{hrs} sa {rem_m} dk" if rem_m else f"~{hrs} sa"
 
 
+RUN_RATE_WINDOW_SECONDS = 300.0
+
+
 def _extract_run_summary_dict(run: dict[str, Any]) -> dict[str, Any]:
     raw_sum = run.get("summary")
     if isinstance(raw_sum, dict):
@@ -2143,42 +2146,33 @@ class ArchiveWatcherService:
 
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.isoformat()
-        elapsed_total, proc_elapsed, _ = compute_run_active_timing(run, now_dt=now_dt)
-        eff_elapsed = max(0.02, float(proc_elapsed if proc_elapsed is not None else (elapsed_total or 0.02)))
-
         patch: dict[str, Any] = {}
         if processed > 0:
             now_m = time.monotonic()
             samples = self._run_rate_samples.setdefault(run_id, deque(maxlen=40))
+            while samples and (now_m - samples[0][0]) > RUN_RATE_WINDOW_SECONDS:
+                samples.popleft()
+            if samples and samples[-1][1] > processed:
+                samples.clear()
             if not samples or samples[-1][1] != processed:
                 samples.append((now_m, processed))
-            while len(samples) > 2 and (now_m - samples[0][0]) > 45.0:
-                samples.popleft()
-
-            overall_rate = processed / eff_elapsed
-            summary_cur = _extract_run_summary_dict(run)
-            timing_cur = summary_cur.get("timing") if isinstance(summary_cur.get("timing"), dict) else {}
-            prev_ema = float(timing_cur.get("ema_rate_fps") or 0.0)
-
-            if len(samples) >= 2 and (samples[-1][0] - samples[0][0]) >= 0.35 and (samples[-1][1] - samples[0][1]) >= 1:
+            summary = _extract_run_summary_dict(run)
+            timing = summary.get("timing") if isinstance(summary.get("timing"), dict) else {}
+            previous_count = timing.get("last_progress_files")
+            if previous_count != processed:
+                timing_update = {"last_progress_files": processed}
+                if (previous_count is not None and processed > previous_count) or not timing.get("last_progress_at"):
+                    timing_update["last_progress_at"] = now_iso
+                patch["summary_json"] = self._merge_run_timing(run, **timing_update)
+            if len(samples) >= 3 and (samples[-1][0] - samples[0][0]) >= 0.35:
                 win_dt = samples[-1][0] - samples[0][0]
                 win_files = samples[-1][1] - samples[0][1]
-                recent_rate = win_files / win_dt
-                blended = 0.65 * recent_rate + 0.35 * overall_rate
-            elif prev_ema > 0 and overall_rate > 0:
-                blended = 0.55 * overall_rate + 0.45 * prev_ema
+                spd = win_files / win_dt
             else:
-                blended = overall_rate
-
-            spd = round(max(0.00001, blended), 5)
+                spd = None
             patch["speed_files_per_sec"] = spd
-            patch["summary_json"] = self._merge_run_timing(
-                run,
-                last_progress_at=now_iso,
-                ema_rate_fps=round(spd, 6),
-            )
             rem = max(0, total - processed)
-            if rem > 0 and spd > 0:
+            if rem > 0 and spd:
                 eta = round(rem / spd, 1)
                 patch["eta_seconds"] = eta
                 patch["eta_measured"] = True
@@ -2187,6 +2181,10 @@ class ArchiveWatcherService:
                 patch["eta_seconds"] = 0.0
                 patch["eta_measured"] = True
                 patch["eta_note"] = "Tamamlandı"
+            else:
+                patch["eta_seconds"] = None
+                patch["eta_measured"] = False
+                patch["eta_note"] = "İşlem hızı ölçülüyor…"
         else:
             patch["eta_measured"] = False
             patch["eta_seconds"] = None

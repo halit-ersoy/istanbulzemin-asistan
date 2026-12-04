@@ -378,6 +378,40 @@ def test_active_timing_excludes_pause_and_live_eta_degrades_on_slow_file():
     assert "ölçülen hıza göre" in slow_enriched["eta_note"]
 
 
+def test_archive_queued_run_suppresses_old_eta_while_worker_processes_another_file():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    waiting = {
+        "run_id": "waiting-run",
+        "status": "running",
+        "discovery_complete": True,
+        "started_at": (now - timedelta(days=4)).isoformat(),
+        "current_file": "old.pdf",
+        "total_files": 942,
+        "processed_files": 5,
+        "chunks_written": 27,
+        "chunks_expected": 27,
+        "speed_files_per_sec": 0.00001,
+        "eta_seconds": 87_400_000,
+        "eta_measured": True,
+        "summary": {"timing": {"last_progress_at": (now - timedelta(hours=2)).isoformat()}},
+    }
+    queued = _enrich_run(waiting, {"is_running": True, "active_job": {"run_id": None}})
+    assert queued["queue_state"] == "waiting"
+    assert queued["eta_note"] == "Sırada bekliyor"
+    assert queued["current_file"] is None
+    assert queued["eta_seconds"] is None
+    assert queued["speed_files_per_sec"] is None
+    assert (queued["processed_files"], queued["chunks_written"]) == (5, 27)
+
+    working = _enrich_run(waiting, {"is_running": True, "active_job": {"run_id": "waiting-run"}})
+    assert "queue_state" not in working
+    assert working["current_file"] == "old.pdf"
+    assert working["eta_measured"] is False
+    assert working["eta_seconds"] is None
+
+
 def test_dashboard_static_ids_and_live_elements_consistent():
     html = Path("views/templates/index.html").read_text(encoding="utf-8")
     js = Path("views/static/dashboard.js").read_text(encoding="utf-8")
