@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import queue
+import ssl
 import threading
 import time
 import tkinter as tk
@@ -12,9 +13,8 @@ import urllib.error
 from ctypes import wintypes
 from pathlib import Path
 from tkinter import ttk
-from urllib.parse import urlsplit
 
-from shared_model_worker import local_models, request, run_job
+from shared_model_worker import local_models, request, run_job, server_origin
 
 
 class _Blob(ctypes.Structure):
@@ -91,7 +91,7 @@ class SharingWindow:
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(0, weight=1)
         ttk.Label(panel, text="Yerel modeli paylaş", font=("Segoe UI", 17, "bold")).grid(row=0, column=0, sticky="w")
-        ttk.Label(panel, text="Sunucu").grid(row=1, column=0, sticky="w", pady=(14, 2))
+        ttk.Label(panel, text="Sunucu (ör. http://Yakup.local)").grid(row=1, column=0, sticky="w", pady=(14, 2))
         ttk.Entry(panel, textvariable=self.server).grid(row=2, column=0, sticky="ew")
         ttk.Label(panel, text="Bilgisayarınızdaki model").grid(row=3, column=0, sticky="w", pady=(12, 2))
         self.choices = ttk.Combobox(panel, textvariable=self.model, state="readonly")
@@ -130,10 +130,10 @@ class SharingWindow:
 
     def start(self):
         model = self.model.get()
-        parsed = urlsplit(self.server.get().strip())
-        if (parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password
-                or parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
-            self.status.set("Sunucunun HTTPS adresini yazın.")
+        try:
+            origin = server_origin(self.server.get())
+        except ValueError as exc:
+            self.status.set(str(exc))
             return
         if not model or self.stop is not None:
             return
@@ -142,7 +142,7 @@ class SharingWindow:
         self.choices.state(["disabled"])
         self.cancel.state(["!disabled"])
         self.status.set("Sunucuya bağlanılıyor…")
-        threading.Thread(target=self.share_model, args=(f"https://{parsed.netloc}", model, self.stop), daemon=True).start()
+        threading.Thread(target=self.share_model, args=(origin, model, self.stop), daemon=True).start()
 
     def pair(self, base, model, stop):
         offer = exchange(base + "/offers", {"label": platform.node()[:80] or "Windows", "model": model})
@@ -206,8 +206,16 @@ class SharingWindow:
             self.updates.put(("status", messages.get(exc.code, "Sunucu bağlantıyı kabul etmedi.")))
         except LookupError as exc:
             self.updates.put(("status", str(exc)))
+        except PermissionError as exc:
+            self.updates.put(("status", str(exc)))
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, ssl.SSLCertVerificationError):
+                message = "Sunucu sertifikası doğrulanamadı. Yerel ağdaki sunucu için HTTP adresini kullanabilirsiniz."
+            else:
+                message = "Sunucuya ulaşılamadı. Adresi ve yerel ağ bağlantısını kontrol edin."
+            self.updates.put(("status", message))
         except (OSError, ValueError):
-            self.updates.put(("status", "Bağlantı kurulamadı. Sunucunun adresini ve HTTPS sertifikasını kontrol edin."))
+            self.updates.put(("status", "Bağlantı kurulamadı. Sunucu adresini ve yerel ağı kontrol edin."))
         finally:
             self.updates.put(("stopped", None))
 

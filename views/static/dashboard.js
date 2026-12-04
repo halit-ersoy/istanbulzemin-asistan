@@ -827,7 +827,7 @@ function openModelPicker(){
  renderModelPickerPopover();
  pop.hidden=false;
  trigger.setAttribute('aria-expanded','true');
- if(canAccessArchive()&&location.protocol==='https:')refreshSharedModels().catch(()=>{});
+ if(canAccessArchive())refreshSharedModels().catch(()=>{});
 }
 function closeModelPicker(){
  closeThinkingFlyout();
@@ -860,7 +860,7 @@ function syncLocalModelUI(info={}){
  if(typeof info.think_enabled==='boolean')state.thinkEnabled=info.think_enabled;
  if(Array.isArray(info.local_models))state.localModels=info.local_models;
  else if(Array.isArray(info.models))state.localModels=info.models;
- if(Array.isArray(info.shared_models))state.sharedModels=location.protocol==='https:'?info.shared_models:[];
+ if(Array.isArray(info.shared_models))state.sharedModels=info.shared_models;
  const select=$('local-model-select');
  if(select){
   const list=state.localModels.length?[...state.localModels]:(state.activeModel?[{name:state.activeModel}]:[]);
@@ -1245,6 +1245,34 @@ function canManageSharedModels(){
 function showSharedModelError(error){
  $('shared-model-feedback').textContent=error.message;
 }
+async function downloadSharedModelLauncher(event){
+ const button=event.currentTarget;
+ button.disabled=true;
+ $('shared-model-feedback').textContent='Windows uygulaması hazırlanıyor…';
+ try{
+  const response=await fetch('/api/models/shared/windows-launcher',{cache:'no-store'});
+  if(response.status===404||response.status===405){
+   throw new Error('İndirme adresi çalışan sunucuda bulunamadı. Sunucuyu yeni sürümle başlatıp sayfayı yenileyin.');
+  }
+  if(!response.ok){
+   const data=await response.json().catch(()=>null);
+   throw new Error(typeof data?.detail==='string'?data.detail:'Windows uygulaması indirilemedi.');
+  }
+  const file=await response.blob();
+  const header=new Uint8Array(await file.slice(0,2).arrayBuffer());
+  if(header[0]!==0x4d||header[1]!==0x5a)throw new Error('Sunucu geçerli bir Windows uygulaması döndürmedi.');
+  const link=document.createElement('a');
+  const url=URL.createObjectURL(file);
+  link.href=url;
+  link.download='Istanbulzemin-Model-Paylas.exe';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+  $('shared-model-feedback').textContent='';
+ }catch(error){showSharedModelError(error);}
+ finally{button.disabled=false;}
+}
 async function refreshSharedModels(){
  const models=await api('/api/models/shared');
  if(!canAccessArchive())return;
@@ -1285,7 +1313,6 @@ async function connectSharedModel(event){
  const feedback=$('shared-model-feedback');
  feedback.textContent='';
  try{
-  if(location.protocol!=='https:')throw new Error('Model paylaşımı için uygulamayı HTTPS üzerinden açın.');
   const code=String(new FormData(form).get('code')||'').trim().toUpperCase();
   if(!/^[A-F0-9]{4}-?[A-F0-9]{4}-?[A-F0-9]{4}$/.test(code))throw new Error('Bilgisayarda görünen 12 karakterli kodu yazın.');
   const pair=await api('/api/models/shared/claim',{code});
@@ -5011,6 +5038,7 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  if(jobsThinkTgl)jobsThinkTgl.addEventListener('change',()=>applyJobsModelSettings({thinkEnabled:jobsThinkTgl.checked}));
  document.querySelectorAll('[data-open-model-manager]').forEach(b=>b.addEventListener('click',()=>{closeModelPicker();openModelManager({focusSection:b.dataset.modelSection});}));
  $('shared-model-form').addEventListener('submit',connectSharedModel);
+ $('shared-model-download').addEventListener('click',downloadSharedModelLauncher);
  $('shared-model-refresh').addEventListener('click',()=>refreshSharedModels().catch(showSharedModelError));
  const modelMgrClose=$('model-manager-close'),modelMgrRefresh=$('model-manager-refresh-btn'),hfPullForm=$('hf-model-pull-form'),hfPullCancel=$('hf-model-pull-cancel-btn');
  const cloudForm=$('cloud-settings-form'),cloudClearKey=$('cloud-clear-key-btn'),cloudInstallCli=$('cloud-install-cli-btn'),cloudTestBtn=$('cloud-test-btn');

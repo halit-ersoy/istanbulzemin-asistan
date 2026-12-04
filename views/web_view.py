@@ -509,6 +509,28 @@ def _normalize_netloc(netloc: str, scheme: str) -> str:
     return low
 
 
+_SHARED_HTTP_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+))
+
+
+def _is_shared_lan_ip(host: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback or any(addr in network for network in _SHARED_HTTP_NETWORKS)
+
+
+def _shared_worker_download_origin(request: Request) -> str:
+    host = (request.url.hostname or "").lower()
+    if host in {"127.0.0.1", "::1", "localhost"}:
+        return os.getenv("ISTANBULZEMIN_SHARED_MODEL_SERVER_URL", "").strip().rstrip("/")
+    return f"{request.url.scheme}://{request.url.netloc}"
+
+
 def _is_allowed_request_host(host: Optional[str]) -> bool:
     if not host:
         return False
@@ -1144,7 +1166,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def get_workspace_models(request: Request) -> JSONResponse:
         payload = main_vm.get_workspace_models()
         if not auth_enforced or _resolve_auth_context(request)[0] is not None:
-            if auth_enforced and request.url.scheme == "https":
+            if _can_use_shared_transport(request):
                 payload["shared_models"] = shared_models.list_models()
             prefs = main_vm.compute_service.preferences.to_dict()
             payload["scan_preferences"] = {
@@ -1152,20 +1174,30 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             }
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
-    def _require_shared_https(request: Request) -> None:
-        if not auth_enforced or request.url.scheme != "https":
-            raise HTTPException(status_code=403, detail="Model paylaşımı için oturum korumalı HTTPS bağlantısı gerekiyor.")
+    def _can_use_shared_transport(request: Request) -> bool:
+        if not auth_enforced:
+            return False
+        if request.url.scheme == "https":
+            return True
+        return (
+            request.url.scheme == "http" and request.client is not None
+            and _is_shared_lan_ip(request.client.host)
+        )
+
+    def _require_shared_transport(request: Request) -> None:
+        if not _can_use_shared_transport(request):
+            raise HTTPException(status_code=403, detail="Model paylaşımı için oturum korumalı HTTPS veya yerel ağdan HTTP bağlantısı gerekiyor.")
 
     @app.get("/api/models/shared")
     def get_shared_models(request: Request) -> list[dict[str, Any]]:
         _require_user(request)
-        _require_shared_https(request)
+        _require_shared_transport(request)
         return shared_models.list_models()
 
     @app.post("/api/models/shared", status_code=201)
     def register_shared_model(req: SharedModelRegistration, request: Request) -> JSONResponse:
         _require_admin(request)
-        _require_shared_https(request)
+        _require_shared_transport(request)
         try:
             data = shared_models.register(req.label, req.model)
         except ValueError as exc:
@@ -1175,12 +1207,12 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.delete("/api/models/shared/{share_id}")
     def revoke_shared_model(share_id: str, request: Request) -> dict[str, bool]:
         _require_admin(request)
-        _require_shared_https(request)
+        _require_shared_transport(request)
         shared_models.revoke(share_id)
         return {"revoked": True}
 
     def _shared_worker_token(request: Request) -> str:
-        _require_shared_https(request)
+        _require_shared_transport(request)
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not 24 <= len(token) <= 100:
             raise HTTPException(status_code=401, detail="Paylaşım anahtarı gerekiyor.")
@@ -1189,8 +1221,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.get("/api/models/shared/windows")
     def download_shared_model_window(request: Request) -> Response:
         _require_user(request)
-        _require_shared_https(request)
-        server = f"https://{request.url.netloc}"
+        _require_shared_transport(request)
+        server = _shared_worker_download_origin(request)
         return Response(
             content=_build_shared_worker_bundle(server), media_type="application/octet-stream",
             headers={"Content-Disposition": 'attachment; filename="Istanbulzemin-Model-Paylas.pyw"',
@@ -1200,7 +1232,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.get("/api/models/shared/windows-launcher")
     def download_shared_model_launcher(request: Request) -> Response:
         _require_admin(request)
-        _require_shared_https(request)
+        _require_shared_transport(request)
         windows = Path(os.environ.get("SystemRoot", r"C:\Windows"))
         compilers = (windows / "Microsoft.NET" / arch / "v4.0.30319" / "csc.exe"
                      for arch in ("Framework64", "Framework"))
@@ -1208,7 +1240,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         if compiler is None:
             raise HTTPException(status_code=503, detail="Windows başlatıcısı bu sunucuda hazırlanamadı.")
         try:
-            content = _build_shared_windows_launcher(f"https://{request.url.netloc}", str(compiler))
+            content = _build_shared_windows_launcher(_shared_worker_download_origin(request), str(compiler))
         except (OSError, subprocess.SubprocessError) as exc:
             raise HTTPException(status_code=503, detail="Windows başlatıcısı hazırlanamadı.") from exc
         return Response(
@@ -1219,7 +1251,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.post("/api/models/shared/offers", status_code=201)
     def create_shared_model_offer(req: SharedModelRegistration, request: Request) -> JSONResponse:
-        _require_shared_https(request)
+        _require_shared_transport(request)
         peer = request.client.host if request.client else ""
         try:
             data = shared_models.offer(req.label, req.model, peer)
@@ -1250,7 +1282,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.post("/api/models/shared/claim")
     def claim_shared_model(req: SharedModelCode, request: Request) -> dict[str, str]:
         _require_admin(request)
-        _require_shared_https(request)
+        _require_shared_transport(request)
         try:
             return shared_models.claim_offer(req.code)
         except LookupError as exc:
@@ -1991,7 +2023,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         is_anon = auth_enforced and scope["owner_user_id"] is None
         if (req.local_model or "").strip().startswith(MODEL_PREFIX):
             _require_user(request)
-            _require_shared_https(request)
+            _require_shared_transport(request)
         eff_allow_archive = False if is_anon else req.allow_archive_search
         eff_allow_official = False if is_anon else True
         eff_save_desktop = False if is_anon else req.save_to_desktop
@@ -2027,7 +2059,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         is_anon = auth_enforced and scope["owner_user_id"] is None
         if (req.local_model or "").strip().startswith(MODEL_PREFIX):
             _require_user(request)
-            _require_shared_https(request)
+            _require_shared_transport(request)
         eff_allow_archive = False if is_anon else req.allow_archive_search
         eff_allow_official = False if is_anon else True
         eff_save_desktop = False if is_anon else req.save_to_desktop

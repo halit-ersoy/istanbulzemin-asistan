@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from tests.test_auth_and_permissions import _build_env
+from views.static import shared_model_worker
 
 
 def test_shared_model_pairing_and_server_archive_search(tmp_path):
@@ -127,3 +128,55 @@ def test_workstation_starts_pairing_and_admin_claims_code_once(tmp_path):
             assert admin.post(base + "/claim", json={"code": second["code"]}).status_code == 404
     finally:
         vm.close()
+
+
+def test_shared_model_http_allows_lan_and_packages_real_server_address(tmp_path, monkeypatch):
+    monkeypatch.setenv("ISTANBULZEMIN_ALLOWED_HOSTS", "yakup.local")
+    vm, app, _ = _build_env(tmp_path)
+    login = {"email": "admin@istanbulzemin.com", "password": "12345678"}
+    base = "/api/models/shared"
+    model = {"label": "Ofis", "model": "qwen3.5:4b"}
+    try:
+        with (
+            TestClient(app, base_url="http://yakup.local", client=("192.168.2.20", 50000)) as office,
+            TestClient(app, base_url="http://yakup.local", client=("198.51.100.12", 50000)) as outside,
+            TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as localhost,
+        ):
+            assert office.post("/api/auth/login", json=login).status_code == 200
+            assert office.post(base + "/offers", json=model).status_code == 201
+            assert outside.post(base + "/offers", json=model).status_code == 403
+            assert "shared_models" in office.get("/api/workspace/models").json()
+            offer = office.post(base + "/offers", json=model).json()
+            pair = office.post(base + "/claim", json={"code": offer["code"]}).json()
+            token = {"Authorization": "Bearer " + offer["token"]}
+            assert office.post(base + "/" + pair["id"] + "/poll", headers=token,
+                               json={"model": model["model"]}).status_code == 200
+            assert outside.post(base + "/" + pair["id"] + "/poll", headers=token,
+                                 json={"model": model["model"]}).status_code == 403
+            assert localhost.post("/api/auth/login", json=login).status_code == 200
+            with zipfile.ZipFile(io.BytesIO(office.get(base + "/windows").content)) as archive:
+                assert b"main('http://yakup.local')" in archive.read("__main__.py")
+            monkeypatch.delenv("ISTANBULZEMIN_SHARED_MODEL_SERVER_URL", raising=False)
+            with zipfile.ZipFile(io.BytesIO(localhost.get(base + "/windows").content)) as archive:
+                assert b"main('')" in archive.read("__main__.py")
+            monkeypatch.setenv("ISTANBULZEMIN_SHARED_MODEL_SERVER_URL", "http://yakup.local")
+            with zipfile.ZipFile(io.BytesIO(localhost.get(base + "/windows").content)) as archive:
+                assert b"main('http://yakup.local')" in archive.read("__main__.py")
+    finally:
+        vm.close()
+
+
+def test_worker_pins_lan_http_to_private_dns_result(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(shared_model_worker.socket, "getaddrinfo", lambda *a, **kw: [
+        (2, 1, 6, "", ("192.168.2.143", 80)),
+    ])
+    assert shared_model_worker._pin_lan_http("http://Yakup/api/models/shared/offers") == (
+        "http://192.168.2.143:80/api/models/shared/offers", "Yakup",
+    )
+    monkeypatch.setattr(shared_model_worker.socket, "getaddrinfo", lambda *a, **kw: [
+        (2, 1, 6, "", ("8.8.8.8", 80)),
+    ])
+    with pytest.raises(PermissionError):
+        shared_model_worker._pin_lan_http("http://not-local.example/api/models/shared/offers")

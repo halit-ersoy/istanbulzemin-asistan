@@ -2,14 +2,16 @@
 
 import argparse
 import getpass
+import ipaddress
 import json
 import re
+import socket
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -19,10 +21,48 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 OLLAMA_URL = "http://127.0.0.1:11434"
+PRIVATE_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+))
+
+
+def server_origin(value):
+    try:
+        parsed = urlsplit(value.strip())
+        if (
+            parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None
+            and parsed.password is None and parsed.path in {"", "/"} and not parsed.query
+            and not parsed.fragment and (parsed.port is None or 0 < parsed.port <= 65535)
+        ):
+            return f"{parsed.scheme}://{parsed.netloc}"
+    except ValueError:
+        pass
+    raise ValueError("Sunucu adresini http://sunucu.local veya https://sunucu biçiminde yazın.")
+
+
+def _pin_lan_http(url):
+    parsed = urlsplit(url)
+    port = parsed.port or 80
+    addresses = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    approved = []
+    for result in addresses:
+        address = ipaddress.ip_address(result[4][0].split("%", 1)[0])
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if not address.is_loopback and not any(address in network for network in PRIVATE_NETWORKS):
+            raise PermissionError("HTTP paylaşımı yalnız yerel ağ adresleriyle çalışır.")
+        approved.append(address)
+    if not approved:
+        raise OSError("Yerel sunucu adresi çözülemedi.")
+    address = min(approved, key=lambda value: value.version)
+    authority = f"[{address}]:{port}" if address.version == 6 else f"{address}:{port}"
+    return urlunsplit(parsed._replace(netloc=authority)), parsed.netloc
 
 
 def request(url, payload=None, token=None, timeout=10):
     headers = {"Content-Type": "application/json"}
+    if urlsplit(url).scheme == "http":
+        url, headers["Host"] = _pin_lan_http(url)
     if token:
         headers["Authorization"] = f"Bearer {token}"
     body = None if payload is None else json.dumps(payload).encode()
@@ -111,17 +151,16 @@ def main():
     parser.add_argument("--share-id", required=True)
     parser.add_argument("--model", required=True)
     args = parser.parse_args()
-    server = urlsplit(args.server)
-    if (
-        server.scheme != "https" or not server.hostname or server.username or server.password
-        or server.path not in {"", "/"} or server.query or server.fragment
-        or not re.fullmatch(r"[0-9a-f]{32}", args.share_id)
-    ):
-        parser.error("HTTPS sunucu adresi ve geçerli paylaşım kimliği gerekiyor.")
+    try:
+        server = server_origin(args.server)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not re.fullmatch(r"[0-9a-f]{32}", args.share_id):
+        parser.error("Geçerli paylaşım kimliği gerekiyor.")
     token = getpass.getpass("Paylaşım anahtarı: ").strip()
     if not token:
         parser.error("Paylaşım anahtarı boş.")
-    endpoint = f"https://{server.netloc}/api/models/shared/{args.share_id}"
+    endpoint = f"{server}/api/models/shared/{args.share_id}"
     try:
         if not installed(args.model):
             parser.error("Model bu bilgisayarda kurulu değil. Ollama model adını ollama list ile kontrol edin.")
@@ -141,7 +180,7 @@ def main():
                 parser.error("Sunucu paylaşımı reddetti. Adresi, model adını ve paylaşım anahtarını kontrol edin.")
             time.sleep(4)
         except (OSError, ValueError):
-            print("Bağlantı kesildi. Sunucu ve HTTPS sertifikası kontrol ediliyor…")
+            print("Bağlantı kesildi. Sunucu adresi ve yerel ağ kontrol ediliyor…")
             time.sleep(5)
 
 
