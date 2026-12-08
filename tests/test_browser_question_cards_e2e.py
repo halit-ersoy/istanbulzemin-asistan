@@ -823,6 +823,33 @@ def test_browser_question_card_e2e_full_flows(tmp_path: Path):
                 b.eval_js("document.querySelector('.question-reload-btn').click()")
                 assert b.wait_for("document.querySelectorAll('.question-card.is-source-selection').length === 1", timeout=10.0)
 
+                ver_info = b.eval_js(
+                    """(() => {
+                        const el = document.getElementById('app-version');
+                        if (!el) return null;
+                        const rect = el.getBoundingClientRect();
+                        const cs = getComputedStyle(el);
+                        return {
+                            text: (el.textContent || '').trim(),
+                            position: cs.position,
+                            pointerEvents: cs.pointerEvents,
+                            fontSize: parseFloat(cs.fontSize),
+                            color: cs.color,
+                            rightGap: window.innerWidth - rect.right,
+                            bottomGap: window.innerHeight - rect.bottom,
+                            width: rect.width,
+                            height: rect.height
+                        };
+                    })()"""
+                )
+                assert ver_info is not None and ver_info["text"].startswith("v")
+                assert ver_info["position"] == "fixed"
+                assert ver_info["pointerEvents"] == "none"
+                assert ver_info["fontSize"] <= 11.0
+                assert 0 <= ver_info["rightGap"] <= 20
+                assert 0 <= ver_info["bottomGap"] <= 20
+                assert ver_info["width"] > 0 and ver_info["height"] > 0
+
                 assert b.exceptions == [], f"Tarayıcıda beklenmeyen JS istisnası: {b.exceptions}"
     finally:
         vm.close()

@@ -209,6 +209,8 @@ _ENTITY_STOPWORDS = {
     "iban", "sube", "islem", "islemin", "islemler", "onceki", "aydan", "kdv", "matrah",
     "tevkifat", "personel", "amir", "kefil", "net", "brut", "aylik", "para", "birimi",
     "doviz",
+    "cilt", "hane", "kutuk", "mah", "mahalle", "sok", "sokak", "cad", "cadde",
+    "kapi", "daire", "bina", "pbx",
 }
 
 _PROPER_PHRASE_RE = re.compile(
@@ -260,9 +262,22 @@ def _strip_structural_ordinals_and_dates(seg: str) -> str:
     # Breadcrumb / citation / heading sonrası madde veya standart numaraları (ör. "> 706. EN 12620", "Sayfa 3 · 706. EN")
     cleaned = re.sub(r"(?<=[>·:])\s*\d+(?:\.\d+)*\.(?=\s+[A-ZÇĞİÖŞÜa-zçğıöşü])", " ", cleaned)
     cleaned = re.sub(r"(?<![\w.,/-])\d{1,4}\.(?=\s+[A-ZÇĞİÖŞÜ]{2,})", " ", cleaned)
-    # Standart ve telefon/faks numaraları (ör. "EN 12620", "TS 500", "212 285 39 89")
+    # Nüfus/kütük/adres/sicil yapısal etiket numaraları (ör. "Cilt No: 7", "Hane No: 44", "Sok. No:18", "1541 Ada", "6 Parsel")
+    cleaned = re.sub(
+        r"\b(?:Cilt|Hane|Kütük|Kutuk|Pafta|Ada|Parsel|Kapı|Kapi|Daire|Bina|Sıra|Sira|Blok|Kat|Sok\.?|Cad\.?|Ticaret\s+Sicil)(?:\s*No)?\s*[:.]?\s*\d+(?:[./-]\d+)*\.?\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\b\d+(?:[./-]\d+)*\s*(?:Ada|Parsel|Pafta|Cilt|Hane)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Standart ve telefon/faks numaraları (ör. "EN 12620", "TS 500", "212 285 39 89", "(212) 471 55 44", "471 55 44")
     cleaned = re.sub(r"\b(?:EN|TS|TSE|ISO|DIN|ASTM|IEC|API)\s+\d+(?:[-/]\d+)*\b", " ", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"(?<!\w)(?:\+?\d{1,3}[\s-]+)?\(?0?\d{3}\)?[\s.-]+\d{3}[\s.-]+\d{2}[\s.-]+\d{2}(?!\w)", " ", cleaned)
+    cleaned = re.sub(r"(?<!\w)(?:\+?\d{1,3}[\s-]+)?(?:\(?0?\d{3}\)?[\s.-]*)?\d{3}[\s.-]+\d{2}[\s.-]+\d{2}(?!\w)", " ", cleaned)
     cleaned = re.sub(r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b", " ", cleaned)
     cleaned = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", cleaned)
     cleaned = re.sub(
@@ -288,8 +303,10 @@ def _extract_significant_numbers(seg: str) -> list[str]:
             num_val = Decimal(canon)
         except InvalidOperation:
             continue
-        # Ignore small bare ordinals/counts (1..20) unless paired with a unit/currency or decimals
+        # Ignore small bare ordinals/counts (1..20) and bare calendar years (1800..2100) unless paired with a unit/currency or decimals
         if not has_unit and "." not in canon and 0 <= num_val <= 20:
+            continue
+        if not has_unit and "." not in canon and 1800 <= num_val <= 2100:
             continue
         out.append(canon)
     return out
@@ -549,6 +566,8 @@ def detect_entity_amount_mismatches(
                 except InvalidOperation:
                     continue
                 if not has_unit and "." not in canon_n and 0 <= n_val <= 20:
+                    continue
+                if not has_unit and "." not in canon_n and 1800 <= n_val <= 2100:
                     continue
                 if all_web_entries and not has_unit and "." not in canon_n and 1000 <= n_val <= 2100:
                     continue
@@ -4243,11 +4262,11 @@ _RELATED_PLACE_SUFFIX_STEMS = (
     "dere",
 )
 _TRAILING_EXPORT_DIRECTIVE_RE = re.compile(
-    r"(?:[.,;]*\s*(?:ve\s+)?(?:bunu|sonucu|cevaplari)?\s*"
-    r"(?:pdf|excel|xlsx|csv|word|docx)(?:\s+dosyasi)?(?:\s+olarak)?\s+"
-    r"(?:kaydet\w*|ver\w*|hazirla\w*|uret\w*|olustur\w*|indir\w*|cikar\w*)|"
-    r"\s*(?:ve\s+)?(?:bilgilerini|sonuclari|cevaplari)?\s*alt\s+alta\s+yaz\w*|"
-    r"\s*(?:ve\s+)?masaustune\s+kaydet\w*)\.?$",
+    r"(?:[.,;]*\s*(?:ve\s+)?(?:bunu|sonucu|sonuclari|sonuçları|cevaplari|cevapları)?\s*"
+    r"(?:pdf|excel|xlsx|csv|word|docx)(?:\s+dosyas[ıi])?(?:\s+olarak)?\s+"
+    r"(?:kaydet\w*|ver\w*|haz[ıi]rla\w*|[uü]ret\w*|olu[sş]tur\w*|indir\w*|[cç][ıi]kar\w*)|"
+    r"\s*(?:ve\s+)?(?:bilgilerini|sonu[cç]lar[ıi]|cevaplar[ıi])?\s*alt\s+alta\s+yaz\w*|"
+    r"\s*(?:ve\s+)?masa[uü]st[uü]ne\s+kaydet\w*)\.?$",
     re.IGNORECASE,
 )
 _TARGET_CONJUNCTION_SPLIT_RE = re.compile(
@@ -4273,6 +4292,7 @@ _GENERIC_ENTITY_SKIP = {
     "ekli", "eklenen", "yuklenen", "dosya", "dosyalar", "dosyayi", "dosyalari", "dosyada",
     "dosyadaki", "belge", "belgeyi", "belgeler", "belgeleri", "incele", "ozetle", "ozet",
     "analiz", "buna", "sunu",
+    "pdf", "excel", "xlsx", "csv", "word", "docx",
 }
 _CORP_CLAUSE_CUES = (
     "bizim",

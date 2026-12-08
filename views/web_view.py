@@ -11,6 +11,7 @@ import io
 import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -30,6 +31,134 @@ from typing import Literal
 from urllib.parse import unquote, urlsplit
 
 from viewmodels.main_viewmodel import MainViewModel
+
+
+_APP_VERSION_BASE_SHA = "1b823d59ae1bfc08346a7a3c1e64b16243d689c7"
+_APP_VERSION_BASE_NUM = 15
+_APP_VERSION_LIVE_OFFSET = 13
+_APP_VERSION_CACHE: dict[tuple[str, str, str, int], str] = {}
+
+
+def _read_git_head_sha(repo_dir: Path) -> str:
+    git_entry = repo_dir / ".git"
+    if git_entry.is_file():
+        try:
+            raw_ptr = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw_ptr.lower().startswith("gitdir:"):
+                ptr_path = Path(raw_ptr.split(":", 1)[1].strip())
+                git_entry = ptr_path if ptr_path.is_absolute() else (repo_dir / ptr_path).resolve()
+        except Exception:
+            return ""
+    if not git_entry.is_dir():
+        return ""
+    head_file = git_entry / "HEAD"
+    if not head_file.is_file():
+        return ""
+    try:
+        head_raw = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        return ""
+    if not head_raw.startswith("ref:"):
+        return head_raw
+    ref_rel = head_raw[4:].strip()
+    ref_file = git_entry / ref_rel
+    if ref_file.is_file():
+        try:
+            return ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+        except Exception:
+            return ""
+    packed_refs = git_entry / "packed-refs"
+    if packed_refs.is_file():
+        try:
+            for ln in packed_refs.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("#") or ln.startswith("^") or " " not in ln:
+                    continue
+                sha_part, name_part = ln.split(" ", 1)
+                if name_part.strip() == ref_rel:
+                    return sha_part.strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _run_git_version_cmd(repo_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    git_bin = os.getenv("ISTANBULZEMIN_GIT_EXE", "").strip() or "git"
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("LC_ALL", "C.UTF-8")
+    return subprocess.run(
+        [git_bin, "-C", str(repo_dir), *args],
+        cwd=str(repo_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=3.0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def resolve_app_version(
+    repo_dir: Optional[Path] = None,
+    *,
+    base_sha: str = _APP_VERSION_BASE_SHA,
+    base_version: int = _APP_VERSION_BASE_NUM,
+) -> str:
+    """Her `-live-` güncellemesinde otomatik 1 artan uygulama sürüm numarasını döner."""
+    override = os.getenv("ISTANBULZEMIN_APP_VERSION", "").strip()
+    if override:
+        return override
+
+    root = (repo_dir or Path(__file__).resolve().parents[1]).resolve()
+    head_sha = _read_git_head_sha(root)
+    cache_key = (str(root), head_sha, base_sha, int(base_version))
+    if head_sha and cache_key in _APP_VERSION_CACHE:
+        return _APP_VERSION_CACHE[cache_key]
+
+    version_num: Optional[int] = None
+    try:
+        if not head_sha:
+            rp = _run_git_version_cmd(root, ["rev-parse", "HEAD"])
+            if rp.returncode == 0:
+                head_sha = (rp.stdout or "").strip()
+                cache_key = (str(root), head_sha, base_sha, int(base_version))
+                if head_sha and cache_key in _APP_VERSION_CACHE:
+                    return _APP_VERSION_CACHE[cache_key]
+
+        if head_sha:
+            anc = _run_git_version_cmd(root, ["merge-base", "--is-ancestor", base_sha, "HEAD"])
+            if anc.returncode == 0:
+                cnt_proc = _run_git_version_cmd(
+                    root,
+                    ["rev-list", "--count", "--regexp-ignore-case", "--grep=-live-", f"{base_sha}..HEAD"],
+                )
+                if cnt_proc.returncode == 0 and (cnt_proc.stdout or "").strip().isdigit():
+                    version_num = int(base_version) + int((cnt_proc.stdout or "").strip())
+
+            if version_num is None:
+                all_live_proc = _run_git_version_cmd(
+                    root,
+                    ["rev-list", "--count", "--regexp-ignore-case", "--grep=-live-", "HEAD"],
+                )
+                if all_live_proc.returncode == 0 and (all_live_proc.stdout or "").strip().isdigit():
+                    total_live = int((all_live_proc.stdout or "").strip())
+                    if total_live >= 28:
+                        version_num = max(int(base_version), total_live - _APP_VERSION_LIVE_OFFSET)
+
+            if version_num is None:
+                subj_proc = _run_git_version_cmd(root, ["log", "-1", "--format=%s"])
+                if subj_proc.returncode == 0:
+                    m_ver = re.search(r"\bv(\d+)\b", (subj_proc.stdout or "").strip(), flags=re.IGNORECASE)
+                    if m_ver:
+                        version_num = int(m_ver.group(1))
+    except Exception:
+        version_num = None
+
+    resolved = f"v{version_num if version_num is not None else int(base_version)}"
+    if head_sha:
+        _APP_VERSION_CACHE[cache_key] = resolved
+    return resolved
 
 
 def _build_shared_worker_bundle(server: str) -> bytes:
@@ -938,16 +1067,18 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                     sig_parts.append((p.name, int(st.st_mtime_ns), int(st.st_size)))
                 else:
                     sig_parts.append((p.name, -1, -1))
-            sig = tuple(sig_parts)
+            app_version = resolve_app_version()
+            sig = (tuple(sig_parts), app_version)
             if _index_cache.get("sig") != sig:
-                html = template_path.read_text(encoding="utf-8")
+                rendered_html = template_path.read_text(encoding="utf-8")
                 for asset_name in asset_names:
                     asset_path = static_dir / asset_name
                     if asset_path.exists():
                         digest = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:12]
-                        html = html.replace(f"/static/{asset_name}", f"/static/{asset_name}?v={digest}")
+                        rendered_html = rendered_html.replace(f"/static/{asset_name}", f"/static/{asset_name}?v={digest}")
+                rendered_html = rendered_html.replace("__APP_VERSION__", html.escape(app_version))
                 _index_cache["sig"] = sig
-                _index_cache["html"] = html
+                _index_cache["html"] = rendered_html
             return HTMLResponse(
                 content=_index_cache["html"],
                 headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
@@ -1116,13 +1247,19 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.get("/api/status")
     def get_status(request: Request) -> dict[str, Any]:
+        app_version = resolve_app_version()
         if not auth_enforced:
-            return main_vm.get_system_status()
+            status = dict(main_vm.get_system_status())
+            status["app_version"] = app_version
+            return status
         user, _, _ = _resolve_auth_context(request)
         if user is not None:
-            return main_vm.get_system_status()
+            status = dict(main_vm.get_system_status())
+            status["app_version"] = app_version
+            return status
         status = main_vm.get_system_status(include_archive_details=False)
         sanitized = dict(status)
+        sanitized["app_version"] = app_version
         sanitized["db_path"] = ""
         sanitized["qdrant_path"] = ""
         sanitized["collection_name"] = ""

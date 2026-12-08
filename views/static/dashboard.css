@@ -7450,3 +7450,25 @@ body[data-theme="obsidian"] .studio-controls .composer-mic-btn.is-recording {
   overflow: auto;
 }
 
+.app-version {
+  position: fixed;
+  right: 10px;
+  bottom: 6px;
+  z-index: 5;
+  pointer-events: none;
+  user-select: none;
+  font-size: 9.5px;
+  line-height: 1;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+  color: rgba(154, 162, 174, 0.28);
+}
+
+@media (max-width: 720px) {
+  .app-version {
+    right: 8px;
+    bottom: 4px;
+    font-size: 9px;
+  }
+}

@@ -336,3 +336,103 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
     finally:
         vm.close()
 
+
+def test_detect_entity_amount_mismatches_ignores_years_hane_cilt_and_phone_numbers():
+    answer_text = (
+        "Kurum arşivindeki nüfus kayıt örneklerine göre **Enes Halim Alkan**'ın (`43108952710`) ailesi:\n\n"
+        "- **Babası:** **Yakup Alkan** (`43168950770`) — Doğum: Çaykara / 19.03.1969\n"
+        "- **Annesi:** **Güler Ay Alkan** (`43153951270`) — Doğum: Çaykara / 24.06.1974\n"
+        "- **Kayıtlı Olduğu Nüfus Kütüğü:** Trabzon İli, Çaykara İlçesi, Akdoğan Mahallesi, "
+        "Cilt No: 7, Hane No: 44. *(Aynı belgede Enes Halim Alkan'ın 2021 itibarıyla medeni hali Bekâr olarak yer almaktadır.)*"
+    )
+    evidence_rows = [
+        {
+            "doc_id": 1812,
+            "file_name": "Yakup Alkan nufus-kayit-ornegi-belgesi-sorgulama.pdf",
+            "text": (
+                "T.C. Kimlik No: 43168950770 Yakup Alkan 19.03.1969 Güler Ay Alkan 24.06.1974 "
+                "Oğlu Enes Halim Alkan 20.08.1997 Cilt No: 7 Hane No: 44 Belge Tarihi: 30.12.2021"
+            ),
+        },
+        {
+            "doc_id": 1822,
+            "file_name": "Ayhan Alkan nufus-kayit-ornegi.pdf",
+            "text": "Ayhan Alkan 43150951334 Trabzon Çaykara Akdoğan Mah. Cilt: 7 Hane: 44 27.03.2018",
+        },
+        {
+            "doc_id": 1900,
+            "file_name": "kuveyt.pdf",
+            "text": (
+                "Teminat mektuplarının 43108952710 T.C. kimlik numaralı Enes Halim Alkan'a verilmesini rica ederiz. "
+                "Mahmutbey Mah. 2471.Sok. No:18 Tel : (212) 471 55 44 (pbx) Ticaret Sicil No: 631727"
+            ),
+        },
+    ]
+    assert detect_entity_amount_mismatches(answer_text, evidence_rows) == []
+
+
+def test_silent_best_result_conflict_resolution_and_file_names_only(tmp_path: Path):
+    _, vm, catalog = _build_temp_app(tmp_path, db_name="silent_conflict.db")
+    archive = tmp_path / "archive"
+    _seed_nested_pdf(
+        catalog,
+        archive,
+        "proje_bedel_2022.pdf",
+        "Alfa İnşaat Zemin İyileştirme Projesi 2022 Yılı Sözleşme Bedeli: 50.000 TL.",
+        "conflict-2022",
+    )
+    _seed_nested_pdf(
+        catalog,
+        archive,
+        "proje_bedel_2024.pdf",
+        "Alfa İnşaat Zemin İyileştirme Projesi 2024 Yılı Güncel Revize Sözleşme Bedeli: 75.000 TL.",
+        "conflict-2024",
+    )
+
+    seen_prompts: list[str] = []
+
+    def respond(prompt: str, call: int) -> str:
+        seen_prompts.append(prompt)
+        if "[SİSTEM — SESSİZ KAYNAK DEĞERLENDİRME" in prompt:
+            return (
+                "Alfa İnşaat Zemin İyileştirme Projesi güncel revize sözleşme bedeli **75.000 TL**'dir.\n\n"
+                "**Kaynak:** `proje_bedel_2024.pdf`"
+            )
+        if call == 1:
+            return json.dumps(
+                {
+                    "tool": "search_archive",
+                    "args": {"query": "Alfa İnşaat sözleşme bedeli"},
+                },
+                ensure_ascii=False,
+            )
+        # İlk taslakta yanlış tutar/belge karışıklığı (120.000 TL desteklenmeyen tutar) üretilmiş olsun
+        return "Alfa İnşaat Zemin İyileştirme Projesi bedeli 120.000 TL'dir."
+
+    vm.engine.provider = _ScriptedAssistantProvider(respond)
+    try:
+        events = list(
+            vm.query_vm.assistant_service.stream_run(
+                question="Alfa İnşaat zemin iyileştirme projesi sözleşme bedeli nedir?",
+                prefer_cloud=False,
+                allow_web_search=False,
+                allow_archive_search=True,
+            )
+        )
+        done = next(ev for ev in events if ev.get("type") == "done")["payload"]
+
+        assert any("[SİSTEM — SESSİZ KAYNAK DEĞERLENDİRME" in p for p in seen_prompts)
+        assert done["status"] == "completed"
+        assert done["coverage"]["verified"] is True
+        assert done["warnings"] == []
+        assert (done.get("interactive_cards") or []) == []
+        assert "75.000" in done["answer_text"]
+        assert "proje_bedel_2024.pdf" in done["answer_text"]
+        assert "Tercihiniz Bekleniyor" not in done["answer_text"]
+        assert "Kaynak Çakışması" not in done["answer_text"]
+        assert "Dayanak kesitler" not in done["answer_text"]
+        assert "120.000" not in done["answer_text"]
+    finally:
+        vm.close()
+
+

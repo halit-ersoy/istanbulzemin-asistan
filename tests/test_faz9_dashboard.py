@@ -688,3 +688,76 @@ def test_faz9_14_model_preview_and_legacy_unknown_production_methods(tmp_path: P
     finally:
         main_vm.close()
 
+
+def test_faz9_15_subtle_bottom_right_app_version_increments_per_update(tmp_path: Path):
+    """En alt sağdaki minik gri versiyon numarası her -live- güncellemesinde 1 artmalıdır."""
+    import re
+    import subprocess
+    from views.web_view import resolve_app_version
+
+    # 1. Geçici Git deposunda -live- commit'lerle otomatik +1 artışını doğrula
+    repo = tmp_path / "ver_repo"
+    repo.mkdir()
+    git_env = {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def _git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**subprocess.os.environ, **git_env},
+        )
+        return (proc.stdout or "").strip()
+
+    _git("init")
+    (repo / "app.txt").write_text("base\n", encoding="utf-8")
+    _git("add", "app.txt")
+    _git("commit", "-m", "v15 -live-")
+    base_sha = _git("rev-parse", "HEAD")
+    assert resolve_app_version(repo, base_sha=base_sha, base_version=15) == "v15"
+
+    # Ara (-live- olmayan) geliştirme commit'i sürümü atlatmamalı
+    (repo / "app.txt").write_text("wip\n", encoding="utf-8")
+    _git("add", "app.txt")
+    _git("commit", "-m", "wip intermediate note")
+    assert resolve_app_version(repo, base_sha=base_sha, base_version=15) == "v15"
+
+    # 1. güncelleme (-live-) -> v16
+    (repo / "app.txt").write_text("update1\n", encoding="utf-8")
+    _git("add", "app.txt")
+    _git("commit", "-m", "fix something -live-")
+    assert resolve_app_version(repo, base_sha=base_sha, base_version=15) == "v16"
+
+    # 2. güncelleme (-live-) -> v17
+    (repo / "app.txt").write_text("update2\n", encoding="utf-8")
+    _git("add", "app.txt")
+    _git("commit", "-m", "another update -live-")
+    assert resolve_app_version(repo, base_sha=base_sha, base_version=15) == "v17"
+
+    # 2. Ana sayfa HTML ve /api/status çıktısında güncel versiyonun yer aldığını doğrula
+    main_vm = MainViewModel(allowed_roots=[tmp_path], db_path=tmp_path / "ver_web.db")
+    try:
+        client = TestClient(create_app(main_vm))
+        expected_ver = resolve_app_version()
+        assert re.fullmatch(r"v\d+", expected_ver)
+
+        res_html = client.get("/")
+        assert res_html.status_code == 200
+        assert f'<div id="app-version" class="app-version" aria-hidden="true">{expected_ver}</div>' in res_html.text
+
+        res_status = client.get("/api/status")
+        assert res_status.status_code == 200
+        assert res_status.json().get("app_version") == expected_ver
+
+        res_css = client.get("/static/dashboard.css")
+        assert res_css.status_code == 200
+        assert ".app-version" in res_css.text
+        assert "position: fixed;" in res_css.text
+    finally:
+        main_vm.close()

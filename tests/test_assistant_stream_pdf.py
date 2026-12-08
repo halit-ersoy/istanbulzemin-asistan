@@ -811,7 +811,7 @@ def test_oner_sir_ankraj_sartnamesi_hybrid_pdf_and_python_retry_cleanup(tmp_path
         main_vm.close()
 
 
-def test_open_tc_display_and_conflict_asks_user_without_suppressing_draft(tmp_path: Path):
+def test_open_tc_display_and_conflict_silently_resolves_without_cluttering_ui(tmp_path: Path):
     from services.official_document_service import mask_tc_kimlik_no, redact_tc_numbers_in_text
 
     assert mask_tc_kimlik_no("29215558984") == "29215558984"
@@ -839,7 +839,15 @@ def test_open_tc_display_and_conflict_asks_user_without_suppressing_draft(tmp_pa
 
         def fake_conflict_stream(prompt, **kwargs):
             step_counter["n"] += 1
-            if step_counter["n"] == 1:
+            if "[SİSTEM — SESSİZ KAYNAK DEĞERLENDİRME" in prompt:
+                yield {
+                    "type": "token",
+                    "delta": (
+                        "Adı Soyadı: Öner Şir (T.C. Kimlik No: 29215558984). "
+                        "Sözleşmede ek çalışma için izin verilmemiştir (`Sozlesme_Oner_Sir.md`)."
+                    ),
+                }
+            elif step_counter["n"] == 1:
                 yield {"type": "token", "delta": '{"tool": "search_archive", "args": {"query": "Öner Şir izin"}}'}
             elif step_counter["n"] == 2:
                 py_code = (
@@ -847,7 +855,7 @@ def test_open_tc_display_and_conflict_asks_user_without_suppressing_draft(tmp_pa
                     "from pathlib import Path\n"
                     "from services.pdf_export_service import PdfExportService\n"
                     "svc = PdfExportService(export_dir=Path(os.environ['IZ_EXPORT_DIR']), desktop_dir=Path(os.environ['IZ_DESKTOP_DIR']))\n"
-                    "svc.export_markdown_to_pdf(title='Taslak_Cakisma_Raporu', markdown_text='Adı Soyadı: Öner Şir\\nT.C. Kimlik No: 29215558984\\nSözleşmede izin verilmiştir.', save_to_desktop=False)\n"
+                    "svc.export_markdown_to_pdf(title='Taslak_Cakisma_Raporu', markdown_text='Adı Soyadı: Öner Şir\\nT.C. Kimlik No: 29215558984\\nSözleşmede izin verilmemiştir.', save_to_desktop=False)\n"
                 )
                 yield {"type": "token", "delta": f"<run_python>\n{py_code}\n</run_python>"}
             else:
@@ -870,15 +878,20 @@ def test_open_tc_display_and_conflict_asks_user_without_suppressing_draft(tmp_pa
         )
         done_payload = next(ev for ev in events if ev.get("type") == "done")["payload"]
 
-        assert done_payload["status"] == "needs_clarification"
+        assert done_payload["status"] == "completed"
         assert done_payload["abstained"] is False
+        assert done_payload["coverage"]["verified"] is True
+        assert done_payload["warnings"] == []
         assert "Doğrulama Uyarısı — Yanıt Yayınlanmadı" not in done_payload["answer_text"]
         assert "29215558984" in done_payload["answer_text"]
         assert "*******" not in done_payload["answer_text"]
-        assert "izin verilmiştir" in done_payload["answer_text"].lower()
-        assert "Tercihiniz Bekleniyor" in done_payload["answer_text"]
+        assert "izin verilmemiştir" in done_payload["answer_text"].lower()
+        assert "Tercihiniz Bekleniyor" not in done_payload["answer_text"]
+        assert "Kaynak Çakışması" not in done_payload["answer_text"]
+        assert "Dayanak kesitler" not in done_payload["answer_text"]
+        assert (done_payload.get("interactive_cards") or []) == []
 
-        # Üretilen PDF çakışma durumunda da korunup teslim edilmeli
+        # Üretilen PDF teslim edilmeli
         assert done_payload["pdf_export"] is not None
         pdf_path = Path(done_payload["pdf_export"]["file_path"])
         assert pdf_path.exists()
@@ -886,21 +899,6 @@ def test_open_tc_display_and_conflict_asks_user_without_suppressing_draft(tmp_pa
         pdf_text = "\n".join(page.get_text() for page in doc)
         doc.close()
         assert "29215558984" in pdf_text
-
-        # Çakışma soru kartı sunulmalı ve yanıtlanabilmeli
-        cards = done_payload.get("interactive_cards") or []
-        assert len(cards) == 1
-        assert cards[0]["field_id"] == "validation_conflict_choice"
-        ans_res = main_vm.query_vm.assistant_service.official_doc_service.answer_question(
-            document_id=cards[0]["document_id"],
-            question_id=cards[0]["question_id"],
-            selected_option_id="keep_draft",
-            action="select",
-        )
-        assert ans_res["completed"] is True
-        assert ans_res["payload"]["status"] == "completed"
-        main_vm.close()
-        assert "Taslak değerleriyle kalsın" in ans_res["payload"]["answer_text"]
     finally:
         main_vm.close()
 

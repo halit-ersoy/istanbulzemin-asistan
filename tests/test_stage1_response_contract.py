@@ -234,25 +234,30 @@ def test_b01_general_assistant_contract_mixed_polarity_and_truncation(tmp_path: 
         arch_cites = [c for c in mixed_res["citations"] if c.get("source_type") == "archive"]
         assert arch_cites and arch_cites[0]["version_id"] is not None and arch_cites[0]["sha256"]
 
-        # 3. Arşivde "İzin verilmemiştir" yazarken "İzin verilmiştir" diyen taslak gizlenmez; çakışma için kullanıcıya sorulur
+        # 3. Arşivde "İzin verilmemiştir" yazarken "İzin verilmiştir" diyen taslak sessizce en doğru sonuca çevrilir; kullanıcıya sorulmaz
         pol_steps = {"n": 0}
 
         def _polarity_stream(_prompt, **kw):
             pol_steps["n"] += 1
-            if pol_steps["n"] == 1:
+            if "[SİSTEM — SESSİZ KAYNAK DEĞERLENDİRME" in _prompt:
+                yield {"type": "token", "delta": "Sözleşmede ek çalışma için izin verilmemiştir."}
+            elif pol_steps["n"] == 1:
                 yield {"type": "token", "delta": '{"tool": "search_archive", "args": {"query": "İzin verilmemiştir"}}'}
             else:
                 yield {"type": "token", "delta": "Sözleşmede ek çalışma için izin verilmiştir."}
 
         _mp_setattr(monkeypatch, engine.provider, "stream_ollama_api", _polarity_stream)
         pol_res = svc.run("Sözleşmede izin verilmiş mi?")
-        assert pol_res["status"] == "needs_clarification"
+        assert pol_res["status"] == "completed"
         assert pol_res["abstained"] is False
-        assert pol_res["coverage"]["semantic_verified"] is False
+        assert pol_res["coverage"]["verified"] is True
+        assert pol_res["coverage"]["semantic_verified"] is True
         assert "Doğrulama Uyarısı — Yanıt Yayınlanmadı" not in pol_res["answer_text"]
-        assert "izin verilmiştir" in pol_res["answer_text"].lower()
-        assert pol_res.get("interactive_cards")
-        assert any("kutupluluk" in w.lower() or "izin" in w.lower() or "çakışma" in w.lower() for w in pol_res["warnings"])
+        assert "Tercihiniz Bekleniyor" not in pol_res["answer_text"]
+        assert "Dayanak kesitler" not in pol_res["answer_text"]
+        assert "izin verilmemiştir" in pol_res["answer_text"].lower()
+        assert (pol_res.get("interactive_cards") or []) == []
+        assert pol_res["warnings"] == []
 
         # 4. Kesilen akış completed olmaz
         trunc_steps = {"n": 0}

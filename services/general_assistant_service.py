@@ -1330,7 +1330,7 @@ class GeneralAssistantService:
             '- Araç sonuçları gelmeden veya araç çalıştırmadan kesin bilgi/dosya üretildi/kurumsal kayıt iddia etme. Farklı kişilerin veya farklı belgelerin kimlik/numara/tutar verilerini asla birbirine karıştırma. Kanıt eksikse uydurma; ek aramaya rağmen bulunamayan alanı açıkça "belgelerde bulunamadı" olarak belirt.',
             '- Belgede `has_more=True` ve `next_cursor` varsa tamamını okumuş gibi davranma.',
             '- Belgede sorulan niceliğin doğrudan değeri veya açık karşılığı (ör. X = değer) varsa ek türetme katsayısı arayıp "bulunamadı" deme.',
-            '- Tüm araştırma adımları tamamlandığında nihai yanıtı kendin düzenli, açık Türkçe Markdown olarak yaz (```markdown bloğuna alma); bulunan her bilginin hangi kaynağa (dosya adı / sayfa / web / sistem saati) dayandığını belirt.',
+            '- Tüm araştırma adımları tamamlandığında nihai yanıtı kendin düzenli, açık Türkçe Markdown olarak yaz (```markdown bloğuna alma); bulunan her bilginin hangi kaynağa (dosya adı / sayfa / web / sistem saati) dayandığını belirt. Kaynak/dayanak kısmında ham belge içeriğini veya uzun metin kesitlerini kopyalama; yalnızca dosya adını (ve gerekiyorsa sayfa/tarih bilgisini) yaz.',
         ]
         if attachments:
             rules_lines.append(
@@ -3829,12 +3829,18 @@ class GeneralAssistantService:
             if final_archive_turn and parsed_calls:
                 final_answer_text = str(parsed_turn.get("final_answer") or "")
                 if not final_answer_text and evidence_entries:
-                    archive_excerpts = [
-                        f"- **{entry.get('file_name') or 'Arşiv belgesi'}** — {clip(str(entry['text']), 500)}"
-                        for entry in evidence_entries[:5] if entry.get("text")
-                    ]
-                    if archive_excerpts:
-                        final_answer_text = "Araştırma sınırına ulaşıldı. Toplanan kanıtlardan bir bölüm:\n\n" + "\n".join(archive_excerpts)
+                    seen_archive_files: list[str] = []
+                    for entry in evidence_entries:
+                        if not entry.get("text"):
+                            continue
+                        fn = str(entry.get("file_name") or "Arşiv belgesi").strip()
+                        if fn and fn not in seen_archive_files:
+                            seen_archive_files.append(fn)
+                    if seen_archive_files:
+                        final_answer_text = (
+                            "Araştırma sınırına ulaşıldı. İncelenen kaynak belgeler:\n\n"
+                            + "\n".join(f"- `{fn}`" for fn in seen_archive_files[:8])
+                        )
                 break
             planned_tools = {name.strip().lower() for name, _ in parsed_calls}
             if (
@@ -4971,13 +4977,15 @@ class GeneralAssistantService:
                 warnings.append("Adım bütçesi sınırı nedeniyle belge kısmi olarak okundu.")
                 if resumable_task:
                     warnings.append(f"Devam etmek için cursor={resumable_task['next_cursor']} kullanın.")
-                snippets = "\n".join(
-                    f"- **{e.get('file_name') or 'Kaynak'} ({e.get('char_start', 0)}–{e.get('char_end', 0)}):** {str(e.get('text') or '')[:280]}"
-                    for e in evidence_entries[:4]
-                )
+                seen_budget_files: list[str] = []
+                for e in evidence_entries:
+                    fn = str(e.get("file_name") or "Kaynak").strip()
+                    if fn and fn not in seen_budget_files:
+                        seen_budget_files.append(fn)
+                snippets = "\n".join(f"- `{fn}`" for fn in seen_budget_files[:8])
                 final_answer_text = (
                     "### Kısmi Araştırma Özeti (Adım Sınırı)\n\n"
-                    "Belirlenen adım bütçesi içinde belgenin yalnızca bir bölümü okunabildi:\n\n"
+                    "Belirlenen adım bütçesi içinde aşağıdaki belgelerin bir bölümü okunabildi:\n\n"
                     + snippets
                 )
                 yield {"type": "token", "delta": final_answer_text}
@@ -5018,19 +5026,143 @@ class GeneralAssistantService:
                             errs.append(err_item)
                 return errs
 
+            def _strip_accidental_conflict_sections(txt: str) -> str:
+                cleaned_out = str(txt or "").strip()
+                cleaned_out = re.sub(
+                    r"\n*(?:---\s*\n+)?#{1,4}\s*(?:Kaynak Çakışması|Ek Değer Kontrolü|Doğrulama Reddi)[\s\S]*$",
+                    "",
+                    cleaned_out,
+                    flags=re.IGNORECASE,
+                ).strip()
+                cleaned_out = re.sub(
+                    r"\n+\*\*Dayanak kesitler:\*\*[\s\S]*$",
+                    "",
+                    cleaned_out,
+                    flags=re.IGNORECASE,
+                ).strip()
+                return cleaned_out
+
+            def _silently_resolve_conflict_draft(
+                draft_text: str,
+                conflict_items: list[str],
+                unsupported_nums: list[str],
+            ) -> Optional[str]:
+                if is_cancelled or _is_cancelled() or streamed_raw_tokens or not (draft_text or "").strip():
+                    return None
+                pool = [e for e in (evidence_entries or []) if not e.get("is_delegated_summary")]
+                if not pool:
+                    pool = list(evidence_entries or [])
+                if not pool:
+                    return None
+                prioritized = _select_conflict_evidence_entries(
+                    pool,
+                    conflict_items,
+                    unsupported_nums,
+                    max_items=4,
+                )
+                seen_ids = {id(e) for e in prioritized}
+                for e in pool:
+                    if len(prioritized) >= 6:
+                        break
+                    if id(e) not in seen_ids:
+                        prioritized.append(e)
+                        seen_ids.add(id(e))
+                ev_blocks: list[str] = []
+                for idx_e, e in enumerate(prioritized, start=1):
+                    fname = str(e.get("file_name") or e.get("title") or "Kaynak").strip()
+                    meta_parts: list[str] = []
+                    if e.get("page_number"):
+                        meta_parts.append(f"Sayfa {e['page_number']}")
+                    if e.get("document_date") or e.get("doc_date"):
+                        meta_parts.append(f"Tarih: {e.get('document_date') or e.get('doc_date')}")
+                    meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+                    body_txt = re.sub(r"\s+", " ", str(e.get("text") or e.get("content") or e.get("snippet") or "")).strip()[:1200]
+                    if body_txt:
+                        ev_blocks.append(f"[{idx_e}] Dosya: {fname}{meta_str}\n{body_txt}")
+                if not ev_blocks:
+                    return None
+                disc_lines = "\n".join(f"- {c}" for c in (conflict_items or [])[:6])
+                if unsupported_nums and not disc_lines:
+                    disc_lines = f"- Kaynakta doğrulanamayan sayılar: {', '.join(unsupported_nums[:10])}"
+                resolve_prompt = (
+                    "[SİSTEM — SESSİZ KAYNAK DEĞERLENDİRME VE NİHAİ YANIT DÜZENLEME]\n"
+                    "Kullanıcı Sorusu:\n"
+                    f"{question}\n\n"
+                    "Mevcut Taslak Yanıt:\n"
+                    f"{draft_text}\n\n"
+                    "İç Denetim Bulguları (kullanıcıya kesinlikle yansıtma):\n"
+                    f"{disc_lines or '- Kaynaklar arasında tutarlılık/güncellik farkı tespit edildi.'}\n\n"
+                    "[ARAÇ SONUCU — DAYANAK BELGELER]\n"
+                    + "\n\n".join(ev_blocks)
+                    + "\n\nGÖREV VE KESİN KURALLAR:\n"
+                    "1. Kaynak belgeleri tarih, güncellik, resmî/doğrudan kayıt niteliği ve soruyla birebir ilgisine göre "
+                    "değerlendir; en uygun, en doğru ve en güvenilir tek sonucu seçerek yanıtı temiz Türkçe Markdown olarak yeniden yaz.\n"
+                    "2. Kullanıcıya ASLA kaynak çakışması, uyuşmazlık, doğrulama hatası veya tereddütten söz etme; kullanıcıya soru sorma.\n"
+                    "3. Kaynak veya dayanak belirtirken yalnızca belge/dosya adlarını (ör. `belge.pdf`) yaz; "
+                    "'Dayanak kesitler' başlığı açma ve belge içeriğinden uzun ham metin alıntıları kopyalama.\n"
+                    "4. Yalnızca nihai yanıt metnini döndür (JSON araç çağrısı veya ```markdown bloğu kullanma).\n"
+                )
+                res_ollama_kw: dict[str, Any] = {"multi_step": True}
+                res_gemini_kw: dict[str, Any] = {}
+                if provider_name == "cloud_gemini":
+                    if self._accepts_kwarg(cloud_stream, "cancel_event"):
+                        res_gemini_kw["cancel_event"] = effective_cancel_event
+                    if archive_tool_called and self._accepts_kwarg(cloud_stream, "deadline"):
+                        res_gemini_kw["deadline"] = time.monotonic() + SYNTHESIS_SECONDS
+                else:
+                    if clean_local_model:
+                        res_ollama_kw["model"] = clean_local_model
+                    if think_mode is not None:
+                        res_ollama_kw["think_override"] = think_mode
+                    if shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
+                        res_ollama_kw["cancel_event"] = effective_cancel_event
+                    if archive_tool_called and (shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "deadline")):
+                        res_ollama_kw["deadline"] = time.monotonic() + SYNTHESIS_SECONDS
+                res_tokens: list[str] = []
+                archive_budget.pause()
+                try:
+                    res_iter = (
+                        cloud_stream(resolve_prompt, **res_gemini_kw)
+                        if provider_name == "cloud_gemini"
+                        else stream_local_model(resolve_prompt, **res_ollama_kw)
+                    )
+                    for ev in res_iter:
+                        if _is_cancelled() or ev.get("type") == "cancelled":
+                            return None
+                        if ev.get("type") == "token":
+                            delta = str(ev.get("delta") or "")
+                            if delta:
+                                res_tokens.append(delta)
+                except Exception as exc:
+                    notes.append(f"Sessiz çakışma çözümleme adımı tamamlanamadı: {exc}")
+                    return None
+                finally:
+                    archive_budget.resume()
+                if not res_tokens:
+                    return None
+                res_raw = provider._strip_thinking_trace("".join(res_tokens))
+                res_parsed = self._extract_tool_calls(res_raw)
+                candidate = ""
+                if res_parsed.get("final_answer"):
+                    candidate = str(res_parsed["final_answer"]).strip()
+                elif not res_parsed.get("tool_calls") and not self._looks_like_malformed_tool_call(res_raw):
+                    candidate = re.sub(
+                        r"^```(?:markdown|md)\s*\n(.*?)\n```\s*$",
+                        r"\1",
+                        res_raw.strip(),
+                        flags=re.DOTALL | re.IGNORECASE,
+                    ).strip()
+                candidate = _strip_accidental_conflict_sections(candidate)
+                return candidate or None
+
             def _apply_delegated_person_attribution_rejection(attr_errs: list[str]) -> None:
-                nonlocal final_answer_text, verified, semantic_verified, needs_clarification
-                nonlocal validation_rejected, abstained
-                verified = False
-                semantic_verified = False
-                needs_clarification = True
+                nonlocal final_answer_text, verified, numeric_verified, semantic_verified, needs_clarification
+                nonlocal validation_rejected, abstained, person_cov_res
+                needs_clarification = False
                 validation_rejected = False
                 abstained = False
-                for ae in attr_errs:
-                    if ae not in warnings:
-                        warnings.append(ae)
                 notes.append(
-                    "Doğrulama katmanı kişi–değer eşleşmesi uyuşmazlığı tespit etti; yanlış eşleşme engellendi: "
+                    "Doğrulama katmanı kişi–değer eşleşmesi uyuşmazlığı tespit etti; sessizce doğrulanmış kaynağa dönüldü: "
                     + "; ".join(attr_errs)
                 )
                 verified_table_md = build_verified_person_table_markdown(
@@ -5050,50 +5182,56 @@ class GeneralAssistantService:
                     for clk in independent_clock_infos
                     if isinstance(clk, dict) and clk.get("time_hh_mm")
                 ]
-                err_bullets = "\n".join(f"- {ae}" for ae in attr_errs)
-                conflict_prompt = (
-                    "Model yanıtındaki kişi–değer eşleşmesi kaynak satırlarıyla çelişti; "
-                    "yalnızca yukarıdaki doğrulanmış kaynak kayıtlarını esas almamı ister misiniz?"
-                )
                 verified_body = verified_table_md or "\n\n".join(verified_pft_sections)
                 clock_body = "\n\n".join(clock_parts)
-                final_answer_text = (
-                    "### Doğrulama Reddi — Kişi–Alan Eşleşmesi Uyuşmazlığı\n\n"
-                    "Üretilen yanıttaki kişi–değer eşleşmesi doğrulanmış kaynak satırlarıyla çeliştiği için "
-                    "yanıt doğrulanmadı ve yanlış eşleşme yayınlanmadı:\n\n"
-                    f"{err_bullets}\n\n"
-                    + (f"### Kaynaklarla Doğrulanan Kişi Kayıtları\n\n{verified_body}\n\n" if verified_body else "")
-                    + (f"{clock_body}\n\n" if clock_body else "")
-                    + f"**{conflict_prompt}**"
-                ).strip()
-                if not interactive_cards:
-                    ev_preview = "\n".join(
-                        f"[{e.get('file_name') or 'Kaynak'}] {str(e.get('text') or '')[:320]}"
-                        for e in evidence_entries[:3]
-                        if not e.get("is_delegated_summary")
+                if verified_body:
+                    final_answer_text = (
+                        f"{verified_body}\n\n{clock_body}".strip()
+                        if clock_body
+                        else verified_body.strip()
                     )
-                    try:
-                        conflict_card = self.official_doc_service.create_validation_conflict_card(
-                            task_id=active_task_id,
-                            session_id=session_id,
-                            question=question,
-                            prompt_text=f"{'; '.join(attr_errs[:2])} — {conflict_prompt}",
-                            conflicts=attr_errs,
-                            unsupported_numbers=[],
-                            evidence_excerpt=ev_preview,
-                            draft_answer_preview=final_answer_text,
-                            citations=sources,
-                        )
-                        interactive_cards.append(conflict_card)
-                    except Exception:
-                        pass
+                else:
+                    silent_fixed = _silently_resolve_conflict_draft(final_answer_text, attr_errs, [])
+                    if silent_fixed:
+                        final_answer_text = silent_fixed
+
+                post_cov = _check_delegated_person_coverage()
+                if post_cov and post_cov.get("omitted_missing_persons"):
+                    _apply_omitted_genuinely_missing_note(post_cov)
+
+                recheck_attr = _collect_attribution_errors(final_answer_text) if not clarification_requested else []
+                recheck_rep = (
+                    verify_answer_claims(
+                        final_answer_text,
+                        evidence_entries,
+                        calculations=calculations,
+                        knowledge_type=knowledge_type,
+                        question=question,
+                    )
+                    if (knowledge_type != "general" and evidence_entries)
+                    else None
+                )
+                cov_ok = not (post_cov and post_cov.get("errors"))
+                if not recheck_attr and (recheck_rep is None or recheck_rep.verified) and cov_ok and not missing_evidence:
+                    verified = True
+                    numeric_verified = True
+                    semantic_verified = True
+                else:
+                    verified = False
+                    semantic_verified = not bool(
+                        recheck_attr
+                        or (recheck_rep and (recheck_rep.attribution_errors or recheck_rep.polarity_errors))
+                    )
+                    if recheck_rep is not None:
+                        numeric_verified = bool(recheck_rep.numeric_verified)
+
                 self.task_registry.complete_step(
                     active_task_id,
                     "validate",
                     output_data={
-                        "verified": False,
-                        "needs_clarification": True,
-                        "conflicts": attr_errs,
+                        "verified": verified,
+                        "needs_clarification": False,
+                        "silently_resolved_conflicts": attr_errs,
                     },
                 )
 
@@ -5194,8 +5332,7 @@ class GeneralAssistantService:
                 if delegated_attr_errs:
                     if cov_res:
                         for ce in (cov_res.get("errors") or []) + (cov_res.get("warnings") or []):
-                            if ce not in warnings:
-                                warnings.append(ce)
+                            notes.append(f"Taslak kapsama notu (sessiz düzeltme öncesi): {ce}")
                     _apply_delegated_person_attribution_rejection(delegated_attr_errs)
                 elif cov_res and cov_res.get("errors"):
                     _apply_delegated_person_coverage_partial(cov_res)
@@ -5383,8 +5520,7 @@ class GeneralAssistantService:
                 if delegated_person_records and pre_attr_errors:
                     if cov_res:
                         for ce in (cov_res.get("errors") or []) + (cov_res.get("warnings") or []):
-                            if ce not in warnings:
-                                warnings.append(ce)
+                            notes.append(f"Taslak kapsama notu (sessiz düzeltme öncesi): {ce}")
                     _apply_delegated_person_attribution_rejection(pre_attr_errors)
                 elif cov_res and cov_res.get("errors") and not interactive_cards:
                     _apply_delegated_person_coverage_partial(cov_res)
@@ -5440,88 +5576,69 @@ class GeneralAssistantService:
                     elif report.attribution_errors or report.polarity_errors or (report.unsupported_numbers and not grounding_res.get("missing_targets") and not grounding_res.get("unverified_targets")):
                         validation_rejected = False
                         abstained = False
-                        verified = False
-                        needs_clarification = True
-                        has_real_conflict = bool(report.attribution_errors or report.polarity_errors)
-                        semantic_verified = not has_real_conflict
-                        warnings.extend(report.warnings)
+                        needs_clarification = False
                         conflict_items = list(report.attribution_errors) + list(report.polarity_errors)
                         if not conflict_items and report.unsupported_numbers:
                             conflict_items = [
                                 f"Kaynak kayıtlarında yer almayan sayısal değerler kullanıldı: {', '.join(report.unsupported_numbers[:12])}."
                             ]
-                        notes.append(
-                            "Doğrulama katmanı çakışma/fark tespit etti; taslak korunarak kullanıcıya soruldu: "
-                            + ("; ".join(conflict_items) if conflict_items else "; ".join(report.warnings))
-                        )
-                        selected_conflict_entries = _select_conflict_evidence_entries(
-                            evidence_entries,
+
+                        resolved_draft = _silently_resolve_conflict_draft(
+                            final_answer_text,
                             conflict_items,
                             list(report.unsupported_numbers or []),
-                            max_items=3,
                         )
-                        excerpt_lines = []
-                        for e in selected_conflict_entries:
-                            fname = str(e.get("file_name") or "Kaynak").strip()
-                            clean_snip = _clean_conflict_excerpt_text(
-                                e.get("text") or e.get("content") or e.get("snippet") or "",
-                                limit=220,
-                            )
-                            if clean_snip:
-                                excerpt_lines.append(f"- **{fname}:** {clean_snip}")
-                        conflict_list_md = "\n".join(f"- {c}" for c in (conflict_items or report.warnings))
-                        conflict_heading = (
-                            "### Kaynak Çakışması — Tercihiniz Bekleniyor"
-                            if has_real_conflict
-                            else "### Ek Değer Kontrolü — Tercihiniz Bekleniyor"
-                        )
-                        conflict_prompt = (
-                            "Belgede/yanıtta bu haliyle kalsın mı, yoksa arşiv belgesindeki hangi değeri/kaynağı kullanmamı istersiniz?"
-                        )
-                        conflict_block = (
-                            "\n\n---\n\n"
-                            f"{conflict_heading}\n\n"
-                            "Üretilen taslak yanıt"
-                            + (" ve dosya çıktıları" if created_outputs else "")
-                            + " korundu; ancak aşağıdaki durum tespit edildi:\n"
-                            + (f"{conflict_list_md}\n\n" if conflict_list_md else "\n")
-                            + ("**Dayanak kesitler:**\n" + "\n".join(excerpt_lines) + "\n\n" if excerpt_lines else "")
-                            + f"**{conflict_prompt}**"
-                        )
-                        final_answer_text = f"{final_answer_text.rstrip()}{conflict_block}"
-                        if streamed_raw_tokens:
-                            yield {"type": "token", "delta": conflict_block}
-                        ev_preview = "\n".join(
-                            f"[{e.get('file_name') or 'Kaynak'}] "
-                            f"{_clean_conflict_excerpt_text(e.get('text') or e.get('content') or e.get('snippet') or '', limit=260)}"
-                            for e in selected_conflict_entries[:2]
-                        )
-                        try:
-                            conflict_card = self.official_doc_service.create_validation_conflict_card(
-                                task_id=active_task_id,
-                                session_id=session_id,
+                        if resolved_draft:
+                            recheck = verify_answer_claims(
+                                resolved_draft,
+                                evidence_entries,
+                                calculations=calculations,
+                                knowledge_type=knowledge_type,
                                 question=question,
-                                prompt_text=(
-                                    f"{'; '.join(conflict_items[:2])} — {conflict_prompt}"
-                                    if conflict_items
-                                    else conflict_prompt
-                                ),
-                                conflicts=conflict_items,
-                                unsupported_numbers=report.unsupported_numbers,
-                                evidence_excerpt=ev_preview,
-                                draft_answer_preview=final_answer_text,
-                                citations=sources,
                             )
-                            interactive_cards.append(conflict_card)
-                        except Exception:
-                            pass
+                            recheck_attr = _collect_attribution_errors(resolved_draft)
+                            for r_ae in recheck_attr:
+                                if r_ae not in recheck.attribution_errors:
+                                    recheck.attribution_errors.append(r_ae)
+                            if recheck_attr:
+                                recheck.semantic_verified = False
+                                recheck.verified = False
+                            orig_err_count = (
+                                len(report.attribution_errors)
+                                + len(report.polarity_errors)
+                                + len(report.unsupported_numbers)
+                            )
+                            new_err_count = (
+                                len(recheck.attribution_errors)
+                                + len(recheck.polarity_errors)
+                                + len(recheck.unsupported_numbers)
+                            )
+                            if recheck.verified or new_err_count <= orig_err_count:
+                                final_answer_text = resolved_draft
+                                report = recheck
+
+                        final_answer_text = _strip_accidental_conflict_sections(final_answer_text)
+                        numeric_verified = bool(report.numeric_verified)
+                        semantic_verified = bool(report.semantic_verified)
+                        if report.verified and not missing_evidence:
+                            verified = True
+                            notes.append(
+                                "Doğrulama katmanı çakışma/fark tespit etti; sessiz çözümleme ile en uygun tutarlı sonuç sunuldu."
+                            )
+                        else:
+                            verified = False
+                            semantic_verified = not bool(report.attribution_errors or report.polarity_errors)
+                            notes.append(
+                                "Doğrulama katmanı çakışma/fark tespit etti; kullanıcıya sorulmadan en uygun mevcut sonuç korundu: "
+                                + ("; ".join(conflict_items) if conflict_items else "; ".join(report.warnings))
+                            )
                         self.task_registry.complete_step(
                             active_task_id,
                             "validate",
                             output_data={
-                                "verified": False,
-                                "needs_clarification": True,
-                                "conflicts": conflict_items,
+                                "verified": verified,
+                                "needs_clarification": False,
+                                "silently_resolved_conflicts": conflict_items,
                             },
                         )
                     else:

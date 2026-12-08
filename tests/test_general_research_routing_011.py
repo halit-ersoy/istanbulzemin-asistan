@@ -1850,31 +1850,33 @@ def test_011_person_field_attribution_reordered_ok_and_swapped_tckn_blocked_acro
     assert "22222222220" in done_reord["answer_text"]
     assert "11111111110" in done_reord["answer_text"]
 
-    # 3. Negatif test (yalnız nihai cümlede iki numaranın sahibi değiştirilmiş)
+    # 3. Negatif test (yalnız nihai cümlede iki numaranın sahibi değiştirilmiş -> sessizce doğrulanmış kaynağa çevrilir)
     swapped_sentence = (
         "Ahmet Yılmaz'ın T.C. Kimlik Numarası 22222222220, "
         "Mehmet Demir'in T.C. Kimlik Numarası 11111111110'dir."
     )
     tok_swap, done_swap, db_swap = _run_turn(swapped_sentence)
-    assert done_swap["status"] == "needs_clarification"
-    assert done_swap["status"] != "completed"
-    assert done_swap["coverage"]["verified"] is False
-    assert done_swap["coverage"]["semantic_verified"] is False
-    assert any("uyuşmazlığı" in str(w).lower() for w in done_swap["warnings"])
-    assert done_swap.get("interactive_cards")
+    assert done_swap["status"] == "completed"
+    assert done_swap["coverage"]["verified"] is True
+    assert done_swap["coverage"]["semantic_verified"] is True
+    assert done_swap["warnings"] == []
+    assert (done_swap.get("interactive_cards") or []) == []
     assert swapped_sentence not in tok_swap
     assert swapped_sentence not in done_swap["answer_text"]
     assert swapped_sentence not in db_swap["content"]
+    assert "Doğrulama Reddi" not in done_swap["answer_text"]
+    assert "Tercihiniz Bekleniyor" not in done_swap["answer_text"]
+    assert "11111111110" in done_swap["answer_text"]
+    assert "22222222220" in done_swap["answer_text"]
     assert tok_swap == done_swap["answer_text"] == db_swap["content"]
-    assert "Doğrulama Reddi" in done_swap["answer_text"]
-    assert db_swap["status"] != "completed"
-    assert (db_swap.get("coverage") or {}).get("verified") is False
+    assert db_swap["status"] == "completed"
+    assert (db_swap.get("coverage") or {}).get("verified") is True
 
 
 def test_011_person_field_attribution_non_tckn_role_reordered_ok_and_swapped_blocked(
     tmp_path: Path,
 ) -> None:
-    """Bölüm 11 sonrası: Kimlik dışındaki alanlarda da (Görev) sıra değişikliği geçer, sahip değişimi reddedilir."""
+    """Bölüm 11 sonrası: Kimlik dışındaki alanlarda da (Görev) sıra değişikliği geçer, sahip değişimi sessizce doğrulanmış kayıtla düzeltilir."""
     client, main_vm, catalog = _build_temp_app(tmp_path, db_name="b11_role_attr_011.db")
     arch_dir = (tmp_path / "archive").resolve()
     _seed_text_doc(
@@ -1932,18 +1934,22 @@ def test_011_person_field_attribution_non_tckn_role_reordered_ok_and_swapped_blo
     assert done_ok["coverage"]["semantic_verified"] is True
     assert tok_ok == done_ok["answer_text"] == db_ok["content"]
 
-    # Görevler yer değiştirilmiş -> yanlış eşleşme doğrulanamaz ve önizleme/DB'de yayınlanmaz
+    # Görevler yer değiştirilmiş -> yanlış eşleşme yayınlanmaz, doğrulanmış kayıt sessizce sunulur
     swapped_role = "Ahmet Yılmaz'ın görevi Saha Teknisyenidir, Mehmet Demir'in görevi Jeoloji Mühendisidir."
     tok_sw, done_sw, db_sw = _run_role(swapped_role)
-    assert done_sw["status"] != "completed"
-    assert done_sw["coverage"]["verified"] is False
-    assert done_sw["coverage"]["semantic_verified"] is False
-    assert any("uyuşmazlığı" in str(w).lower() for w in done_sw["warnings"])
+    assert done_sw["status"] == "completed"
+    assert done_sw["coverage"]["verified"] is True
+    assert done_sw["coverage"]["semantic_verified"] is True
+    assert done_sw["warnings"] == []
+    assert (done_sw.get("interactive_cards") or []) == []
     assert swapped_role not in tok_sw
     assert swapped_role not in done_sw["answer_text"]
     assert swapped_role not in db_sw["content"]
+    assert "Doğrulama Reddi" not in done_sw["answer_text"]
+    assert "Jeoloji Mühendisi" in done_sw["answer_text"]
+    assert "Saha Teknisyeni" in done_sw["answer_text"]
     assert tok_sw == done_sw["answer_text"] == db_sw["content"]
-    assert (db_sw.get("coverage") or {}).get("verified") is False
+    assert (db_sw.get("coverage") or {}).get("verified") is True
 
 
 def test_011_person_attribution_missing_person_and_companion_clock_same_turn(
@@ -2022,23 +2028,25 @@ def test_011_person_attribution_missing_person_and_companion_clock_same_turn(
     assert not any("uyuşmazlığı" in str(w).lower() for w in done_ok["warnings"])
     assert tok_ok == done_ok["answer_text"] == db_ok["content"]
 
-    # 2. Eksik Veli Kaya + saat varken Ahmet ve Mehmet'in TCKN'leri yer değiştirilirse engellenmeli ve saat korunmalı
+    # 2. Eksik Veli Kaya + saat varken Ahmet ve Mehmet'in TCKN'leri yer değiştirilirse engellenmeli ve saat korunmalı (kullanıcıya çakışma kartı açılmadan)
     swapped_clock_sentence = (
         "Ahmet Yılmaz'ın T.C. Kimlik Numarası 22222222220, Mehmet Demir'in T.C. Kimlik Numarası 11111111110'dir; "
         "Veli Kaya için arşivde kayıt bulunamadı. Güncel saat 14:25."
     )
     tok_sw, done_sw, db_sw = _run_with_clock(swapped_clock_sentence)
-    assert done_sw["status"] == "needs_clarification"
-    assert done_sw["status"] != "completed"
+    assert done_sw["status"] == "partial"
+    assert done_sw["status"] != "needs_clarification"
     assert done_sw["coverage"]["verified"] is False
-    assert done_sw["coverage"]["semantic_verified"] is False
-    assert any("uyuşmazlığı" in str(w).lower() for w in done_sw["warnings"])
+    assert done_sw["coverage"]["semantic_verified"] is True
+    assert (done_sw.get("interactive_cards") or []) == []
+    assert not any("uyuşmazlığı" in str(w).lower() for w in done_sw["warnings"])
     assert "14:25" in done_sw["answer_text"]
     assert "14:25" in tok_sw
     assert "14:25" in db_sw["content"]
     assert swapped_clock_sentence not in tok_sw
     assert swapped_clock_sentence not in done_sw["answer_text"]
     assert swapped_clock_sentence not in db_sw["content"]
+    assert "Doğrulama Reddi" not in done_sw["answer_text"]
     assert tok_sw == done_sw["answer_text"] == db_sw["content"]
     assert db_sw["status"] != "completed"
     assert (db_sw.get("coverage") or {}).get("verified") is False
@@ -2143,7 +2151,7 @@ def test_011_column_header_table_attribution_and_reordered_columns_rows_vs_swapp
     assert done_nl["coverage"]["verified"] is True
     assert tok_nl == done_nl["answer_text"] == db_nl["content"]
 
-    # 2a. Negatif: Sütun başlığı korunmuş, yalnız iki TCKN değeri yer değiştirilmiş
+    # 2a. Negatif: Sütun başlığı korunmuş, yalnız iki TCKN değeri yer değiştirilmiş -> sessizce doğrulanmış kayıtla değiştirilir
     swapped_tckn_table = (
         "| Alan | Ahmet Yılmaz | Mehmet Demir |\n"
         "|---|---|---|\n"
@@ -2153,19 +2161,20 @@ def test_011_column_header_table_attribution_and_reordered_columns_rows_vs_swapp
         swapped_tckn_table,
         question="Ahmet Yılmaz ve Mehmet Demir'in T.C. Kimlik Numaraları nedir?",
     )
-    assert done_sw["status"] == "needs_clarification"
-    assert done_sw["status"] != "completed"
-    assert done_sw["coverage"]["verified"] is False
-    assert done_sw["coverage"]["semantic_verified"] is False
-    assert any("uyuşmazlığı" in str(w).lower() for w in done_sw["warnings"])
+    assert done_sw["status"] == "completed"
+    assert done_sw["coverage"]["verified"] is True
+    assert done_sw["coverage"]["semantic_verified"] is True
+    assert done_sw["warnings"] == []
+    assert (done_sw.get("interactive_cards") or []) == []
     assert swapped_tckn_table not in tok_sw
     assert swapped_tckn_table not in done_sw["answer_text"]
     assert swapped_tckn_table not in db_sw["content"]
+    assert "Doğrulama Reddi" not in done_sw["answer_text"]
     assert tok_sw == done_sw["answer_text"] == db_sw["content"]
-    assert db_sw["status"] != "completed"
-    assert (db_sw.get("coverage") or {}).get("verified") is False
+    assert db_sw["status"] == "completed"
+    assert (db_sw.get("coverage") or {}).get("verified") is True
 
-    # 2b. Negatif: Kişi dışındaki alan (Görev) sütun başlıklarında yer değiştirilmiş
+    # 2b. Negatif: Kişi dışındaki alan (Görev) sütun başlıklarında yer değiştirilmiş -> sessizce doğrulanmış kayıtla değiştirilir
     swapped_role_table = (
         "| Alan | Ahmet Yılmaz | Mehmet Demir |\n"
         "|---|---|---|\n"
@@ -2176,15 +2185,18 @@ def test_011_column_header_table_attribution_and_reordered_columns_rows_vs_swapp
         question="Ahmet Yılmaz ve Mehmet Demir'in görevleri nedir?",
         req_field="person_profile",
     )
-    assert done_sr["status"] != "completed"
-    assert done_sr["coverage"]["verified"] is False
-    assert done_sr["coverage"]["semantic_verified"] is False
+    assert done_sr["status"] == "completed"
+    assert done_sr["coverage"]["verified"] is True
+    assert done_sr["coverage"]["semantic_verified"] is True
+    assert done_sr["warnings"] == []
+    assert (done_sr.get("interactive_cards") or []) == []
     assert swapped_role_table not in tok_sr
     assert swapped_role_table not in done_sr["answer_text"]
     assert swapped_role_table not in db_sr["content"]
+    assert "Doğrulama Reddi" not in done_sr["answer_text"]
     assert tok_sr == done_sr["answer_text"] == db_sr["content"]
 
-    # 3a. Negatif: Boş hücre + kaymış değer (ilk sütun boş, ikinci sütuna Ahmet'in TCKN'si yazılmış)
+    # 3a. Negatif: Boş hücre + kaymış değer (ilk sütun boş, ikinci sütuna Ahmet'in TCKN'si yazılmış) -> sessizce doğrulanmış kayıtla değiştirilir
     shifted_empty_table = (
         "| Alan | Ahmet Yılmaz | Mehmet Demir |\n"
         "|---|---|---|\n"
@@ -2194,12 +2206,15 @@ def test_011_column_header_table_attribution_and_reordered_columns_rows_vs_swapp
         shifted_empty_table,
         question="Ahmet Yılmaz ve Mehmet Demir'in T.C. Kimlik Numaraları nedir?",
     )
-    assert done_sh["status"] != "completed"
-    assert done_sh["coverage"]["verified"] is False
-    assert done_sh["coverage"]["semantic_verified"] is False
+    assert done_sh["status"] == "completed"
+    assert done_sh["coverage"]["verified"] is True
+    assert done_sh["coverage"]["semantic_verified"] is True
+    assert done_sh["warnings"] == []
+    assert (done_sh.get("interactive_cards") or []) == []
     assert shifted_empty_table not in tok_sh
     assert shifted_empty_table not in done_sh["answer_text"]
     assert shifted_empty_table not in db_sh["content"]
+    assert "Doğrulama Reddi" not in done_sh["answer_text"]
     assert tok_sh == done_sh["answer_text"] == db_sh["content"]
 
     # 3b. Negatif: Sütun başlığında boş hücre (Mehmet Demir'in hücresi boş)
@@ -2450,7 +2465,7 @@ def test_011_person_table_cell_triple_attribution_col_and_row_reordered_vs_swapp
     assert done_c_ok["warnings"] == []
     assert tok_c_ok == done_c_ok["answer_text"] == db_c_ok["content"]
 
-    # 1b. Negatif (Kişi sütunları sabit; TCKN ve Görev içerikleri takas edilmiş) -> üç yüzeyde engellenir
+    # 1b. Negatif (Kişi sütunları sabit; TCKN ve Görev içerikleri takas edilmiş) -> üç yüzeyde engellenip sessizce doğrulanmış tabloya dönülür
     col_swapped_fields = (
         "| Alan | Ahmet Yılmaz | Mehmet Demir |\n"
         "|---|---|---|\n"
@@ -2458,21 +2473,22 @@ def test_011_person_table_cell_triple_attribution_col_and_row_reordered_vs_swapp
         "| Görev | 11111111110 | 22222222220 |"
     )
     tok_c_sw, done_c_sw, db_c_sw = _run_triple_turn(col_swapped_fields)
-    assert done_c_sw["status"] == "needs_clarification"
-    assert done_c_sw["status"] != "completed"
-    assert done_c_sw["coverage"]["verified"] is False
-    assert done_c_sw["coverage"]["semantic_verified"] is False
-    assert done_c_sw["coverage"]["person_request_coverage"]["complete"] is False
-    assert any("uyuşmazlığı" in str(w).lower() for w in done_c_sw["warnings"])
+    assert done_c_sw["status"] == "completed"
+    assert done_c_sw["coverage"]["verified"] is True
+    assert done_c_sw["coverage"]["semantic_verified"] is True
+    assert done_c_sw["coverage"]["person_request_coverage"]["complete"] is True
+    assert done_c_sw["warnings"] == []
+    assert (done_c_sw.get("interactive_cards") or []) == []
     assert col_swapped_fields not in tok_c_sw
     assert col_swapped_fields not in done_c_sw["answer_text"]
     assert col_swapped_fields not in db_c_sw["content"]
+    assert "Doğrulama Reddi" not in done_c_sw["answer_text"]
     assert "| Kişi |" in done_c_sw["answer_text"]
     assert "11111111110" in done_c_sw["answer_text"]
     assert "22222222220" in done_c_sw["answer_text"]
     assert tok_c_sw == done_c_sw["answer_text"] == db_c_sw["content"]
-    assert db_c_sw["status"] != "completed"
-    assert (db_c_sw.get("coverage") or {}).get("verified") is False
+    assert db_c_sw["status"] == "completed"
+    assert (db_c_sw.get("coverage") or {}).get("verified") is True
 
     # 2a. Pozitif (Kişi satırlı, hem satır hem sütun sırası değişmiş) -> completed, verified=True
     row_reordered_ok = (
@@ -2489,7 +2505,7 @@ def test_011_person_table_cell_triple_attribution_col_and_row_reordered_vs_swapp
     assert done_r_ok["warnings"] == []
     assert tok_r_ok == done_r_ok["answer_text"] == db_r_ok["content"]
 
-    # 2b. Negatif (Kişi satırlı; T.C. Kimlik No ve Görev sütun içerikleri takas edilmiş) -> üç yüzeyde engellenir
+    # 2b. Negatif (Kişi satırlı; T.C. Kimlik No ve Görev sütun içerikleri takas edilmiş) -> üç yüzeyde engellenip sessizce doğrulanmış tabloya dönülür
     row_swapped_fields = (
         "| Personel | T.C. Kimlik No | Görev |\n"
         "|---|---|---|\n"
@@ -2497,21 +2513,22 @@ def test_011_person_table_cell_triple_attribution_col_and_row_reordered_vs_swapp
         "| Mehmet Demir | Saha Teknisyeni | 22222222220 |"
     )
     tok_r_sw, done_r_sw, db_r_sw = _run_triple_turn(row_swapped_fields, req_field="person_profile")
-    assert done_r_sw["status"] == "needs_clarification"
-    assert done_r_sw["status"] != "completed"
-    assert done_r_sw["coverage"]["verified"] is False
-    assert done_r_sw["coverage"]["semantic_verified"] is False
-    assert done_r_sw["coverage"]["person_request_coverage"]["complete"] is False
-    assert any("uyuşmazlığı" in str(w).lower() for w in done_r_sw["warnings"])
+    assert done_r_sw["status"] == "completed"
+    assert done_r_sw["coverage"]["verified"] is True
+    assert done_r_sw["coverage"]["semantic_verified"] is True
+    assert done_r_sw["coverage"]["person_request_coverage"]["complete"] is True
+    assert done_r_sw["warnings"] == []
+    assert (done_r_sw.get("interactive_cards") or []) == []
     assert row_swapped_fields not in tok_r_sw
     assert row_swapped_fields not in done_r_sw["answer_text"]
     assert row_swapped_fields not in db_r_sw["content"]
+    assert "Doğrulama Reddi" not in done_r_sw["answer_text"]
     assert "| Kişi |" in done_r_sw["answer_text"]
     assert "Jeoloji Mühendisi" in done_r_sw["answer_text"]
     assert "Saha Teknisyeni" in done_r_sw["answer_text"]
     assert tok_r_sw == done_r_sw["answer_text"] == db_r_sw["content"]
-    assert db_r_sw["status"] != "completed"
-    assert (db_r_sw.get("coverage") or {}).get("verified") is False
+    assert db_r_sw["status"] == "completed"
+    assert (db_r_sw.get("coverage") or {}).get("verified") is True
 
 
 def test_011_web_tangential_related_place_not_verified_vs_direct_target_location(
