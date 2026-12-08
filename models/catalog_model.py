@@ -2857,38 +2857,60 @@ class CatalogModel:
             "nolu", "numarali", "deneyi", "sonucu", "projesinde", "projesinin", "bolge",
             "miktar", "miktari", "toplam", "oran", "orani", "tablosunda", "sozlesmesinde",
         }
-        # Tireli kodları (örn. IZM-2024-101, SPT-N30, PER-1001) tek parça olarak yakala
-        raw_tokens = re.findall(r"[a-zA-Z0-9çğıöşüÇĞİÖŞÜ]+(?:-[a-zA-Z0-9çğıöşüÇĞİÖŞÜ]+)*", query)
+        # Tireli/alt çizgili kodları (örn. IZM-2024-101, Beykoz_1459-50_Iksa_Kuyu_REV1) hem bütün hem parça olarak yakala
+        raw_tokens = re.findall(r"[a-zA-Z0-9çğıöşüÇĞİÖŞÜ]+(?:[-_][a-zA-Z0-9çğıöşüÇĞİÖŞÜ]+)*", query)
         if not raw_tokens:
             return []
 
         fts_terms: list[str] = []
         and_groups: list[str] = []
         non_digit_norms: list[str] = []
+        path_tokens: list[str] = []
         for t in raw_tokens:
             norm_t = normalize_turkish(t)
             if len(norm_t) < 2 or norm_t in stopwords:
                 continue
-            if "-" in t:
+            if "-" in t or "_" in t:
                 variants = [f'"{t}"']
                 if norm_t != t.lower():
                     variants.append(f'"{norm_t}"')
+                sub_parts = [p for p in re.split(r"[-_]+", t) if p]
+                sub_or: list[str] = list(variants)
+                for sp in sub_parts:
+                    nsp = normalize_turkish(sp)
+                    if len(nsp) < 2 or nsp in stopwords:
+                        continue
+                    path_tokens.append(nsp)
+                    if nsp.isdigit():
+                        if len(nsp) >= 3:
+                            sub_or.append(f'"{nsp}"')
+                            fts_terms.append(f'"{nsp}"')
+                    else:
+                        sub_or.append(f'"{sp}"*')
+                        if nsp != sp.lower():
+                            sub_or.append(f'"{nsp}"*')
+                        fts_terms.append(f'"{sp}"*')
                 fts_terms.extend(variants)
-                and_groups.append(f"({' OR '.join(variants)})")
+                and_groups.append(f"({' OR '.join(dict.fromkeys(sub_or))})")
                 non_digit_norms.append(norm_t)
+                path_tokens.append(norm_t)
             elif norm_t.isdigit():
                 if len(norm_t) >= 3:
                     fts_terms.append(f'"{norm_t}"')
                     and_groups.append(f'"{norm_t}"')
+                    path_tokens.append(norm_t)
+                elif len(norm_t) >= 2:
+                    path_tokens.append(norm_t)
             else:
                 non_digit_norms.append(norm_t)
+                path_tokens.append(norm_t)
                 variants = [f'"{t}"*']
                 if norm_t != t.lower():
                     variants.append(f'"{norm_t}"*')
                 fts_terms.extend(variants)
                 and_groups.append(f"({' OR '.join(variants)})")
 
-        if not fts_terms:
+        if not fts_terms and not path_tokens:
             return []
 
         cur = self._conn.cursor()
@@ -2896,6 +2918,8 @@ class CatalogModel:
         seen_chunk_ids: set[int] = set()
 
         def _fetch_fts(expr: str, limit_n: int, extra_boost: float = 0.0) -> None:
+            if not expr:
+                return
             try:
                 ver_sql = self._searchable_version_sql("d", "c")
                 rows = cur.execute(
@@ -2936,36 +2960,47 @@ class CatalogModel:
             _fetch_fts(" AND ".join(and_groups), max(top_k, 15), extra_boost=0.25)
 
         # 2) Genel OR eşleşmesi
-        or_limit = top_k * 3 if len(non_digit_norms) >= 2 else top_k
-        _fetch_fts(" OR ".join(fts_terms), or_limit, extra_boost=0.0)
+        if fts_terms:
+            or_limit = top_k * 3 if len(non_digit_norms) >= 2 else top_k
+            _fetch_fts(" OR ".join(dict.fromkeys(fts_terms)), or_limit, extra_boost=0.0)
 
-        # 3) Dosya adı sorgu terimlerini taşıyan indekslenmiş belgelerin temsilci parçalarını da ekle
-        # (Örn: PDF tablosu "Adı: ALİ" ve "Soyadı: YOLDAŞ"ı ayrı parçalara böldüğünde dosya adı ikisini birden taşır)
-        core_tokens = list(dict.fromkeys(non_digit_norms))
+        # 3) Dosya adı veya klasör yolu (file_path) sorgu terimlerini taşıyan indekslenmiş belgelerin temsilci parçalarını da ekle
+        # (Örn: PDF dosyası "ZEMİN ETÜDÜ.pdf" gibi genel ad taşısa bile proje kodu klasör adında yer alabilir)
+        core_tokens = list(dict.fromkeys(path_tokens or non_digit_norms))
         if core_tokens:
             doc_rows = cur.execute(
-                "SELECT id, file_name FROM documents WHERE is_indexed = 1 AND is_deleted = 0"
+                "SELECT id, file_name, file_path FROM documents WHERE is_indexed = 1 AND is_deleted = 0"
             ).fetchall()
-            matched_doc_ids: list[tuple[int, int]] = []
+            matched_doc_ids: list[tuple[float, int]] = []
             for dr in doc_rows:
                 fn_norm = normalize_turkish(str(dr["file_name"] or "").lower())
+                fp_norm = normalize_turkish(str(dr["file_path"] or "").lower())
                 fn_words = set(re.findall(r"[a-z0-9]+", fn_norm))
+                fp_words = set(re.findall(r"[a-z0-9]+", fp_norm))
                 fn_hits = sum(
                     1
                     for tok in core_tokens
                     if (tok in fn_words)
-                    or ("-" in tok and tok in fn_norm)
+                    or (("-" in tok or "_" in tok) and tok in fn_norm)
                     or (len(tok) >= 5 and any(w.startswith(tok[:5]) for w in fn_words))
                 )
-                if len(core_tokens) >= 2:
-                    if fn_hits >= min(len(core_tokens), 2):
-                        matched_doc_ids.append((fn_hits, int(dr["id"])))
-                elif fn_hits >= 1:
-                    matched_doc_ids.append((fn_hits, int(dr["id"])))
+                fp_hits = sum(
+                    1
+                    for tok in core_tokens
+                    if (tok in fp_words)
+                    or (("-" in tok or "_" in tok) and tok in fp_norm)
+                    or (len(tok) >= 5 and any(w.startswith(tok[:5]) for w in fp_words))
+                )
+                best_hits = max(fn_hits, fp_hits)
+                req_hits = min(len(core_tokens), 2) if len(core_tokens) >= 2 else 1
+                if best_hits >= req_hits:
+                    # Klasör adı/dosya adı tam eşleşmesine ekstra öncelik ver
+                    rank_score = float(fp_hits) + (0.5 if fn_hits >= req_hits else 0.0)
+                    matched_doc_ids.append((rank_score, int(dr["id"])))
 
             matched_doc_ids.sort(key=lambda x: x[0], reverse=True)
             ver_sql = self._searchable_version_sql("d", "c")
-            for fn_hits, did in matched_doc_ids[: min(top_k, 10)]:
+            for fn_hits, did in matched_doc_ids[: min(top_k, 12)]:
                 d_chunks = cur.execute(
                     f"""
                     SELECT
@@ -3008,7 +3043,7 @@ class CatalogModel:
                 for (tok_in_chunk, _), r in scored_d[:3]:
                     cid = int(r["chunk_id"])
                     seen_chunk_ids.add(cid)
-                    boost = (0.32 if tok_in_chunk > 0 else 0.18) + 0.08 * fn_hits
+                    boost = (0.32 if tok_in_chunk > 0 else 0.22) + 0.08 * fn_hits
                     candidate_rows.append((r, boost))
 
         if not candidate_rows:
@@ -3017,15 +3052,16 @@ class CatalogModel:
         scored_hits: list[tuple[float, SearchHit]] = []
         for idx, (row, extra_boost) in enumerate(candidate_rows):
             fn_norm = normalize_turkish(str(row["file_name"] or "").lower())
+            fp_norm = normalize_turkish(str(row["file_path"] or "").lower())
             body_norm = str(row["normalized_text"] or "")
-            row_norm = f"{body_norm} {fn_norm}"
+            row_norm = f"{body_norm} {fn_norm} {fp_norm}"
             row_words = set(re.findall(r"[a-z0-9]+", row_norm))
 
             matched_count = 0
             for tok in core_tokens:
                 if (
                     (tok in row_words)
-                    or ("-" in tok and tok in row_norm)
+                    or (("-" in tok or "_" in tok) and tok in row_norm)
                     or (len(tok) >= 5 and any(w.startswith(tok[:5]) for w in row_words))
                 ):
                     matched_count += 1
@@ -3057,6 +3093,99 @@ class CatalogModel:
 
         scored_hits.sort(key=lambda x: x[0], reverse=True)
         return [hit for _, hit in scored_hits[:top_k]]
+
+    def find_documents_by_query(self, query: str, limit: int = 40) -> list[dict[str, Any]]:
+        """Klasör yolu (file_path), dosya adı ve FTS5 eşleşmesine göre hafif belge keşfi yapar."""
+        clean_q = normalize_turkish((query or "").strip().lower())
+        if not clean_q:
+            return []
+        stopwords = {
+            "nedir", "kimdir", "bana", "bize", "bilgisi", "bilgileri", "ver", "listele",
+            "goster", "bul", "getir", "anlat", "ozetle", "acikla", "hakkinda", "ilgili",
+            "hangi", "nasil", "icin", "ile", "ve", "veya", "bu", "bir", "mi", "mu", "midir",
+            "dosya", "dosyalar", "belge", "belgeler", "rapor", "raporu", "raporlari",
+        }
+        raw_parts = re.findall(r"[a-z0-9]+", clean_q)
+        tokens = list(dict.fromkeys(t for t in raw_parts if len(t) >= 2 and t not in stopwords))
+        if not tokens:
+            tokens = list(dict.fromkeys(t for t in raw_parts if len(t) >= 2))
+        if not tokens:
+            return []
+
+        cur = self._conn.cursor()
+        rows = cur.execute(
+            """
+            SELECT id, file_name, file_path, extension, category, page_or_sheet_count, is_indexed, searchable_version_id
+            FROM documents
+            WHERE is_deleted = 0
+            """
+        ).fetchall()
+
+        fts_doc_hits: dict[int, float] = {}
+        try:
+            fts_terms = [t for t in tokens if (not t.isdigit() or len(t) >= 3)]
+            if fts_terms:
+                fts_doc_hits = self.search_fts5_doc_ids(fts_terms[:8], limit=max(limit * 3, 80))
+        except Exception:
+            fts_doc_hits = {}
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        compact_q = re.sub(r"\s+", "", clean_q)
+        for r in rows:
+            did = int(r["id"])
+            fn = str(r["file_name"] or "")
+            fp = str(r["file_path"] or "")
+            fn_norm = normalize_turkish(fn.lower())
+            fp_norm = normalize_turkish(fp.lower())
+            fp_words = set(re.findall(r"[a-z0-9]+", fp_norm))
+            fn_words = set(re.findall(r"[a-z0-9]+", fn_norm))
+
+            exact_phrase_hit = (
+                (len(clean_q) >= 4 and (clean_q in fp_norm or clean_q in fn_norm))
+                or (len(compact_q) >= 5 and compact_q in re.sub(r"[\s/\\_-]+", "", fp_norm))
+            )
+            tok_hits = 0
+            fn_tok_hits = 0
+            for tok in tokens:
+                in_fp = (tok in fp_words) or (len(tok) >= 5 and any(w.startswith(tok[:5]) for w in fp_words))
+                in_fn = (tok in fn_words) or (len(tok) >= 5 and any(w.startswith(tok[:5]) for w in fn_words))
+                if in_fp:
+                    tok_hits += 1
+                if in_fn:
+                    fn_tok_hits += 1
+
+            fts_score = float(fts_doc_hits.get(did, 0.0) or 0.0)
+            if not exact_phrase_hit and tok_hits == 0 and fts_score <= 0.0:
+                continue
+
+            cov = tok_hits / max(1, len(tokens))
+            score = (
+                (10.0 if exact_phrase_hit else 0.0)
+                + cov * 5.0
+                + tok_hits * 0.6
+                + fn_tok_hits * 0.4
+                + (1.2 if fts_score > 0 else 0.0)
+                + (0.3 if r["is_indexed"] else 0.0)
+            )
+            scored.append((
+                round(score, 4),
+                {
+                    "doc_id": did,
+                    "file_name": fn,
+                    "file_path": fp,
+                    "extension": r["extension"],
+                    "category": r["category"],
+                    "page_or_sheet_count": r["page_or_sheet_count"],
+                    "is_indexed": bool(r["is_indexed"]),
+                    "version_id": r["searchable_version_id"],
+                    "matched_tokens": tok_hits,
+                    "total_tokens": len(tokens),
+                    "score": round(score, 4),
+                },
+            ))
+
+        scored.sort(key=lambda item: (item[0], item[1]["is_indexed"], -item[1]["doc_id"]), reverse=True)
+        return [item for _, item in scored[:max(1, min(100, int(limit)))]]
 
     def get_all_indexed_chunks_with_embeddings(self) -> list[dict[str, Any]]:
         cur = self._conn.cursor()

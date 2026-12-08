@@ -771,7 +771,7 @@ class EngineModel:
         doc_q_matches: dict[int, set[str]] = {}
         doc_freq: dict[str, int] = {t: 0 for t in q_token_set}
         for cid, hit in merged.items():
-            hay = normalize_turkish(f"{hit.file_name} {hit.snippet}".lower())
+            hay = normalize_turkish(f"{hit.file_name} {hit.file_path} {hit.snippet}".lower())
             hay_words = set(re.findall(r"[a-z0-9]+", hay))
             matched = {
                 t

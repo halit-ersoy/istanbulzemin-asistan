@@ -9,7 +9,7 @@ from itertools import zip_longest
 from models.catalog_model import normalize_turkish
 
 
-LOOKUP_TOOLS = {"search_archive", "search_archive_tables", "read_archive_document", "calculate_archive_table"}
+LOOKUP_TOOLS = {"search_archive", "search_archive_tables", "read_archive_document", "calculate_archive_table", "find_archive_documents"}
 LOOKUP_SECONDS = 75
 SYNTHESIS_SECONDS = 45
 REVIEW_SECONDS = 240
@@ -49,15 +49,40 @@ class LookupBudget:
     limited: bool = False
     hits_limited: bool = False
     shown_hits: set = field(default_factory=set)
+    max_calls: int = 8
+    max_seconds: float = LOOKUP_SECONDS
+    grace_reads_used: int = 0
+    max_grace_reads: int = 2
+    _paused_at: float | None = None
+
+    def pause(self):
+        if self._paused_at is None:
+            self._paused_at = time.monotonic()
+
+    def resume(self):
+        if self._paused_at is not None:
+            paused_for = max(0.0, time.monotonic() - self._paused_at)
+            self._paused_at = None
+            if self.deadline:
+                self.deadline += paused_for
 
     def claim(self):
+        self.resume()
         now = time.monotonic()
         if not self.deadline:
-            self.deadline = now + LOOKUP_SECONDS
-        if self.calls >= 8 or now >= self.deadline:
+            self.deadline = now + self.max_seconds
+        if self.calls >= self.max_calls or now >= self.deadline:
             self.limited = True
             return False
         self.calls += 1
+        return True
+
+    def claim_grace_read(self):
+        self.resume()
+        if self.grace_reads_used >= self.max_grace_reads:
+            return False
+        self.grace_reads_used += 1
+        self.limited = False
         return True
 
 

@@ -496,6 +496,19 @@ def detect_entity_amount_mismatches(
 
         for unit in units:
             folded_unit = _fold_tr(unit)
+            if any(
+                meta_kw in folded_unit
+                for meta_kw in (
+                    "yer almamaktadir",
+                    "bulunmamaktadir",
+                    "okunamamistir",
+                    "arsiv aramasinda donen",
+                    "mevcut arac sonuclarinda",
+                    "dogrulanamamistir",
+                    "butcesi doldugu",
+                )
+            ):
+                continue
             is_aggregate_clause = any(w in folded_unit for w in ("toplam", "fark", "ikisinin", "birlikte", "genel toplam"))
 
             # Locate all known entity occurrences in this unit
@@ -509,8 +522,21 @@ def detect_entity_amount_mismatches(
                 continue
             ent_spans.sort(key=lambda x: x[0])
 
+            # Ters tırnaklı dosya adlarını ve dosya adı içindeki kod/parsel sayılarını konum koruyarak maskele
+            unit_masked = re.sub(
+                r"`[^`\n]+\.(?:pdf|xlsx|xls|docx|doc|csv|txt|png|jpe?g)`",
+                lambda m: " " * len(m.group(0)),
+                unit,
+                flags=re.IGNORECASE,
+            )
+            unit_masked = re.sub(
+                r"[^,\n`;()\[\]]{1,120}\.(?:pdf|xlsx|xls|docx|doc|csv)\b",
+                lambda m: " " * len(m.group(0)),
+                unit_masked,
+                flags=re.IGNORECASE,
+            )
             # Locate all significant numbers in this unit with positions
-            unit_for_nums = _strip_structural_ordinals_and_dates(_strip_written_dates(unit))
+            unit_for_nums = _strip_structural_ordinals_and_dates(_strip_written_dates(unit_masked))
             for nm in _UNIT_NUMBER_RE.finditer(unit_for_nums):
                 raw_n = nm.group(1)
                 canon_n = _canonical_num(raw_n)

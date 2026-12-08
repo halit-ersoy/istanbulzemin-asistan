@@ -978,30 +978,56 @@ class GeneralAssistantService:
 
     @classmethod
     def _extract_tool_calls(cls, text: str) -> dict[str, Any]:
-        """Tekli veya çoklu araç çağrısı, alt hedefler (`subgoals`) veya `final_answer` JSON'unu ayrıştırır."""
+        """Tekli veya çoklu araç çağrısı, alt hedefler (`subgoals`), durum bildirimi (`status_note`) veya `final_answer` JSON'unu ayrıştırır."""
         raw = re.sub(r"<think>.*?</think>", "", (text or "").strip(), flags=re.DOTALL | re.IGNORECASE).strip()
         if not raw:
-            return {"tool_calls": [], "final_answer": None, "subgoals": [], "action": None, "expect_file": None}
+            return {"tool_calls": [], "final_answer": None, "subgoals": [], "action": None, "expect_file": None, "status_note": None}
 
         tool_calls: list[tuple[str, dict[str, Any]]] = []
         subgoals: list[Any] = []
         final_answer: Optional[str] = None
         action: Optional[str] = None
         expect_file: Optional[str] = None
+        status_note: Optional[str] = None
+
+        def _extract_note_from_obj(obj: dict[str, Any]) -> Optional[str]:
+            for key in ("status_note", "narration", "progress_note", "progress"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()[:280]
+            return None
+
+        def _extract_leading_prose(prefix: str) -> Optional[str]:
+            cleaned = re.sub(r"```[a-zA-Z0-9_-]*", "", prefix or "").strip(" \t\r\n:-")
+            if cleaned and 6 <= len(cleaned) <= 280 and not cleaned.startswith("{") and not cleaned.startswith("["):
+                return cleaned
+            return None
 
         # Birden fazla <tool_call>...</tool_call> bloğu varsa sırayla topla
+        tc_first = re.search(r"<tool_call>", raw, flags=re.IGNORECASE)
         tc_blocks = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", raw, flags=re.DOTALL | re.IGNORECASE)
         for blk in tc_blocks:
             parsed_one = cls._extract_tool_call(blk)
             if parsed_one is not None:
                 tool_calls.append(parsed_one)
         if tool_calls:
-            return {"tool_calls": tool_calls, "final_answer": None, "subgoals": [], "action": "tool_calls", "expect_file": None}
+            if tc_first and tc_first.start() > 0:
+                status_note = _extract_leading_prose(raw[: tc_first.start()])
+            return {
+                "tool_calls": tool_calls,
+                "final_answer": None,
+                "subgoals": [],
+                "action": "tool_calls",
+                "expect_file": None,
+                "status_note": status_note,
+            }
 
         candidates: list[str] = []
         fenced = re.search(r"```(?:json|tool)?\s*([\[{].*[]}])\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
         if fenced:
             candidates.append(fenced.group(1).strip())
+            if fenced.start() > 0:
+                status_note = status_note or _extract_leading_prose(raw[: fenced.start()])
         candidates.append(raw)
 
         def _norm_call_obj(obj: dict[str, Any]) -> Optional[tuple[str, dict[str, Any]]]:
@@ -1054,6 +1080,8 @@ class GeneralAssistantService:
                 if not starts:
                     continue
                 idx0 = min(starts)
+                if idx0 > 0 and status_note is None:
+                    status_note = _extract_leading_prose(s[:idx0])
                 try:
                     parsed_val, parsed_end = decoder.raw_decode(s[idx0:])
                 except (ValueError, TypeError):
@@ -1061,11 +1089,20 @@ class GeneralAssistantService:
                 if isinstance(parsed_val, list):
                     for item in parsed_val:
                         if isinstance(item, dict):
+                            if status_note is None:
+                                status_note = _extract_note_from_obj(item)
                             nc = _norm_call_obj(item)
                             if nc is not None:
                                 tool_calls.append(nc)
                     if tool_calls:
-                        return {"tool_calls": tool_calls, "final_answer": None, "subgoals": [], "action": "tool_calls", "expect_file": None}
+                        return {
+                            "tool_calls": tool_calls,
+                            "final_answer": None,
+                            "subgoals": [],
+                            "action": "tool_calls",
+                            "expect_file": None,
+                            "status_note": status_note,
+                        }
                 elif isinstance(parsed_val, dict):
                     seq_vals: list[Any] = [parsed_val]
                     seq_vals.extend(_iter_sequential_json(decoder, s[idx0:], parsed_end))
@@ -1073,9 +1110,11 @@ class GeneralAssistantService:
                         seq_calls: list[tuple[str, dict[str, Any]]] = []
                         seq_subgoals: list[Any] = []
                         seq_exp_file: Optional[str] = None
+                        seq_note: Optional[str] = status_note
                         for seq_val in seq_vals:
                             if not isinstance(seq_val, dict):
                                 continue
+                            seq_note = seq_note or _extract_note_from_obj(seq_val)
                             seq_exp_file = seq_exp_file or cls._normalize_structured_expect_file(
                                 seq_val.get("expect_file") if "expect_file" in seq_val else seq_val.get("output_format")
                             )
@@ -1084,6 +1123,7 @@ class GeneralAssistantService:
                             if isinstance(seq_val.get("tool_calls"), list):
                                 for item in seq_val["tool_calls"]:
                                     if isinstance(item, dict):
+                                        seq_note = seq_note or _extract_note_from_obj(item)
                                         nc_item = _norm_call_obj(item)
                                         if nc_item is not None:
                                             seq_calls.append(nc_item)
@@ -1098,7 +1138,9 @@ class GeneralAssistantService:
                                 "subgoals": seq_subgoals,
                                 "action": "tool_calls",
                                 "expect_file": seq_exp_file,
+                                "status_note": seq_note,
                             }
+                    status_note = status_note or _extract_note_from_obj(parsed_val)
                     if isinstance(parsed_val.get("subgoals"), list):
                         subgoals = list(parsed_val["subgoals"])
                     expect_file = cls._normalize_structured_expect_file(
@@ -1122,10 +1164,12 @@ class GeneralAssistantService:
                                 "subgoals": subgoals,
                                 "action": "final_answer",
                                 "expect_file": expect_file,
+                                "status_note": status_note,
                             }
                     if isinstance(parsed_val.get("tool_calls"), list):
                         for item in parsed_val["tool_calls"]:
                             if isinstance(item, dict):
+                                status_note = status_note or _extract_note_from_obj(item)
                                 nc = _norm_call_obj(item)
                                 if nc is not None:
                                     tool_calls.append(nc)
@@ -1136,6 +1180,7 @@ class GeneralAssistantService:
                                 "subgoals": subgoals,
                                 "action": act or "tool_calls",
                                 "expect_file": expect_file,
+                                "status_note": status_note,
                             }
                     nc = _norm_call_obj(parsed_val)
                     if nc is not None:
@@ -1145,12 +1190,30 @@ class GeneralAssistantService:
                             "subgoals": subgoals,
                             "action": act or "tool_call",
                             "expect_file": expect_file,
+                            "status_note": status_note,
                         }
 
         single = cls._extract_tool_call(raw)
         if single is not None:
-            return {"tool_calls": [single], "final_answer": None, "subgoals": subgoals, "action": "tool_call", "expect_file": expect_file}
-        return {"tool_calls": [], "final_answer": final_answer, "subgoals": subgoals, "action": action, "expect_file": expect_file}
+            py_idx = raw.lower().find("<run_python>")
+            if py_idx > 0 and status_note is None:
+                status_note = _extract_leading_prose(raw[:py_idx])
+            return {
+                "tool_calls": [single],
+                "final_answer": None,
+                "subgoals": subgoals,
+                "action": "tool_call",
+                "expect_file": expect_file,
+                "status_note": status_note,
+            }
+        return {
+            "tool_calls": [],
+            "final_answer": final_answer,
+            "subgoals": subgoals,
+            "action": action,
+            "expect_file": expect_file,
+            "status_note": status_note,
+        }
 
     @staticmethod
     def _merge_char_ranges(ranges: list[list[int]]) -> list[list[int]]:
@@ -1196,6 +1259,8 @@ class GeneralAssistantService:
                     'Eksik bir bilgi varsa önce ilgili belgeyi oku veya hedefli anahtar kelimeyle ara. Ek sonuç gerekiyorsa `next_offset` değerini kullan. '
                     'İsteğe bağlı `qualifier` ve `core_entity` parametreleriyle adaş belgeleri ayıklayabilirsin. '
                     'Çağrı: `{"tool": "search_archive", "args": {"query": "aranacak ifade", "top_k": 24, "per_doc": 2}}`',
+                    '- `find_archive_documents` — Klasör yolu (`file_path`) ve dosya adında proje kodu, ada-parsel veya konu arayarak eşleşen tüm belgelerin `doc_id` ve klasör yolunu listeler (kesit kotası harcamaz; `ZEMİN ETÜDÜ.pdf` gibi genel adlı dosyalar bir proje klasöründeyse önce bununla doğru `doc_id`\'yi bul, sonra `read_archive_document` ile oku). '
+                    'Çağrı: `{"tool": "find_archive_documents", "args": {"query": "Beykoz 1459 50", "limit": 30}}`',
                     '- `search_archive_tables` — Excel / CSV / tablo satırlarında ve sütun başlıklarında doğrudan hücre araması yapar (isim, TCKN, bordro, fiş, telefon, tarih, plaka vb.). '
                     'Sonuçta `next_offset` varsa `offset` ile sonraki satırları isteyebilirsin; istersen `doc_id` ile belirli bir dosyaya daraltabilirsin. '
                     'Çağrı: `{"tool": "search_archive_tables", "args": {"query": "aranacak ifade", "limit": 30, "offset": 0}}`',
@@ -1206,7 +1271,7 @@ class GeneralAssistantService:
                     'Önce tabloyu, sütunu ve kapsamı doğrula. Birleşik sorularda hesabı ve belge yorumunu ayrı araçlarla yap. '
                     'Çağrı: `{"tool": "calculate_archive_table", "args": {"doc_id": 1, "sheet_name": "Sayfa1", "column": "Tutar", "operation": "SUM"}}`',
                     '- `run_bulk_archive_research` — Tüm arşivden toplu envanter/uyum taraması yapıp Excel tablosu üretir '
-                    '(Yalnız toplu Excel envanter/uyum taramalarında kullan; kişi profili, tekil proje özeti, teknik değer veya normal soru için ASLA bunu çağırma, `search_archive` / `search_archive_tables` / `read_archive_document` ile kendin araştır). '
+                    '(Yalnız toplu Excel envanter/uyum taramalarında kullan; kişi profili, tekil proje özeti, teknik değer veya normal soru için ASLA bunu çağırma, `search_archive` / `find_archive_documents` / `search_archive_tables` / `read_archive_document` ile kendin araştır). '
                     'Çağrı: `{"tool": "run_bulk_archive_research", "args": {"question": "konu/kriter"}}`',
                 ]
             )
@@ -1257,8 +1322,9 @@ class GeneralAssistantService:
 
         rules_lines = [
             '- Tüm araştırmayı, sorgu stratejisini, belge okuma kararlarını ve nihai yanıtı BIZZAT sen yönet.',
-            '- Tek veya çoklu araç gerektiğinde SADECE geçerli JSON (`{"tool": "...", "args": {...}}` veya `[{"tool": "...", "args": {...}}, ...]`) ya da `<run_python>...</run_python>` döndür; etrafına açıklama yazma. İstersen JSON içine `"subgoals": [...]` özetini ekleyebilirsin.',
-            '- Kişi, kurum veya kayıt sorularında tek bir aramayla yetinme: ilk sonuçlarda istenen alan (ör. T.C. Kimlik No, telefon, görev, ücret, tarih) eksikse `search_archive` (`offset`, daha geniş `top_k`/`per_doc`, farklı/tamamlayıcı sorgular), `search_archive_tables` ve aday belgelerde `read_archive_document` (`query` veya `offset`/`next_cursor` ile) kullanarak ek kaynak talep et ve çapraz doğrula.',
+            '- Tek veya çoklu araç gerektiğinde SADECE geçerli JSON (`{"tool": "...", "args": {...}, "status_note": "..."}` veya `[{"tool": "...", "args": {...}, "status_note": "..."}, ...]`) ya da `<run_python>...</run_python>` döndür; JSON içine isteğe bağlı `"status_note"` (kullanıcıya ne yaptığını ve sıradaki adımını bildiren 1 kısa Türkçe cümle) ve `"subgoals": [...]` ekleyebilirsin.',
+            '- Bağlamda `Hedef belgeler:` (`doc_id=...`) verilmişse veya ilk `search_archive` sonucunda istenen proje/klasör adı çıkmadıysa hemen kapsamı genişlet: `find_archive_documents` ile klasör yollarında (`file_path`) proje/ada-parsel araması yap ve bulunan ya da bağlamda verilen `doc_id` belgelerini doğrudan `read_archive_document` (`query` veya `offset`/`next_cursor` ile) okuyup doğrula.',
+            '- Kişi, kurum veya kayıt sorularında tek bir aramayla yetinme: ilk sonuçlarda istenen alan (ör. T.C. Kimlik No, telefon, görev, ücret, tarih) eksikse `search_archive` (`offset`, daha geniş `top_k`/`per_doc`, farklı/tamamlayıcı sorgular), `find_archive_documents`, `search_archive_tables` ve aday belgelerde `read_archive_document` kullanarak ek kaynak talep et ve çapraz doğrula.',
             '- İstek birden fazla bağımsız alt soru/hedef içeriyorsa (ör. saat + arşiv/web sorusu, kurumsal kod + kamusal bilgi, veya iki farklı müze) ilk adımda her hedef için gereken araçları aynı JSON dizisinde çağır veya araç sonucu geldikten sonra henüz sorgulanmamış hedef için sıradaki aracı çağır; aracı çalıştırmadan hiçbir hedef için "bulunamadı/bilinmiyor" deme.',
             '- Kullanıcı açıkça "yalnız arşivden bak" veya "internete çıkma" dediyse asla `web_search` çağırma. Kurumsal kayıtlar (teklif, proje, bordro, çalışan, iç kodlar) yalnız arşivden aranır.',
             '- Araç sonuçları gelmeden veya araç çalıştırmadan kesin bilgi/dosya üretildi/kurumsal kayıt iddia etme. Farklı kişilerin veya farklı belgelerin kimlik/numara/tutar verilerini asla birbirine karıştırma. Kanıt eksikse uydurma; ek aramaya rağmen bulunamayan alanı açıkça "belgelerde bulunamadı" olarak belirt.',
@@ -2397,8 +2463,11 @@ class GeneralAssistantService:
             for idx, h in enumerate(hits, start=1):
                 snip_txt = clip(str(h.snippet), snippet_limit) if bounded else str(h.snippet)[:snippet_limit]
                 page_label = str(h.page_number) if h.page_number is not None else "bilinmiyor"
+                folder_parts = [p for p in Path(str(h.file_path or "")).parent.parts if p and p not in (".", "/", "\\")]
+                folder_hint = "/".join(folder_parts[-2:]) if folder_parts else ""
+                folder_part = f" | klasör={folder_hint}" if folder_hint else ""
                 lines.append(
-                    f"[Arşiv {idx}] doc_id={h.doc_id} | dosya={h.file_name} | sayfa={page_label} | skor={h.score:.3f}\n"
+                    f"[Arşiv {idx}] doc_id={h.doc_id} | dosya={h.file_name}{folder_part} | sayfa={page_label} | skor={h.score:.3f}\n"
                     f"{snip_txt}"
                 )
                 if evidence_entries is not None and snip_txt:
@@ -2429,6 +2498,42 @@ class GeneralAssistantService:
                     sources.append(src)
                     new_sources.append(src)
             return "\n\n".join(lines), new_sources, False
+
+        if tname == "find_archive_documents":
+            if not allow_archive_search:
+                return "Arşiv araması bu istek için devre dışı bırakılmış.", new_sources, False
+            query = str(args.get("query") or args.get("q") or "").strip()
+            if not query:
+                return "Hata: 'query' parametresi boş.", new_sources, False
+            try:
+                req_limit = max(1, min(60, int(args.get("limit") or args.get("top_k") or 30)))
+            except (TypeError, ValueError):
+                req_limit = 30
+            if not hasattr(self.engine.catalog, "find_documents_by_query"):
+                return "Belge/klasör keşfi bu katalogda kullanılamıyor.", new_sources, False
+            found_docs = self.engine.catalog.find_documents_by_query(query, limit=req_limit)
+            if not found_docs:
+                return (
+                    f"Klasör yolları ve dosya adlarında '{query}' ile eşleşen belge bulunamadı. "
+                    "Daha kısa veya parçalı anahtar kelimelerle (ör. yalnızca ada/parsel numarası veya ilçe adı) tekrar deneyebilirsiniz."
+                ), new_sources, False
+            if tool_meta_out is not None:
+                tool_meta_out["discovered_doc_ids"] = [int(d["doc_id"]) for d in found_docs if d.get("doc_id") is not None]
+                tool_meta_out["discovered_count"] = len(found_docs)
+            out_lines = [
+                f"Klasör yolu ve dosya adında '{query}' için {len(found_docs)} belge bulundu. "
+                "İçeriğini doğrulamak için ilgili `doc_id` ile `read_archive_document` çağır:"
+            ]
+            for idx, d in enumerate(found_docs, start=1):
+                f_parts = [p for p in Path(str(d.get("file_path") or "")).parent.parts if p and p not in (".", "/", "\\")]
+                f_hint = "/".join(f_parts[-3:]) if f_parts else "-"
+                pg_cnt = d.get("page_or_sheet_count")
+                pg_txt = str(pg_cnt) if pg_cnt is not None else "?"
+                idx_txt = "evet" if d.get("is_indexed") else "hayır"
+                out_lines.append(
+                    f"[Belge {idx}] doc_id={d['doc_id']} | dosya={d['file_name']} | klasör={f_hint} | sayfa={pg_txt} | indeksli={idx_txt}"
+                )
+            return "\n".join(out_lines), new_sources, False
 
         if tname == "search_archive_tables":
             if not allow_archive_search:
@@ -2585,12 +2690,18 @@ class GeneralAssistantService:
                     doc_row = None
             if doc_row is None and file_name:
                 target_norm = normalize_turkish(file_name.lower())
-                for d in self.engine.catalog.get_all_documents():
+                all_docs = self.engine.catalog.get_all_documents()
+                for d in all_docs:
                     if target_norm in normalize_turkish(str(d["file_name"]).lower()):
                         doc_row = d
                         break
+                if doc_row is None:
+                    for d in all_docs:
+                        if target_norm in normalize_turkish(str(d.get("file_path") or "").lower()):
+                            doc_row = d
+                            break
             if doc_row is None:
-                return "Belge bulunamadı. Önce `search_archive` ile geçerli `doc_id` arayın.", new_sources, False
+                return "Belge bulunamadı. Önce `search_archive` veya `find_archive_documents` ile geçerli `doc_id` arayın.", new_sources, False
 
             did = int(doc_row["id"])
             raw_vid = args.get("version_id")
@@ -3013,7 +3124,7 @@ class GeneralAssistantService:
         if external_choice:
             cloud_stream = functools.partial(cloud_stream, model="" if external_choice == "gemini" else external_choice)
 
-        archive_budget = LookupBudget()
+        archive_budget = LookupBudget(max_calls=12, max_seconds=120)
         review_coverage = None
         synthesis_deadline = None
         active_local_name = clean_local_model or "Paylaşılan model seçilmedi"
@@ -3276,6 +3387,29 @@ class GeneralAssistantService:
         delegated_explicit_cancelled: Optional[dict[str, Any]] = None
         standalone_lookup_or_clock_ran: bool = False
         streamed_raw_tokens: bool = False
+        activity_log: list[dict[str, Any]] = []
+        discovered_doc_ids: set[int] = set()
+        target_doc_id_set: set[int] = set()
+        for _tdid in (getattr(prepared_context, "target_doc_ids", None) or []):
+            try:
+                target_doc_id_set.add(int(_tdid))
+            except (TypeError, ValueError):
+                pass
+
+        def _record_activity(kind: str, text: str, *, step_no: int = 0, tool: str = "", status: str = "ok") -> dict[str, Any]:
+            entry: dict[str, Any] = {
+                "kind": kind,
+                "text": str(text or "").strip(),
+                "step": int(step_no),
+                "elapsed_ms": round((time.perf_counter() - run_started_t) * 1000.0, 1),
+            }
+            if tool:
+                entry["tool"] = tool
+            if status:
+                entry["status"] = status
+            if entry["text"]:
+                activity_log.append(entry)
+            return entry
 
         def _append_executed_tool(t_label: str) -> None:
             if t_label and t_label not in tool_meta_acc["executed_tools"]:
@@ -3570,6 +3704,7 @@ class GeneralAssistantService:
             turn_error: Optional[str] = None
             step_has_thinking = False
 
+            archive_budget.pause()
             try:
                 stream_iter = (
                     cloud_stream(prompt, **gemini_kw)
@@ -3662,6 +3797,8 @@ class GeneralAssistantService:
                 notes.append(exc_msg)
                 stream_error = True
                 stream_warnings.append(exc_msg)
+            finally:
+                archive_budget.resume()
 
             if is_cancelled or _is_cancelled():
                 is_cancelled = True
@@ -3678,6 +3815,15 @@ class GeneralAssistantService:
                 for sg in parsed_turn["subgoals"]:
                     if sg not in model_subgoals:
                         model_subgoals.append(sg)
+            turn_status_note = str(parsed_turn.get("status_note") or "").strip()
+            if turn_status_note:
+                _record_activity("note", turn_status_note, step_no=step)
+                yield {
+                    "type": "progress_note",
+                    "task_id": active_task_id,
+                    "step": step,
+                    "text": turn_status_note,
+                }
 
             parsed_calls = list(parsed_turn.get("tool_calls") or [])
             if final_archive_turn and parsed_calls:
@@ -3758,6 +3904,17 @@ class GeneralAssistantService:
                         if review_sources:
                             emitted_sources = True
                             yield {"type": "sources", "sources": list(sources)}
+                        _rev_summary = f"Kapsamlı arşiv taraması tamamlandı ({len(entries)} kanıt alıntısı)"
+                        _record_activity("action", _rev_summary, step_no=step, tool=norm_tool, status="ok")
+                        yield {
+                            "type": "tool_result",
+                            "task_id": active_task_id,
+                            "step": step,
+                            "tool": norm_tool,
+                            "status": "ok",
+                            "summary": _rev_summary,
+                            "elapsed_ms": round((time.perf_counter() - review_started) * 1000.0, 1),
+                        }
                         history.append({"role": "ARAÇ SONUCU (review_archive_scope)", "content": "\n".join(review_lines)})
                         continue
                     tool_sig = f"{norm_tool}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
@@ -3772,11 +3929,33 @@ class GeneralAssistantService:
                     seen_tool_sigs.add(tool_sig)
                     turn_had_execution = True
                     if norm_tool in LOOKUP_TOOLS and allow_archive_search and not archive_budget.claim():
-                        history.append({
-                            "role": "SİSTEM",
-                            "content": "Arşiv arama bütçesi doldu. Mevcut kanıtlarla yanıtla ve doğrulanamayan noktaları belirt.",
-                        })
-                        continue
+                        _grace_ok = False
+                        if norm_tool == "read_archive_document":
+                            _raw_did = args.get("doc_id") if "doc_id" in args else args.get("id")
+                            _parsed_did: Optional[int] = None
+                            if _raw_did is not None and str(_raw_did).strip().isdigit():
+                                _parsed_did = int(str(_raw_did).strip())
+                            if _parsed_did is not None and _parsed_did in (target_doc_id_set | discovered_doc_ids):
+                                _grace_ok = archive_budget.claim_grace_read()
+                        elif norm_tool == "find_archive_documents":
+                            _grace_ok = archive_budget.claim_grace_read()
+                        if not _grace_ok:
+                            _rej_summary = f"Arşiv arama bütçesi doldu: {norm_tool}"
+                            _record_activity("action", _rej_summary, step_no=step, tool=norm_tool, status="rejected")
+                            yield {
+                                "type": "tool_result",
+                                "task_id": active_task_id,
+                                "step": step,
+                                "tool": norm_tool,
+                                "status": "rejected",
+                                "summary": _rej_summary,
+                                "elapsed_ms": round((time.perf_counter() - run_started_t) * 1000.0, 1),
+                            }
+                            history.append({
+                                "role": "SİSTEM",
+                                "content": "Arşiv arama bütçesi doldu. Mevcut kanıtlarla yanıtla ve doğrulanamayan noktaları belirt.",
+                            })
+                            continue
 
                     # 1. Delegated: 010 kişi/profil araştırması
                     if norm_tool == "research_person_profiles":
@@ -4076,6 +4255,7 @@ class GeneralAssistantService:
                     registry_step = {
                         "get_current_time": "read",
                         "search_archive": "search",
+                        "find_archive_documents": "search",
                         "search_archive_tables": "search",
                         "calculate_archive_table": "calculate",
                         "web_search": "search",
@@ -4087,11 +4267,12 @@ class GeneralAssistantService:
 
                     status_labels = {
                         "get_current_time": "Sistem saati okunuyor…",
-                        "web_search": f"İnternette aranıyor: {args.get('query', '')[:60]}…",
-                        "search_archive": f"Arşivde aranıyor: {args.get('query', '')[:60]}…",
-                        "search_archive_tables": f"Tablolarda aranıyor: {args.get('query', '')[:60]}…",
+                        "web_search": f"İnternette aranıyor: {str(args.get('query', ''))[:60]}…",
+                        "search_archive": f"Arşivde aranıyor: {str(args.get('query', ''))[:60]}…",
+                        "find_archive_documents": f"Klasör ve belge adları taranıyor: {str(args.get('query', ''))[:60]}…",
+                        "search_archive_tables": f"Tablolarda aranıyor: {str(args.get('query', ''))[:60]}…",
                         "calculate_archive_table": "Hesap tablonun dizinlenmiş hücreleri üzerinden yapılıyor…",
-                        "read_archive_document": "Arşiv belgesi okunuyor…",
+                        "read_archive_document": f"Arşiv belgesi okunuyor: {str(args.get('file_name') or args.get('doc_id') or '')[:50]}…",
                         "recall_session_history": "Oturum geçmişi ve kayıtları inceleniyor…",
                         "edit_session_draft": "Oturum taslağı / belgesi güncelleniyor…",
                         "run_python": "YZ'nin yazdığı Python kodu çalıştırılıyor…",
@@ -4111,6 +4292,7 @@ class GeneralAssistantService:
                     prev_calc_len = len(calculations)
                     prev_ev_len = len(evidence_entries)
                     turn_tool_meta: dict[str, Any] = {}
+                    tool_started_t = time.perf_counter()
                     result_text, new_sources, file_made = self._run_tool(
                         tool_name=tool_name,
                         args=args,
@@ -4137,6 +4319,11 @@ class GeneralAssistantService:
                         local_table_access=provider_name != "cloud_gemini",
                     )
 
+                    for _ddid in (turn_tool_meta.get("discovered_doc_ids") or []):
+                        try:
+                            discovered_doc_ids.add(int(_ddid))
+                        except (TypeError, ValueError):
+                            pass
                     was_rejected = bool(turn_tool_meta.get("rejected_tool_calls"))
                     for rej_item in turn_tool_meta.get("rejected_tool_calls") or []:
                         tool_meta_acc["rejected_tool_calls"].append(rej_item)
@@ -4146,6 +4333,7 @@ class GeneralAssistantService:
                             "get_current_time",
                             "web_search",
                             "search_archive",
+                            "find_archive_documents",
                             "search_archive_tables",
                             "read_archive_document",
                             "recall_session_history",
@@ -4299,6 +4487,10 @@ class GeneralAssistantService:
                         elif norm_tool == "search_archive":
                             archive_tool_called = True
                             notes.append(f"YZ arşiv araması yaptı: {args.get('query', '')}")
+                        elif norm_tool == "find_archive_documents":
+                            archive_tool_called = True
+                            _disc_cnt = int(turn_tool_meta.get("discovered_count") or 0)
+                            notes.append(f"YZ klasör/dosya keşfi yaptı: {args.get('query', '')} ({_disc_cnt} belge)")
                         elif norm_tool == "search_archive_tables":
                             archive_tool_called = True
                             notes.append(f"YZ tablo araması yaptı: {args.get('query', '')}")
@@ -4333,6 +4525,59 @@ class GeneralAssistantService:
                                 source_versions=new_sources,
                             )
                             completed_tool_steps.add(registry_step)
+
+                    _tool_elapsed_ms = round((time.perf_counter() - tool_started_t) * 1000.0, 1)
+                    _ev_added = max(0, len(evidence_entries) - prev_ev_len)
+                    _q_snip = str(args.get("query") or args.get("q") or "").strip()[:48]
+                    if was_rejected:
+                        _act_summary = f"Reddedildi: {norm_tool}"
+                    elif norm_tool == "search_archive":
+                        _act_summary = f"Arşivde arandı: \"{_q_snip}\" ({_ev_added} kesit)" if _q_snip else f"Arşivde arandı ({_ev_added} kesit)"
+                    elif norm_tool == "find_archive_documents":
+                        _dcnt = int(turn_tool_meta.get("discovered_count") or 0)
+                        _act_summary = f"Klasör/dosya tarandı: \"{_q_snip}\" ({_dcnt} belge)" if _q_snip else f"Klasör/dosya tarandı ({_dcnt} belge)"
+                    elif norm_tool == "read_archive_document":
+                        _doc_lbl = (
+                            (new_sources[0].get("file_name") if new_sources else None)
+                            or (evidence_entries[prev_ev_len].get("file_name") if len(evidence_entries) > prev_ev_len else None)
+                            or args.get("file_name")
+                            or (f"doc_id={args.get('doc_id')}" if args.get("doc_id") is not None else "belge")
+                        )
+                        _act_summary = f"Belge okundu: {str(_doc_lbl)[:54]}"
+                    elif norm_tool == "search_archive_tables":
+                        _act_summary = f"Tablolarda arandı: \"{_q_snip}\"" if _q_snip else "Tablolarda arandı"
+                    elif norm_tool == "calculate_archive_table":
+                        _act_summary = f"Tablo hesabı yapıldı ({max(0, len(calculations) - prev_calc_len)} sonuç)"
+                    elif norm_tool == "web_search":
+                        _act_summary = f"İnternette arandı: \"{_q_snip}\" ({len(new_sources)} kaynak)" if _q_snip else f"İnternette arandı ({len(new_sources)} kaynak)"
+                    elif norm_tool == "run_python":
+                        _py_ok = bool(executed_scripts and executed_scripts[-1].get("ok"))
+                        _py_cnt = len(executed_scripts[-1].get("created_outputs") or []) if executed_scripts else 0
+                        if file_made and _py_cnt:
+                            _act_summary = f"Python çalıştırıldı ({_py_cnt} dosya üretildi)"
+                        elif _py_ok:
+                            _act_summary = "Python analiz kodu çalıştırıldı"
+                        else:
+                            _act_summary = "Python çalıştırma başarısız"
+                    elif norm_tool == "get_current_time":
+                        _act_summary = "Güncel tarih ve saat doğrulandı"
+                    elif norm_tool == "recall_session_history":
+                        _act_summary = "Oturum geçmişi incelendi"
+                    elif norm_tool == "edit_session_draft":
+                        _act_summary = "Oturum taslağı/belgesi güncellendi"
+                    else:
+                        _act_summary = f"Araç tamamlandı: {norm_tool}"
+                    _act_status = "rejected" if was_rejected else ("error" if norm_tool == "run_python" and not (executed_scripts and executed_scripts[-1].get("ok")) else "ok")
+                    _record_activity("action", _act_summary, step_no=step, tool=norm_tool, status=_act_status)
+                    yield {
+                        "type": "tool_result",
+                        "task_id": active_task_id,
+                        "step": step,
+                        "tool": norm_tool,
+                        "status": _act_status,
+                        "summary": _act_summary,
+                        "elapsed_ms": _tool_elapsed_ms,
+                    }
 
                     history.append({"role": f"ARAÇ SONUCU ({tool_name})", "content": result_text})
 
@@ -5595,6 +5840,9 @@ class GeneralAssistantService:
         progress_snapshot = self.task_registry.estimate_progress(active_task_id)
         contract["coverage"]["task_id"] = active_task_id
         contract["coverage"]["task_progress"] = progress_snapshot
+        contract["coverage"]["elapsed_ms"] = elapsed_ms
+        if activity_log:
+            contract["coverage"]["activity_log"] = activity_log
 
         if not emitted_sources:
             yield {"type": "sources", "sources": contract["citations"]}
