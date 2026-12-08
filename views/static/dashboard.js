@@ -6,13 +6,13 @@ const state = {
  page: 0,
  busy: false,
  chatBusy: false,
- activeModel: '',
  thinkEnabled: false,
  chatThinkPreference: (()=>{try{const value=localStorage.getItem('iz_chat_think');return value===null?null:value==='true';}catch{return null;}})(),
  deepModel: '',
  deepThinkEnabled: false,
- localModels: [],
  sharedModels: [],
+ apiModels: [],
+ defaultApiModel: '',
  chatSessions: [],
  orgProfiles: [],
  activeTaskId: null,
@@ -370,16 +370,6 @@ function renderScanTelemetryBar(host,run,{isPaused=false,isDiscovering=false}={}
   host.append(chip);
  }
 }
-function formatModelMeta(m){
- const parts=[];
- if(m.parameter_size)parts.push(m.parameter_size);
- if(m.size_gb)parts.push(`${m.size_gb} GB`);
- if(m.max_context)parts.push(`${Math.round(Number(m.max_context)/1024)}K bağlam`);
- return parts.join(' · ');
-}
-function formatModelOption(m){
- return String(m&&m.name?m.name:m||'');
-}
 function formatBytesGb(bytes){
  const num=Number(bytes||0);
  if(!num||num<=0)return '0 GB';
@@ -463,8 +453,10 @@ function parseCloudModelName(rawName){
 }
 function getActiveModelSummary(){
  const select=$('local-model-select');
- const selectedVal=select?select.value:(state.modelChoice||state.activeModel||'');
- const isCloud=selectedVal==='@cloud';
+ const selectedVal=select?.value||state.modelChoice||'@cloud';
+ const isCloud=selectedVal==='@cloud'||selectedVal==='@gemini';
+ const external=state.apiModels.find(m=>m.choice===(selectedVal==='@cloud'?state.defaultApiModel:selectedVal));
+ if(external)return {isCloud:true,backend:'external',parsed:null,brand:'Bulut',variant:external.label,thinkCurrent:'Otomatik',badgeText:external.label};
  const cp=state.cloudInfo||{};
  if(isCloud){
   const activeCloudStr=cp.active_backend==='gemini_rest_api'?(cp.gemini_model||cp.model||'gemini-3.5-flash-lite'):(cp.agy_model||cp.model||'Gemini 4 Hydrogen (Low)');
@@ -481,18 +473,17 @@ function getActiveModelSummary(){
    badgeText:`Bulut · ${parsed.variant}`+(tierMeta?` (${tierMeta.pill})`:'')
   };
  }
- const localName=selectedVal||state.activeModel||'Yerel model';
  const shared=state.sharedModels.find(model=>model.choice===selectedVal);
  const thinkOn=Boolean(state.chatThinkPreference ?? state.thinkEnabled);
  return {
   isCloud:false,
-  backend:'ollama',
+  backend:'shared',
   parsed:null,
-  brand:shared?'Paylaşılan':'Yerel',
-  variant:shared?.label||localName,
+  brand:'Paylaşılan',
+  variant:shared?.label||'Model seçin',
   thinkPill:thinkOn?'Düşünme':'',
   thinkCurrent:thinkOn?'Açık · Derin düşünme':'Kapalı · Hızlı',
-  badgeText:shared?`Paylaşılan · ${shared.label}`:`Yerel · ${localName}`
+  badgeText:shared?`Paylaşılan · ${shared.label}`:'Model seçin'
  };
 }
 function updateStudioModelDisplay(){
@@ -526,8 +517,8 @@ async function selectCloudModelAndTier(modelName,{isRest=false}={}){
  try{
   const body=isRest?{gemini_model:modelName}:{agy_model:modelName};
   const res=await api('/api/models/cloud',body);
-  state.modelChoice='@cloud';
-  try{localStorage.setItem('iz_chat_model','@cloud');}catch{}
+  state.modelChoice=state.defaultApiModel?'@gemini':'@cloud';
+  try{localStorage.setItem('iz_chat_model',state.modelChoice);}catch{}
   renderCloudManagerState(res);
   syncLocalModelUI(res);
   closeModelPicker();
@@ -571,8 +562,8 @@ function openThinkingFlyout(target, rowEl, arrowBtn){
  flyout.append(head);
 
  const select=$('local-model-select');
- const selectedVal=select?select.value:(state.modelChoice||state.activeModel||'');
- const isCloudSelected=selectedVal==='@cloud';
+ const selectedVal=select?select.value:(state.modelChoice||'@cloud');
+ const isCloudSelected=selectedVal==='@gemini'||(selectedVal==='@cloud'&&!state.defaultApiModel);
  const cp=state.cloudInfo||{};
  const cloudReady=Boolean(cp.ready);
  const activeBackend=cp.active_backend||'antigravity_cli';
@@ -661,8 +652,8 @@ function renderModelPickerPopover(){
  closeThinkingFlyout();
  listEl.replaceChildren();
  const select=$('local-model-select');
- const selectedVal=select?select.value:(state.modelChoice||state.activeModel||'');
- const isCloudSelected=selectedVal==='@cloud';
+ const selectedVal=select?select.value:(state.modelChoice||'@cloud');
+ const isCloudSelected=selectedVal==='@gemini'||(selectedVal==='@cloud'&&!state.defaultApiModel);
  const cp=state.cloudInfo||{};
  const cloudReady=Boolean(cp.ready);
  const activeBackend=cp.active_backend||'antigravity_cli';
@@ -772,6 +763,23 @@ function renderModelPickerPopover(){
   });
  }
 
+ const apiModels=state.apiModels.filter(model=>model.ready);
+ if(apiModels.length){
+  const heading=document.createElement('div');
+  heading.className='model-picker-section-label';
+  heading.textContent='Diğer bulut modelleri';
+  listEl.append(heading);
+  apiModels.forEach(model=>listEl.append(makeOptionRow({
+   title:model.label,
+   sub:model.choice===state.defaultApiModel?'Varsayılan bulut modeli':model.provider,
+   active:selectedVal===model.choice||(selectedVal==='@cloud'&&state.defaultApiModel===model.choice),
+   onClick:()=>{
+    select.value=model.choice;
+    select.dispatchEvent(new Event('change',{bubbles:true}));
+    closeModelPicker();
+   }
+  })));
+ }
  if(state.sharedModels.length){
   const heading=document.createElement('div');
   heading.className='model-picker-section-label';
@@ -787,37 +795,6 @@ function renderModelPickerPopover(){
      if(!model.online){notice('Bilgisayardaki model bağlayıcısını başlatın.',true);return;}
      select.value=model.choice;
      select.dispatchEvent(new Event('change',{bubbles:true}));
-     closeModelPicker();
-    }
-   }));
-  });
- }
- const locals=[...(Array.isArray(state.localModels)?state.localModels:[])];
- if(state.activeModel&&!locals.some(m=>m.name===state.activeModel)){
-  locals.unshift({name:state.activeModel});
- }
- if(locals.length){
-  const lbl=document.createElement('div');lbl.className='model-picker-section-label';lbl.textContent='Yerel Modeller';
-  listEl.append(lbl);
-  const thinkOn=Boolean(state.chatThinkPreference ?? state.thinkEnabled);
-  locals.forEach(m=>{
-   const active=!isCloudSelected&&selectedVal===m.name;
-   const baseSub=formatModelMeta(m)||'Yerel model';
-   const subTxt=active?`${baseSub} · ${thinkOn?'Derin düşünme':'Hızlı yanıt'}`:baseSub;
-   listEl.append(makeOptionRow({
-    title:m.name,
-    sub:subTxt,
-    active,
-    submenuTarget:{type:'local',key:`local:${m.name}`,name:m.name,title:m.name,shortTitle:m.name},
-    onClick:()=>{
-     if(select){
-      select.value=m.name;
-      select.dispatchEvent(new Event('change',{bubbles:true}));
-     }else{
-      state.modelChoice=m.name;
-      try{localStorage.setItem('iz_chat_model',m.name);}catch{}
-      syncChatThinkControl();
-     }
      closeModelPicker();
     }
    }));
@@ -848,7 +825,7 @@ function toggleModelPicker(){
 function syncChatThinkControl(){
  const toggle=$('chat-think-toggle');
  const select=$('local-model-select');
- const local=!select||select.value!=='@cloud';
+ const local=Boolean(select?.value.startsWith('shared:'));
  if(toggle){
   toggle.checked=state.chatThinkPreference ?? state.thinkEnabled;
   toggle.disabled=!local;
@@ -860,116 +837,113 @@ function syncChatThinkControl(){
  if(pop&&!pop.hidden)renderModelPickerPopover();
 }
 function syncLocalModelUI(info={}){
- if(info.research_model||info.active_model)state.activeModel=info.active_model||info.research_model;
  if(typeof info.think_enabled==='boolean')state.thinkEnabled=info.think_enabled;
- if(Array.isArray(info.local_models))state.localModels=info.local_models;
- else if(Array.isArray(info.models))state.localModels=info.models;
  if(Array.isArray(info.shared_models))state.sharedModels=info.shared_models;
+ if(Array.isArray(info.api_models))state.apiModels=info.api_models;
+ if(typeof info.default_api_model==='string')state.defaultApiModel=info.default_api_model;
+ const cp=info.cloud_provider||((info&&typeof info==='object'&&('ready' in info||'active_backend' in info))?info:null);
+ if(cp)state.cloudInfo=cp;
  const select=$('local-model-select');
  if(select){
-  const list=state.localModels.length?[...state.localModels]:(state.activeModel?[{name:state.activeModel}]:[]);
-  if(state.activeModel&&!list.some(m=>m.name===state.activeModel)){
-   list.unshift({name:state.activeModel});
-  }
-  select.replaceChildren();
-  list.forEach(m=>{
-   const opt=new Option(formatModelOption(m),m.name);
-   const meta=formatModelMeta(m);
-   if(meta)opt.title=meta;
-   select.append(opt);
-  });
+  const defaultModel=state.apiModels.find(m=>m.choice===state.defaultApiModel);
+  select.replaceChildren(new Option(defaultModel?.label||String(state.cloudInfo?.model||'Bulut Gemini'),'@cloud'));
+  if(defaultModel)select.append(new Option('Gemini','@gemini'));
+  state.apiModels.filter(m=>m.ready).forEach(m=>select.append(new Option(m.label,m.choice)));
   state.sharedModels.forEach(model=>select.append(new Option(model.label,model.choice)));
-  const cp=info.cloud_provider||((info&&typeof info==='object'&&('ready' in info||'active_backend' in info))?info:null);
-  if(cp)state.cloudInfo=cp;
-  if(state.cloudInfo?.ready){
-   const cloudOpt=new Option(String(state.cloudInfo.model||'Bulut'),'@cloud');
-   cloudOpt.title='Bulut modeli';
-   select.append(cloudOpt);
-  }
-  if(!list.length)select.prepend(new Option('Varsayılan yerel model',''));
-  const available=Array.from(select.options).some(option=>option.value===state.modelChoice);
-  select.value=state.modelChoice && available ? state.modelChoice : state.activeModel;
+  select.value=Array.from(select.options).some(option=>option.value===state.modelChoice)?state.modelChoice:'@cloud';
  }
  syncChatThinkControl();
  const thinkStatus=$('overview-think-status');
  if(thinkStatus)thinkStatus.textContent='Göreve göre';
- syncJobsModelUI(info,false);
  if(typeof syncMailModelSelectors==='function')syncMailModelSelectors();
- if($('model-manager-dialog')?.open)renderInstalledModelsList();
 }
 function syncJobsModelUI(info={}, isJobsEndpoint=false){
- if(info.deep_model||(isJobsEndpoint&&info.active_model))state.deepModel=info.deep_model||info.active_model;
- else if(!state.deepModel&&state.activeModel)state.deepModel=state.activeModel;
+ if(!isJobsEndpoint)return;
+ state.deepModel=info.deep_model??info.active_model??'';
  if(typeof info.deep_think_enabled==='boolean')state.deepThinkEnabled=info.deep_think_enabled;
- else if(isJobsEndpoint&&typeof info.think_enabled==='boolean')state.deepThinkEnabled=info.think_enabled;
- if(Array.isArray(info.local_models))state.localModels=info.local_models;
- else if(isJobsEndpoint&&Array.isArray(info.models))state.localModels=info.models;
+ else if(typeof info.think_enabled==='boolean')state.deepThinkEnabled=info.think_enabled;
+ const models=info.deep_models??info.models;
+ if(Array.isArray(models))state.deepModels=models;
  const select=$('jobs-model-select');
+ const available=state.deepModels||[];
+ const online=available.some(model=>model.online);
  if(select){
-  const list=state.localModels.length?[...state.localModels]:(state.deepModel?[{name:state.deepModel}]:[]);
-  if(state.deepModel&&!list.some(m=>m.name===state.deepModel)){
-   list.unshift({name:state.deepModel});
-  }
-  select.replaceChildren();
-  list.forEach(m=>{
-   const opt=new Option(formatModelOption(m),m.name);
-   const meta=formatModelMeta(m);
-   if(meta)opt.title=meta;
-   select.append(opt);
+  select.replaceChildren(new Option(online?'Paylaşılan model seçin':'Bağlı paylaşılan model yok',''));
+  available.forEach(model=>{
+   const option=new Option(model.label+(model.online?'':' · Çevrimdışı'),model.choice);
+   option.disabled=!model.online;
+   select.append(option);
   });
-  if(state.deepModel)select.value=state.deepModel;
+  select.value=available.some(model=>model.choice===state.deepModel)?state.deepModel:'';
  }
- const locked=Boolean(info.is_running);
- if(select)select.disabled=locked;
+ const locked=Boolean(info.is_running||info.stop_requested);
+ const ready=available.some(model=>model.online&&model.choice===state.deepModel);
+ if(select)select.disabled=locked||!online;
+ const start=document.querySelector('[data-job="start"]');
+ if(start)start.disabled=locked||!ready;
  const thinkToggle=$('jobs-think-toggle');
- if(thinkToggle){thinkToggle.checked=Boolean(state.deepThinkEnabled);thinkToggle.disabled=locked;}
+ if(thinkToggle){thinkToggle.checked=Boolean(state.deepThinkEnabled);thinkToggle.disabled=locked||!ready;}
  const thinkLabel=$('jobs-think-label');
- if(thinkLabel)thinkLabel.textContent=state.deepThinkEnabled?'Açık · Derin analiz':'Kapalı · Hızlı analiz';
- const modelGroup=$('jobs-model-group');
- if(modelGroup)modelGroup.classList.toggle('is-disabled',locked);
- const thinkGroup=$('jobs-think-group');
- if(thinkGroup)thinkGroup.classList.toggle('is-disabled',locked);
+ if(thinkLabel)thinkLabel.textContent=state.deepThinkEnabled?'Açık':'Kapalı';
+ $('jobs-model-group')?.classList.toggle('is-disabled',locked);
+ $('jobs-think-group')?.classList.toggle('is-disabled',locked);
 }
-function renderInstalledModelsList(){
- const host=$('installed-models-list');
- if(!host)return;
- host.replaceChildren();
- const models=Array.isArray(state.localModels)?state.localModels:[];
- if(!models.length){
-  const empty=document.createElement('p');empty.className='muted small';
-  empty.textContent='Kurulu yerel sohbet modeli bulunamadı. Yukarıdaki alandan HuggingFace linki veya Ollama model adıyla indirebilirsiniz.';
-  host.append(empty);
-  return;
- }
- models.forEach(m=>{
-  const row=document.createElement('div');row.className='installed-model-item';
-  const meta=document.createElement('div');meta.className='installed-model-meta';
-  const title=document.createElement('div');title.className='installed-model-title';
-  const nameEl=document.createElement('strong');nameEl.textContent=m.name;
-  title.append(nameEl);
-  if(state.activeModel&&m.name===state.activeModel){
-   const b=document.createElement('span');b.className='model-badge';b.textContent='Aktif';title.append(b);
-  }
-  if(state.deepModel&&m.name===state.deepModel){
-   const b=document.createElement('span');b.className='model-badge is-deep';b.textContent='Derin Analiz';title.append(b);
-  }
-  const details=[];
-  if(m.size_gb)details.push(`${m.size_gb} GB`);
-  if(m.parameter_size)details.push(m.parameter_size);
-  if(m.quantization)details.push(m.quantization);
-  if(m.max_context)details.push(`Bağlam: ${number(m.max_context)} token`);
-  const sub=document.createElement('p');sub.className='installed-model-sub';
-  sub.textContent=details.join(' · ')||'Yerel model';
-  meta.append(title,sub);
-
-  const delBtn=document.createElement('button');
-  delBtn.type='button';
-  delBtn.className='button secondary danger-ghost model-delete-btn';
-  delBtn.textContent='Kaldır (Sil)';
-  delBtn.addEventListener('click',()=>deleteInstalledModel(m.name,delBtn));
-  row.append(meta,delBtn);
-  host.append(row);
- });
+function externalCloudFeedback(message){$('external-cloud-feedback').textContent=message;}
+function renderExternalCloudSettings(data){
+ state.externalCloudSettings=data;
+ const provider=$('external-cloud-provider');
+ const prior=provider.value;
+ provider.replaceChildren(...Object.entries(data.providers).map(([id,p])=>new Option(p.label+(p.ready?' · Anahtar var':''),id)));
+ if(data.providers[prior])provider.value=prior;
+ const defaults=$('external-cloud-default');
+ defaults.replaceChildren(new Option('Gemini / Antigravity',''),...data.models.map(m=>new Option(m.label,m.choice)));
+ defaults.value=data.default_model;
+ $('external-qwen-workspace').value=data.qwen_workspace;
+ syncLocalModelUI({api_models:data.models,default_api_model:data.default_model});
+ syncExternalCloudProvider();
+}
+function syncExternalCloudProvider(){
+ const data=state.externalCloudSettings;
+ if(!data)return;
+ const provider=$('external-cloud-provider').value;
+ const key=$('external-cloud-key');
+ key.value='';
+ key.placeholder=data.providers[provider]?.ready?'Mevcut anahtar kayıtlı':'Anahtarı girin';
+ $('external-qwen-settings').hidden=provider!=='qwen';
+ $('external-cloud-test-model').replaceChildren(...data.models.filter(m=>m.provider===provider).map(m=>new Option(m.label,m.choice)));
+}
+async function refreshExternalCloudSettings(){
+ const host=$('external-cloud-settings');
+ const admin=!state.auth?.auth_enforced||isAdminUser();
+ host.hidden=!admin;
+ if(admin)renderExternalCloudSettings(await api('/api/models/cloud/providers'));
+}
+async function saveExternalCloudSettings(event){
+ event.preventDefault();
+ const body={provider:$('external-cloud-provider').value,default_model:$('external-cloud-default').value};
+ const key=$('external-cloud-key').value.trim();
+ if(key)body.api_key=key;
+ if(body.provider==='qwen')body.qwen_workspace=$('external-qwen-workspace').value.trim();
+ try{
+  renderExternalCloudSettings(await api('/api/models/cloud/providers',body,'PUT'));
+  externalCloudFeedback('Bulut ayarları kaydedildi.');
+ }catch(error){externalCloudFeedback(error.message);}
+}
+async function testExternalCloud(){
+ const button=$('external-cloud-test');
+ button.disabled=true;
+ externalCloudFeedback('Bağlantı test ediliyor…');
+ try{
+  const result=await api('/api/models/cloud/providers/test',{model:$('external-cloud-test-model').value});
+  externalCloudFeedback(result.message);
+ }catch(error){externalCloudFeedback(error.message);}
+ finally{button.disabled=false;}
+}
+async function clearExternalCloudKey(){
+ try{
+  renderExternalCloudSettings(await api('/api/models/cloud/providers',{provider:$('external-cloud-provider').value,clear_key:true},'PUT'));
+  externalCloudFeedback('Kaydedilen API anahtarı kaldırıldı.');
+ }catch(error){externalCloudFeedback(error.message);}
 }
 function setCloudFeedback(message, isError=false){
  const el=$('cloud-mgr-feedback');
@@ -1176,12 +1150,6 @@ async function handleCloudTestConnection(){
   if(btn)btn.disabled=false;
  }
 }
-async function refreshLocalModelsList(){
- const data=await api('/api/models/local');
- syncLocalModelUI(data);
- renderInstalledModelsList();
- return data;
-}
 function setMailModelSettingsFeedback(message, isError=false){
  const el=$('mail-model-settings-feedback');
  if(!el)return;
@@ -1228,7 +1196,6 @@ async function openModelManager(options={}){
  setMailModelSettingsFeedback('');
  if(typeof setVoiceModelsFeedback==='function')setVoiceModelsFeedback('');
  renderCloudManagerState(state.cloudInfo||{});
- renderInstalledModelsList();
  if(typeof syncMailModelSelectors==='function')syncMailModelSelectors();
  if(typeof renderVoiceModelsUI==='function')renderVoiceModelsUI();
  const mailCard=$('mail-model-settings-card');
@@ -1237,7 +1204,8 @@ async function openModelManager(options={}){
  if(voiceCard)voiceCard.classList.toggle('is-highlighted',options?.focusSection==='voice-models');
  try{
   await Promise.all([
-   refreshLocalModelsList(),
+   refreshWorkspaceModels(),
+   refreshExternalCloudSettings().catch(error=>externalCloudFeedback(error.message)),
    refreshCloudModelsSettings({probe:true}),
    loadMailDraftModelPreference().catch(()=>null),
    typeof refreshVoiceModelsStatus==='function'?refreshVoiceModelsStatus().catch(()=>null):Promise.resolve(null)
@@ -1407,84 +1375,6 @@ function closeModelManager(){
  const dlg=$('model-manager-dialog');
  if(dlg&&dlg.open)dlg.close();
 }
-async function deleteInstalledModel(modelName,btnEl){
- if(!modelName)return;
- if(!window.confirm(`"${modelName}" modelini yerel depodan kalıcı olarak silmek istiyor musunuz?`))return;
- if(btnEl)btnEl.disabled=true;
- try{
-  const res=await api('/api/models/local/delete',{model:modelName});
-  if(state.modelChoice===modelName){
-   state.modelChoice=res.active_model||'';
-   try{if(state.modelChoice)localStorage.setItem('iz_chat_model',state.modelChoice);else localStorage.removeItem('iz_chat_model');}catch{}
-  }
-  syncLocalModelUI(res);
-  renderInstalledModelsList();
-  notice(res.message||`Model kaldırıldı: ${modelName}`);
- }catch(error){
-  notice(error.message,true);
-  if(btnEl)btnEl.disabled=false;
- }
-}
-let modelPullAbortController=null;
-async function handleModelPullSubmit(event){
- event.preventDefault();
- const input=$('hf-model-input'),btn=$('hf-model-pull-btn'),cancelBtn=$('hf-model-pull-cancel-btn');
- const wrap=$('model-pull-progress-wrap'),bar=$('model-pull-progress'),statusEl=$('model-pull-status');
- const reference=(input?.value||'').trim();
- if(!reference||modelPullAbortController)return;
- modelPullAbortController=new AbortController();
- if(btn)btn.disabled=true;
- if(cancelBtn){cancelBtn.hidden=false;cancelBtn.disabled=false;}
- if(wrap)wrap.hidden=false;
- if(bar)bar.value=0;
- if(statusEl)statusEl.textContent='İndirme başlatılıyor…';
- try{
-  let doneEvent=null,pullErr=null,pullCancelled=false;
-  await streamNdjson('/api/models/local/pull/stream',{reference},ev=>{
-   if(ev.type==='status'||ev.type==='progress'){
-    const pct=Number(ev.percent||0);
-    if(bar)bar.value=pct;
-    const sizeNote=(ev.total>0)?` (${formatBytesGb(ev.completed)} / ${formatBytesGb(ev.total)})`:'';
-    const rawSt=ev.status||'İndiriliyor';
-    if(statusEl)statusEl.textContent=`${rawSt}… %${Math.round(pct)}${sizeNote}`;
-   }else if(ev.type==='error'){
-    pullErr=ev.message||'Model indirilemedi.';
-    if(statusEl)statusEl.textContent=pullErr;
-   }else if(ev.type==='cancelled'){
-    pullCancelled=true;
-    if(statusEl)statusEl.textContent=ev.message||'İndirme iptal edildi.';
-   }else if(ev.type==='done'){
-    doneEvent=ev;
-    if(bar)bar.value=100;
-    if(statusEl)statusEl.textContent=`Tamamlandı: ${ev.model||reference} (%100)`;
-   }
-  },{signal:modelPullAbortController.signal,firstEventTimeoutMs:60000,idleTimeoutMs:600000});
-  if(pullErr){
-   if(statusEl)statusEl.textContent=pullErr;
-   notice(pullErr,true);
-   return;
-  }
-  if(pullCancelled){notice('Model indirme işlemi iptal edildi.');return;}
-  if(doneEvent){
-   if(input)input.value='';
-   syncLocalModelUI(doneEvent);
-   await refreshLocalModelsList().catch(()=>{});
-   notice(doneEvent.message||`Model indirildi: ${doneEvent.model||reference}`);
-  }
- }catch(error){
-  if(error&&error.name==='AbortError'){
-   if(statusEl)statusEl.textContent='Model indirme kullanıcı tarafından iptal edildi.';
-   notice('Model indirme iptal edildi.');
-  }else{
-   if(statusEl)statusEl.textContent=error.message||'Model indirme hatası.';
-   notice(error.message||'Model indirilemedi.',true);
-  }
- }finally{
-  modelPullAbortController=null;
-  if(btn)btn.disabled=false;
-  if(cancelBtn){cancelBtn.hidden=true;cancelBtn.disabled=false;}
- }
-}
 async function refreshJobsModelPreview(targetModel,signal){
  const box=$('jobs-model-preview');
  if(!box)return null;
@@ -1512,13 +1402,12 @@ async function applyJobsModelSettings({model, thinkEnabled}){
  if(model!==undefined)body.model=model;
  if(thinkEnabled!==undefined)body.think_enabled=Boolean(thinkEnabled);
  try{
-  if(model!==undefined)await refreshJobsModelPreview(model).catch(()=>{});
   const res=await api('/api/jobs/model',body);
   syncJobsModelUI(res,true);
   const workerStatus=$('worker-status');
-  if(workerStatus)workerStatus.textContent=`${res.is_running?'Çalışıyor':'Beklemede'} · ${res.active_model||'yerel'}`;
+  if(workerStatus)workerStatus.textContent=`${res.is_running?'Çalışıyor':'Beklemede'} · ${res.models.find(m=>m.choice===res.active_model)?.label||'Model seçilmedi'}`;
   await refreshJobsModelPreview(res.active_model).catch(()=>{});
-  notice(res.message||`Derin analiz modeli güncellendi: ${res.active_model}`);
+  notice('Derin analiz ayarları güncellendi.');
  }catch(error){
   await refreshJobs().catch(()=>{});
   notice(error.message,true);
@@ -1732,7 +1621,7 @@ async function loadAuthState(signal){
 }
 async function refreshWorkspaceModels(signal){
  const models=await api('/api/workspace/models',undefined,undefined,{signal});
- syncLocalModelUI(models);
+ syncLocalModelUI({...models,shared_models:models.shared_models||[],api_models:models.api_models||[],default_api_model:models.default_api_model||''});
  if(canAccessArchive())syncScanComputeSelects(models.scan_preferences);
  const connEl=$('connection');
  connEl.textContent=canAccessArchive()?'Sistem bağlı':'Anonim Mod';
@@ -2490,7 +2379,7 @@ function renderJobsOverview(data){
  const completedStatEl=$('completed-stat');
  if(completedStatEl)completedStatEl.textContent=number(data.completed_count);
  const workerStatusEl=$('worker-status');
- if(workerStatusEl)workerStatusEl.textContent=(stopRequested?'Durduruluyor':(isRunning?'Çalışıyor':'Beklemede'))+(data.deep_model?` · ${data.deep_model}`:'');
+ if(workerStatusEl)workerStatusEl.textContent=(stopRequested?'Durduruluyor':(isRunning?'Çalışıyor':'Beklemede'))+(data.deep_model_label?` · ${data.deep_model_label}`:'');
  const jobsRefreshMetaEl=$('jobs-refresh-meta');
  if(jobsRefreshMetaEl)jobsRefreshMetaEl.textContent='Son ölçüm: '+new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
 
@@ -2505,11 +2394,9 @@ function renderJobsOverview(data){
   else{stateEl.textContent='BEKLEMEDE';stateEl.className='tag';}
  }
 
- const startBtn=document.querySelector('[data-job="start"]');
  const stopBtn=document.querySelector('[data-job="stop"]');
  const enqBtn=document.querySelector('[data-job="enqueue"]');
  const retryBtn=document.querySelector('[data-job="retry"]');
- if(startBtn)startBtn.disabled=isRunning||stopRequested;
  if(stopBtn){stopBtn.disabled=!isRunning||stopRequested;stopBtn.textContent=stopRequested?'Durduruluyor…':'Güvenli durdur';}
  if(enqBtn)enqBtn.disabled=isRunning;
  if(retryBtn)retryBtn.disabled=isRunning||Number(data.failed_count||0)===0;
@@ -2598,7 +2485,7 @@ function renderJobsOverview(data){
 
  const jobResultEl=$('job-result');
  if(jobResultEl){
-  jobResultEl.textContent=data.last_error?'Analiz tamamlanamadı. Sorunlu belgeleri kontrol edin.':
+  jobResultEl.textContent=data.last_error?data.last_error:
    (data.last_stop_message?'Analiz durduruldu.':(data.analysis_complete?'Analiz tamamlandı.':''));
 
  }
@@ -2862,16 +2749,18 @@ function syncScanComputeSelects(compute){
 async function refreshSystemDetails(signal){
  const status=await api('/api/status',undefined,undefined,{signal});
  document.querySelectorAll('[data-stat]').forEach(el=>el.textContent=number(status.catalog[el.dataset.stat]));
- $('ollama-status').textContent=status.ollama_online?`Bağlı (${status.research_model||'yerel'})`:'Çevrimdışı';
+ $('ollama-status').textContent=status.embedding_ready?`Hazır (${status.embedding_model||'EmbeddingGemma'})`:'Hazır değil';
  syncLocalModelUI(status);
  syncScanComputeSelects(status.compute);
  const cp=status.cloud_provider||{};
  const backendNames={antigravity_cli:'Komut Satırı',gemini_rest_api:'Doğrudan API',none:'Hazır değil'};
- const cpLabel=backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';
+ const apiDefault=state.apiModels.find(m=>m.choice===state.defaultApiModel);
+ const cpLabel=apiDefault?.label||backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';
+ const cloudReady=apiDefault?.ready??cp.ready;
  const fullUnrestricted=Boolean(status.allow_cloud_for_confidential&&status.allow_cloud_for_internal);
  const permScope=fullUnrestricted?'Tam yetkili (Gizlilik kısıtı yok)':(status.allow_cloud_for_confidential?'Tam izinli (Kurum içi + Gizli)':'Kurum içi izinli');
- $('cloud-policy-detail').textContent=fullUnrestricted?'Gizlilik kısıtlaması kapalı: Yerel ve bulut modeller arşivdeki tüm belge, tablo ve içerikleri eksiksiz işleyebilir.':status.allow_cloud_for_internal?'Kurum içi içerik için bulut aktarımı açık. Gizli belgeler ve tespit edilen kişisel veriler yerel modele yönlendirilir.':'Kurum içi ve gizli içerik için bulut aktarımı kapalı. Açık belgeler, seçtiğiniz yönteme göre bulutta işlenebilir.';
- $('cloud-status').textContent=status.allow_cloud_for_internal?(cp.ready?`${cpLabel} · ${permScope}`:`${permScope} · Sağlayıcı yok`):(cp.ready?`Kapalı (${cpLabel} hazır)`:'Kapalı (yalnız yerel)');
+ $('cloud-policy-detail').textContent=fullUnrestricted?'Kurum içi belgeler, gizli belgeler ve kişisel veriler seçilen bulut modeliyle işlenebilir.':status.allow_cloud_for_internal?'Kurum içi içerik için bulut aktarımı açık. Gizli belgeler ve tespit edilen kişisel veriler için paylaşılan model gerekir.':'Kurum içi ve gizli içerik için bulut aktarımı kapalı. Açık belgeler, seçtiğiniz yönteme göre bulutta işlenebilir.';
+ $('cloud-status').textContent=status.allow_cloud_for_internal?(cloudReady?`${cpLabel} · ${permScope}`:`${permScope} · Sağlayıcı yok`):(cp.ready?`Kapalı (${cpLabel} hazır)`:'Kapalı (yalnız yerel)');
  const searchBackendEl=$('search-backend');
  if(searchBackendEl)searchBackendEl.textContent=status.vector_backend||'Yerel Arama Dizini';
  const vv=status.vector_verification||null;
@@ -4711,11 +4600,11 @@ function startNewChat({focus=true}={}){
    cancelBtn.addEventListener('click',onCancelClick);
   }
   button.hidden=true;
-  const choice=$('local-model-select').value;
-  const cloud=choice==='@cloud';
+  const choice=$('local-model-select').value||'@cloud';
+  const cloud=choice==='@cloud'||choice==='@gemini'||choice.startsWith('api:');
   const mode=cloud?'assistant_cloud':'assistant';
-  const selectedModel=cloud?state.cloudInfo?.model:(choice||state.activeModel||null);
-  const providerNames={local_qwen3:'Yerel model',cloud_gemini:'Bulut modeli (Gemini)',cloud_antigravity_cli:'Bulut Komut Satırı',python_analytics:'Kaynak hücrelerle hesaplama',research_agent:'Kaynak araştırması',deterministic_analytics:'Kesin tablo analizi',knowledge_graph:'Bilgi grafı',official_document_workflow:'Resmî Belge Asistanı',general_pdf_workflow:'Belge Hazırlama Asistanı',bulk_research_pipeline:'Kanıtlı Toplu Araştırma',person_field_table_workflow:'Kaynaklı Alan Tablosu',extractive_fallback:'Model yanıtı alınamadı · Kaynak alıntıları',none:'Yeterli kanıt bulunamadı'};
+  const selectedModel=cloud?getActiveModelSummary().variant:choice;
+  const providerNames={local_qwen3:'Paylaşılan model',cloud_gemini:'Bulut modeli (Gemini)',cloud_api:'Bulut modeli (API)',cloud_antigravity_cli:'Bulut Komut Satırı',python_analytics:'Kaynak hücrelerle hesaplama',research_agent:'Kaynak araştırması',deterministic_analytics:'Kesin tablo analizi',knowledge_graph:'Bilgi grafı',official_document_workflow:'Resmî Belge Asistanı',general_pdf_workflow:'Belge Hazırlama Asistanı',bulk_research_pipeline:'Kanıtlı Toplu Araştırma',person_field_table_workflow:'Kaynaklı Alan Tablosu',extractive_fallback:'Model yanıtı alınamadı · Kaynak alıntıları',none:'Yeterli kanıt bulunamadı'};
   const thread=$('chat-thread'),ans=$('answer');
   let turnBox=null,streamedTextState='',latestSourcesState=[];
   try{
@@ -4743,6 +4632,8 @@ function startNewChat({focus=true}={}){
     if(sentAttachments.length){
      payload.attachment_ids=sentAttachments.map(a=>a.attachment_id);
     }
+    if(choice.startsWith('api:'))payload.cloud_model=choice;
+    else if(choice==='@gemini')payload.cloud_model='gemini';
     if(!cloud){
      if(selectedModel)payload.local_model=selectedModel;
      payload.think_mode=$('chat-think-toggle').checked;
@@ -5136,10 +5027,13 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  $('local-share-refresh').addEventListener('click',()=>refreshLocalSharing(true));
  $('local-share-copy').addEventListener('click',copyLocalShareCode);
  $('shared-model-refresh').addEventListener('click',()=>refreshSharedModels().catch(showSharedModelError));
- const modelMgrClose=$('model-manager-close'),modelMgrRefresh=$('model-manager-refresh-btn'),hfPullForm=$('hf-model-pull-form'),hfPullCancel=$('hf-model-pull-cancel-btn');
+ const modelMgrClose=$('model-manager-close');
+ $('external-cloud-provider').addEventListener('change',syncExternalCloudProvider);
+ $('external-cloud-form').addEventListener('submit',saveExternalCloudSettings);
+ $('external-cloud-test').addEventListener('click',testExternalCloud);
+ $('external-cloud-clear').addEventListener('click',clearExternalCloudKey);
  const cloudForm=$('cloud-settings-form'),cloudClearKey=$('cloud-clear-key-btn'),cloudInstallCli=$('cloud-install-cli-btn'),cloudTestBtn=$('cloud-test-btn');
  if(modelMgrClose)modelMgrClose.addEventListener('click',closeModelManager);
- if(modelMgrRefresh)modelMgrRefresh.addEventListener('click',()=>{Promise.all([refreshLocalModelsList(),refreshCloudModelsSettings({probe:true}),typeof refreshVoiceModelsStatus==='function'?refreshVoiceModelsStatus():Promise.resolve(null)]).catch(err=>notice(err.message,true));});
  const composerMicBtn=$('voice-mic-btn');
  if(composerMicBtn)composerMicBtn.addEventListener('click',()=>{
   const qEl=$('query');
@@ -5147,8 +5041,6 @@ async function runForm(event,action){event.preventDefault();const button=event.t
    toggleVoiceDictationForTarget(qEl,{button:composerMicBtn,statusBox:$('voice-mic-status'),statusText:$('voice-mic-status-text')});
   }
  });
- if(hfPullForm)hfPullForm.addEventListener('submit',handleModelPullSubmit);
- if(hfPullCancel)hfPullCancel.addEventListener('click',()=>{if(modelPullAbortController){try{modelPullAbortController.abort('user_cancelled');}catch{}}});
  if(cloudForm)cloudForm.addEventListener('submit',handleCloudSettingsSubmit);
  if(cloudClearKey)cloudClearKey.addEventListener('click',handleCloudClearKey);
  if(cloudInstallCli)cloudInstallCli.addEventListener('click',handleCloudInstallCli);
@@ -6294,8 +6186,11 @@ const mailState = {
 
 function formatMailModelLabel(value) {
  const val = String(value || '').trim();
- if (!val) return 'Otomatik (Bulut → Yerel)';
+ if (!val) return 'Otomatik (Bulut)';
+ if (val.startsWith('api:')) return state.apiModels.find(m=>m.choice===val)?.label||val.slice(4);
  if (val === '@cloud') {
+  const external=state.apiModels.find(m=>m.choice===state.defaultApiModel);
+  if(external)return 'Bulut · Etkin ('+external.label+')';
   const cp = state.cloudInfo || {};
   const activeCloud = cp.active_backend === 'gemini_rest_api'
    ? (cp.gemini_model || cp.model || 'Gemini')
@@ -6303,11 +6198,12 @@ function formatMailModelLabel(value) {
   return `Bulut · Etkin (${activeCloud})`;
  }
  if (val.startsWith('cloud:')) return `Bulut · ${val.slice(6)}`;
- if (val.startsWith('local:')) return `Yerel · ${val.slice(6)}`;
+ if (val.startsWith('shared:')) return state.sharedModels.find(model=>model.choice===val)?.label||'Paylaşılan model';
+ if (val.startsWith('local:')) return 'Eski model · Yeni model seçin';
  return val;
 }
 
-function populateMailModelSelect(sel, { emptyLabel = 'Otomatik (Bulut → Yerel)', selectedValue = '' } = {}) {
+function populateMailModelSelect(sel, { emptyLabel = 'Otomatik (Bulut)', selectedValue = '' } = {}) {
  if (!sel) return;
  const prevVal = selectedValue !== undefined && selectedValue !== null ? String(selectedValue) : String(sel.value || '');
  sel.replaceChildren();
@@ -6315,13 +6211,11 @@ function populateMailModelSelect(sel, { emptyLabel = 'Otomatik (Bulut → Yerel)
 
  const cp = state.cloudInfo || {};
  const cloudReady = Boolean(cp.ready);
- if (cloudReady || prevVal === '@cloud' || prevVal.startsWith('cloud:')) {
+ const externalDefault=state.apiModels.find(m=>m.choice===state.defaultApiModel);
+ if (cloudReady || externalDefault || prevVal === '@cloud' || prevVal.startsWith('cloud:')) {
   const cloudGroup = document.createElement('optgroup');
   cloudGroup.label = 'Bulut Modelleri (Gemini)';
-  const activeCloudModel = cp.active_backend === 'gemini_rest_api'
-   ? (cp.gemini_model || cp.model || 'gemini-3.5-flash-lite')
-   : (cp.agy_model || cp.model || 'Gemini 4 Hydrogen (Low)');
-  cloudGroup.append(new Option(`Bulut · Etkin (${activeCloudModel})`, '@cloud'));
+  cloudGroup.append(new Option(formatMailModelLabel('@cloud'), '@cloud'));
 
   const cloudCandidates = [];
   const addCandidate = name => {
@@ -6346,22 +6240,21 @@ function populateMailModelSelect(sel, { emptyLabel = 'Otomatik (Bulut → Yerel)
   sel.append(cloudGroup);
  }
 
- const locals = [...(Array.isArray(state.localModels) ? state.localModels : [])];
- if (state.activeModel && !locals.some(m => m.name === state.activeModel)) {
-  locals.unshift({ name: state.activeModel });
+ const externalModels=state.apiModels.filter(model=>model.ready);
+ if(externalModels.length){
+  const externalGroup=document.createElement('optgroup');
+  externalGroup.label='Diğer bulut modelleri';
+  externalModels.forEach(model=>externalGroup.append(new Option(model.label,model.choice)));
+  sel.append(externalGroup);
  }
- if (locals.length) {
-  const localGroup = document.createElement('optgroup');
-  localGroup.label = 'Yerel Modeller (Ollama · Gizli belgeler için güvenli)';
-  locals.forEach(m => {
-   const opt = new Option(`Yerel · ${formatModelOption(m)}`, `local:${m.name}`);
-   const meta = formatModelMeta(m);
-   if (meta) opt.title = meta;
-   localGroup.append(opt);
+ if (state.sharedModels.length) {
+  const sharedGroup = document.createElement('optgroup');
+  sharedGroup.label = 'Paylaşılan modeller';
+  state.sharedModels.forEach(model => {
+   sharedGroup.append(new Option(model.label + (model.online ? '' : ' · Çevrimdışı'), model.choice));
   });
-  sel.append(localGroup);
+  sel.append(sharedGroup);
  }
-
  if (prevVal && !Array.from(sel.options).some(o => o.value === prevVal)) {
   sel.append(new Option(formatMailModelLabel(prevVal), prevVal));
  }
@@ -6373,7 +6266,7 @@ function syncMailModelSelectors() {
  const draftSel = $('mail-draft-model-select');
  if (draftSel) {
   populateMailModelSelect(draftSel, {
-   emptyLabel: 'Otomatik (Bulut → Yerel)',
+   emptyLabel: 'Otomatik (Bulut)',
    selectedValue: curChoice
   });
  }

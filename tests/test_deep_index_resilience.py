@@ -59,7 +59,11 @@ def faz3_env(tmp_path: Path) -> _Faz3Env:
     def model_result(prompt, json_schema, fallback_data=None):
         return {key: ([] if spec['type'] == 'array' else (False if spec['type'] == 'boolean' else 'Test modelinin kaynak özeti'))
                 for key, spec in json_schema['properties'].items()}
-    engine.ollama.generate_structured_json = MagicMock(side_effect=model_result)
+    engine.deep_model.generate_structured_json = MagicMock(side_effect=model_result)
+    model_name = "qwen3.5:4b"
+    share = engine.shared_models.register("Test worker", model_name)
+    engine.shared_models.poll(share["id"], share["token"], model_name)
+    engine.deep_model.llm_model = "shared:" + share["id"]
     # Complete real queued jobs with an explicit model double before testing resumption.
     engine.run_deep_index_cycle(max_jobs=200)
 
@@ -92,7 +96,9 @@ def test_faz3_02_deep_index_resumes_from_pending_jobs(faz3_env):
 
     # Simülasyon: 5 görevi 'pending' durumuna çekerek kesinti anını taklit et
     catalog._conn.execute(
-        "UPDATE processing_jobs SET status = 'pending' WHERE id IN (SELECT id FROM processing_jobs LIMIT 5)"
+        "UPDATE processing_jobs SET status = 'pending' WHERE id IN "
+        "(SELECT id FROM processing_jobs WHERE index_version_id = ? ORDER BY id LIMIT 5)",
+        (catalog.get_current_index_version_id(),),
     )
     catalog._conn.commit()
 
@@ -138,20 +144,28 @@ def test_faz3_04_failed_job_retries_up_to_max_retries(faz3_env):
     bad_job = ProcessingJobRecord(
         doc_id=doc_id,
         version_id=ver["id"],
-        index_version_id=1,
+        index_version_id=catalog.get_current_index_version_id(),
         section_db_id=sec_id,
         job_type=JobType.SECTION_PROFILE,
         status=JobStatus.PENDING,
         attempt_count=0,
         max_retries=2,
     )
-    # Mevcut varsa silip sıfırdan ekle
-    catalog._conn.execute("DELETE FROM processing_jobs WHERE doc_id = ? AND section_db_id = ?", (doc_id, sec_id))
+    # Clear the checkpoint for this job so a fresh model call can fail.
+    catalog._conn.execute(
+        "DELETE FROM analysis_segments WHERE job_id IN (SELECT id FROM processing_jobs "
+        "WHERE doc_id = ? AND section_db_id = ? AND index_version_id = ?)",
+        (doc_id, sec_id, bad_job.index_version_id),
+    )
+    catalog._conn.execute(
+        "DELETE FROM processing_jobs WHERE doc_id = ? AND section_db_id = ? AND index_version_id = ?",
+        (doc_id, sec_id, bad_job.index_version_id),
+    )
     job_id = catalog.enqueue_processing_job(bad_job)
 
     # 1. Deneme: Model arızası fırlat
-    orig_generate = service.ollama.generate_structured_json
-    service.ollama.generate_structured_json = MagicMock(side_effect=RuntimeError("GPU OOM / Model Hatası"))
+    orig_generate = service.model.generate_structured_json
+    service.model.generate_structured_json = MagicMock(side_effect=RuntimeError("GPU OOM / Model Hatası"))
 
     try:
         service.process_pending_jobs(batch_size=1)
@@ -165,7 +179,7 @@ def test_faz3_04_failed_job_retries_up_to_max_retries(faz3_env):
         assert j2["attempt_count"] >= 2
         assert j2["status"] == JobStatus.FAILED.value  # Max retries aşıldı, failed olarak işaretlenir
     finally:
-        service.ollama.generate_structured_json = orig_generate
+        service.model.generate_structured_json = orig_generate
 
 
 def test_faz3_05_indexing_worker_cycle_and_speed_measurement(faz3_env):
@@ -175,7 +189,9 @@ def test_faz3_05_indexing_worker_cycle_and_speed_measurement(faz3_env):
 
     # 3 görevi pending yap
     catalog._conn.execute(
-        "UPDATE processing_jobs SET status = 'pending' WHERE id IN (SELECT id FROM processing_jobs LIMIT 3)"
+        "UPDATE processing_jobs SET status = 'pending' WHERE id IN "
+        "(SELECT id FROM processing_jobs WHERE index_version_id = ? ORDER BY id LIMIT 3)",
+        (catalog.get_current_index_version_id(),),
     )
     catalog._conn.commit()
 

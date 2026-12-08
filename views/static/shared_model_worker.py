@@ -112,6 +112,9 @@ def run_job(endpoint, token, model, job, stop_event=None):
             "think": bool(job.get("think")),
             "options": {"num_ctx": 32768, "num_predict": 3072},
         }
+        if isinstance(job.get("json_schema"), dict):
+            payload["format"] = job["json_schema"]
+            payload["options"]["num_predict"] = max(8192 if payload["think"] else 4096, int(job.get("min_predict") or 0))
         with request(f"{OLLAMA_URL}/api/generate", payload, timeout=85) as stream:
             for line in stream:
                 if stopping():

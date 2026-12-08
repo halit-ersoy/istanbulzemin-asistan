@@ -460,7 +460,7 @@ class ArchiveOpsViewModel:
                     "pending_count": deep_pending,
                     "completed_count": deep_done,
                     "failed_count": deep_failed,
-                    "deep_model": getattr(self.engine.ollama, "llm_model", None),
+                    "deep_model": self.engine.deep_model.llm_model,
                     "status_label": deep_label,
                 },
             },

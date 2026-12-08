@@ -382,74 +382,14 @@ def test_person_name_query_does_not_return_same_surname_sibling(tmp_path: Path):
         engine.close()
 
 
-def test_provider_analyze_query_for_search_extracts_json_and_matches_ctx(monkeypatch):
-    import httpx
-    import json as _json
+def test_query_analysis_ignores_legacy_server_model_environment(monkeypatch):
+    monkeypatch.setenv("ISTANBULZEMIN_LLM_MODEL", "qwen3:4b-instruct")
 
-    monkeypatch.setenv("ISTANBULZEMIN_OLLAMA_THINK", "0")
-    monkeypatch.setenv("ISTANBULZEMIN_OLLAMA_KEEP_ALIVE", "45m")
-    monkeypatch.setenv("ISTANBULZEMIN_LLM_MODEL", " qwen3:4b-instruct ")
+    def unexpected_request(*args, **kwargs):
+        raise AssertionError("Query analysis must never contact a server local chat model")
 
-    provider = ProviderModel(SecurityPolicy())
-    assert provider.ollama_model == "qwen3:4b-instruct"
-
-    captured: list[dict] = []
-
-    def fake_post(url, json=None, timeout=None, trust_env=None):
-        captured.append(json)
-        req = httpx.Request("POST", url)
-        if len(captured) == 1:
-            return httpx.Response(
-                200,
-                request=req,
-                json={
-                    "done": True,
-                    "done_reason": "stop",
-                    "response": (
-                        "<think>Kullanıcı Ali Yoldaş hakkında bilgi soruyor.</think>\n"
-                        "```json\n"
-                        + _json.dumps(
-                            {
-                                "entities": ["Ali Yoldaş"],
-                                "project_codes": ["izm-2024-101"],
-                                "document_hints": ["İAB", "işe giriş"],
-                                "search_queries": ["Ali Yoldaş", "Ali Yoldaş İAB"],
-                                "intent": "entity_lookup",
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n```"
-                    ),
-                },
-            )
-        return httpx.Response(
-            200,
-            request=req,
-            json={"done": True, "done_reason": "stop", "response": "Sentez yanıtı."},
-        )
-
-    monkeypatch.setattr("httpx.post", fake_post)
-    analysis = provider.analyze_query_for_search("şu bizim arkadaş ali yoldaş hakkında bilgi ver")
-    assert analysis is not None
-    assert analysis["entities"] == ["Ali Yoldaş"]
-    assert analysis["project_codes"] == ["IZM-2024-101"]
-    assert analysis["search_queries"] == ["Ali Yoldaş", "Ali Yoldaş İAB"]
-    assert analysis["intent"] == "entity_lookup"
-
-    stage3_out = provider._post_ollama_generate("Test sentezi")
-    assert stage3_out == "Sentez yanıtı."
-    assert len(captured) == 2
-    assert captured[0]["keep_alive"] == "45m"
-    assert captured[1]["keep_alive"] == "45m"
-    assert captured[0]["options"]["num_ctx"] == captured[1]["options"]["num_ctx"]
-
-    # Geçersiz JSON durumunda None dönmeli (sistem kural tabanlı yedeğe düşebilmeli)
-    def fake_bad(url, json=None, timeout=None, trust_env=None):
-        return httpx.Response(200, request=httpx.Request("POST", url), json={"done": True, "response": "bozuk cikti"})
-
-    monkeypatch.setattr("httpx.post", fake_bad)
-    assert provider.analyze_query_for_search("test") is None
-
+    monkeypatch.setattr("httpx.post", unexpected_request)
+    assert ProviderModel(SecurityPolicy()).analyze_query_for_search("Ali Yoldaş hakkında bilgi ver") is None
 
 def test_three_stage_ai_pipeline_ask_and_research(tmp_path: Path):
     archive = tmp_path / "archive"

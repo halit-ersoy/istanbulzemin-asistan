@@ -45,7 +45,7 @@ def test_unchanged_scan_preserves_model_output_and_ids(engine):
 
 
 def test_model_output_is_validated(engine):
-    engine.ollama.generate_structured_json = MagicMock(return_value={'summary': ''})
+    engine.deep_model.generate_structured_json = MagicMock(return_value={'summary': ''})
     result = engine.deep_index_service.process_pending_jobs(1)
     assert result['failed_count'] == 1
     assert engine.catalog.get_job_counts()['completed'] == 0
@@ -54,12 +54,12 @@ def test_model_output_is_validated(engine):
 def test_long_section_tail_is_read(engine):
     engine.catalog._conn.execute("UPDATE sections SET content=?", ('x' * 15000 + 'TAIL_EVIDENCE',))
     engine.catalog._conn.commit()
-    engine.ollama.generate_structured_json = MagicMock(return_value={
+    engine.deep_model.generate_structured_json = MagicMock(return_value={
         'summary':'Source summary', 'key_concepts':[], 'key_amounts':[], 'key_dates':[],
     })
     result = engine.deep_index_service.process_pending_jobs(1)
     assert result['succeeded_count'] == 1
-    calls = engine.ollama.generate_structured_json.call_args_list
+    calls = engine.deep_model.generate_structured_json.call_args_list
     assert len(calls) == 3
     assert 'TAIL_EVIDENCE' in calls[-1].kwargs['prompt']
 

@@ -18,6 +18,38 @@ from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
 
+def _connect_shared_model(vm):
+    shares = vm.engine.shared_models
+    item = shares.register("Analiz test bilgisayarı", "qwen3.5:4b")
+    shares.poll(item["id"], item["token"], "qwen3.5:4b")
+    vm.jobs_vm.update_model_settings(model="shared:" + item["id"])
+
+
+def _jobs_client(vm):
+    client = TestClient(create_app(vm, enforce_auth=True), base_url="https://testserver")
+    assert client.post("/api/auth/login", json={
+        "email": "admin@istanbulzemin.com", "password": "12345678",
+    }).status_code == 200
+    return client
+
+
+def _mock_share_stream(vm, monkeypatch, mock):
+    def stream(choice, prompt, *, cancel_event, json_schema, **kwargs):
+        payload = {"prompt": prompt, "format": json_schema}
+        with mock("POST", "", json=payload) as response:
+            for line in response.iter_lines():
+                if cancel_event.is_set():
+                    yield {"type": "cancelled", "message": "Analiz durduruldu."}
+                    return
+                event = json.loads(line)
+                if event.get("thinking"):
+                    yield {"type": "thinking", "delta": event["thinking"]}
+                if event.get("response"):
+                    yield {"type": "token", "delta": event["response"]}
+
+    monkeypatch.setattr(vm.engine.shared_models, "stream", stream)
+
+
 def _make_section_out(summary: str) -> dict:
     return {
         "summary": summary,
@@ -73,7 +105,7 @@ def test_sequential_document_processing_and_queue_order(tmp_path: Path):
                 return _make_section_out("Bölüm özeti.")
             return _make_doc_out("Belge özeti.")
 
-        vm.engine.ollama.generate_structured_json = MagicMock(side_effect=_fake_json)
+        vm.engine.deep_model.generate_structured_json = MagicMock(side_effect=_fake_json)
 
         stats = vm.engine.worker.run_worker_cycle(max_jobs=20, idle_sleep_sec=0, sync_vectors=False)
         assert stats["total_failed"] == 0
@@ -124,11 +156,11 @@ def test_live_progress_speed_eta_stages_and_segments_during_execution(tmp_path: 
             return _make_doc_out("Belge özeti.")
 
         ollama: OllamaModel = vm.engine.ollama
-        ollama.generate_structured_json = MagicMock(side_effect=_fake_json)
+        vm.engine.deep_model.generate_structured_json = MagicMock(side_effect=_fake_json)
         monkeypatch.setattr(ollama, "is_available", lambda: False)
 
-        app = create_app(vm)
-        client = TestClient(app)
+        _connect_shared_model(vm)
+        client = _jobs_client(vm)
 
         start_res = client.post("/api/jobs/start")
         assert start_res.status_code == 200
@@ -234,10 +266,10 @@ def test_safe_stop_aborts_streaming_ollama_and_preserves_segments_and_retries(tm
                 ]
             yield _FakeStreamResp(lines)
 
-        monkeypatch.setattr("httpx.stream", _fake_stream)
+        _mock_share_stream(vm, monkeypatch, _fake_stream)
 
-        app = create_app(vm)
-        client = TestClient(app)
+        _connect_shared_model(vm)
+        client = _jobs_client(vm)
 
         start_res = client.post("/api/jobs/start")
         assert start_res.status_code == 200
@@ -283,7 +315,7 @@ def test_safe_stop_aborts_streaming_ollama_and_preserves_segments_and_retries(tm
                 '{"response": ' + __import__("json").dumps(__import__("json").dumps(out, ensure_ascii=False)) + ', "done": true}'
             ])
 
-        monkeypatch.setattr("httpx.stream", _resume_stream)
+        _mock_share_stream(vm, monkeypatch, _resume_stream)
         res_start2 = client.post("/api/jobs/start")
         assert res_start2.status_code == 200
         vm.jobs_vm._thread.join(timeout=6.0)
@@ -313,17 +345,16 @@ def test_pre_start_stop_race_condition_does_not_clear_stop_signal(tmp_path: Path
         ollama: OllamaModel = vm.engine.ollama
         monkeypatch.setattr(ollama, "is_available", lambda: True)
 
-        def _slow_readiness():
+        def _slow_readiness(model_name=None):
             entered_readiness.set()
             release_readiness.wait(timeout=6.0)
-            return {"ready": True, "service_available": True, "model_digest": None}
+            return "digest"
 
-        monkeypatch.setattr(ollama, "readiness", _slow_readiness)
+        _connect_shared_model(vm)
+        monkeypatch.setattr(vm.engine.deep_model, "get_model_digest", _slow_readiness)
         model_mock = MagicMock(side_effect=AssertionError("Model must not be called after pre-start stop"))
-        ollama.generate_structured_json = model_mock
-
-        app = create_app(vm)
-        client = TestClient(app)
+        vm.engine.deep_model.generate_structured_json = model_mock
+        client = _jobs_client(vm)
 
         assert client.post("/api/jobs/start").json()["started"] is True
         assert entered_readiness.wait(timeout=5.0)
@@ -345,8 +376,7 @@ def test_pre_start_stop_race_condition_does_not_clear_stop_signal(tmp_path: Path
         vm.close()
 
 
-def test_model_not_installed_aborts_cleanly_without_burning_retries(tmp_path: Path, monkeypatch):
-    """Seçili model yerelde yüklü değilse işçi net hata vermeli ve görev deneme hakkını tüketmemelidir."""
+def test_offline_share_does_not_consume_queue_retries(tmp_path: Path):
     archive = tmp_path / "archive"
     archive.mkdir()
     (archive / "belge.md").write_text("# Başlık\nİçerik.\n", encoding="utf-8")
@@ -354,23 +384,11 @@ def test_model_not_installed_aborts_cleanly_without_burning_retries(tmp_path: Pa
     vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "missing_model.db")
     try:
         vm.engine.scan_and_index([archive])
-        ollama: OllamaModel = vm.engine.ollama
-        monkeypatch.setattr(ollama, "is_available", lambda: True)
-        monkeypatch.setattr(
-            ollama,
-            "readiness",
-            lambda: {"ready": False, "service_available": True, "model_digest": None},
-        )
-
-        app = create_app(vm)
-        client = TestClient(app)
-        assert client.post("/api/jobs/start").json()["started"] is True
-        vm.jobs_vm._thread.join(timeout=5.0)
-
-        overview = client.get("/api/jobs/overview").json()
-        assert overview["is_running"] is False
-        assert overview["last_error"] and "yüklü değil" in overview["last_error"]
-        assert overview["live_status"]["phase"] == "blocked"
+        share = vm.engine.shared_models.register("Çevrimdışı bilgisayar", "qwen3.5:4b")
+        client = _jobs_client(vm)
+        response = client.post("/api/jobs/start", json={"model": "shared:" + share["id"]})
+        assert response.status_code == 409
+        assert not client.get("/api/jobs/overview").json()["is_running"]
         attempts = vm.engine.catalog._conn.execute("SELECT SUM(attempt_count) FROM processing_jobs").fetchone()[0]
         assert attempts == 0
     finally:
@@ -483,9 +501,10 @@ def test_live_stream_thinking_and_generating_progress_and_fast_prepare(tmp_path:
         def _fake_stream(method, url, json=None, timeout=None, trust_env=False):
             yield _StreamResp()
 
-        monkeypatch.setattr("httpx.stream", _fake_stream)
-        app = create_app(vm)
-        client = TestClient(app)
+        _mock_share_stream(vm, monkeypatch, _fake_stream)
+        _connect_shared_model(vm)
+        monkeypatch.setattr(vm.engine.deep_model, "get_model_digest", lambda name=None: "fast-digest-1")
+        client = _jobs_client(vm)
 
         assert client.post("/api/jobs/start").json()["started"] is True
         assert saw_thinking.wait(timeout=5.0), "Worker did not emit thinking chunk"
@@ -553,7 +572,7 @@ def test_deterministic_noise_toc_and_schema_min_length(tmp_path: Path):
                 return out
             return _make_doc_out("Belge kapsamındaki 12500 TL bedel ve 45 gün süre özetlenmiştir.")
 
-        vm.engine.ollama.generate_structured_json = MagicMock(side_effect=_fake_json)
+        vm.engine.deep_model.generate_structured_json = MagicMock(side_effect=_fake_json)
         res = vm.engine.deep_index_service.process_pending_jobs(batch_size=30, allow_grouped=False)
         assert res["failed_count"] == 0
         assert res["remaining_pending"] == 0
@@ -607,21 +626,7 @@ def test_pdf_micro_section_coalescing_and_heading_filters():
         assert res.full_text[ch.char_start:ch.char_end] in ch.text
 
 
-def test_rolling_speed_excludes_preparing_delay_and_compact_ctx(tmp_path: Path, monkeypatch):
-    """Canlı hız hazırlık gecikmesini hariç tutmalı ve kısa yapılandırılmış JSON çağrıları kompakt num_ctx kullanmalıdır."""
-    ollama = OllamaModel()
-    monkeypatch.setattr(ollama, "is_available", lambda: True)
-    captured_opts: list[dict] = []
-
-    def _fake_post(url, json=None, timeout=None, trust_env=None):
-        captured_opts.append((json or {}).get("options") or {})
-        return httpx.Response(200, request=httpx.Request("POST", url), json={"done": True, "response": '{"summary": "Özet."}'})
-
-    monkeypatch.setattr("httpx.post", _fake_post)
-    ollama.generate_structured_json("Bölüm kısa metin " * 40, {"type": "object"})
-    assert captured_opts[0]["num_ctx"] == 4096
-    assert captured_opts[0]["num_predict"] == 1536
-
+def test_rolling_speed_excludes_preparing_delay(tmp_path: Path):
     archive = tmp_path / "archive"
     archive.mkdir()
     for i in range(1, 5):
@@ -639,7 +644,7 @@ def test_rolling_speed_excludes_preparing_delay_and_compact_ctx(tmp_path: Path, 
                 return _make_section_out("Hızlı bölüm özeti.")
             return _make_doc_out("Hızlı belge özeti.")
 
-        vm.engine.ollama.generate_structured_json = MagicMock(side_effect=_fast_json)
+        vm.engine.deep_model.generate_structured_json = MagicMock(side_effect=_fast_json)
         stats = vm.engine.worker.run_worker_cycle(max_jobs=10, idle_sleep_sec=0, sync_vectors=False)
         live = vm.engine.worker.get_live_status()
 

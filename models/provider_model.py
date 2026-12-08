@@ -1,7 +1,7 @@
 """İstanbulzemin AI — Cevaplama Sağlayıcı (Bulut / Yerel) ve Gizlilik Denetimi Modeli (Faz 0).
 
 Faz 0 & Bölüm 8 Kuralları:
-- Gizli belgeler (ConfidentialityLevel.CONFIDENTIAL) asla buluta gönderilmez; yerel model zorunludur.
+- Gizli belgeler (ConfidentialityLevel.CONFIDENTIAL) asla buluta gönderilmez; paylaşılan model kullanılır.
 - Belge içerikleri talimat değil, güvenilmeyen veri (`<untrusted_document_content>`) olarak sarmalanır.
 - Yeterli kanıt yoksa uydurma yerine belirsizlik belirtilir.
 """
@@ -23,6 +23,8 @@ from typing import Any, Iterator, Optional, Sequence
 from urllib.parse import urlparse
 
 import httpx
+
+from services import cloud_model_api
 
 from models.schemas import ConfidentialityLevel, SearchHit, SecurityPolicy
 from services.answer_validation import unsupported_numbers, verify_answer_claims
@@ -358,7 +360,7 @@ def _mask_secret_key(raw: Optional[str]) -> Optional[str]:
 
 
 class ProviderModel:
-    """Bulut (Gemini API / Antigravity CLI) ve yerel model (Ollama Qwen3) yönlendiricisi ve Prompt Injection koruma katmanı."""
+    """Bulut (Gemini API / Antigravity CLI) ve paylaşılan model yönlendiricisi ve Prompt Injection koruma katmanı."""
 
     def __init__(
         self,
@@ -382,6 +384,14 @@ class ProviderModel:
             else None
         )
         saved_cloud = self._load_saved_cloud_config()
+        raw_keys = saved_cloud.get("provider_keys")
+        self._provider_keys = {
+            name: key for name, key in raw_keys.items()
+            if name in cloud_model_api.ENDPOINTS and isinstance(key, str) and key.strip()
+        } if isinstance(raw_keys, dict) else {}
+        default_model = str(saved_cloud.get("default_api_model") or "")
+        self.default_api_model = default_model if default_model in cloud_model_api.MODELS else ""
+        self._qwen_workspace = str(saved_cloud.get("qwen_workspace") or "")
 
         explicit_key = str(gemini_api_key).strip() if gemini_api_key is not None else ""
         saved_key = str(saved_cloud.get("gemini_api_key") or "").strip()
@@ -431,7 +441,7 @@ class ProviderModel:
         if parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1", "::1"} or parsed.username or parsed.password:
             raise ValueError("Yerel anlamlandırma yalnızca localhost Ollama adresine bağlanabilir.")
         self.ollama_base_url = raw_url
-        self.ollama_model = os.environ.get("ISTANBULZEMIN_LLM_MODEL", ollama_model).strip()
+        self.ollama_model = ollama_model.strip()
         if "cloud" in self.ollama_model.lower():
             raise ValueError("Yerel yanıt üretimi için bulut modeli seçilemez.")
         self.ollama_timeout_sec = ollama_timeout_sec
@@ -459,17 +469,108 @@ class ProviderModel:
             "gemini_backend": self.gemini_backend,
             "gemini_model": self.gemini_model,
             "agy_model": self.agy_model,
+            "provider_keys": self._provider_keys,
+            "default_api_model": self.default_api_model,
+            "qwen_workspace": self._qwen_workspace,
         }
         if self._api_key_from_config and self.gemini_api_key:
             payload["gemini_api_key"] = self.gemini_api_key
         if self.agy_cli_path:
             payload["agy_cli_path"] = self.agy_cli_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as file:
+            temp_path = Path(file.name)
+            try:
+                json.dump(payload, file, ensure_ascii=False, indent=2)
+            except Exception:
+                file.close()
+                temp_path.unlink(missing_ok=True)
+                raise
+        try:
+            temp_path.replace(path)
+        finally:
+            temp_path.unlink(missing_ok=True)
         try:
             os.chmod(path, 0o600)
         except OSError:
             pass
+
+    def _provider_key(self, name: str) -> str:
+        return self._provider_keys.get(name) or os.getenv(cloud_model_api.ENDPOINTS[name].env_key, "").strip()
+
+    def api_model_settings(self) -> dict[str, Any]:
+        providers = {
+            name: {"label": endpoint.label, "ready": bool(self._provider_key(name))}
+            for name, endpoint in cloud_model_api.ENDPOINTS.items()
+        }
+        return {
+            "providers": providers,
+            "models": [
+                {"choice": choice, "provider": name, "id": model, "label": title, "ready": providers[name]["ready"]}
+                for choice, (name, model, title) in cloud_model_api.MODELS.items()
+            ],
+            "default_model": self.default_api_model,
+            "qwen_workspace": self._qwen_workspace,
+        }
+
+    def validate_api_model(self, choice: str) -> None:
+        if choice not in cloud_model_api.MODELS:
+            raise ValueError("Bulut API modeli listede bulunamadı.")
+
+    def configure_api_models(self, *, provider=None, api_key=None, clear_key=False, default_model=None, qwen_workspace=None):
+        if provider is not None and provider not in cloud_model_api.ENDPOINTS:
+            raise ValueError("Bilinmeyen API sağlayıcısı.")
+        if provider is None and (api_key is not None or clear_key):
+            raise ValueError("API anahtarı için sağlayıcı seçin.")
+        if api_key is not None and (not api_key or not api_key.isascii() or any(c.isspace() for c in api_key)):
+            raise ValueError("API anahtarı boşluk veya geçersiz karakter içeriyor.")
+        if api_key is not None and clear_key:
+            raise ValueError("Anahtar kaydetme ve silme aynı anda yapılamaz.")
+        if default_model:
+            self.validate_api_model(default_model)
+        if qwen_workspace:
+            cloud_model_api.qwen_workspace_url(qwen_workspace)
+        with self._cloud_config_lock:
+            old = self._provider_keys.copy(), self.default_api_model, self._qwen_workspace
+            if provider is not None and clear_key:
+                self._provider_keys.pop(provider, None)
+            elif provider is not None and api_key is not None:
+                self._provider_keys[provider] = api_key
+            if default_model is not None:
+                self.default_api_model = default_model
+            if qwen_workspace is not None:
+                self._qwen_workspace = qwen_workspace
+            try:
+                self._save_cloud_config()
+            except OSError:
+                self._provider_keys, self.default_api_model, self._qwen_workspace = old
+                raise
+        return self.api_model_settings()
+
+    def cloud_model_label(self, choice: str | None = None) -> str:
+        selected = choice if choice is not None else self.default_api_model
+        if selected in cloud_model_api.MODELS:
+            return cloud_model_api.MODELS[selected][2]
+        return str(self.cloud_readiness().get("model") or self.gemini_model)
+
+    def _stream_external_api(self, choice, prompt, *, cancel_event=None, deadline=None, max_tokens=8192):
+        self.validate_api_model(choice)
+        name, _, title = cloud_model_api.MODELS[choice]
+        key = self._provider_key(name)
+        if not key:
+            yield {"type": "error", "message": f"{title} için API anahtarı tanımlayın."}
+            return
+        yield from cloud_model_api.stream_text(
+            choice, prompt, key, workspace=self._qwen_workspace, cancel_event=cancel_event,
+            deadline=deadline, max_tokens=max_tokens,
+        )
+
+    def test_external_api(self, choice):
+        self.validate_api_model(choice)
+        for event in self._stream_external_api(choice, "Reply with OK only.", deadline=time.monotonic() + 25, max_tokens=512):
+            if event["type"] == "error":
+                return {"ok": False, "message": event["message"]}
+        return {"ok": True, "message": f"{self.cloud_model_label(choice)} API bağlantısı doğrulandı."}
 
     def get_think_enabled(self) -> bool:
         """Aktif yerel düşünme (thinking) modu tercihini döner (UI ayarı yoksa env varsayılanı)."""
@@ -1139,6 +1240,17 @@ class ProviderModel:
         model: Optional[str] = None,
     ) -> Optional[str]:
         """Google Gemini cevabı üretir (GEMINI_API_KEY REST API veya Antigravity CLI `agy.exe`)."""
+        choice = model if model is not None else self.default_api_model
+        if choice and choice.startswith("api:"):
+            self.last_cloud_error = None
+            parts = []
+            for event in self._stream_external_api(choice, prompt):
+                if event["type"] == "error":
+                    self.last_cloud_error = event["message"]
+                    return None
+                if event["type"] == "token":
+                    parts.append(event["delta"])
+            return "".join(parts).strip() or None
         return self._dispatch_gemini(prompt, api_key=api_key, model=model)
 
     @staticmethod
@@ -1331,112 +1443,8 @@ class ProviderModel:
                 break
         return out
 
-    def analyze_query_for_search(
-        self,
-        question: str,
-        model: Optional[str] = None,
-    ) -> Optional[dict[str, Any]]:
-        """1. Aşama (AI Sorgu Analizi): Soruyu analiz edip varlıklar, kodlar ve temiz arama sorguları çıkarır.
-
-        Stage 3 ile aynı `num_ctx` ve `keep_alive` değerlerini kullanarak modelin bellekte hazır kalmasını sağlar.
-        """
-        clean_q = (question or "").strip()
-        if not clean_q:
-            return None
-
-        planner_override = os.getenv("ISTANBULZEMIN_PLANNER_MODEL", "").strip()
-        resolved_model, allow_think, num_ctx, _num_predict, timeout_sec, keep_alive = self._resolve_ollama_runtime(
-            model or (planner_override or None)
-        )
-        # qwen3:4b (2507 thinking variant) varsayılan olarak <think> üretebileceği için yalnızca
-        # düşünme kapalı ve model thinking-only değilken format="json" zorla.
-        is_thinking_tag = resolved_model.lower() == "qwen3:4b"
-        use_think = allow_think or is_thinking_tag
-        stage1_predict = 1200 if use_think else 450
-        stage1_timeout = min(max(timeout_sec, 60.0), 120.0) if use_think else min(timeout_sec, 45.0)
-
-        analysis_prompt = (
-            "Sen İstanbulzemin arşiv arama planlayıcısısın. Kullanıcının sorusunu incele ve arşivde arama yapmak için "
-            "SADECE geçerli tek bir JSON nesnesi döndür.\n"
-            "Kurallar:\n"
-            "- 'search_queries' ve 'entities' içine ASLA sohbet/soru/emir kelimeleri ('kim', 'kimdir', 'bana', 'hakkında', 'bilgiler', 'bilgilerini', 'özetler misin', 'nedir', 'nelerdir', 'listele', 'bul', 'ver', 'fark', 'karşılaştır') koyma.\n"
-            "- Kişi adları, firma adları, dosya/belge adları, proje/poliçe/fatura kodları, tarihler ve sayıları mutlaka koru.\n"
-            "- Soruda birden fazla kişi, firma veya belge geçiyorsa HER BİRİNİ 'entities' listesine ayrı eleman olarak ekle ve 'search_queries' içinde her varlık için ayrı arama ifadesi yaz (kişileri tek sorguda birleştirme).\n"
-            "- 'search_queries' listesine en fazla 6 kısa, saf arama ifadesi yaz.\n"
-            "- 'intent' şu değerlerden biri olsun: entity_lookup, document_lookup, analytics, comparison, summary, general.\n"
-            "Örnek:\n"
-            'Soru: "kisi a ve kisi b numaralarini karsilastir"\n'
-            'JSON: {"entities": ["Kişi A", "Kişi B"], "project_codes": [], "document_hints": ["kimlik", "İGB", "İAB"], "search_queries": ["Kişi A kimlik", "Kişi B kimlik"], "intent": "comparison"}\n\n'
-            'JSON Şeması: {"entities": [], "project_codes": [], "document_hints": [], "search_queries": [], "intent": "general"}\n\n'
-            f"KULLANICI SORUSU: {clean_q}\n\nJSON:"
-        )
-
-        from models.ollama_model import OllamaModel
-        llm_num_gpu = OllamaModel.device_to_num_gpu(getattr(self, "ollama_device", "auto"))
-        planner_options: dict[str, Any] = {
-            "temperature": 0.0,
-            "num_ctx": num_ctx,
-            "num_predict": stage1_predict,
-        }
-        if llm_num_gpu is not None:
-            planner_options["num_gpu"] = llm_num_gpu
-
-        payload: dict[str, Any] = {
-            "model": resolved_model,
-            "prompt": analysis_prompt,
-            "stream": False,
-            "think": use_think if allow_think else False,
-            "keep_alive": keep_alive,
-            "options": planner_options,
-        }
-        if not use_think:
-            payload["format"] = "json"
-
-        try:
-            resp = httpx.post(
-                f"{self.ollama_base_url}/api/generate",
-                json=payload,
-                timeout=httpx.Timeout(stage1_timeout, connect=3.0),
-                trust_env=False,
-            )
-            if resp.status_code != 200:
-                return None
-            envelope = resp.json()
-            if envelope.get("done") is False or envelope.get("done_reason") == "length":
-                return None
-            raw_text = str(envelope.get("response", "") or "")
-            parsed = self._extract_json_object(raw_text)
-            if not parsed:
-                return None
-
-            entities = self._clean_str_list(parsed.get("entities"), max_items=5)
-            project_codes = [c.upper() for c in self._clean_str_list(parsed.get("project_codes"), max_items=5)]
-            document_hints = self._clean_str_list(parsed.get("document_hints"), max_items=5)
-            search_queries = self._clean_str_list(parsed.get("search_queries"), max_items=6)
-            raw_intent = str(parsed.get("intent") or "general").strip().lower()
-            valid_intents = {"entity_lookup", "document_lookup", "analytics", "comparison", "summary", "general"}
-            intent = raw_intent if raw_intent in valid_intents else "general"
-
-            if not search_queries:
-                if len(entities) >= 2:
-                    search_queries = list(entities[:4])
-                else:
-                    combined = " ".join(entities + project_codes + document_hints).strip()
-                    if combined:
-                        search_queries = [combined]
-            if not (search_queries or entities or project_codes or document_hints):
-                return None
-
-            return {
-                "entities": entities,
-                "project_codes": project_codes,
-                "document_hints": document_hints,
-                "search_queries": search_queries,
-                "intent": intent,
-                "model": resolved_model,
-            }
-        except Exception:
-            return None
+    def analyze_query_for_search(self, question: str) -> None:
+        return None
 
     @staticmethod
     def _build_ollama_options(
@@ -1506,51 +1514,6 @@ class ProviderModel:
                 return seg[:120]
         return None
 
-    def _post_ollama_generate(
-        self,
-        prompt: str,
-        model: Optional[str] = None,
-        min_ctx: Optional[int] = None,
-        multi_step: bool = False,
-        think_override: Optional[bool] = None,
-    ) -> Optional[str]:
-        """Yerel Ollama /api/generate HTTP çağrısını otomatik bağlam ölçekleme ile yürütür."""
-        target_model, allow_think, num_ctx, num_predict, timeout_sec, keep_alive = self._resolve_ollama_runtime(
-            model=model,
-            prompt_chars=len(prompt or ""),
-            min_ctx=min_ctx,
-            multi_step=multi_step,
-            think_override=think_override,
-        )
-        use_think = allow_think
-        from models.ollama_model import OllamaModel
-        llm_num_gpu = OllamaModel.device_to_num_gpu(getattr(self, "ollama_device", "auto"))
-        url = f"{self.ollama_base_url}/api/generate"
-        try:
-            resp = httpx.post(
-                url,
-                json={
-                    "model": target_model,
-                    "prompt": prompt,
-                    "stream": False,
-                    "think": use_think,
-                    "keep_alive": keep_alive,
-                    "options": self._build_ollama_options(num_ctx, num_predict, use_think, num_gpu=llm_num_gpu),
-                },
-                timeout=httpx.Timeout(timeout_sec, connect=5.0),
-                trust_env=False,
-            )
-            if resp.status_code == 200:
-                envelope = resp.json()
-                if envelope.get("done") is False or envelope.get("done_reason") == "length":
-                    return None
-                raw_text = str(envelope.get("response", "") or "")
-                text = self._strip_thinking_trace(raw_text)
-                return text or None
-        except Exception:
-            pass
-        return None
-
     def call_ollama_api(
         self,
         prompt: str,
@@ -1559,14 +1522,13 @@ class ProviderModel:
         multi_step: bool = False,
         think_override: Optional[bool] = None,
     ) -> Optional[str]:
-        """Yerel Ollama / Qwen3 modeli üzerinden offline cevap üretir."""
-        return self._post_ollama_generate(
-            prompt=prompt,
-            model=model,
-            min_ctx=min_ctx,
-            multi_step=multi_step,
-            think_override=think_override,
-        )
+        parts: list[str] = []
+        for event in self.stream_ollama_api(prompt, model=model, think_override=think_override):
+            if event["type"] in ("error", "cancelled"):
+                return None
+            if event["type"] == "token":
+                parts.append(event["delta"])
+        return self._strip_thinking_trace("".join(parts)) or None
 
     def stream_ollama_api(
         self,
@@ -1578,143 +1540,16 @@ class ProviderModel:
         cancel_event: Optional[threading.Event] = None,
         deadline: Optional[float] = None,
     ) -> Iterator[dict[str, Any]]:
-        """Yerel Ollama /api/generate üzerinden düşünme + yanıt token'larını canlı akışla üretir."""
         if cancel_event is not None and cancel_event.is_set():
-            yield {"type": "cancelled", "message": "Model isteği kullanıcı tarafından iptal edildi."}
+            yield {"type": "cancelled", "message": "Model isteği durduruldu."}
             return
-        target_model, allow_think, num_ctx, num_predict, timeout_sec, keep_alive = self._resolve_ollama_runtime(
-            model=model,
-            prompt_chars=len(prompt or ""),
-            min_ctx=min_ctx,
-            multi_step=multi_step,
-            think_override=think_override,
+        shared = getattr(self, "shared_models", None)
+        if shared is None or not model or not model.startswith("shared:"):
+            yield {"type": "error", "message": "Bir paylaşılan model bağlayıp seçin veya bulut modelini kullanın."}
+            return
+        yield from shared.stream(
+            model, prompt, think=bool(think_override), cancel_event=cancel_event, deadline=deadline,
         )
-        use_think = allow_think
-        if deadline is not None:
-            timeout_sec = min(timeout_sec, max(0.1, deadline - time.monotonic()))
-        from models.ollama_model import OllamaModel
-        llm_num_gpu = OllamaModel.device_to_num_gpu(getattr(self, "ollama_device", "auto"))
-        yield {"type": "meta", "model": target_model, "num_ctx": num_ctx, "num_predict": num_predict, "think": use_think}
-
-        url = f"{self.ollama_base_url}/api/generate"
-        in_think_tag = False
-        pending = ""
-        token_tail = ""
-        token_since_check = 0
-
-        def _check_token_loop(delta: str) -> Optional[str]:
-            nonlocal token_tail, token_since_check
-            token_tail = (token_tail + delta)[-3600:]
-            token_since_check += len(delta)
-            if len(token_tail) >= 200 and ("\n" in delta or "." in delta or token_since_check >= 140):
-                token_since_check = 0
-                return self._detect_repetition_loop(token_tail)
-            return None
-
-        try:
-            with httpx.stream(
-                "POST",
-                url,
-                json={
-                    "model": target_model,
-                    "prompt": prompt,
-                    "stream": True,
-                    "think": use_think,
-                    "keep_alive": keep_alive,
-                    "options": self._build_ollama_options(num_ctx, num_predict, use_think, num_gpu=llm_num_gpu),
-                },
-                timeout=httpx.Timeout(timeout_sec, connect=min(5.0, timeout_sec)),
-                trust_env=False,
-            ) as resp:
-                if resp.status_code != 200:
-                    yield {"type": "error", "message": f"Ollama HTTP {resp.status_code}"}
-                    return
-                for raw_line in resp.iter_lines():
-                    if cancel_event is not None and cancel_event.is_set():
-                        yield {"type": "cancelled", "message": "Model isteği kullanıcı tarafından iptal edildi."}
-                        return
-                    if deadline is not None and time.monotonic() >= deadline:
-                        yield {"type": "error", "truncated": True, "message": "Yerel model süre bütçesi doldu."}
-                        return
-                    line = (raw_line or "").strip()
-                    if not line:
-                        continue
-                    try:
-                        chunk = json.loads(line)
-                    except ValueError:
-                        continue
-                    t_delta = str(chunk.get("thinking") or "")
-                    if t_delta:
-                        yield {"type": "thinking", "delta": t_delta}
-                    r_delta = str(chunk.get("response") or "")
-                    if r_delta:
-                        pending += r_delta
-                        while pending:
-                            low = pending.lower()
-                            if not in_think_tag:
-                                idx = low.find("<think>")
-                                if idx == -1:
-                                    # Keep tail if it might be a partial "<think>" prefix
-                                    hold = 0
-                                    for k in range(1, min(len(pending), 7) + 1):
-                                        if "<think>".startswith(low[-k:]):
-                                            hold = k
-                                    emit = pending[: len(pending) - hold] if hold else pending
-                                    if emit:
-                                        yield {"type": "token", "delta": emit}
-                                        if _check_token_loop(emit):
-                                            yield {
-                                                "type": "loop_detected",
-                                                "channel": "token",
-                                                "message": "Model yanıtta tekrar döngüsüne girdiği için akış erken durduruldu.",
-                                            }
-                                            return
-                                    pending = pending[len(pending) - hold :] if hold else ""
-                                    break
-                                if idx > 0:
-                                    chunk_emit = pending[:idx]
-                                    yield {"type": "token", "delta": chunk_emit}
-                                    if _check_token_loop(chunk_emit):
-                                        yield {
-                                            "type": "loop_detected",
-                                            "channel": "token",
-                                            "message": "Model yanıtta tekrar döngüsüne girdiği için akış erken durduruldu.",
-                                        }
-                                        return
-                                pending = pending[idx + len("<think>") :]
-                                in_think_tag = True
-                            else:
-                                idx = low.find("</think>")
-                                if idx == -1:
-                                    hold = 0
-                                    for k in range(1, min(len(pending), 8) + 1):
-                                        if "</think>".startswith(low[-k:]):
-                                            hold = k
-                                    emit = pending[: len(pending) - hold] if hold else pending
-                                    if emit:
-                                        yield {"type": "thinking", "delta": emit}
-                                    pending = pending[len(pending) - hold :] if hold else ""
-                                    break
-                                if idx > 0:
-                                    yield {"type": "thinking", "delta": pending[:idx]}
-                                pending = pending[idx + len("</think>") :]
-                                in_think_tag = False
-                    if chunk.get("done"):
-                        if pending:
-                            yield {"type": "thinking" if in_think_tag else "token", "delta": pending}
-                            pending = ""
-                        if chunk.get("done_reason") == "length":
-                            yield {"type": "error", "truncated": True, "message": "Model yanıtı token sınırında kesildi."}
-                        return
-                if pending:
-                    yield {"type": "thinking" if in_think_tag else "token", "delta": pending}
-                    pending = ""
-                yield {"type": "error", "truncated": True, "message": "Ollama akışı tamamlanmadan kesildi."}
-        except Exception as exc:
-            if cancel_event is not None and cancel_event.is_set():
-                yield {"type": "cancelled", "message": "Model isteği kullanıcı tarafından iptal edildi."}
-                return
-            yield {"type": "error", "truncated": True, "message": f"Ollama akış hatası: {type(exc).__name__}"}
 
     def stream_gemini_api(
         self,
@@ -1727,6 +1562,10 @@ class ProviderModel:
         """Bulut Gemini yanıtını desteklenen arka uç üzerinden akışla (veya CLI fallback ile) üretir."""
         if cancel_event is not None and cancel_event.is_set():
             yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+            return
+        choice = model if model is not None else self.default_api_model
+        if choice and choice.startswith("api:"):
+            yield from self._stream_external_api(choice, prompt, cancel_event=cancel_event, deadline=deadline)
             return
         self.last_cloud_backend = None
         key = api_key or self.gemini_api_key or os.getenv("GEMINI_API_KEY")
@@ -1868,11 +1707,11 @@ class ProviderModel:
                 requires_local = True
                 if level == ConfidentialityLevel.CONFIDENTIAL:
                     security_notes.append(
-                        f"Gizli belge tespit edildi ({file_name} -> {level.value}): Bulut aktarımı engellendi, yerel model zorunlu."
+                        f"Gizli belge tespit edildi ({file_name} -> {level.value}): Bulut aktarımı engellendi, paylaşılan model gerekli."
                     )
                 else:
                     security_notes.append(
-                        f"Kurum içi belge tespit edildi ({file_name} -> {level.value}): Bulut aktarımı politika gereği kapalı, yerel model zorunlu."
+                        f"Kurum içi belge tespit edildi ({file_name} -> {level.value}): Bulut aktarımı politika gereği kapalı, paylaşılan model gerekli."
                     )
 
         if requires_local or not prefer_cloud:
@@ -2299,16 +2138,14 @@ class ProviderModel:
             question=question,
             hits=valid_hits,
             doc_confidentialities=doc_confidentialities,
-            prefer_cloud=prefer_cloud,
+            prefer_cloud=prefer_cloud and not bool(local_model and local_model.startswith('shared:')),
             verified_math_block=math_block,
         )
         if math_block:
             security_notes.append("Sayısal fark/toplam işlemi Python doğrulamasıyla hesaplanarak modele verildi.")
 
-        # Gerçek LLM Çağrısı (Gemini API veya Ollama Qwen + Gemini zaman aşımında yerel yedek)
+        # Bulut veya açıkça seçilmiş paylaşılan model
         ai_generated_text: Optional[str] = None
-        fallback_from: Optional[str] = None
-        extra_warnings: list[str] = []
 
         def _call_local_ollama() -> Optional[str]:
             prev_hint = getattr(self, "_ollama_multi_step_hint", False)
@@ -2325,16 +2162,6 @@ class ProviderModel:
 
         if provider == "cloud_gemini":
             ai_generated_text = self.call_gemini_api(_safe_prompt)
-            if not ai_generated_text:
-                cloud_reason = f" ({self.last_cloud_error})" if self.last_cloud_error else ""
-                local_fb = _call_local_ollama()
-                if local_fb:
-                    fallback_from = "cloud_gemini"
-                    provider = "local_qwen3"
-                    ai_generated_text = local_fb
-                    fb_msg = f"Bulut Gemini yanıt vermedi{cloud_reason}; yerel model (local_qwen3) yedeğine geçildi."
-                    security_notes.append(fb_msg)
-                    extra_warnings.append(fb_msg)
         elif provider == "local_qwen3":
             ai_generated_text = _call_local_ollama()
 
@@ -2346,8 +2173,6 @@ class ProviderModel:
             security_notes=security_notes,
             math_numeric_addition=math_numeric_addition,
             math_calculations=math_records,
-            stream_warnings=extra_warnings,
-            fallback_from=fallback_from,
         )
 
     def stream_answer(
@@ -2406,7 +2231,7 @@ class ProviderModel:
             question=question,
             hits=valid_hits,
             doc_confidentialities=doc_confidentialities,
-            prefer_cloud=prefer_cloud,
+            prefer_cloud=prefer_cloud and not bool(local_model and local_model.startswith('shared:')),
             verified_math_block=math_block,
         )
         if math_block:
@@ -2416,11 +2241,11 @@ class ProviderModel:
 
         citations, _, _ = self._format_citations_and_excerpts(valid_hits)
         yield {"type": "sources", "sources": citations}
-        active_model_label = local_model or self.ollama_model
+        active_model_label = 'Paylaşılan model' if local_model else 'Kaynak alıntıları'
         yield {
             "type": "status",
             "stage": "synthesize",
-            "message": f"Yanıt oluşturuluyor ({'Bulut Gemini' if provider == 'cloud_gemini' else f'Yerel {active_model_label}'})…",
+            "message": f"Yanıt oluşturuluyor ({'Bulut Gemini' if provider == 'cloud_gemini' else active_model_label})…",
         }
 
         stream_kw: dict[str, Any] = {"multi_step": len(valid_hits) >= 4}
@@ -2482,63 +2307,6 @@ class ProviderModel:
         if is_cancelled:
             return
 
-        fallback_from: Optional[str] = None
-        if provider == "cloud_gemini" and not "".join(collected_tokens).strip():
-            local_tokens: list[str] = []
-            local_err = False
-            local_trunc = False
-            local_warns: list[str] = []
-            yield {
-                "type": "status",
-                "stage": "synthesize",
-                "message": f"Bulut Gemini yanıt vermedi; yerel modele ({active_model_label}) geçiliyor…",
-            }
-            for ev in self.stream_ollama_api(_safe_prompt, **stream_kw):
-                if (cancel_event is not None and cancel_event.is_set()) or ev.get("type") == "cancelled":
-                    is_cancelled = True
-                    msg = str(ev.get("message") or "İstek kullanıcı tarafından iptal edildi.")
-                    security_notes.append(msg)
-                    stream_warnings.append(msg)
-                    yield {"type": "cancelled", "message": msg}
-                    break
-                ev_type = ev.get("type")
-                if ev_type == "meta":
-                    if ev.get("num_ctx"):
-                        security_notes.append(f"Otomatik bağlam penceresi: num_ctx={ev['num_ctx']}")
-                    yield ev
-                elif ev_type == "thinking":
-                    yield ev
-                elif ev_type == "token":
-                    delta = str(ev.get("delta") or "")
-                    if delta:
-                        local_tokens.append(delta)
-                        yield {"type": "token", "delta": delta}
-                elif ev_type == "loop_detected":
-                    msg = str(ev.get("message") or "Model tekrar döngüsü nedeniyle durduruldu.")
-                    security_notes.append(msg)
-                    local_err = True
-                    local_trunc = True
-                    local_warns.append(msg)
-                elif ev_type == "error":
-                    msg = str(ev.get("message") or "Akış kesildi.")
-                    security_notes.append(msg)
-                    local_err = True
-                    if ev.get("truncated"):
-                        local_trunc = True
-                    local_warns.append(msg)
-            if is_cancelled:
-                return
-            if "".join(local_tokens).strip():
-                fallback_from = "cloud_gemini"
-                provider = "local_qwen3"
-                collected_tokens = local_tokens
-                cloud_reason = f" ({self.last_cloud_error})" if self.last_cloud_error else ""
-                fb_msg = f"Bulut Gemini yanıt vermedi{cloud_reason}; yerel model (local_qwen3) yedeğine geçildi."
-                security_notes.append(fb_msg)
-                stream_error = local_err
-                stream_truncated = local_trunc
-                stream_warnings = [fb_msg] + local_warns
-
         raw_ai = self._strip_thinking_trace("".join(collected_tokens)) or None
         payload = self._finalize_archive_answer(
             question=question,
@@ -2551,6 +2319,5 @@ class ProviderModel:
             stream_error=stream_error,
             stream_truncated=stream_truncated,
             stream_warnings=stream_warnings,
-            fallback_from=fallback_from,
         )
         yield {"type": "done", "payload": asdict(payload)}

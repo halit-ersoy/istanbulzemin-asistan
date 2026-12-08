@@ -1,0 +1,145 @@
+
+"""Fixed cloud model catalog and streaming adapters for text generation."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass
+
+import httpx
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    label: str
+    env_key: str
+    url: str
+    protocol: str = "chat"
+
+
+ENDPOINTS = {
+    "openai": Endpoint("OpenAI", "OPENAI_API_KEY", "https://api.openai.com/v1/responses", "responses"),
+    "anthropic": Endpoint("Anthropic", "ANTHROPIC_API_KEY", "https://api.anthropic.com/v1/messages", "anthropic"),
+    "deepseek": Endpoint("DeepSeek", "DEEPSEEK_API_KEY", "https://api.deepseek.com/chat/completions"),
+    "mistral": Endpoint("Mistral", "MISTRAL_API_KEY", "https://api.mistral.ai/v1/chat/completions"),
+    "qwen": Endpoint("Alibaba Cloud", "DASHSCOPE_API_KEY", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"),
+    "xai": Endpoint("xAI", "XAI_API_KEY", "https://api.x.ai/v1/chat/completions"),
+    "groq": Endpoint("Groq", "GROQ_API_KEY", "https://api.groq.com/openai/v1/chat/completions"),
+}
+
+# IDs are stable application choices. Model IDs and destinations are server-controlled.
+MODELS = {
+    "api:gpt-6-luna": ("openai", "gpt-6-luna", "GPT-6 Luna"),
+    "api:gpt-6.2-sol": ("openai", "gpt-6.2-sol", "GPT-6.2 Sol"),
+    "api:qwen3.8-flash": ("qwen", "qwen3.8-flash", "Qwen3.8 Flash"),
+    "api:deepseek-flash": ("deepseek", "deepseek-flash", "DeepSeek Flash"),
+    "api:mistral-small-2603": ("mistral", "mistral-small-2603", "Mistral Small 4"),
+    "api:claude-sonnet-5-5": ("anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    "api:grok-4.3": ("xai", "grok-4.3", "Grok 4.3"),
+    "api:groq-gpt-oss-120b": ("groq", "openai/gpt-oss-120b", "GPT-OSS 120B"),
+}
+
+
+def qwen_workspace_url(workspace: str) -> str:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", workspace):
+        raise ValueError("Alibaba Cloud çalışma alanı kimliği yalnızca küçük harf, rakam ve tire içerebilir.")
+    return f"https://{workspace}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
+
+
+def _request(endpoint, provider, model, key, prompt, max_tokens):
+    payload = {"model": model, "stream": True}
+    headers = {"Authorization": f"Bearer {key}"}
+    if endpoint.protocol == "responses":
+        payload.update(input=prompt, store=False, max_output_tokens=max_tokens)
+    else:
+        payload.update(messages=[{"role": "user", "content": prompt}], max_tokens=max_tokens)
+    if endpoint.protocol == "anthropic":
+        headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    if provider == "deepseek":
+        payload["thinking"] = {"type": "disabled"}
+    if provider == "qwen":
+        payload["enable_thinking"] = False
+    return headers, payload
+
+
+def _event(protocol, data):
+    kind = data.get("type")
+    if data.get("error") or kind in {"error", "response.failed", "response.incomplete", "response.refusal.delta"}:
+        return "", "error"
+    if protocol == "responses":
+        if kind == "response.output_text.delta":
+            return data.get("delta") or "", ""
+        return "", "done" if kind == "response.completed" else ""
+    if protocol == "anthropic":
+        delta = data.get("delta") or {}
+        if kind == "content_block_delta" and delta.get("type") == "text_delta":
+            return delta.get("text") or "", ""
+        if kind == "message_delta" and delta.get("stop_reason") in {"max_tokens", "refusal"}:
+            return "", "error"
+        return "", "done" if kind == "message_stop" else ""
+    choices = data.get("choices") or []
+    if not choices:
+        return "", ""
+    choice = choices[0]
+    reason = choice.get("finish_reason")
+    text = (choice.get("delta") or {}).get("content") or ""
+    if isinstance(text, list):
+        text = "".join(part.get("text", "") for part in text if isinstance(part, dict) and part.get("type") == "text")
+    return text, "error" if reason in {"length", "content_filter"} else "done" if reason == "stop" else ""
+
+
+def stream_text(choice, prompt, key, *, workspace="", deadline=None, cancel_event=None, max_tokens=8192):
+    provider, model, title = MODELS[choice]
+    endpoint = ENDPOINTS[provider]
+    url = qwen_workspace_url(workspace) if provider == "qwen" and workspace else endpoint.url
+    headers, payload = _request(endpoint, provider, model, key, prompt, max_tokens)
+    end = deadline if deadline is not None else time.monotonic() + 180
+
+    def stop_event():
+        if cancel_event is not None and cancel_event.is_set():
+            return {"type": "cancelled", "message": "Bulut model isteği durduruldu."}
+        if time.monotonic() >= end:
+            return {"type": "error", "message": f"{title} zamanında yanıt vermedi."}
+        return None
+
+    stopped = stop_event()
+    if stopped:
+        yield stopped
+        return
+    timeout = min(45.0, max(0.1, end - time.monotonic()))
+    sent = False
+    try:
+        with httpx.stream("POST", url, headers=headers, json=payload, timeout=httpx.Timeout(timeout, connect=min(timeout, 8)), follow_redirects=False) as response:
+            if not 200 <= response.status_code < 300:
+                yield {"type": "error", "message": f"{title} API isteğini tamamlayamadı (HTTP {response.status_code})."}
+                return
+            for line in response.iter_lines():
+                stopped = stop_event()
+                if stopped:
+                    yield stopped
+                    return
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    if sent:
+                        return
+                    break
+                text, status = _event(endpoint.protocol, json.loads(raw))
+                if text:
+                    sent = True
+                    yield {"type": "token", "delta": text}
+                if status == "error":
+                    break
+                if status == "done" and sent:
+                    return
+                if status == "done":
+                    break
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, IndexError):
+        stopped = stop_event()
+        if stopped:
+            yield stopped
+            return
+    yield {"type": "error", "message": f"{title} tamamlanmış bir yanıt döndürmedi.", "truncated": sent}

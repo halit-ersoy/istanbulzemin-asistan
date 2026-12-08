@@ -27,12 +27,12 @@ def output():
 def test_segments_survive_failure_and_restart(engine):
     c = engine.catalog._conn
     c.execute('UPDATE sections SET content=?', ('a'*12001,))
-    engine.ollama.generate_structured_json = MagicMock(side_effect=[output(), RuntimeError('interruption')])
+    engine.deep_model.generate_structured_json = MagicMock(side_effect=[output(), RuntimeError('interruption')])
     assert engine.deep_index_service.process_pending_jobs(1)['failed_count'] == 1
     assert c.execute('SELECT count(*) FROM analysis_segments').fetchone()[0] == 1
-    engine.ollama.generate_structured_json = MagicMock(return_value=output())
+    engine.deep_model.generate_structured_json = MagicMock(return_value=output())
     assert engine.deep_index_service.process_pending_jobs(1)['succeeded_count'] == 1
-    assert engine.ollama.generate_structured_json.call_count == 2
+    assert engine.deep_model.generate_structured_json.call_count == 2
     assert c.execute('SELECT model_name,prompt_version FROM analysis_runs').fetchone()[1] == PROMPT_TEMPLATE_VERSION
 
 
@@ -45,7 +45,7 @@ def test_failed_section_does_not_burn_document_attempts(engine):
 
 def test_optional_fields_validated(engine):
     bad = output(); bad['exceptions_and_notes'] = 'wrong'
-    engine.ollama.generate_structured_json = MagicMock(return_value=bad)
+    engine.deep_model.generate_structured_json = MagicMock(return_value=bad)
     assert engine.deep_index_service.process_pending_jobs(1)['failed_count'] == 1
 
 
@@ -55,16 +55,18 @@ def test_local_model_rejects_remote_destination(monkeypatch):
         OllamaModel(base_url='https://example.com')
 
 
-def test_generation_uses_local_schema_and_rejects_truncation(monkeypatch):
-    model = OllamaModel()
-    monkeypatch.setattr(model, 'is_available', lambda: True)
-    call = MagicMock(return_value=httpx.Response(200, request=httpx.Request('POST','http://localhost'), json={'response':'{}','done':True,'done_reason':'length'}))
-    monkeypatch.setattr('httpx.post', call)
-    with pytest.raises(RuntimeError):
-        model.generate_structured_json('source', {'type':'object'})
-    assert call.call_args.kwargs['trust_env'] is False
-    assert call.call_args.kwargs['json']['think'] is False
-    assert call.call_args.kwargs['timeout'].read == 300
+def test_shared_generation_rejects_incomplete_output(engine, monkeypatch):
+    share = engine.shared_models.register("Test", "qwen3.5:4b")
+    engine.shared_models.poll(share["id"], share["token"], "qwen3.5:4b")
+    engine.deep_model.llm_model = "shared:" + share["id"]
+
+    def incomplete(*args, **kwargs):
+        yield {"type": "token", "delta": "{}"}
+        yield {"type": "error", "message": "Çıktı yarıda kesildi."}
+
+    monkeypatch.setattr(engine.shared_models, "stream", incomplete)
+    with pytest.raises(RuntimeError, match="yarıda kesildi"):
+        engine.deep_model.generate_structured_json("source", {"type": "object"})
 
 
 def test_offline_worker_preserves_retry_budget(engine):
@@ -94,7 +96,7 @@ def test_stop_between_segments_keeps_checkpoint(engine):
     def stop_after_first(**kwargs):
         engine.worker.stop()
         return output()
-    engine.ollama.generate_structured_json = MagicMock(side_effect=stop_after_first)
+    engine.deep_model.generate_structured_json = MagicMock(side_effect=stop_after_first)
     result = engine.worker.run_worker_cycle(max_jobs=10, idle_sleep_sec=0)
     assert result['total_succeeded'] == 0
     assert result['total_failed'] == 0
@@ -105,7 +107,7 @@ def test_stop_between_segments_keeps_checkpoint(engine):
 def test_profile_and_success_commit_together(engine, monkeypatch):
     c = engine.catalog._conn
     previous = c.execute('SELECT summary,analysis_state FROM section_profiles').fetchone()
-    engine.ollama.generate_structured_json = MagicMock(return_value=output())
+    engine.deep_model.generate_structured_json = MagicMock(return_value=output())
     deep_index: DeepIndexService = engine.deep_index_service
     monkeypatch.setattr(deep_index, '_record_run', MagicMock(side_effect=RuntimeError('disk failure')))
     assert engine.deep_index_service.process_pending_jobs(1)['failed_count'] == 1
@@ -120,7 +122,7 @@ def test_model_fact_requires_exact_source_value_and_quote(engine):
         {'kind':'monetary_amount','value':'90000 TL','evidence_quote':'Bedel 12500 TL.'},
         {'kind':'penalty_clause','value':'%5','evidence_quote':'Gecikme cezası %5.'},
     ]
-    engine.ollama.generate_structured_json = MagicMock(return_value=result)
+    engine.deep_model.generate_structured_json = MagicMock(return_value=result)
     assert engine.deep_index_service.process_pending_jobs(1)['succeeded_count'] == 1
     rows = engine.catalog._conn.execute('SELECT accepted,fact_id FROM analysis_evidence ORDER BY id').fetchall()
     assert [r['accepted'] for r in rows] == [1,0,0]
@@ -134,9 +136,9 @@ def test_long_document_reduction_reads_tail_and_saves_type(engine):
     c.execute("UPDATE processing_jobs SET status='completed' WHERE job_type='section_profile'")
     c.execute("UPDATE section_profiles SET analysis_state='model_generated',summary=?", ('a'*24000+'TAIL_SOURCE',))
     generated = dict(document_type='Sözleşme',subject='Temel',purpose='İmalat',scope='Temel işleri',overall_summary='Kaynak özeti',key_entities=[])
-    engine.ollama.generate_structured_json = MagicMock(return_value=generated)
+    engine.deep_model.generate_structured_json = MagicMock(return_value=generated)
     assert engine.deep_index_service.process_pending_jobs(1)['succeeded_count'] == 1
-    prompts = [call.kwargs['prompt'] for call in engine.ollama.generate_structured_json.call_args_list]
+    prompts = [call.kwargs['prompt'] for call in engine.deep_model.generate_structured_json.call_args_list]
     assert any('TAIL_SOURCE' in p for p in prompts)
     assert max(map(len,prompts)) < 18500
     assert c.execute('SELECT document_type FROM document_profiles').fetchone()[0] == 'Sözleşme'
@@ -159,9 +161,9 @@ def test_dense_worksheet_uses_smaller_segments_and_maps_offsets(engine):
     seg1 = output()
     seg2 = output()
     seg2['facts'] = [{'kind': 'monetary_amount', 'value': '12500 TL', 'evidence_quote': 'ANAPARA (C20): 12500 TL.'}]
-    engine.ollama.generate_structured_json = MagicMock(side_effect=[seg1, seg2])
+    engine.deep_model.generate_structured_json = MagicMock(side_effect=[seg1, seg2])
     assert engine.deep_index_service.process_pending_jobs(1)['succeeded_count'] == 1
-    assert engine.ollama.generate_structured_json.call_count == 2
+    assert engine.deep_model.generate_structured_json.call_count == 2
     fact = c.execute("SELECT fact_value, char_start, char_end FROM extracted_facts WHERE fact_key='model:monetary_amount'").fetchone()
     assert fact['fact_value'] == '12500 TL'
     assert full[fact['char_start']:fact['char_end']] == 'ANAPARA (C20): 12500 TL.'
@@ -187,7 +189,7 @@ def test_pdf_newline_wrapped_quote_resolves_verbatim_and_rejects_invalid_kind(en
         {'kind': 'duration_date', 'value': 'beş hesap dönemi', 'evidence_quote': 'İndirim beş hesap dönemi sürer.'},
         {'kind': 'monetary_amount', 'value': 'yard1mlar', 'evidence_quote': 'yard1mlar hariç.'},
     ]
-    engine.ollama.generate_structured_json = MagicMock(return_value=result)
+    engine.deep_model.generate_structured_json = MagicMock(return_value=result)
     assert engine.deep_index_service.process_pending_jobs(1)['succeeded_count'] == 1
     ev = c.execute('SELECT accepted, rejection_reason, fact_id FROM analysis_evidence ORDER BY id').fetchall()
     assert [r['accepted'] for r in ev] == [1, 0, 0, 1, 0]
@@ -208,9 +210,9 @@ def test_boundary_aware_segmentation_keeps_numbers_intact(engine):
     c.execute('UPDATE sections SET content=?', (full,))
     c.commit()
 
-    engine.ollama.generate_structured_json = MagicMock(return_value=output())
+    engine.deep_model.generate_structured_json = MagicMock(return_value=output())
     assert engine.deep_index_service.process_pending_jobs(1)['succeeded_count'] == 1
-    prompts = [call.kwargs['prompt'] for call in engine.ollama.generate_structured_json.call_args_list]
+    prompts = [call.kwargs['prompt'] for call in engine.deep_model.generate_structured_json.call_args_list]
     assert len(prompts) == 2
     assert '2.367.000,00 TL.' not in prompts[0]
     assert '2.367.000,00 TL.' in prompts[1]
@@ -221,11 +223,11 @@ def test_empty_body_section_skips_model_without_prompt_leakage(engine):
     # 1) Heading-only meaningful title must reach the model cleanly without prompt leakage
     c.execute("UPDATE sections SET title='1. Hayat sigorta primleri,', content=''")
     c.commit()
-    engine.ollama.generate_structured_json = MagicMock(
+    engine.deep_model.generate_structured_json = MagicMock(
         return_value=dict(summary='1. Hayat sigorta primleri, kapsamındadır.', key_concepts=[], key_amounts=[], key_dates=[])
     )
     assert engine.deep_index_service.process_pending_jobs(1)['succeeded_count'] == 1
-    assert engine.ollama.generate_structured_json.call_count == 1
+    assert engine.deep_model.generate_structured_json.call_count == 1
     prof = c.execute('SELECT summary, analysis_state, production_method, exceptions_notes_json FROM section_profiles').fetchone()
     assert prof['analysis_state'] == 'model_generated'
     assert prof['production_method'] == 'llm_single'
@@ -236,7 +238,7 @@ def test_empty_body_section_skips_model_without_prompt_leakage(engine):
     v2 = engine.deep_index_service.prepare_model_version('digest-empty-check')
     c.execute("UPDATE sections SET title='', content='   '")
     c.commit()
-    engine.ollama.generate_structured_json = MagicMock(side_effect=AssertionError('Model should not be called on truly empty section'))
+    engine.deep_model.generate_structured_json = MagicMock(side_effect=AssertionError('Model should not be called on truly empty section'))
     assert engine.deep_index_service.process_pending_jobs(1)['succeeded_count'] == 1
     prof_empty = c.execute(
         'SELECT analysis_state, production_method FROM section_profiles WHERE index_version_id=?',
@@ -247,24 +249,8 @@ def test_empty_body_section_skips_model_without_prompt_leakage(engine):
 
 
 
-def test_default_deep_analysis_model_is_qwen35_4b(monkeypatch):
-    from pathlib import Path
-    from models.settings_model import DEFAULT_DEEP_ANALYSIS_MODEL
-
-    assert DEFAULT_DEEP_ANALYSIS_MODEL == 'qwen3.5:4b'
-    monkeypatch.delenv('ISTANBULZEMIN_LLM_MODEL', raising=False)
-    assert OllamaModel().llm_model == 'qwen3.5:4b'
-    monkeypatch.setenv('ISTANBULZEMIN_LLM_MODEL', '   ')
-    assert OllamaModel().llm_model == 'qwen3.5:4b'
-
-    root = Path(__file__).resolve().parents[1]
-    antigravity_text = (root / 'antigravity.bat').read_text(encoding='utf-8')
-    assert 'ISTANBULZEMIN_LLM_MODEL=qwen3.5:4b' in antigravity_text
-    assert 'qwen3:4b-instruct' not in antigravity_text
-
-    derin_text = (root / 'Derin-Analiz.bat').read_text(encoding='utf-8')
-    assert 'max_seconds=None' in derin_text
-    assert 'main_vm.close()' in derin_text
+def test_default_deep_analysis_requires_shared_model(engine):
+    assert engine.deep_model.llm_model == ""
 
 
 def test_enqueue_and_ingest_follow_active_index_version_after_prepare(tmp_path):
@@ -305,7 +291,7 @@ def test_enqueue_and_ingest_follow_active_index_version_after_prepare(tmp_path):
                 for key, spec in json_schema['properties'].items()
             }
 
-        vm.engine.ollama.generate_structured_json = MagicMock(side_effect=_grounded_mock)
+        vm.engine.deep_model.generate_structured_json = MagicMock(side_effect=_grounded_mock)
         stats = vm.engine.deep_index_service.process_pending_jobs(batch_size=20)
         assert stats['failed_count'] == 0
         assert vm.engine.catalog.get_job_counts(active_only=True)['pending'] == 0
@@ -339,7 +325,7 @@ def test_skipped_section_does_not_block_document_profile(tmp_path):
                 for key, spec in json_schema['properties'].items()
             }
 
-        e.ollama.generate_structured_json = MagicMock(side_effect=_grounded_multi)
+        e.deep_model.generate_structured_json = MagicMock(side_effect=_grounded_multi)
         res = e.deep_index_service.process_pending_jobs(batch_size=20)
         assert res['failed_count'] == 0
         doc_job = c.execute("SELECT status FROM processing_jobs WHERE job_type='document_profile'").fetchone()
@@ -370,7 +356,7 @@ def test_deep_index_preserves_metadata_in_normalized_summary(engine):
             'key_entities': ['Anadolu Yapı'],
         }
 
-    engine.ollama.generate_structured_json = MagicMock(side_effect=_fake)
+    engine.deep_model.generate_structured_json = MagicMock(side_effect=_fake)
     res = engine.deep_index_service.process_pending_jobs(batch_size=10)
     assert res['failed_count'] == 0
 
@@ -389,10 +375,8 @@ def test_start_worker_cycle_passes_live_model_digest(tmp_path, monkeypatch):
 
     vm = MainViewModel(allowed_roots=[tmp_path], db_path=tmp_path / 'digest_test.db')
     try:
-        ollama: OllamaModel = vm.engine.ollama
         worker: IndexingWorker = vm.jobs_vm.worker
-        monkeypatch.setattr(ollama, 'is_available', lambda: True)
-        monkeypatch.setattr(ollama, 'readiness', lambda: {'ready': True, 'model_digest': 'sha256-live'})
+        monkeypatch.setattr(vm.engine.deep_model, 'get_model_digest', lambda: 'sha256-live')
         captured = {}
 
         def _fake_cycle(**kwargs):
@@ -440,7 +424,7 @@ def test_outer_quoted_evidence_quote_still_grounds_fact(tmp_path):
                 'key_entities': ['IZM-2025-901'],
             }
 
-        e.ollama.generate_structured_json = MagicMock(side_effect=_fake)
+        e.deep_model.generate_structured_json = MagicMock(side_effect=_fake)
         res = e.deep_index_service.process_pending_jobs(batch_size=10)
         assert res['failed_count'] == 0
         ev = e.catalog._conn.execute('SELECT accepted, fact_id FROM analysis_evidence').fetchall()
@@ -481,7 +465,7 @@ def test_ungrounded_numbers_in_section_arrays_are_filtered(tmp_path):
                 'key_entities': ['Arazi Deneyi'],
             }
 
-        e.ollama.generate_structured_json = MagicMock(side_effect=_fake)
+        e.deep_model.generate_structured_json = MagicMock(side_effect=_fake)
         res = e.deep_index_service.process_pending_jobs(batch_size=10)
         assert res['failed_count'] == 0
         sp = e.catalog._conn.execute(

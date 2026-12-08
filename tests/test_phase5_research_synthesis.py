@@ -46,32 +46,19 @@ def faz5_engine(tmp_path: Path) -> Iterator[EngineModel]:
     engine.close()
 
 
-def test_provider_ollama_think_false_and_localhost_guard(monkeypatch):
+def test_provider_refuses_server_local_chat_models(monkeypatch):
     with pytest.raises(ValueError, match="localhost"):
         ProviderModel(SecurityPolicy(), ollama_base_url="https://remote.example:11434")
 
-    with pytest.raises(ValueError, match="bulut"):
-        ProviderModel(SecurityPolicy(), ollama_model="qwen3-cloud")
-
-    captured: dict = {}
-
-    def fake_post(url, json=None, timeout=None, trust_env=None):
-        captured["url"] = url
-        captured["json"] = json
-        captured["trust_env"] = trust_env
-        req = httpx.Request("POST", url)
-        return httpx.Response(200, request=req, json={"response": "Yerel sentez cevabı"})
-
-    monkeypatch.setattr("httpx.post", fake_post)
     provider = ProviderModel(SecurityPolicy())
-    out = provider._post_ollama_generate("Test sorusu")
 
-    assert out == "Yerel sentez cevabı"
-    assert captured["url"].startswith("http://127.0.0.1:11434/api/generate")
-    assert captured["json"]["think"] is False
-    assert captured["json"]["stream"] is False
-    assert captured["trust_env"] is False
+    def unexpected_request(*args, **kwargs):
+        raise AssertionError("Server local chat generation is unavailable")
 
+    monkeypatch.setattr("httpx.post", unexpected_request)
+    events = list(provider.stream_ollama_api("Test sorusu", model="qwen3:8b"))
+    assert events[0]["type"] == "error"
+    assert "paylaşılan model" in events[0]["message"]
 
 def test_research_agent_uses_provider_synthesis_and_respects_budget(faz5_engine: EngineModel):
     prompts_seen: list[str] = []

@@ -72,10 +72,10 @@ class JobsViewModel:
             prep_detail = str(live_status.get("detail") or "Model bağlantısı doğrulanıyor…")
         elif is_running or completed > 0 or phase in ("section_profile", "document_profile", "vector_sync", "paused", "completed"):
             prep_status = "completed"
-            prep_detail = f"Model hazır ({self.engine.ollama.llm_model})"
+            prep_detail = f"Model hazır ({self.engine.deep_model.label})" if self.engine.deep_model.label else "Önceki analizler kaydedildi"
         else:
             prep_status = "pending"
-            prep_detail = f"Seçili model: {self.engine.ollama.llm_model}"
+            prep_detail = self.engine.deep_model.label or "Bağlı paylaşılan bir model seçin"
 
         # 2) Bölüm Analizi
         if sec_total == 0:
@@ -353,9 +353,10 @@ class JobsViewModel:
             "coverage": coverage,
             "is_running": is_running,
             "stop_requested": stop_requested,
-            "deep_model": self.engine.ollama.llm_model,
-            "deep_think_enabled": bool(getattr(self.engine.ollama, "deep_think_enabled", False)),
-            **({"local_models": self.engine.ollama.list_local_llm_models()} if include_models else {}),
+            "deep_model": self.engine.deep_model.llm_model,
+            "deep_model_label": self.engine.deep_model.label,
+            "deep_think_enabled": bool(self.engine.deep_model.deep_think_enabled),
+            **({"deep_models": self.engine.shared_models.list_models()} if include_models else {}),
             "skipped_count": skipped,
             "last_error": self.last_error,
             "last_stop_message": self.last_stop_message,
@@ -381,60 +382,50 @@ class JobsViewModel:
 
     def preview_model_transition(self, target_model: Optional[str] = None) -> dict[str, Any]:
         """Yazma yapmadan derin analiz model/istem sürüm geçişinin etkisini önizler."""
-        return self.deep_index_service.preview_model_transition(target_model=target_model)
+        model = target_model or self.engine.deep_model.llm_model
+        digest = self.engine.deep_model.get_model_digest(model) if model else ""
+        return self.deep_index_service.preview_model_transition(target_model=model, model_digest=digest)
 
     def get_model_settings(self) -> dict[str, Any]:
-        """Derin analiz işçisinin aktif yerel modelini, düşünme tercihini ve kurulu modelleri döner."""
+        model = self.engine.deep_model
+        models = self.engine.shared_models.list_models()
         return {
-            "active_model": self.engine.ollama.llm_model,
-            "think_enabled": bool(getattr(self.engine.ollama, "deep_think_enabled", False)),
-            "ollama_online": self.engine.ollama.is_available(),
+            "active_model": model.llm_model,
+            "think_enabled": model.deep_think_enabled,
+            "ready": any(item["online"] and item["choice"] == model.llm_model for item in models),
             "is_running": bool(self._thread and self._thread.is_alive()) or self.worker.is_running,
-            "models": self.engine.ollama.list_local_llm_models(),
+            "models": models,
         }
+
+    def _apply_model_settings(self, model, think_enabled) -> None:
+        if model is not None:
+            selected = self.engine.deep_model.require_online(model)
+            self.engine.deep_model.llm_model = model
+            self.engine.deep_model.label = selected["label"]
+        if think_enabled is not None:
+            self.engine.deep_model.deep_think_enabled = bool(think_enabled)
 
     def update_model_settings(
         self,
         model: Optional[str] = None,
         think_enabled: Optional[bool] = None,
     ) -> dict[str, Any]:
-        """Derin analiz için kullanılacak yerel modeli ve düşünme ayarını çalışma zamanında günceller."""
-        if (self._thread and self._thread.is_alive()) or self.worker.is_running:
-            raise ValueError("Derin analiz çalışırken model değiştirilemez; önce güvenli durdurma yapın.")
-        if model is not None:
-            clean_model = model.strip()
-            if not clean_model:
-                raise ValueError("Derin analiz model adı boş olamaz.")
-            if "cloud" in clean_model.lower():
-                raise ValueError("Derin analiz için yalnızca yerel Ollama modelleri seçilebilir.")
-            self.engine.ollama.llm_model = clean_model
-        if think_enabled is not None:
-            self.engine.ollama.deep_think_enabled = bool(think_enabled)
-        state = self.get_model_settings()
-        state["message"] = (
-            f"Derin analiz modeli: {state['active_model']} · "
-            f"Düşünme: {'Açık' if state['think_enabled'] else 'Kapalı'}"
-        )
-        return state
+        with self._start_lock:
+            if (self._thread and self._thread.is_alive()) or self.worker.is_running:
+                raise ValueError("Derin analiz çalışırken model değiştirilemez; önce güvenli durdurma yapın.")
+            self._apply_model_settings(model, think_enabled)
+            return self.get_model_settings()
 
     def start_worker_cycle(
         self,
         max_jobs: Optional[int] = 50,
         max_seconds: Optional[float] = 10.0,
-        model_digest: Optional[str] = None,
     ) -> dict[str, Any]:
-        """İşçiyi bir döngü için çalıştırır ve sonuçları raporlar."""
-        resolved_digest = model_digest
-        if resolved_digest is None and self.engine.ollama.is_available():
-            try:
-                resolved_digest = self.engine.ollama.readiness().get("model_digest")
-            except Exception:
-                resolved_digest = None
-        stats = self.worker.run_worker_cycle(
-            max_jobs=max_jobs,
-            max_seconds=max_seconds,
-            model_digest=resolved_digest,
-        )
+        with self._start_lock:
+            if (self._thread and self._thread.is_alive()) or self.worker.is_running:
+                raise ValueError("Derin analiz zaten çalışıyor.")
+            digest = self.engine.deep_model.get_model_digest()
+        stats = self.worker.run_worker_cycle(max_jobs=max_jobs, max_seconds=max_seconds, model_digest=digest)
         self.last_run_stats = stats
         return stats
 
@@ -446,81 +437,53 @@ class JobsViewModel:
         with self._start_lock:
             if (self._thread and self._thread.is_alive()) or self.worker.is_running:
                 return {"started": False, "message": "Derin analiz zaten çalışıyor."}
-            if model is not None:
-                clean_model = model.strip()
-                if not clean_model:
-                    raise ValueError("Derin analiz model adı boş olamaz.")
-                if "cloud" in clean_model.lower():
-                    raise ValueError("Derin analiz için yalnızca yerel Ollama modelleri seçilebilir.")
-                self.engine.ollama.llm_model = clean_model
-            if think_enabled is not None:
-                self.engine.ollama.deep_think_enabled = bool(think_enabled)
 
+            deep_model = self.engine.deep_model
+            choice = deep_model.llm_model if model is None else model
+            selected = deep_model.require_online(choice)
+            self._apply_model_settings(choice, think_enabled)
             self.last_error = None
             self.last_stop_message = None
             self._stop_requested = False
             bg_stop_event = threading.Event()
             self._bg_stop_event = bg_stop_event
             self.worker._external_stop_event = bg_stop_event
-
-            active_model = self.engine.ollama.llm_model
-            active_think = bool(getattr(self.engine.ollama, "deep_think_enabled", False))
-            if hasattr(self.worker, "set_preparing_stage"):
-                self.worker.set_preparing_stage(
-                    active_model,
-                    f"Yerel model ({active_model}) ve analiz kuyruğu hazırlanıyor…",
-                )
+            active_label = selected["label"]
+            self.worker.set_preparing_stage(
+                choice, f"Paylaşılan model ({active_label}) ve analiz kuyruğu hazırlanıyor…",
+            )
 
             def run():
-                # A separate connection avoids sharing transactions with request threads.
+                # Use a separate catalog connection for queue writes.
                 from models.catalog_model import CatalogModel
+
                 catalog = None
                 original = self.worker.service
                 try:
-                    if bg_stop_event.is_set():
-                        msg = "Derin analiz başlatılmadan durduruldu; kuyruk korundu."
-                        self.last_stop_message = msg
-                        if hasattr(self.worker, "mark_paused"):
-                            self.worker.mark_paused(msg)
-                        return
                     if self.engine.catalog.db_path != ":memory:":
                         catalog = CatalogModel(self.engine.catalog.db_path)
-                        self.worker.service = DeepIndexService(catalog, self.engine.ollama)
-                    readiness = self.engine.ollama.readiness() if self.engine.ollama.is_available() else {}
+                        self.worker.service = DeepIndexService(
+                            catalog, self.engine.ollama, generation_model=deep_model,
+                            enable_grouped_batching=original.enable_grouped_batching,
+                        )
+                    digest = deep_model.get_model_digest(choice)
                     if bg_stop_event.is_set():
                         msg = "Derin analiz başlatılmadan durduruldu; kuyruk korundu."
                         self.last_stop_message = msg
-                        if hasattr(self.worker, "mark_paused"):
-                            self.worker.mark_paused(msg)
+                        self.worker.mark_paused(msg)
                         return
-                    if readiness.get("service_available") is True and readiness.get("ready") is False:
-                        msg = (
-                            f"Seçili model yerelde yüklü değil ({active_model}). "
-                            "Lütfen Modelleri Yönet üzerinden modeli indirin veya kurulu bir model seçin."
-                        )
-                        self.last_error = msg
-                        if hasattr(self.worker, "reset_live_state_for_error"):
-                            self.worker.reset_live_state_for_error(msg)
-                        return
-
-                    stats = self.worker.run_worker_cycle(
-                        idle_sleep_sec=0.05,
-                        model_digest=readiness.get("model_digest"),
-                    )
+                    stats = self.worker.run_worker_cycle(idle_sleep_sec=0.05, model_digest=digest)
                     self.last_run_stats = stats
                     if stats.get("stopped_by_user"):
-                        self.last_error = None
                         self.last_stop_message = (
                             stats.get("blocked_reason")
-                            or "Derin analiz kullanıcı tarafından güvenli şekilde durduruldu; tamamlanan parçalar korundu."
+                            or "Derin analiz durduruldu; tamamlanan parçalar korundu."
                         )
                     else:
-                        self.last_stop_message = None
                         self.last_error = stats.get("blocked_reason") or stats.get("vector_sync_error")
                 except Exception as exc:
                     self.last_error = str(exc)
-                    if hasattr(self.worker, "reset_live_state_for_error"):
-                        self.worker.reset_live_state_for_error(str(exc))
+                    self.worker.reset_live_state_for_error(str(exc))
                 finally:
                     self._stop_requested = False
                     if self._bg_stop_event is bg_stop_event:
@@ -535,9 +498,9 @@ class JobsViewModel:
             self._thread.start()
             return {
                 "started": True,
-                "model": active_model,
-                "think_enabled": active_think,
-                "message": f"Derin analiz arka planda başlatıldı ({active_model}).",
+                "model": choice,
+                "think_enabled": deep_model.deep_think_enabled,
+                "message": f"Derin analiz başlatıldı ({active_label}).",
             }
 
     def close(self) -> None:

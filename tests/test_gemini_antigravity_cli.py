@@ -41,6 +41,8 @@ def cloud_engine(tmp_path: Path) -> Iterator[EngineModel]:
     engine.close()
 
 
+_ORIGINAL_SHARED_CALL = ProviderModel.call_ollama_api
+
 def test_dispatch_auto_prefers_rest_when_key_present_else_antigravity_cli(tmp_path: Path, monkeypatch):
     fake_agy = tmp_path / "agy.exe"
     fake_agy.write_text("stub", encoding="utf-8")
@@ -190,46 +192,29 @@ def test_cli_ask_and_research_cloud_support(tmp_path: Path, capsys: pytest.Captu
     assert "3.5 m" in out_res
 
 
-def test_ollama_think_mode_strips_trace_and_rejects_length(monkeypatch):
-    monkeypatch.setenv("ISTANBULZEMIN_OLLAMA_THINK", "1")
+def test_shared_generation_strips_thinking_and_rejects_partial_output(monkeypatch):
+    from types import SimpleNamespace
+
     provider = ProviderModel(SecurityPolicy())
+    monkeypatch.setattr(provider, 'call_ollama_api', _ORIGINAL_SHARED_CALL.__get__(provider))
+    choice = "shared:test"
+    captured = {}
 
-    captured: dict = {}
+    def stop(model, prompt, *, think, **kwargs):
+        captured.update(model=model, think=think)
+        yield {"type": "thinking", "delta": "İç muhakeme"}
+        yield {"type": "token", "delta": "<think>İç muhakeme</think>Tapu kaydı bulundu."}
 
-    def fake_post_stop(url, json=None, timeout=None, trust_env=None):
-        captured["json"] = json
-        req = httpx.Request("POST", url)
-        return httpx.Response(
-            200,
-            request=req,
-            json={
-                "done": True,
-                "done_reason": "stop",
-                "response": "<think>İç muhakeme satırları...</think>\n\nTapu ve vergi ödemeleri mevcuttur.",
-            },
-        )
+    provider.shared_models = SimpleNamespace(stream=stop)
+    assert provider.call_ollama_api("Test", model=choice, think_override=True) == "Tapu kaydı bulundu."
+    assert captured == {"model": choice, "think": True}
 
-    monkeypatch.setattr("httpx.post", fake_post_stop)
-    out = provider._post_ollama_generate("Test")
-    assert out == "Tapu ve vergi ödemeleri mevcuttur."
-    assert captured["json"]["think"] is True
-    assert captured["json"]["options"]["num_predict"] == 8192
-    assert captured["json"]["options"]["num_ctx"] == 16384
+    def incomplete(*args, **kwargs):
+        yield {"type": "token", "delta": "Eksik yanıt"}
+        yield {"type": "error", "message": "Çıktı yarıda kesildi"}
 
-    def fake_post_length(url, json=None, timeout=None, trust_env=None):
-        req = httpx.Request("POST", url)
-        return httpx.Response(
-            200,
-            request=req,
-            json={
-                "done": True,
-                "done_reason": "length",
-                "response": "<think>Kesilen düşünce",
-            },
-        )
-
-    monkeypatch.setattr("httpx.post", fake_post_length)
-    assert provider._post_ollama_generate("Test") is None
+    monkeypatch.setattr(provider.shared_models, "stream", incomplete)
+    assert provider.call_ollama_api("Test", model=choice) is None
 
 
 def test_numeric_guard_allows_markdown_heading_ordinals_and_iso_date_reformat():
@@ -323,8 +308,8 @@ def test_cloud_model_settings_persist_mask_and_refresh_readiness(tmp_path: Path,
         assert saved["rest_api_key_masked"] == "AIza••••7654"
         assert secret_key not in json.dumps(saved)
 
-        # /api/models/local de güncel cloud_provider bilgisini taşır
-        local_res = client.get("/api/models/local")
+        # /api/workspace/models güncel bulut durumunu taşır
+        local_res = client.get("/api/workspace/models")
         assert local_res.status_code == 200
         assert local_res.json()["cloud_provider"]["ready"] is True
 

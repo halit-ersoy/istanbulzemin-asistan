@@ -239,30 +239,34 @@ def test_b09_live_cancellation_interrupts_model_stream_and_python_subprocess(tmp
     try:
         vm.scan_vm.run_archive_scan([archive])
 
-        # 1. Doğrudan ProviderModel.stream_ollama_api HTTP akışında cancel_event kontrolü
-        class _ChunkedOllamaStream(httpx.SyncByteStream):
-            def __iter__(self):
-                yield b'{"response": "Birinci ", "done": false}\n'
-                time.sleep(0.05)
-                yield b'{"response": "Ikinci ", "done": false}\n'
-                yield b'{"response": "Ucuncu", "done": true}\n'
+        # 1. A selected shared-model request can be cancelled while it is running.
+        from concurrent.futures import ThreadPoolExecutor
 
-        ev_http = threading.Event()
-        orig_stream = httpx.stream
-        try:
-            transport = httpx.MockTransport(
-                lambda req: httpx.Response(200, stream=_ChunkedOllamaStream())
-            )
-            client = httpx.Client(transport=transport)
-            httpx.stream = lambda method, url, **kw: client.stream(method, url, json=kw.get("json"), timeout=kw.get("timeout"))  # type: ignore[assignment]
-            seen_types: list[str] = []
-            for item in vm.engine.provider.stream_ollama_api("Test", cancel_event=ev_http):
-                seen_types.append(str(item.get("type")))
-                if item.get("type") == "token":
-                    ev_http.set()
-            assert "cancelled" in seen_types
-        finally:
-            httpx.stream = orig_stream
+        shares = vm.engine.shared_models
+        share = shares.register("Test workstation", "qwen3:8b")
+        shares.poll(share["id"], share["token"], "qwen3:8b")
+        cancel_event = threading.Event()
+        stream = vm.engine.provider.stream_ollama_api(
+            "Test", model="shared:" + share["id"], cancel_event=cancel_event,
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(next, stream)
+            job = None
+            deadline = time.monotonic() + 4
+            while not job and time.monotonic() < deadline:
+                job = shares.poll(share["id"], share["token"], "qwen3:8b")
+                if not job:
+                    time.sleep(0.02)
+            if not job:
+                cancel_event.set()
+                raise AssertionError("Shared job not dispatched")
+            assert shares.publish(share["id"], share["token"], job["id"], [
+                {"type": "token", "delta": "Birinci"},
+            ], False)
+            assert first.result(timeout=4)["type"] == "token"
+            cancel_event.set()
+            assert next(stream)["type"] == "cancelled"
+            stream.close()
 
         # 2. Genel Asistan akışı sırasında çalışan model isteğini task_registry.request_cancel ile kesme
         stream_started = threading.Event()

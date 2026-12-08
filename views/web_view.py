@@ -84,8 +84,6 @@ class ComputeUpdateRequest(BaseModel):
     ocr_threads: Optional[int] = Field(default=None, ge=0, le=64)
     pdf_backend: Optional[str] = Field(default=None, max_length=16)
     embedding_device: Optional[str] = Field(default=None, max_length=16)
-    deep_analysis_device: Optional[str] = Field(default=None, max_length=16)
-    chat_device: Optional[str] = Field(default=None, max_length=16)
     qdrant_mode: Optional[str] = Field(default=None, max_length=32)
     qdrant_url: Optional[str] = Field(default=None, max_length=300)
 
@@ -113,6 +111,7 @@ class AssistantRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     question: str = Field(default="", max_length=12000)
     prefer_cloud: bool = Field(default_factory=lambda: os.getenv("ISTANBULZEMIN_PREFER_CLOUD", "0") == "1")
+    cloud_model: Optional[str] = Field(default=None, max_length=120)
     allow_web_search: bool = True
     allow_archive_search: bool = True
     export_pdf: bool = False
@@ -124,7 +123,7 @@ class AssistantRequest(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
-class LocalModelConfigRequest(BaseModel):
+class JobsModelConfigRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     model: Optional[str] = Field(default=None, max_length=120)
     think_enabled: Optional[bool] = None
@@ -159,16 +158,6 @@ class SharedModelReport(BaseModel):
     finished: bool = False
 
 
-class LocalModelPullRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-    reference: str = Field(min_length=1, max_length=600)
-
-
-class LocalModelDeleteRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-    model: str = Field(min_length=1, max_length=240)
-
-
 class CloudModelConfigRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     gemini_api_key: Optional[str] = Field(default=None, max_length=512)
@@ -177,6 +166,19 @@ class CloudModelConfigRequest(BaseModel):
     gemini_model: Optional[str] = Field(default=None, max_length=120)
     agy_model: Optional[str] = Field(default=None, max_length=120)
     agy_cli_path: Optional[str] = Field(default=None, max_length=512)
+
+
+class CloudApiConfigRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    provider: Optional[str] = Field(default=None, max_length=32)
+    api_key: Optional[str] = Field(default=None, max_length=512)
+    clear_key: bool = False
+    default_model: Optional[str] = Field(default=None, max_length=120)
+    qwen_workspace: Optional[str] = Field(default=None, max_length=63)
+
+
+class CloudApiTestRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=120)
 
 
 class CloudModelTestRequest(BaseModel):
@@ -759,12 +761,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
     app.add_middleware(_LocalAccessSecurityMiddleware)
     from services.local_model_sharing import LocalModelSharing, available_models, sharing_server
-    from services.shared_model_service import MODEL_PREFIX, SharedModelService
+    from services.shared_model_service import MODEL_PREFIX
 
-    shared_models = SharedModelService(main_vm.engine.catalog)
     local_model_sharing = LocalModelSharing()
     main_vm.local_model_sharing = local_model_sharing
-    main_vm.query_vm.assistant_service.shared_model_service = shared_models
 
     def _cookie_secure(request: Request) -> bool:
         try:
@@ -882,6 +882,12 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         if _accepts_kwarg(fn, "enforce_scope"):
             kw["enforce_scope"] = scope["enforce_scope"]
         return kw
+
+    from models.ollama_model import LocalModelUnavailable
+
+    @app.exception_handler(LocalModelUnavailable)
+    async def shared_model_unavailable(request: Request, exc: LocalModelUnavailable) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(ValueError)
     async def invalid_value(request, exc):
@@ -1174,7 +1180,12 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         payload = main_vm.get_workspace_models()
         if not auth_enforced or _resolve_auth_context(request)[0] is not None:
             if _can_use_shared_transport(request):
-                payload["shared_models"] = shared_models.list_models()
+                payload["shared_models"] = main_vm.engine.shared_models.list_models()
+            catalog = getattr(main_vm.engine.provider, "api_model_settings", None)
+            if callable(catalog):
+                api_settings = catalog()
+                payload["api_models"] = api_settings["models"]
+                payload["default_api_model"] = api_settings["default_model"]
             prefs = main_vm.compute_service.preferences.to_dict()
             payload["scan_preferences"] = {
                 key: prefs[key] for key in ("ocr_device", "embedding_device", "pdf_backend") if key in prefs
@@ -1195,18 +1206,26 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         if not _can_use_shared_transport(request):
             raise HTTPException(status_code=403, detail="Model paylaşımı için oturum korumalı HTTPS veya yerel ağdan HTTP bağlantısı gerekiyor.")
 
+    def _validate_requested_model(request: Request, model: Optional[str]) -> None:
+        if not model:
+            return
+        if not model.startswith(MODEL_PREFIX):
+            raise HTTPException(status_code=422, detail="Sohbet için bulut veya paylaşılan bir model seçin.")
+        _require_user(request)
+        _require_shared_transport(request)
+
     @app.get("/api/models/shared")
     def get_shared_models(request: Request) -> list[dict[str, Any]]:
         _require_user(request)
         _require_shared_transport(request)
-        return shared_models.list_models()
+        return main_vm.engine.shared_models.list_models()
 
     @app.post("/api/models/shared", status_code=201)
     def register_shared_model(req: SharedModelRegistration, request: Request) -> JSONResponse:
         _require_admin(request)
         _require_shared_transport(request)
         try:
-            data = shared_models.register(req.label, req.model)
+            data = main_vm.engine.shared_models.register(req.label, req.model)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return JSONResponse(data, status_code=201, headers={"Cache-Control": "no-store"})
@@ -1215,7 +1234,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def revoke_shared_model(share_id: str, request: Request) -> dict[str, bool]:
         _require_admin(request)
         _require_shared_transport(request)
-        shared_models.revoke(share_id)
+        main_vm.engine.shared_models.revoke(share_id)
         return {"revoked": True}
 
     def _shared_worker_token(request: Request) -> str:
@@ -1261,7 +1280,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         _require_shared_transport(request)
         peer = request.client.host if request.client else ""
         try:
-            data = shared_models.offer(req.label, req.model, peer)
+            data = main_vm.engine.shared_models.offer(req.label, req.model, peer)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except OverflowError as exc:
@@ -1271,7 +1290,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.post("/api/models/shared/offers/status")
     def shared_model_offer_status(req: SharedModelCode, request: Request) -> JSONResponse:
         try:
-            data = shared_models.offer_status(req.code, _shared_worker_token(request))
+            data = main_vm.engine.shared_models.offer_status(req.code, _shared_worker_token(request))
         except PermissionError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         except LookupError as exc:
@@ -1281,7 +1300,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.post("/api/models/shared/offers/withdraw")
     def withdraw_shared_model_offer(req: SharedModelWithdrawal, request: Request) -> dict[str, bool]:
         try:
-            shared_models.withdraw_offer(req.code, _shared_worker_token(request), disconnect=req.disconnect)
+            main_vm.engine.shared_models.withdraw_offer(req.code, _shared_worker_token(request), disconnect=req.disconnect)
         except PermissionError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         return {"ok": True}
@@ -1289,7 +1308,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.post("/api/models/shared/{share_id}/disconnect")
     def disconnect_shared_model(share_id: str, request: Request) -> dict[str, bool]:
         try:
-            shared_models.disconnect(share_id, _shared_worker_token(request))
+            main_vm.engine.shared_models.disconnect(share_id, _shared_worker_token(request))
         except PermissionError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         return {"ok": True}
@@ -1299,14 +1318,14 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         _require_admin(request)
         _require_shared_transport(request)
         try:
-            return shared_models.claim_offer(req.code)
+            return main_vm.engine.shared_models.claim_offer(req.code)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/models/shared/{share_id}/poll")
     def poll_shared_model(share_id: str, req: SharedModelPoll, request: Request) -> JSONResponse:
         try:
-            job = shared_models.poll(share_id, _shared_worker_token(request), req.model)
+            job = main_vm.engine.shared_models.poll(share_id, _shared_worker_token(request), req.model)
         except PermissionError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1316,7 +1335,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.post("/api/models/shared/{share_id}/report")
     def report_shared_model(share_id: str, req: SharedModelReport, request: Request) -> dict[str, bool]:
         try:
-            accepted = shared_models.publish(
+            accepted = main_vm.engine.shared_models.publish(
                 share_id, _shared_worker_token(request), req.job_id,
                 [event.model_dump() for event in req.events], req.finished,
             )
@@ -1361,57 +1380,6 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         _require_workstation(request)
         return local_model_sharing.stop()
 
-    @app.get("/api/models/local")
-    def get_local_models() -> dict[str, Any]:
-        return main_vm.get_local_models_state()
-
-    @app.post("/api/models/local")
-    def configure_local_models(req: LocalModelConfigRequest, request: Request) -> dict[str, Any]:
-        _require_user(request)
-        return main_vm.update_local_model_settings(
-            model=req.model,
-            think_enabled=req.think_enabled,
-        )
-
-    @app.post("/api/models/local/pull")
-    def pull_local_model(req: LocalModelPullRequest, request: Request) -> dict[str, Any]:
-        _require_user(request)
-        try:
-            return main_vm.pull_local_model(req.reference)
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.post("/api/models/local/pull/stream")
-    async def pull_local_model_stream(req: LocalModelPullRequest, request: Request) -> StreamingResponse:
-        _require_user(request)
-        # Bulut / geçersiz referans hatalarını akış başlamadan 422 ile yakala
-        main_vm.engine.ollama.normalize_model_pull_reference(req.reference)
-
-        def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
-            return main_vm.stream_pull_local_model(req.reference, cancel_event=cancel_event)
-
-        return _ndjson_streaming_response(_make_iter)
-
-    @app.post("/api/models/local/delete")
-    def delete_local_model_post(req: LocalModelDeleteRequest, request: Request) -> dict[str, Any]:
-        _require_user(request)
-        try:
-            return main_vm.delete_local_model(req.model)
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.delete("/api/models/local/{model_name:path}")
-    def delete_local_model_by_path(model_name: str, request: Request) -> dict[str, Any]:
-        _require_user(request)
-        try:
-            return main_vm.delete_local_model(model_name)
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
     @app.get("/api/models/cloud")
     def get_cloud_models(request: Request, probe: bool = False) -> dict[str, Any]:
         if not auth_enforced:
@@ -1424,6 +1392,21 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             if secret_key in data:
                 data[secret_key] = ""
         return data
+
+    @app.get("/api/models/cloud/providers")
+    def get_cloud_api_providers(request: Request) -> JSONResponse:
+        _require_user(request)
+        return JSONResponse(main_vm.engine.provider.api_model_settings(), headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/models/cloud/providers")
+    def configure_cloud_api_providers(req: CloudApiConfigRequest, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        return main_vm.engine.provider.configure_api_models(**req.model_dump())
+
+    @app.post("/api/models/cloud/providers/test")
+    def test_external_cloud_api(req: CloudApiTestRequest, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        return main_vm.engine.provider.test_external_api(req.model)
 
     @app.post("/api/models/cloud")
     def configure_cloud_models(req: CloudModelConfigRequest, request: Request) -> dict[str, Any]:
@@ -2021,6 +2004,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.post("/api/query")
     def query_archive(req: QueryRequest, request: Request) -> dict[str, Any]:
+        _validate_requested_model(request, req.local_model)
         _require_user(request)
         scope, _ = _chat_scope(request)
         _assert_chat_and_attachments_access(scope, req.session_id)
@@ -2040,6 +2024,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.post("/api/query/stream")
     async def query_archive_stream(req: QueryRequest, request: Request) -> StreamingResponse:
+        _validate_requested_model(request, req.local_model)
         _require_user(request)
         scope, _ = _chat_scope(request)
         _assert_chat_and_attachments_access(scope, req.session_id)
@@ -2073,9 +2058,16 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         scope, new_anon = _chat_scope(request)
         _assert_chat_and_attachments_access(scope, req.session_id, req.attachment_ids)
         is_anon = auth_enforced and scope["owner_user_id"] is None
-        if (req.local_model or "").strip().startswith(MODEL_PREFIX):
+        _validate_requested_model(request, req.local_model)
+        if req.cloud_model:
             _require_user(request)
-            _require_shared_transport(request)
+            if not req.prefer_cloud or req.local_model:
+                raise HTTPException(status_code=422, detail="Tek bir model seçin ve bulut kullanımını etkinleştirin.")
+            if req.cloud_model != 'gemini':
+                main_vm.engine.provider.validate_api_model(req.cloud_model)
+        cloud_choice = req.cloud_model
+        if is_anon and req.prefer_cloud and getattr(main_vm.engine.provider, "default_api_model", ""):
+            cloud_choice = 'gemini'
         eff_allow_archive = False if is_anon else req.allow_archive_search
         eff_allow_official = False if is_anon else True
         eff_save_desktop = False if is_anon else req.save_to_desktop
@@ -2091,6 +2083,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             "session_id": req.session_id,
             "archive_top_k": req.archive_top_k,
         }
+        if cloud_choice:
+            base_kw["cloud_model"] = cloud_choice
         if _accepts_kwarg(main_vm.query_vm.ask_assistant, "allow_official_documents"):
             base_kw["allow_official_documents"] = eff_allow_official
         if _accepts_kwarg(main_vm.query_vm.ask_assistant, "attachment_ids"):
@@ -2109,9 +2103,16 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         scope, new_anon = _chat_scope(request)
         _assert_chat_and_attachments_access(scope, req.session_id, req.attachment_ids)
         is_anon = auth_enforced and scope["owner_user_id"] is None
-        if (req.local_model or "").strip().startswith(MODEL_PREFIX):
+        _validate_requested_model(request, req.local_model)
+        if req.cloud_model:
             _require_user(request)
-            _require_shared_transport(request)
+            if not req.prefer_cloud or req.local_model:
+                raise HTTPException(status_code=422, detail="Tek bir model seçin ve bulut kullanımını etkinleştirin.")
+            if req.cloud_model != 'gemini':
+                main_vm.engine.provider.validate_api_model(req.cloud_model)
+        cloud_choice = req.cloud_model
+        if is_anon and req.prefer_cloud and getattr(main_vm.engine.provider, "default_api_model", ""):
+            cloud_choice = 'gemini'
         eff_allow_archive = False if is_anon else req.allow_archive_search
         eff_allow_official = False if is_anon else True
         eff_save_desktop = False if is_anon else req.save_to_desktop
@@ -2129,6 +2130,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 "session_id": req.session_id,
                 "archive_top_k": req.archive_top_k,
             }
+            if cloud_choice:
+                base_kw["cloud_model"] = cloud_choice
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "allow_official_documents"):
                 base_kw["allow_official_documents"] = eff_allow_official
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "attachment_ids"):
@@ -2384,6 +2387,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.post("/api/research")
     def research_archive(req: ResearchRequest, request: Request) -> dict[str, Any]:
+        _validate_requested_model(request, req.local_model)
         _require_user(request)
         return main_vm.query_vm.research(
             query=req.query,
@@ -2396,6 +2400,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.post("/api/research/stream")
     async def research_archive_stream(req: ResearchRequest, request: Request) -> StreamingResponse:
+        _validate_requested_model(request, req.local_model)
         _require_user(request)
 
         def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
@@ -2585,34 +2590,41 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.get("/api/jobs/overview")
     def get_jobs_overview(request: Request, doc_limit: int = 120, doc_filter: Optional[str] = None) -> dict[str, Any]:
         _require_user(request)
-        return main_vm.jobs_vm.get_queue_overview(doc_limit=doc_limit, doc_filter=doc_filter)
+        return main_vm.jobs_vm.get_queue_overview(
+            doc_limit=doc_limit, doc_filter=doc_filter, include_models=_can_use_shared_transport(request),
+        )
 
     @app.get("/api/jobs/model-status")
     def get_local_model_status(request: Request) -> dict[str, Any]:
         _require_user(request)
-        return main_vm.engine.ollama.readiness()
+        _require_shared_transport(request)
+        return main_vm.jobs_vm.get_model_settings()
 
     @app.get("/api/jobs/model")
     def get_jobs_model_settings(request: Request) -> dict[str, Any]:
         _require_user(request)
+        _require_shared_transport(request)
         return main_vm.jobs_vm.get_model_settings()
 
     @app.get("/api/jobs/model/preview")
     def preview_jobs_model_transition(request: Request, model: Optional[str] = None) -> dict[str, Any]:
         _require_user(request)
+        _require_shared_transport(request)
         return main_vm.jobs_vm.preview_model_transition(target_model=model)
 
     @app.post("/api/jobs/model")
-    def configure_jobs_model_settings(req: LocalModelConfigRequest, request: Request) -> dict[str, Any]:
+    def configure_jobs_model_settings(req: JobsModelConfigRequest, request: Request) -> dict[str, Any]:
         _require_user(request)
+        _require_shared_transport(request)
         return main_vm.jobs_vm.update_model_settings(
             model=req.model,
             think_enabled=req.think_enabled,
         )
 
     @app.post("/api/jobs/start")
-    def start_jobs_worker(request: Request, req: Optional[LocalModelConfigRequest] = Body(default=None)) -> dict[str, Any]:
+    def start_jobs_worker(request: Request, req: Optional[JobsModelConfigRequest] = Body(default=None)) -> dict[str, Any]:
         _require_user(request)
+        _require_shared_transport(request)
         return main_vm.jobs_vm.start_background(
             model=req.model if req else None,
             think_enabled=req.think_enabled if req else None,

@@ -56,10 +56,9 @@ def test_summary_uses_raw_source_not_wrong_model_card(engine: EngineModel):
     assert 'kaynak karakterinin tamamı' in result.final_synthesis
     assert not any('örnekleme' in q for q in result.unresolved_questions)
 
-def test_truncated_provider_output_is_not_success(monkeypatch):
-    response=httpx.Response(200,request=httpx.Request('POST','http://localhost'),json={'done':True,'done_reason':'length','response':'Yarım cevap'})
-    monkeypatch.setattr('httpx.post',lambda *a,**k:response)
-    assert ProviderModel(SecurityPolicy())._post_ollama_generate('soru') is None
+def test_unbound_shared_model_returns_error():
+    events = list(ProviderModel(SecurityPolicy()).stream_ollama_api("soru", model="shared:absent"))
+    assert events[0]["type"] == "error"
 
 def test_numeric_guard_rejects_live_hallucination_and_preserves_amount_format():
     from services.answer_validation import unsupported_numbers

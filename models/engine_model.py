@@ -47,6 +47,8 @@ from models.schemas import (
 
 from services.analytics_service import AnalyticsService
 from services.deep_index_service import DeepIndexService
+from services.shared_model_service import SharedModelService
+from services.shared_analysis_model import SharedAnalysisModel
 from services.document_profile_service import DocumentProfileService
 from services.document_structure_service import DocumentStructureService
 from services.query_planner_service import QueryPlannerService
@@ -168,11 +170,14 @@ class EngineModel:
             self.catalog.attach_vector_store(self.vector_store)
         if not defer_vector_connect:
             _on_vector_store_ready()
+        self.shared_models = SharedModelService(self.catalog)
+        self.deep_model = SharedAnalysisModel(self.shared_models)
         self.profile_service = DocumentProfileService(catalog=self.catalog, ollama=self.ollama)
         self.deep_index_service = DeepIndexService(
             catalog=self.catalog,
             ollama=self.ollama,
             profile_service=self.profile_service,
+            generation_model=self.deep_model,
         )
         self.worker = IndexingWorker(deep_index_service=self.deep_index_service, vector_store=self.vector_store)
         self.retrieval_service = RetrievalService(
@@ -186,6 +191,7 @@ class EngineModel:
             security_policy=security_policy,
             cloud_settings_path=resolve_cloud_settings_path(effective_db),
         )
+        self.provider.shared_models = self.shared_models
         self.query_planner = QueryPlannerService(security_policy=security_policy)
         self.analytics_service = AnalyticsService(catalog=self.catalog)
         self.relation_service = RelationService(catalog=self.catalog)
@@ -280,13 +286,17 @@ class EngineModel:
         self.ollama = new_ollama
         self.vector_store = new_vs
 
+        self.shared_models = SharedModelService(self.catalog)
+        self.deep_model = SharedAnalysisModel(self.shared_models)
         self.profile_service = DocumentProfileService(catalog=self.catalog, ollama=self.ollama)
         self.deep_index_service = DeepIndexService(
             catalog=self.catalog,
             ollama=self.ollama,
             profile_service=self.profile_service,
+            generation_model=self.deep_model,
         )
         self.worker = IndexingWorker(deep_index_service=self.deep_index_service, vector_store=self.vector_store)
+        self.provider.shared_models = self.shared_models
         self.retrieval_service = RetrievalService(
             catalog=self.catalog,
             ollama=self.ollama,
@@ -345,7 +355,7 @@ class EngineModel:
             "analyze_query_for_search" in getattr(self.provider, "__dict__", {})
             or cls_fn is not _ORIGINAL_PROVIDER_ANALYZE
         )
-        if not is_mocked and not self.ollama.is_available():
+        if not is_mocked:
             return None
         try:
             res = analyze_fn(question)
@@ -517,8 +527,10 @@ class EngineModel:
         max_seconds: Optional[float] = None,
         batch_size: int = 20,
     ) -> dict[str, Any]:
-        """Hafta sonu derin anlamlandırma işçi döngüsünü çalıştırır."""
+        """Bağlı paylaşılan modelle derin anlamlandırma işçisini çalıştırır."""
+        self.deep_model.require_online()
         return self.worker.run_worker_cycle(
+            model_digest=self.deep_model.get_model_digest(),
             max_jobs=max_jobs,
             max_seconds=max_seconds,
             batch_size=batch_size,

@@ -209,8 +209,12 @@ def test_faz9_05_enqueue_unindexed_and_worker_start_stop(tmp_path: Path):
     )
     catalog.upsert_document(rec, chunks=[chunk], cells=[])
 
-    app = create_app(main_vm)
-    client = TestClient(app)
+    app = create_app(main_vm, enforce_auth=True)
+    client = TestClient(app, base_url="https://testserver")
+    assert client.post("/api/auth/login", json={"email": "admin@istanbulzemin.com", "password": "12345678"}).status_code == 200
+    share = main_vm.engine.shared_models.register("Test", "qwen3.5:4b")
+    main_vm.engine.shared_models.poll(share["id"], share["token"], "qwen3.5:4b")
+    main_vm.jobs_vm.update_model_settings(model="shared:" + share["id"])
 
     # 1. Kuyruğa alma
     enq_res = client.post("/api/jobs/enqueue")
@@ -304,7 +308,8 @@ def test_faz9_07_status_and_html_reflect_live_vector_and_cloud_state(tmp_path: P
         status = status_res.json()
         assert "vector_backend" in status
         assert "cloud_provider" in status
-        assert "research_model" in status
+        assert "embedding_model" in status
+        assert "research_model" not in status
         assert "total_relations" in status["catalog"]
     finally:
         main_vm.close()
@@ -430,121 +435,35 @@ def test_faz9_09_end_to_end_scan_analytics_and_backup_via_http(tmp_path: Path):
         main_vm.close()
 
 
-def test_faz9_10_deep_analysis_model_and_thinking_selection(tmp_path: Path, monkeypatch):
-    """Derin analiz paneli modeli ve düşünme modu bağımsız olarak seçilip doğrulanabilmelidir."""
-    main_vm = MainViewModel(allowed_roots=[tmp_path], db_path=tmp_path / "deep_model_test.db")
+def test_faz9_10_deep_analysis_model_and_thinking_selection(tmp_path: Path):
+    main_vm = MainViewModel(allowed_roots=[tmp_path], db_path=tmp_path / "deep_settings.db")
     try:
-        fake_tags = [
-            {
-                "name": "qwen3.5:4b",
-                "size": 3650000000,
-                "details": {"parameter_size": "4.0B", "quantization_level": "Q4_K_M", "family": "qwen35"},
-                "capabilities": ["completion", "tools", "thinking"],
-            },
-            {
-                "name": "qwen3:4b-instruct",
-                "size": 2497293803,
-                "details": {"parameter_size": "4.0B", "quantization_level": "Q4_K_M", "family": "qwen3"},
-                "capabilities": ["completion", "tools"],
-            },
-            {
-                "name": "qwen3:8b",
-                "size": 5225388164,
-                "details": {"parameter_size": "8.2B", "quantization_level": "Q4_K_M", "family": "qwen3"},
-                "capabilities": ["completion", "tools", "thinking"],
-            },
-            {
-                "name": "embeddinggemma:latest",
-                "size": 621875917,
-                "capabilities": ["embedding"],
-            },
-            {
-                "name": "qwen3:32b-cloud",
-                "size": 1000,
-                "capabilities": ["completion"],
-            },
-        ]
-        main_vm.engine.ollama._fetch_tags = lambda timeout=2.5: fake_tags
-        main_vm.engine.ollama.is_available = lambda: True
-
-        app = create_app(main_vm)
-        client = TestClient(app)
-
-        # UI ve statik dosyalarda derin analiz model kontrolü bulunmalı
+        client = TestClient(create_app(main_vm, enforce_auth=True), base_url="https://testserver")
+        assert client.post("/api/auth/login", json={"email": "admin@istanbulzemin.com", "password": "12345678"}).status_code == 200
         html = client.get("/").text
         assert 'id="jobs-model-select"' in html
         assert 'id="jobs-think-toggle"' in html
         assert ".jobs-control-deck" in client.get("/static/dashboard.css").text
-        assert "/api/jobs/model" in client.get("/static/dashboard.js").text
 
-        # GET /api/jobs/model ve /api/jobs/overview yerel LLM'leri döndürmeli
-        res_get = client.get("/api/jobs/model")
-        assert res_get.status_code == 200
-        jdata = res_get.json()
-        model_names = [m["name"] for m in jdata["models"]]
-        assert "qwen3.5:4b" in model_names
-        assert "qwen3:4b-instruct" in model_names
-        assert "embeddinggemma:latest" not in model_names
-        assert "qwen3:32b-cloud" not in model_names
+        item = main_vm.engine.shared_models.register("Analiz test bilgisayarı", "qwen3.5:4b")
+        main_vm.engine.shared_models.poll(item["id"], item["token"], "qwen3.5:4b")
+        choice = "shared:" + item["id"]
+        settings = client.get("/api/jobs/model").json()
+        assert [model["choice"] for model in settings["models"]] == [choice]
+        assert client.post("/api/jobs/model", json={"model": "qwen3.5:4b"}).status_code == 409
 
-        # Derin analiz modeli araştırma modelinden bağımsız güncellenebilmeli
-        main_vm.engine.provider.ollama_model = "qwen3:8b"
-        res_post = client.post("/api/jobs/model", json={"model": "qwen3.5:4b", "think_enabled": True})
-        assert res_post.status_code == 200
-        body = res_post.json()
-        assert body["active_model"] == "qwen3.5:4b"
-        assert body["think_enabled"] is True
-        assert main_vm.engine.ollama.llm_model == "qwen3.5:4b"
-        assert main_vm.engine.provider.ollama_model == "qwen3:8b"
-
+        changed = client.post("/api/jobs/model", json={"model": choice, "think_enabled": True})
+        assert changed.status_code == 200
+        assert changed.json()["active_model"] == choice
         overview = client.get("/api/jobs/overview").json()
-        assert overview["deep_model"] == "qwen3.5:4b"
+        assert overview["deep_model"] == choice
         assert overview["deep_think_enabled"] is True
 
-        # generate_structured_json seçili deep_think_enabled değerini payload'a yansıtmalı
-        sent_payloads: list[dict] = []
-
-        class _FakeResp:
-            status_code = 200
-            def raise_for_status(self):
-                return None
-            def json(self):
-                return {"done": True, "response": '{"summary":"Test özeti"}'}
-
-        def _fake_post(url, json=None, **kwargs):
-            sent_payloads.append(json)
-            return _FakeResp()
-
-        monkeypatch.setattr("httpx.post", _fake_post)
-        out = main_vm.engine.ollama.generate_structured_json("Özetle", {"type": "object"})
-        assert out["summary"] == "Test özeti"
-        assert sent_payloads[0]["model"] == "qwen3.5:4b"
-        assert sent_payloads[0]["think"] is True
-        assert sent_payloads[0]["options"]["num_predict"] == 8192
-
-        # Bulut modeli reddedilmeli
-        bad = client.post("/api/jobs/model", json={"model": "qwen3:32b-cloud"})
-        assert bad.status_code == 422
-
-        # İşçi çalışırken model değişikliği engellenmeli
         main_vm.jobs_vm.worker.is_running = True
         try:
-            busy = client.post("/api/jobs/model", json={"model": "qwen3:4b-instruct"})
-            assert busy.status_code == 422
+            assert client.post("/api/jobs/model", json={"think_enabled": False}).status_code == 422
         finally:
             main_vm.jobs_vm.worker.is_running = False
-
-        # /api/jobs/start opsiyonel model ve think_enabled alabilmeli
-        _patch_attr = lambda obj, name, val: monkeypatch.setattr(obj, name, val)
-        _patch_attr(main_vm.jobs_vm.worker, "run_worker_cycle", lambda **kw: {"total_processed": 0})
-        start_res = client.post("/api/jobs/start", json={"model": "qwen3:4b-instruct", "think_enabled": False})
-        assert start_res.status_code == 200
-        sbody = start_res.json()
-        assert sbody["started"] is True
-        assert sbody["model"] == "qwen3:4b-instruct"
-        assert sbody["think_enabled"] is False
-        if main_vm.jobs_vm._thread:
-            main_vm.jobs_vm._thread.join(timeout=5)
     finally:
         main_vm.close()
 
@@ -746,14 +665,16 @@ def test_faz9_14_model_preview_and_legacy_unknown_production_methods(tmp_path: P
         c.commit()
         idx_before = c.execute("SELECT COUNT(*) FROM index_versions").fetchone()[0]
 
-        app = create_app(main_vm)
-        client = TestClient(app)
-
-        prev_res = client.get("/api/jobs/model/preview?model=qwen3.5:9b")
+        client = TestClient(create_app(main_vm, enforce_auth=True), base_url="https://testserver")
+        assert client.post("/api/auth/login", json={"email": "admin@istanbulzemin.com", "password": "12345678"}).status_code == 200
+        share = main_vm.engine.shared_models.register("Önizleme test bilgisayarı", "qwen3.5:9b")
+        main_vm.engine.shared_models.poll(share["id"], share["token"], "qwen3.5:9b")
+        choice = "shared:" + share["id"]
+        prev_res = client.get("/api/jobs/model/preview", params={"model": choice})
         assert prev_res.status_code == 200
         prev = prev_res.json()
         assert prev["write_performed"] is False
-        assert prev["target_model"] == "qwen3.5:9b"
+        assert prev["target_model"] == choice
         assert prev["affected_sections_count"] >= 1
         assert c.execute("SELECT COUNT(*) FROM index_versions").fetchone()[0] == idx_before
 

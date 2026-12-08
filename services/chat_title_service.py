@@ -281,16 +281,11 @@ class ChatTitleService:
         document_fields: Optional[dict[str, Any]] = None,
         model: Optional[str] = None,
     ) -> Optional[str]:
-        """Yerel model (Ollama/Qwen) ile tek satırlık kısa Türkçe sohbet başlığı üretir."""
+        """Bağlı paylaşılan model ile tek satırlık kısa Türkçe sohbet başlığı üretir."""
         if self.provider is None or not hasattr(self.provider, "call_ollama_api"):
             return None
-        # Yerel model kapalıysa beklemeden çık
-        if self.ollama is not None and hasattr(self.ollama, "is_available"):
-            try:
-                if not self.ollama.is_available():
-                    return None
-            except Exception:
-                return None
+        if not model or not model.startswith("shared:"):
+            return None
 
         safe_req = scrub_sensitive_title_text(initial_request)[:300]
         safe_edits = [scrub_sensitive_title_text(e)[:160] for e in (latest_edits or []) if scrub_sensitive_title_text(e)][:3]
@@ -389,6 +384,9 @@ class ChatTitleService:
         )
         updated = self.catalog.update_auto_chat_title(sid, fallback, title_source="auto_fallback")
         current_title = str((updated or {}).get("title") or fallback)
+
+        if not model or not model.startswith("shared:"):
+            return current_title
 
         def _bg_worker() -> None:
             try:

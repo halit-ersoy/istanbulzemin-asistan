@@ -127,6 +127,8 @@ def _normalize_draft_model_choice(raw: Any) -> str:
     val = str(raw or "").strip()
     if not val or val.lower() == "auto":
         return ""
+    if val.startswith(("shared:", "api:")):
+        return val
     if val == "@cloud":
         return "@cloud"
     if val.lower().startswith("cloud:"):
@@ -392,6 +394,18 @@ class MailAssistantService:
         ).fetchone()
         return _normalize_draft_model_choice(row["default_draft_model"] if row else "")
 
+    def _validate_draft_model(self, value: Any) -> str:
+        choice = _normalize_draft_model_choice(value)
+        if choice.startswith("local:"):
+            raise ValueError("E-posta yanıtları için bulut veya paylaşılan bir model seçin.")
+        if choice.startswith("api:"):
+            self.engine.provider.validate_api_model(choice)
+        if choice.startswith("shared:") and not any(
+            item["choice"] == choice for item in self.engine.shared_models.list_models()
+        ):
+            raise ValueError("Paylaşılan e-posta modeli bulunamadı.")
+        return choice
+
     def set_draft_model_preference(
         self,
         owner_user_id: str,
@@ -400,7 +414,7 @@ class MailAssistantService:
         account_id: Optional[str] = None,
         apply_to_accounts: bool = True,
     ) -> dict[str, Any]:
-        norm_model = _normalize_draft_model_choice(draft_model)
+        norm_model = self._validate_draft_model(draft_model)
         now = _now_iso()
         updated_accounts = 0
 
@@ -575,7 +589,7 @@ class MailAssistantService:
                     new_cfg[key] = str(val).strip()
 
         if "draft_model" in payload and payload["draft_model"] is not None:
-            norm_dm = _normalize_draft_model_choice(payload["draft_model"])
+            norm_dm = self._validate_draft_model(payload["draft_model"])
             if norm_dm:
                 new_cfg["draft_model"] = norm_dm
             else:
@@ -851,7 +865,7 @@ class MailAssistantService:
                 "automation_mode": eff_mode,
                 "sync_limit": max(20, min(5000, int(sync_limit or 500))),
                 "poll_interval_sec": max(30, min(3600, int(poll_interval_sec or 120))),
-                "draft_model": _normalize_draft_model_choice(draft_model),
+                "draft_model": self._validate_draft_model(draft_model),
                 "client_id": cid,
                 "client_secret": csec,
                 "code_verifier": code_verifier,
@@ -1766,15 +1780,12 @@ class MailAssistantService:
         must_stay_local = bool(force_local and not allow_cloud_conf)
         pref = _normalize_draft_model_choice(preferred_model)
 
-        cloud_ready = False
-        try:
-            cloud_ready = bool(provider.cloud_readiness().get("ready"))
-        except Exception:
-            cloud_ready = False
-
         def _call_cloud(target_cloud: Optional[str] = None) -> tuple[Optional[str], str]:
             cloud_fn = provider.call_gemini_api
-            label = target_cloud or str(getattr(provider, "gemini_model", "gemini"))
+            api_choice = target_cloud or getattr(provider, "default_api_model", "")
+            label = provider.cloud_model_label(api_choice) if api_choice.startswith("api:") else (
+                target_cloud or str(getattr(provider, "gemini_model", "gemini"))
+            )
             try:
                 sig = inspect.signature(cloud_fn)
                 params = sig.parameters
@@ -1787,85 +1798,27 @@ class MailAssistantService:
                 out_txt = cloud_fn(prompt)
             return out_txt, label
 
-        def _call_local(target_local: Optional[str] = None) -> tuple[Optional[str], str]:
-            local_fn = provider.call_ollama_api
-            default_local = str(getattr(provider, "ollama_model", "local_llm") or "local_llm")
-            use_name = str(target_local or "").strip() or default_local
+        if pref.startswith("shared:"):
+            selected = next((item for item in self.engine.shared_models.list_models() if item["choice"] == pref), None)
+            if selected and selected["online"]:
+                out = provider.call_ollama_api(prompt, model=pref, think_override=False)
+                if out:
+                    return out, selected["label"], "shared_model"
+            return None, pref, "offline_fallback"
 
-            def _run_one(m_name: Optional[str]) -> Optional[str]:
-                try:
-                    sig = inspect.signature(local_fn)
-                    params = sig.parameters
-                    accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-                    kw: dict[str, Any] = {}
-                    if "think_override" in params or accepts_kw:
-                        kw["think_override"] = False
-                    if m_name and ("model" in params or accepts_kw):
-                        kw["model"] = m_name
-                    return local_fn(prompt, **kw)
-                except TypeError:
-                    return local_fn(prompt)
-
-            try:
-                out_txt = _run_one(target_local)
-                if out_txt and out_txt.strip():
-                    return out_txt, use_name
-            except Exception:
-                pass
-
-            if target_local and target_local != default_local:
-                try:
-                    out_txt = _run_one(None)
-                    if out_txt and out_txt.strip():
-                        return out_txt, default_local
-                except Exception:
-                    pass
-            return None, use_name
-
-        # 1) Kullanıcı açıkça yerel bir model seçtiyse ASLA buluta çıkma
-        if pref.startswith("local:"):
-            local_name = pref.split(":", 1)[1].strip()
-            out, used_name = _call_local(local_name)
-            if out and out.strip():
-                return out, used_name, "local_ollama"
-            return None, used_name or local_name, "offline_fallback"
-
-        # 2) Kullanıcı bulut modelini seçtiyse gizlilik politikası izin verdiği sürece bulutu dene
-        if pref == "@cloud" or pref.startswith("cloud:"):
-            target_cloud = pref.split(":", 1)[1].strip() if pref.startswith("cloud:") else None
-            if not must_stay_local:
-                try:
-                    out, label = _call_cloud(target_cloud)
-                    if out and out.strip():
-                        return out, label, "cloud_gemini"
-                except Exception:
-                    pass
-            out, used_name = _call_local(None)
-            if out and out.strip():
-                return out, used_name, "local_ollama"
+        if must_stay_local or (pref.startswith("local:") and not allow_cloud_conf):
             return None, "", "offline_fallback"
-
-        # 3) Otomatik seçim
-        if not must_stay_local and cloud_ready:
-            try:
-                out, label = _call_cloud(None)
-                if out and out.strip():
-                    return out, label, "cloud_gemini"
-            except Exception:
-                pass
-
-        out, used_name = _call_local(None)
-        if out and out.strip():
-            return out, used_name, "local_ollama"
-
-        if not must_stay_local and not cloud_ready:
-            try:
-                out, label = _call_cloud(None)
-                if out and out.strip():
-                    return out, label, "cloud_gemini"
-            except Exception:
-                pass
-
+        target_cloud = getattr(provider, "default_api_model", "") or None
+        if pref.startswith("api:"):
+            target_cloud = pref
+        elif pref.startswith("cloud:"):
+            target_cloud = pref.split(":", 1)[1].strip()
+        try:
+            out, label = _call_cloud(target_cloud)
+            if out and out.strip():
+                return out, label, "cloud_api" if (target_cloud or "").startswith("api:") else "cloud_gemini"
+        except Exception:
+            pass
         return None, "", "offline_fallback"
 
     def _record_triage(self, message_id: int, status: str, reason: str, needs_reply=None) -> dict[str, Any]:
@@ -2002,7 +1955,7 @@ class MailAssistantService:
 
         eff_pref = ""
         if draft_model is not None and str(draft_model).strip():
-            eff_pref = _normalize_draft_model_choice(draft_model)
+            eff_pref = self._validate_draft_model(draft_model)
         elif str(acct_cfg.get("draft_model") or "").strip():
             eff_pref = _normalize_draft_model_choice(acct_cfg.get("draft_model"))
         else:
@@ -2056,7 +2009,7 @@ class MailAssistantService:
 
         if not isinstance(parsed, dict) or type(parsed.get("needs_reply")) is not bool:
             return self._record_triage(
-                int(message_id), "model_unavailable", "Modelden kullanılabilir karar alınamadı. Yeniden tarama bekleniyor.",
+                int(message_id), "model_unavailable", "Yanıt modeli kullanılamadı. Model ayarlarını kontrol edin. Hassas iletiler için bağlı paylaşılan bir model seçin.",
             )
         else:
             try:
@@ -2073,15 +2026,8 @@ class MailAssistantService:
             }
             if decision["urgency"] not in {"low", "normal", "high"}:
                 decision["urgency"] = "normal"
-            if (
-                has_confidential
-                and provider_used == "local_ollama"
-                and (eff_pref == "@cloud" or eff_pref.startswith("cloud:"))
-            ):
-                decision["reason"] = (
-                    decision["reason"]
-                    + " (Gizli belge tespit edildiği için güvenlik politikası gereği yerel modelle üretildi.)"
-                )
+            if has_confidential and provider_used == "shared_model":
+                decision["reason"] += " (Gizli belge, seçili paylaşılan modelle işlendi.)"
 
         if decision["needs_reply"]:
             reply = normalize_turkish(decision["reply_body"].lower())

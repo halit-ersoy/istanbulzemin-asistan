@@ -355,8 +355,8 @@ def test_main_entrypoint_has_unrestricted_permissions(tmp_path: Path, monkeypatc
         vm.close()
 
     main_src = Path("main.py").read_text(encoding="utf-8")
-    assert 'ISTANBULZEMIN_ALLOW_CLOUD", "1"' in main_src
-    assert 'ISTANBULZEMIN_ALLOW_CLOUD_CONFIDENTIAL", "1"' in main_src
+    assert "allow_cloud_for_internal=True" in main_src
+    assert "allow_cloud_for_confidential=True" in main_src
     assert 'ISTANBULZEMIN_UNRESTRICTED_PATHS", "1"' in main_src
 
 
@@ -490,117 +490,19 @@ wb.save(out)
         wb.close()
 
 
-def test_local_model_listing_and_switching_with_thinking_toggle(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("ISTANBULZEMIN_OLLAMA_THINK", "0")
-    archive = tmp_path / "archive"
-    archive.mkdir()
-    main_vm = MainViewModel(
-        allowed_roots=[archive],
-        db_path=tmp_path / "models_test.db",
-        allow_cloud_for_internal=True,
-        allow_cloud_for_confidential=True,
-    )
+def test_chat_model_picker_excludes_server_local_models(tmp_path: Path):
+    main_vm = MainViewModel(allowed_roots=[tmp_path], db_path=tmp_path / "model_picker.db")
     try:
-        fake_tags = [
-            {
-                "name": "qwen3:4b-instruct",
-                "size": 2497293803,
-                "details": {"parameter_size": "4.0B", "quantization_level": "Q4_K_M", "family": "qwen3"},
-                "capabilities": ["tools", "thinking", "completion"],
-            },
-            {
-                "name": "qwen3:8b",
-                "size": 5225388164,
-                "details": {"parameter_size": "8.2B", "quantization_level": "Q4_K_M", "family": "qwen3"},
-                "capabilities": ["completion", "tools", "thinking"],
-            },
-            {
-                "name": "embeddinggemma:latest",
-                "size": 621875917,
-                "details": {"parameter_size": "307M"},
-                "capabilities": ["embedding"],
-            },
-            {
-                "name": "qwen3:32b-cloud",
-                "size": 1000,
-                "capabilities": ["completion"],
-            },
-        ]
-        main_vm.engine.ollama._fetch_tags = lambda timeout=2.5: fake_tags
-        main_vm.engine.ollama.is_available = lambda: True
-
-        app = create_app(main_vm)
-        client = TestClient(app)
-
-        # HTML ve statik varlıklar yeni model/düşünme kontrollerini içermeli
+        client = TestClient(create_app(main_vm))
         html = client.get("/").text
         assert 'id="local-model-select"' in html
-        assert 'id="think-toggle"' not in html
+        assert 'value="@cloud"' in html
         assert 'id="query-mode"' not in html
-        assert ".think-switch" in client.get("/static/dashboard.css").text
         assert "/api/assistant/stream" in client.get("/static/dashboard.js").text
-
-        # GET /api/models/local embedding ve cloud modellerini filtrelemeli
-        res_get = client.get("/api/models/local")
-        assert res_get.status_code == 200
-        data_get = res_get.json()
-        names = [m["name"] for m in data_get["models"]]
-        assert "qwen3:4b-instruct" in names
-        assert "qwen3:8b" in names
-        assert "embeddinggemma:latest" not in names
-        assert "qwen3:32b-cloud" not in names
-        assert data_get["think_enabled"] is False
-
-        # POST /api/models/local modeli ve düşünme modunu çalışma zamanında değiştirmeli
-        res_post = client.post("/api/models/local", json={"model": "qwen3:4b-instruct", "think_enabled": True})
-        assert res_post.status_code == 200
-        body = res_post.json()
-        assert body["active_model"] == "qwen3:4b-instruct"
-        assert body["think_enabled"] is True
-        assert main_vm.engine.provider.ollama_model == "qwen3:4b-instruct"
-        # Derin analiz modeli sohbet modeli değişikliğinden etkilenmemelidir
-        assert main_vm.engine.ollama.llm_model == "qwen3.5:4b"
-
-        # Runtime çözümü think_enabled=True ile ölçeklenmeli
-        resolved_m, allow_think, num_ctx, num_predict, _, _ = main_vm.engine.provider._resolve_ollama_runtime()
-        assert resolved_m == "qwen3:4b-instruct"
-        assert allow_think is True
-        assert num_ctx >= 16384
-        assert num_predict == 8192
-
-        # Bulut modeli yerel ayara kabul edilmemeli
-        bad = client.post("/api/models/local", json={"model": "qwen3:32b-cloud"})
-        assert bad.status_code == 422
-
-        # İstek bazında local_model ve think_mode akışa iletilmeli
-        captured: list[dict] = []
-
-        def fake_stream(prompt, **kwargs):
-            captured.append(kwargs)
-            yield {"type": "meta", "model": kwargs.get("model", "qwen3:8b"), "num_ctx": 16384, "think": kwargs.get("think_override")}
-            if kwargs.get("think_override"):
-                yield {"type": "thinking", "delta": "Adım adım kontrol ediyorum."}
-            yield {"type": "token", "delta": "Hazır yanıt."}
-
-        main_vm.engine.provider.stream_ollama_api = fake_stream
-        stream_res = client.post(
-            "/api/assistant/stream",
-            json={
-                "question": "Kısa test yanıtı ver",
-                "prefer_cloud": False,
-                "allow_web_search": False,
-                "allow_archive_search": False,
-                "local_model": "qwen3:8b",
-                "think_mode": False,
-            },
-        )
-        assert stream_res.status_code == 200
-        assert captured[0]["model"] == "qwen3:8b"
-        assert captured[0]["think_override"] is False
-        events = [json.loads(line) for line in stream_res.text.splitlines() if line.strip()]
-        meta_ev = next(e for e in events if e.get("type") == "meta")
-        assert meta_ev["model"] == "qwen3:8b"
-        assert meta_ev["think"] is False
+        assert "models" not in client.get("/api/workspace/models").json()
+        assert client.post("/api/assistant/stream", json={
+            "question": "Kısa test yanıtı ver", "local_model": "qwen3:8b",
+        }).status_code == 422
     finally:
         main_vm.close()
 
@@ -619,55 +521,7 @@ def test_thinking_loop_guard_repeat_penalty_and_recovery(tmp_path: Path, monkeyp
     assert opts_fast["repeat_penalty"] >= 1.05
     assert opts_fast["temperature"] <= 0.2
 
-    # 2. stream_ollama_api düşünme sürecine müdahale etmemeli; nihai yanıta kadar akışı kesmemeli
-    provider = ProviderModel(SecurityPolicy(allow_cloud_for_internal=False))
-    repeated_sentence = (
-        "Ancak, arşivdeki Excel dosyası sadece örnekler içeriyor ve gerçek borç tutarı yok. "
-        "Bu durumda, kullanıcıya mevcut verilerden yola çıkarak bir hesaplama yapmam gerekebilir.\n"
-    )
-
-    class _FakeThinkThenAnswerStream:
-        status_code = 200
-        def __init__(self, url, json=None, **kwargs):
-            self.sent_json = json
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def iter_lines(self):
-            for _ in range(8):
-                yield json.dumps({"thinking": repeated_sentence, "done": False})
-            yield json.dumps({"response": "Nihai yanıt üretildi.", "done": True})
-
-    captured_payloads: list[dict] = []
-
-    def _fake_stream(method, url, json=None, **kwargs):
-        captured_payloads.append(json or {})
-        return _FakeThinkThenAnswerStream(url, json=json, **kwargs)
-
-    monkeypatch.setattr("httpx.stream", _fake_stream)
-    events = list(provider.stream_ollama_api("Test sorusu", think_override=True))
-    assert captured_payloads[0]["options"]["repeat_penalty"] >= 1.1
-    assert not any(ev.get("type") == "loop_detected" for ev in events)
-    assert any("Nihai yanıt üretildi." in ev.get("delta", "") for ev in events if ev.get("type") == "token")
-
-    # 2b. Yanıt (token) kanalındaki tekrar döngüsü hâlâ korunmalı
-    class _FakeTokenLoopStream:
-        status_code = 200
-        def __init__(self, url, json=None, **kwargs):
-            self.sent_json = json
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def iter_lines(self):
-            for _ in range(10):
-                yield json.dumps({"response": repeated_sentence, "done": False})
-            yield json.dumps({"response": "Son token", "done": True})
-
-    monkeypatch.setattr("httpx.stream", lambda method, url, json=None, **kwargs: _FakeTokenLoopStream(url, json=json, **kwargs))
-    token_loop_events = list(provider.stream_ollama_api("Test sorusu", think_override=False))
-    assert any(ev.get("type") == "loop_detected" and ev.get("channel") == "token" for ev in token_loop_events)
+    repeated_sentence = "Arşivde gerçek borç kaydı bulunamadı. "
 
     # 3. GeneralAssistantService düşünme modunu zorla kapatmamalı; adım başlığı ve eksik veri korumasını sürdürmeli
     archive = tmp_path / "archive"

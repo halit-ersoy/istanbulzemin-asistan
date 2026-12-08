@@ -107,7 +107,7 @@ def test_exp1_toc_unpaid_allcaps_and_heading_only_all_reach_model(tmp_path: Path
                 ],
             }
 
-        e.ollama.generate_structured_json = MagicMock(side_effect=_mock_llm)
+        e.deep_model.generate_structured_json = MagicMock(side_effect=_mock_llm)
         stats = e.deep_index_service.process_pending_jobs(batch_size=30, allow_grouped=False)
         assert stats["failed_count"] == 0
         assert stats["llm_processed_sections"] == 3
@@ -176,7 +176,7 @@ def test_exp2_empty_vs_numeric_only_vs_ocr_failure_coverage(tmp_path: Path):
                 "facts": [],
             }
 
-        e.ollama.generate_structured_json = MagicMock(side_effect=_mock)
+        e.deep_model.generate_structured_json = MagicMock(side_effect=_mock)
         stats = e.deep_index_service.process_pending_jobs(batch_size=30, allow_grouped=False)
         assert stats["failed_count"] == 0
         assert stats["empty_verified_sections"] == 1
@@ -227,7 +227,7 @@ def test_exp3_date_plus_unpaid_status_retry_and_partial_preservation(tmp_path: P
                 "facts": [],
             }
 
-        e.ollama.generate_structured_json = MagicMock(side_effect=_bad_then_bad_dates)
+        e.deep_model.generate_structured_json = MagicMock(side_effect=_bad_then_bad_dates)
         stats = e.deep_index_service.process_pending_jobs(batch_size=10, allow_grouped=False)
         assert stats["failed_count"] == 0
         assert stats["partial_sections"] == 1
@@ -323,7 +323,7 @@ def test_exp4_grouped_attribution_and_missing_duplicate_id_recovery(tmp_path: Pa
                 ],
             }
 
-        e.ollama.generate_structured_json = MagicMock(side_effect=_grouped_with_contamination)
+        e.deep_model.generate_structured_json = MagicMock(side_effect=_grouped_with_contamination)
         stats = e.deep_index_service.process_pending_jobs(batch_size=10, allow_grouped=True)
         assert stats["failed_count"] == 0
         assert stats["retries_count"] >= 1
@@ -390,7 +390,7 @@ def test_exp5_long_document_tail_finding_never_silently_truncated(tmp_path: Path
                 "facts": [],
             }
 
-        e.ollama.generate_structured_json = MagicMock(side_effect=_seg_mock)
+        e.deep_model.generate_structured_json = MagicMock(side_effect=_seg_mock)
         stats = e.deep_index_service.process_pending_jobs(batch_size=10, allow_grouped=False)
         assert stats["failed_count"] == 0
         fact = e.catalog._conn.execute("SELECT fact_value, char_start, char_end FROM extracted_facts").fetchone()
@@ -408,13 +408,12 @@ def test_exp6_chat_model_decoupled_stop_resume_and_idempotency(tmp_path: Path, m
     vm = MainViewModel(allowed_roots=[arch], db_path=tmp_path / "exp6.db")
     try:
         vm.scan_vm.run_archive_scan([arch])
-        default_deep = vm.jobs_vm.get_model_settings()["active_model"]
-        assert default_deep == "qwen3.5:4b"
-
-        # Changing chat model must NOT alter deep analysis model
-        vm.engine.provider.ollama_model = "gemma3:12b"
-        assert vm.jobs_vm.get_model_settings()["active_model"] == "qwen3.5:4b"
-        assert vm.engine.ollama.llm_model == "qwen3.5:4b"
+        assert vm.jobs_vm.get_model_settings()["active_model"] == ""
+        shared = vm.engine.shared_models.register("Analiz PC", "qwen3.5:4b")
+        vm.engine.shared_models.poll(shared["id"], shared["token"], "qwen3.5:4b")
+        choice = "shared:" + shared["id"]
+        vm.jobs_vm.update_model_settings(model=choice)
+        assert vm.jobs_vm.get_model_settings()["active_model"] == choice
 
         calls = {"n": 0}
 
@@ -435,7 +434,7 @@ def test_exp6_chat_model_decoupled_stop_resume_and_idempotency(tmp_path: Path, m
                 return {"summary": "Süre 30 gün.", "key_concepts": [], "key_amounts": [], "key_dates": ["30 gün"], "facts": []}
             return {"summary": "Bedel 45.000 TL.", "key_concepts": [], "key_amounts": ["45.000 TL"], "key_dates": [], "facts": []}
 
-        vm.engine.ollama.generate_structured_json = MagicMock(side_effect=_pause_on_second)
+        vm.engine.deep_model.generate_structured_json = MagicMock(side_effect=_pause_on_second)
         r1 = vm.engine.deep_index_service.process_pending_jobs(batch_size=10, allow_grouped=False)
         assert r1["blocked_reason"]
         assert r1["succeeded_count"] == 1
@@ -467,10 +466,6 @@ def test_exp7_cli_check_utf8_on_windows():
         capture_output=True,
         timeout=30,
     )
-    assert proc.returncode in (0, 1), proc.stderr.decode("utf-8", errors="replace")
-    parsed = json.loads(proc.stdout.decode("utf-8"))
-    assert parsed["runtime_profile"]["profile_name"] == "pilot_eg2"
-    assert parsed["readiness"]["model"] == "qwen3.5:4b"
-    assert "ready" in parsed["readiness"]
-    expected_code = 0 if parsed["readiness"]["ready"] else 1
-    assert proc.returncode == expected_code
+    assert proc.returncode == 1
+    assert "paylaşılan modeli" in proc.stderr.decode("utf-8")
+    assert not proc.stdout

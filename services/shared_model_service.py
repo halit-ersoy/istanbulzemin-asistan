@@ -32,6 +32,8 @@ class _Job:
     prompt: str
     deadline: float
     think: bool
+    json_schema: dict[str, Any] | None = None
+    min_predict: int = 0
     claimed: bool = False
     finished: bool = False
     size: int = 0
@@ -158,7 +160,7 @@ class SharedModelService:
             self._seen.pop(share_id, None)
             job = self._jobs.get(share_id)
             if job and not job.finished:
-                job.events.append({"type": "error", "message": "Paylaşılan modelin bağlantısı kaldırıldı."})
+                job.events.append({"type": "error", "message": "Paylaşılan modelin bağlantısı kaldırıldı.", "unavailable": True})
                 job.finished = True
             self._changed.notify_all()
 
@@ -180,7 +182,10 @@ class SharedModelService:
             if not job or job.claimed or job.finished or job.deadline <= time.monotonic():
                 return None
             job.claimed = True
-            return {"id": job.id, "prompt": job.prompt, "think": job.think}
+            payload = {"id": job.id, "prompt": job.prompt, "think": job.think}
+            if job.json_schema is not None:
+                payload.update(json_schema=job.json_schema, min_predict=job.min_predict)
+            return payload
 
     def publish(self, share_id: str, token: str, job_id: str, events: list[dict[str, Any]], finished: bool):
         with self._changed:
@@ -206,13 +211,13 @@ class SharedModelService:
             self._changed.notify_all()
             return True
 
-    def stream(self, choice, prompt, *, think=False, cancel_event=None, deadline=None):
+    def stream(self, choice, prompt, *, think=False, cancel_event=None, deadline=None, json_schema=None, min_predict=0):
         share_id = choice.removeprefix(MODEL_PREFIX)
         now = time.monotonic()
         if len(prompt) > MAX_PROMPT_CHARS:
             yield {"type": "error", "message": "İstem paylaşılan modelin boyut sınırını aşıyor."}
             return
-        job = _Job(uuid.uuid4().hex, prompt, min(deadline or now + 180, now + 180), bool(think))
+        job = _Job(uuid.uuid4().hex, prompt, min(deadline or now + 180, now + 180), bool(think), json_schema, min_predict)
         with self._changed:
             if now - self._seen.get(share_id, float("-inf")) > HEARTBEAT_SECONDS:
                 failure = "Paylaşılan model çevrimdışı. Bilgisayardaki bağlantıyı açın veya başka model seçin."
@@ -222,7 +227,7 @@ class SharedModelService:
                 failure = None
                 self._jobs[share_id] = job
         if failure:
-            yield {"type": "error", "message": failure}
+            yield {"type": "error", "message": failure, "unavailable": True}
             return
         try:
             while True:
@@ -236,6 +241,8 @@ class SharedModelService:
                         event = job.events.popleft()
                     elif job.finished:
                         return
+                    elif time.monotonic() - self._seen.get(share_id, float("-inf")) > HEARTBEAT_SECONDS:
+                        event = {"type": "error", "message": "Paylaşılan model bağlantısı kesildi.", "unavailable": True}
                     else:
                         self._changed.wait(timeout=0.4)
                         continue

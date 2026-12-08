@@ -158,9 +158,12 @@ class DeepIndexService:
         ollama: Optional[OllamaModel] = None,
         profile_service: Optional[DocumentProfileService] = None,
         enable_grouped_batching: bool = False,
+        *,
+        generation_model: Optional[object] = None,
     ) -> None:
         self.catalog = catalog
         self.ollama = ollama or OllamaModel()
+        self.model = generation_model if generation_model is not None else self.ollama
         self.profile_service = profile_service or DocumentProfileService(catalog=catalog)
         self.enable_grouped_batching: bool = bool(enable_grouped_batching)
         self.should_stop: Callable[[], bool] = lambda: False
@@ -227,12 +230,12 @@ class DeepIndexService:
                 pass
 
     def _resolve_model_digest_cached(self) -> str:
-        digest = getattr(self.ollama, "expected_model_digest", None) or getattr(self.ollama, "_cached_live_digest", None)
+        digest = getattr(self.model, "expected_model_digest", None) or getattr(self.model, "_cached_live_digest", None)
         if digest:
             return str(digest).strip()
-        if hasattr(self.ollama, "get_model_digest"):
+        if hasattr(self.model, "get_model_digest"):
             try:
-                live = self.ollama.get_model_digest(getattr(self.ollama, "llm_model", None))
+                live = self.model.get_model_digest(getattr(self.model, "llm_model", None))
                 if live:
                     return str(live).strip()
             except Exception:
@@ -247,7 +250,9 @@ class DeepIndexService:
         fallback_data: Optional[dict[str, Any]] = None,
         min_predict: int = 0,
     ) -> dict[str, Any]:
-        fn = self.ollama.generate_structured_json
+        fn = getattr(self.model, "generate_structured_json", None)
+        if not callable(fn):
+            raise LocalModelUnavailable("Derin analiz için bağlı bir paylaşılan model seçin.")
         kwargs: dict[str, Any] = {
             "prompt": prompt,
             "json_schema": json_schema,
@@ -286,13 +291,13 @@ class DeepIndexService:
             "FROM processing_jobs j JOIN index_versions v ON v.id=j.index_version_id WHERE j.id=?",
             (job_id,),
         ).fetchone()
-        model_name = str(getattr(self.ollama, "llm_model", "") or (version[0] if version else "unknown"))
+        model_name = str(getattr(self.model, "llm_model", "") or (version[0] if version else "unknown"))
         eff_vid = doc_version_id if doc_version_id is not None else (int(version[1]) if version else None)
         eff_idx_id = index_version_id if index_version_id is not None else (int(version[2]) if version else None)
         eff_sec_id = section_db_id if section_db_id is not None else (version[3] if version else None)
         eff_digest = (model_digest or "").strip() or self._resolve_model_digest_cached() or None
-        deep_think = int(bool(getattr(self.ollama, "deep_think_enabled", False)))
-        metrics = getattr(self.ollama, "last_generation_metrics", None)
+        deep_think = int(bool(getattr(self.model, "deep_think_enabled", False)))
+        metrics = getattr(self.model, "last_generation_metrics", None)
         if not isinstance(metrics, dict):
             metrics = {}
         cur = self.catalog._conn.execute(
@@ -698,16 +703,16 @@ class DeepIndexService:
         Önceki sürüme ait geçerli bölüm/belge kartları ve işlem geçmişi KORUNUR;
         yeni sürüm altında eksik taslak kartlar ve bekleyen görevler oluşturulur.
         """
-        deep_think = bool(getattr(self.ollama, "deep_think_enabled", False))
+        deep_think = bool(getattr(self.model, "deep_think_enabled", False))
         identity = (
-            f"{self.ollama.llm_model}@{model_digest}"
+            f"{self.model.llm_model}@{model_digest}"
             f"|{PROMPT_TEMPLATE_VERSION}|{SCHEMA_VERSION}|think={int(deep_think)}"
         )
         tag = "phase3-" + hashlib.sha256(identity.encode()).hexdigest()[:24]
         with self.catalog.atomic():
             index_id = self.catalog.ensure_default_index_version(
                 version_tag=tag,
-                llm_model=f"{self.ollama.llm_model}@{model_digest}",
+                llm_model=f"{self.model.llm_model}@{model_digest}",
                 prompt_template_version=PROMPT_TEMPLATE_VERSION,
             )
             cur = self.catalog._conn.cursor()
@@ -748,7 +753,7 @@ class DeepIndexService:
                 """,
                 (
                     index_id,
-                    self.ollama.llm_model,
+                    self.model.llm_model,
                     model_digest,
                     PROMPT_TEMPLATE_VERSION,
                     SCHEMA_VERSION,
@@ -788,7 +793,7 @@ class DeepIndexService:
                 """,
                 (
                     index_id,
-                    self.ollama.llm_model,
+                    self.model.llm_model,
                     model_digest,
                     PROMPT_TEMPLATE_VERSION,
                     SCHEMA_VERSION,
@@ -851,14 +856,14 @@ class DeepIndexService:
         model_digest: Optional[str] = None,
     ) -> dict[str, Any]:
         """Yazma yapmadan yeni model/istem sürümünün etkisini önizler."""
-        eff_model = (target_model or self.ollama.llm_model or "").strip()
+        eff_model = (target_model or self.model.llm_model or "").strip()
         eff_digest = (model_digest if model_digest is not None else self._resolve_model_digest_cached()) or ""
         return self.catalog.preview_model_transition(
             target_model=eff_model,
             model_digest=eff_digest,
             prompt_version=PROMPT_TEMPLATE_VERSION,
             schema_version=SCHEMA_VERSION,
-            deep_think_enabled=bool(getattr(self.ollama, "deep_think_enabled", False)),
+            deep_think_enabled=bool(getattr(self.model, "deep_think_enabled", False)),
         )
 
     @staticmethod
@@ -1150,9 +1155,9 @@ class DeepIndexService:
             "page_end": int(sec_row["page_end"] or 0),
             "char_start": int(sec_row["char_start"] or 0),
             "char_end": int(sec_row["char_end"] or 0),
-            "llm_model": str(getattr(self.ollama, "llm_model", "") or ""),
+            "llm_model": str(getattr(self.model, "llm_model", "") or ""),
             "model_digest": model_digest,
-            "deep_think_enabled": bool(getattr(self.ollama, "deep_think_enabled", False)),
+            "deep_think_enabled": bool(getattr(self.model, "deep_think_enabled", False)),
             "cell_refs": cell_refs,
             "content": content,
         }
@@ -1225,8 +1230,8 @@ class DeepIndexService:
             f"{sec_path} {sec_summary} {' '.join(str(x) for x in key_concepts_list)}"
         )
         cur = self.catalog._conn.cursor()
-        model_name = str(getattr(self.ollama, "llm_model", "") or "")
-        deep_think = int(bool(getattr(self.ollama, "deep_think_enabled", False)))
+        model_name = str(getattr(self.model, "llm_model", "") or "")
+        deep_think = int(bool(getattr(self.model, "deep_think_enabled", False)))
 
         with self.catalog.atomic():
             cur.execute(
@@ -1871,8 +1876,8 @@ class DeepIndexService:
         use_grouped = self.enable_grouped_batching if allow_grouped is None else bool(allow_grouped)
 
         stop_ctx = (
-            self.ollama.bind_stop_check(self.should_stop)
-            if hasattr(self.ollama, "bind_stop_check")
+            self.model.bind_stop_check(self.should_stop)
+            if hasattr(self.model, "bind_stop_check")
             else nullcontext()
         )
         with stop_ctx:
@@ -1980,8 +1985,8 @@ class DeepIndexService:
                     )
 
                 stream_ctx = (
-                    self.ollama.bind_stream_progress(_forward_stream_progress)
-                    if hasattr(self.ollama, "bind_stream_progress")
+                    self.model.bind_stream_progress(_forward_stream_progress)
+                    if hasattr(self.model, "bind_stream_progress")
                     else nullcontext()
                 )
                 try:
@@ -2143,8 +2148,8 @@ class DeepIndexService:
         non_empty_cards = [c for c in cards if c["analysis_state"] != "empty_verified"]
         partial_cards_count = sum(1 for c in cards if c["analysis_state"] == "partial")
         model_digest = self._resolve_model_digest_cached()
-        model_name = str(getattr(self.ollama, "llm_model", "") or "")
-        deep_think = int(bool(getattr(self.ollama, "deep_think_enabled", False)))
+        model_name = str(getattr(self.model, "llm_model", "") or "")
+        deep_think = int(bool(getattr(self.model, "deep_think_enabled", False)))
 
         if not non_empty_cards and failed_sec_count == 0:
             doc_summary = "Boş kaynak belge (çıkarılan metin veya hücre verisi yok)."

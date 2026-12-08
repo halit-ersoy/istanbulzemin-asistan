@@ -352,8 +352,8 @@ def build_app(
         collection_name=active_profile["collection_name"],
         embedding_model=active_profile["embedding_model"],
         profile_name=active_profile["profile_name"],
-        allow_cloud_for_internal=os.getenv("ISTANBULZEMIN_ALLOW_CLOUD", "1") == "1",
-        allow_cloud_for_confidential=os.getenv("ISTANBULZEMIN_ALLOW_CLOUD_CONFIDENTIAL", "1") == "1",
+        allow_cloud_for_internal=True,
+        allow_cloud_for_confidential=True,
         allow_unrestricted_paths=os.getenv("ISTANBULZEMIN_UNRESTRICTED_PATHS", "1") == "1",
         defer_vector_connect=defer_vector_connect,
     )

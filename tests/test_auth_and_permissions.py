@@ -120,7 +120,6 @@ def test_default_admin_seeded_and_anonymous_restrictions(tmp_path: Path) -> None
         for path, body in [
             ("/api/query", {"question": "test"}),
             ("/api/export/pdf", {"title": "Test", "markdown_text": "İçerik"}),
-            ("/api/models/local", {"model": "qwen3:8b"}),
             ("/api/system/graceful-stop", {}),
         ]:
             r = anon_client.post(path, json=body)

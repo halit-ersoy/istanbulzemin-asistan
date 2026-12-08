@@ -211,6 +211,12 @@ def _seed_doc(
     return int(vm.engine.catalog.upsert_document(rec, chunks=[chunk], cells=[]))
 
 
+def _paired_mail_model(vm, name="qwen3:8b"):
+    item = vm.engine.shared_models.register("E-posta test bilgisayarı", name)
+    vm.engine.shared_models.poll(item["id"], item["token"], name)
+    return "shared:" + item["id"]
+
+
 def test_parse_raw_email_turkish_html_attachments_and_noreply() -> None:
     raw_html_only = _make_raw_mime(
         sender="Ahmet Yılmaz <ahmet@firma.com>",
@@ -558,6 +564,10 @@ def test_mail_history_vectorization_rag_confidentiality_and_approval_flow(tmp_pa
 
         # Gizli belge eşleşen Kartal maili Bulut Gemini'ye ASLA gitmemeli, yerel Ollama'da işlenmeli!
         assert all("KARTAL_OZEL_GIZLI_TEKLIF" not in p for p in cloud_calls)
+        assert local_calls == []
+        item = by_subj["Kartal Fore Kazık Taşıma Gücü ve Gizli Maliyet"]
+        assert item["triage_status"] == "model_unavailable"
+        svc.evaluate_and_draft_message(acc["id"], item["id"], "user_zeynep", draft_model=_paired_mail_model(vm))
         assert len(local_calls) == 1
         assert "KARTAL_OZEL_GIZLI_TEKLIF" in local_calls[0]
 
@@ -648,6 +658,7 @@ def test_auto_reply_full_permission_and_reject_delete_draft(tmp_path: Path) -> N
             }
         )
 
+        svc.set_draft_model_preference("user_auto", _paired_mail_model(vm), account_id=acc["id"])
         res = svc.sync_account_history(acc["id"], "user_auto", process_new=True)
         assert res["process_result"]["auto_sent"] == 1
         assert len(fake_conn.sent_calls) == 1
@@ -777,6 +788,7 @@ def test_mail_api_endpoints_auth_and_per_user_isolation(tmp_path: Path) -> None:
         )
 
         assert c_zeynep.post(f"/api/mail/accounts/{acc['id']}/test").status_code == 200
+        assert c_zeynep.post("/api/mail/model", json={"draft_model": _paired_mail_model(vm)}).status_code == 200
         sync_resp = c_zeynep.post(f"/api/mail/accounts/{acc['id']}/sync", json={"process_new": True})
         assert sync_resp.status_code == 200
         assert sync_resp.json()["synced_count"] == 1
@@ -1102,23 +1114,26 @@ def test_draft_model_selection_persistence_and_confidentiality_override(tmp_path
         assert r1.json()["draft"]["model_used"] == "gemini-2.5-pro"
         assert r1.json()["draft"]["provider_used"] == "cloud_gemini"
 
-        # 2) Aynı mail için kullanıcı yerel modeli seçtiğinde bulut ASLA çağrılmamalı
+        # 2) Paylaşılan model seçildiğinde yanıt buluta gitmez.
+        choice = _paired_mail_model(vm, "qwen3:14b")
         cloud_before = len(cloud_calls)
-        r2 = c_zeynep.post(f"/api/mail/messages/{normal_id}/draft", json={"draft_model": "local:qwen3:14b"})
+        r2 = c_zeynep.post(f"/api/mail/messages/{normal_id}/draft", json={"draft_model": choice})
         assert r2.status_code == 200
         assert len(cloud_calls) == cloud_before
-        assert local_calls[-1] == "qwen3:14b"
-        assert r2.json()["draft"]["model_used"] == "qwen3:14b"
-        assert r2.json()["draft"]["provider_used"] == "local_ollama"
+        assert local_calls[-1] == choice
+        assert r2.json()["draft"]["model_used"] == "E-posta test bilgisayarı"
+        assert r2.json()["draft"]["provider_used"] == "shared_model"
 
-        # 3) Gizli (CONFIDENTIAL) belge eşleştiğinde bulut seçili olsa bile YEREL modele kilitlenmeli
+        # 3) Gizli bir ileti, paylaşılan model açıkça seçilene kadar bekler.
         cloud_before_conf = len(cloud_calls)
         r3 = c_zeynep.post(f"/api/mail/messages/{conf_id}/draft", json={"draft_model": "cloud:gemini-2.5-pro"})
         assert r3.status_code == 200
         assert len(cloud_calls) == cloud_before_conf
-        assert len(local_calls) >= 2
-        assert "yerel" in r3.json()["draft"]["reasoning"].lower()
-        assert r3.json()["draft"]["provider_used"] == "local_ollama"
+        assert r3.json()["action"] == "model_unavailable"
+        r4 = c_zeynep.post(f"/api/mail/messages/{conf_id}/draft", json={"draft_model": choice})
+        assert r4.status_code == 200
+        assert "paylaşılan" in r4.json()["draft"]["reasoning"].lower()
+        assert r4.json()["draft"]["provider_used"] == "shared_model"
     finally:
         vm.close()
 
@@ -1180,6 +1195,7 @@ def test_failed_draft_retry_reply_to_sanitization_and_gmail_thread_fallback(tmp_
                 "automation_mode": "draft_approval",
             },
         ).json()
+        assert client.post("/api/mail/model", json={"draft_model": _paired_mail_model(vm)}).status_code == 200
         assert client.post(f"/api/mail/accounts/{acc['id']}/sync", json={"process_new": True}).status_code == 200
 
         drafts = client.get("/api/mail/drafts").json()

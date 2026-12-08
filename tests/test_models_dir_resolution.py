@@ -274,33 +274,9 @@ def test_model_max_context_show_cache_and_auto_expansion_up_to_256k(monkeypatch)
     )
     assert ctx_hf_256k == 262144
 
-    # OllamaModel.generate_structured_json sabit 16384 yerine büyük istemde bağlamı büyütmeli
-    captured_gen: list[dict] = []
-
-    def fake_generate_post(url, json=None, timeout=None, trust_env=None):
-        captured_gen.append(json or {})
-        req = httpx.Request("POST", url)
-        return httpx.Response(200, request=req, json={"done": True, "response": '{"ok": true}'})
-
-    monkeypatch.setattr("httpx.post", fake_generate_post)
-    _mp_setattr(monkeypatch, ollama, "is_available", lambda: True)
-    # Varsayılan qwen3.5:4b modeli 131072 tavanıyla 90k istemde 65536 bağlama büyümeli
-    res_q35 = ollama.generate_structured_json("A" * 90000, {"type": "object"})
-    assert res_q35 == {"ok": True}
-    assert captured_gen[0]["options"]["num_ctx"] == 65536
-
-    _mp_setattr(monkeypatch, ollama, "llm_model", "qwen3:8b")
-    res_q8 = ollama.generate_structured_json("A" * 90000, {"type": "object"})
-    assert res_q8 == {"ok": True}
-    assert captured_gen[1]["options"]["num_ctx"] == 40960
-
-    _mp_setattr(monkeypatch, ollama, "llm_model", "qwen3.6:35b-a3b")
-    res_json = ollama.generate_structured_json("A" * 180000, {"type": "object"})
-    assert res_json == {"ok": True}
-    assert captured_gen[2]["options"]["num_ctx"] >= 65536
 
 
-def test_model_pull_stream_cli_fallback_and_delete_endpoints(tmp_path: Path, monkeypatch):
+def test_local_chat_model_downloads_are_removed_but_sharing_and_voice_remain(tmp_path: Path):
     from fastapi.testclient import TestClient
     from viewmodels.main_viewmodel import MainViewModel
     from views.web_view import create_app
@@ -309,171 +285,16 @@ def test_model_pull_stream_cli_fallback_and_delete_endpoints(tmp_path: Path, mon
     archive.mkdir()
     main_vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "model_mgr.db")
     try:
-        installed: list[dict[str, Any]] = [
-            {
-                "name": "qwen3:8b",
-                "size": 5225388164,
-                "details": {"parameter_size": "8.2B", "quantization_level": "Q4_K_M", "family": "qwen3"},
-                "capabilities": ["completion", "tools"],
-            },
-            {
-                "name": "qwen3:4b-instruct",
-                "size": 2497293803,
-                "details": {"parameter_size": "4.0B", "quantization_level": "Q4_K_M", "family": "qwen3"},
-                "capabilities": ["completion", "tools"],
-            },
-        ]
-        _mp_setattr(monkeypatch, main_vm.engine.ollama, "_fetch_tags", lambda timeout=2.5: list(installed))
-        _mp_setattr(monkeypatch, main_vm.engine.ollama, "is_available", lambda: True)
-
-        app = create_app(main_vm)
-        client = TestClient(app)
-
-        # UI elemanları HTML/CSS/JS içinde mevcut olmalı
+        client = TestClient(create_app(main_vm))
         html = client.get("/").text
         assert 'id="model-manager-dialog"' in html
-        assert 'id="hf-model-input"' in html
-        assert "data-open-model-manager" in html
-        assert ".model-manager-dialog" in client.get("/static/dashboard.css").text
-        js_text = client.get("/static/dashboard.js").text
-        assert "/api/models/local/pull/stream" in js_text
-        assert "/api/models/local/delete" in js_text
-
-        # GET /api/models/local max_context bilgisi içermeli
-        list_res = client.get("/api/models/local")
-        assert list_res.status_code == 200
-        list_data = list_res.json()
-        assert all((m.get("max_context") or 0) >= 65536 for m in list_data["models"])
-
-        # Bulut referansı 422 ile reddedilmeli
-        bad_pull = client.post("/api/models/local/pull/stream", json={"reference": "qwen3:32b-cloud"})
-        assert bad_pull.status_code == 422
-
-        # 1) /api/pull akışlı model indirme doğrulaması
-        seen_pull_payloads: list[dict] = []
-
-        class _FakePullStream:
-            status_code = 200
-
-            def __init__(self, payload):
-                seen_pull_payloads.append(payload)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def iter_lines(self):
-                yield json.dumps({"status": "pulling manifest"})
-                yield json.dumps({"status": "downloading", "completed": 500, "total": 1000})
-                yield json.dumps({"status": "success"})
-
-        def fake_stream_pull(method, url, json=None, **kwargs):
-            installed.append(
-                {
-                    "name": (json or {}).get("model"),
-                    "size": 1000,
-                    "details": {"parameter_size": "35B-A3B", "quantization_level": "Q4_K_M", "family": "qwen35moe"},
-                    "capabilities": ["completion"],
-                }
-            )
-            return _FakePullStream(json or {})
-
-        monkeypatch.setattr("httpx.stream", fake_stream_pull)
-        stream_res = client.post(
-            "/api/models/local/pull/stream",
-            json={"reference": "https://huggingface.co/ggml-org/Qwen3.6-35B-A3B-GGUF:Q4_K_M"},
-        )
-        assert stream_res.status_code == 200
-        assert seen_pull_payloads[0]["model"] == "hf.co/ggml-org/Qwen3.6-35B-A3B-GGUF:Q4_K_M"
-        events = [json.loads(line) for line in stream_res.text.splitlines() if line.strip()]
-        assert any(e.get("type") == "progress" and e.get("percent") == 50.0 for e in events)
-        done_ev = next(e for e in events if e.get("type") == "done")
-        assert done_ev["model"] == "hf.co/ggml-org/Qwen3.6-35B-A3B-GGUF:Q4_K_M"
-        assert any(m["name"] == "hf.co/ggml-org/Qwen3.6-35B-A3B-GGUF:Q4_K_M" for m in done_ev["models"])
-
-        # 2) OLLAMA_NO_CLOUD hatasında CLI fallback (`OLLAMA_NO_CLOUD=0` + resolved models dir) doğrulaması
-        fake_exe = tmp_path / "ollama.exe"
-        fake_exe.write_bytes(b"stub")
-        models_dir = tmp_path / "custom_models"
-        models_dir.mkdir()
-        monkeypatch.setenv("OLLAMA_MODELS", str(models_dir))
-        _mp_setattr(monkeypatch, main_vm.engine.ollama, "_resolve_ollama_executable", lambda: fake_exe)
-
-        class _NoCloudPullStream:
-            status_code = 200
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def iter_lines(self):
-                yield json.dumps({"error": "cloud models disabled by OLLAMA_NO_CLOUD"})
-
-        cli_captured: dict = {}
-
-        class _FakeCliStdout:
-            def __init__(self, content: str):
-                self._content = content
-                self._idx = 0
-
-            def read(self, n: int = 1) -> str:
-                if self._idx >= len(self._content):
-                    return ""
-                ch = self._content[self._idx : self._idx + n]
-                self._idx += len(ch)
-                return ch
-
-        class _FakeCliPopen:
-            def __init__(self, cmd, stdout=None, stderr=None, text=None, encoding=None, errors=None, env=None, creationflags=0):
-                cli_captured["cmd"] = list(cmd)
-                cli_captured["env"] = dict(env or {})
-                self.stdout = _FakeCliStdout("pulling 45%\nsuccess\n")
-
-            def poll(self):
-                return 0
-
-            def wait(self):
-                return 0
-
-        monkeypatch.setattr("httpx.stream", lambda *a, **kw: _NoCloudPullStream())
-        monkeypatch.setattr("models.ollama_model.subprocess.Popen", _FakeCliPopen)
-        pull_sync_res = client.post("/api/models/local/pull", json={"reference": "qwen3.5:9b"})
-        assert pull_sync_res.status_code == 200
-        assert cli_captured["cmd"][1:] == ["pull", "qwen3.5:9b"]
-        assert cli_captured["env"]["OLLAMA_NO_CLOUD"] == "0"
-        assert cli_captured["env"]["OLLAMA_MODELS"] == str(models_dir)
-
-        # 3) Model silme ve aktif modelin otomatik kalan modele geçmesi
-        deleted_calls: list[str] = []
-
-        def fake_httpx_request(method, url, json=None, **kwargs):
-            import httpx
-
-            target = str((json or {}).get("model") or "")
-            deleted_calls.append(target)
-            installed[:] = [m for m in installed if m["name"] != target]
-            return httpx.Response(200, request=httpx.Request(method, url), json={"status": "deleted"})
-
-        monkeypatch.setattr("httpx.request", fake_httpx_request)
-        main_vm.engine.provider.ollama_model = "qwen3:8b"
-        main_vm.engine.ollama.llm_model = "qwen3:8b"
-
-        del_res = client.post("/api/models/local/delete", json={"model": "qwen3:8b"})
-        assert del_res.status_code == 200
-        del_body = del_res.json()
-        assert del_body["deleted"] is True
-        assert del_body["switched_active"] is True
-        assert del_body["active_model"] == "hf.co/ggml-org/Qwen3.6-35B-A3B-GGUF:Q4_K_M"
-        actual_active_model = str(getattr(main_vm.engine.provider, "ollama_model", "") or "")
-        assert actual_active_model != "qwen3:8b"
-
-        del_path_res = client.delete("/api/models/local/qwen3:4b-instruct")
-        assert del_path_res.status_code == 200
-        assert "qwen3:4b-instruct" in deleted_calls
+        assert 'id="hf-model-input"' not in html
+        assert 'id="local-share-model"' in html
+        assert 'id="voice-tts-download-btn"' in html
+        assert 'id="voice-stt-download-btn"' in html
+        assert client.get("/api/models/local").status_code == 404
+        for path in ("/api/models/local/pull", "/api/models/local/pull/stream", "/api/models/local/delete"):
+            assert client.post(path, json={"reference": "qwen3.8:4b"}).status_code == 404
+        assert main_vm.engine.ollama.embedding_model
     finally:
         main_vm.close()
-

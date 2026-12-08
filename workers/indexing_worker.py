@@ -90,7 +90,7 @@ class IndexingWorker:
             self._live_state = {
                 "phase": "preparing",
                 "phase_label": _PHASE_LABELS["preparing"],
-                "detail": detail or "Yerel model bağlantısı ve sürüm etiketi doğrulanıyor…",
+                "detail": detail or "Paylaşılan model bağlantısı ve sürüm etiketi doğrulanıyor…",
                 "model": model_name,
                 "started_at_mono": time.monotonic(),
                 "processing_started_at_mono": None,
@@ -405,7 +405,7 @@ class IndexingWorker:
         stopped_by_user = False
 
         with self._progress_lock:
-            self._live_state["model"] = getattr(self.service.ollama, "llm_model", None)
+            self._live_state["model"] = getattr(self.service.model, "llm_model", None)
             if self._live_state.get("started_at_mono") is None or self._live_state.get("phase") not in ("preparing",):
                 self._recent_events.clear()
                 self._completion_samples.clear()
@@ -468,7 +468,7 @@ class IndexingWorker:
                 with self._progress_lock:
                     self._live_state["phase"] = "preparing"
                     self._live_state["phase_label"] = _PHASE_LABELS["preparing"]
-                    self._live_state["detail"] = f"Model sürümü doğrulanıyor ({getattr(self.service.ollama, 'llm_model', '')})…"
+                    self._live_state["detail"] = f"Model sürümü doğrulanıyor ({getattr(self.service.model, 'llm_model', '')})…"
                 self.service.prepare_model_version(model_digest)
 
             while not blocked_reason and not self._is_stop_requested():

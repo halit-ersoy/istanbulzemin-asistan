@@ -1334,71 +1334,6 @@ body[data-screen="research"] main { width: 100%; padding: 22px clamp(16px,4vw,64
   box-shadow: 0 24px 60px rgba(16, 36, 49, 0.28);
 }
 .model-manager-dialog::backdrop { background: rgb(16 36 49 / 55%); backdrop-filter: blur(2px); }
-.model-pull-form {
-  margin: 14px 0;
-  padding: 14px 16px;
-  border: 1px solid #d7e2da;
-  border-radius: 10px;
-  background: #f8fbf9;
-}
-.model-pull-form .inline-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.model-pull-form .inline-form input { flex: 1; min-width: 220px; }
-.model-pull-progress-wrap {
-  margin: 12px 0;
-  padding: 10px 14px;
-  border: 1px solid #d4e3da;
-  border-radius: 9px;
-  background: #eef6f1;
-}
-.model-pull-progress-wrap progress { width: 100%; height: 10px; }
-.model-pull-progress-wrap p { margin: 6px 0 0; font-weight: 600; color: #1d4a3d; }
-.model-manager-list-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin: 18px 0 10px;
-}
-.model-manager-list-head h3 { margin: 0; }
-.installed-models-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-height: 44vh;
-  overflow-y: auto;
-  padding-right: 2px;
-}
-.installed-model-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 11px 14px;
-  border: 1px solid #dce5de;
-  border-radius: 9px;
-  background: #fafcfa;
-}
-.installed-model-meta { min-width: 0; flex: 1; }
-.installed-model-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.installed-model-title strong { font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
-.installed-model-sub { margin: 4px 0 0; font-size: 11.5px; color: var(--muted); }
-.model-badge {
-  display: inline-block;
-  font-size: 10px;
-  font-weight: 700;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: #e6f4ea;
-  color: #1d643d;
-  border: 1px solid #c2dfc9;
-}
-.model-badge.is-deep { background: #fcf5e6; color: #7a5210; border-color: #e6cf9f; }
-.model-delete-btn { min-height: 34px; padding: 6px 12px; font-size: 11.5px; flex-shrink: 0; }
-@media (max-width: 720px) {
-  .installed-model-item { flex-direction: column; align-items: stretch; }
-  .model-delete-btn { width: 100%; }
-}
-
 .ops-actions-bar {
   display: flex;
   flex-wrap: wrap;
@@ -2455,9 +2390,7 @@ select:focus {
 .jobs-event-row,
 .hw-card,
 .workload-row,
-.org-profile-item,
-.model-pull-form,
-.installed-model-item {
+.org-profile-item {
  background: rgba(23, 26, 48, 0.84);
  border-color: rgba(152, 166, 224, 0.18);
  color: var(--ink);
@@ -2466,8 +2399,7 @@ select:focus {
 .hw-card:hover,
 .workload-row:hover,
 .ops-subcard:hover,
-.org-profile-item:hover,
-.installed-model-item:hover {
+.org-profile-item:hover {
  border-color: rgba(127, 112, 255, 0.42);
  transform: translateY(-1px);
 }
@@ -2482,7 +2414,6 @@ select:focus {
 .ops-sub-status,
 .jobs-step-title,
 .org-profile-meta strong,
-.installed-model-title strong,
 .job-stat strong,
 .ops-history-details summary {
  color: #f2f5ff;
@@ -3114,15 +3045,6 @@ progress::-webkit-progress-value {
 
 .source-question-context {
  color: #b7f8df;
-}
-
-.model-pull-progress-wrap {
- background: rgba(24, 64, 54, 0.5);
- border-color: rgba(74, 212, 165, 0.35);
-}
-
-.model-pull-progress-wrap p {
- color: #9cf5d4;
 }
 
 .live-activity-banner {
@@ -6728,13 +6650,13 @@ dialog.management-dialog::backdrop { background: #000a; backdrop-filter: blur(5p
 .management-dialog .admin-tab-btn.is-active,
 .management-dialog .admin-tab-btn:hover { background: var(--management-active); color: #e3e7ff; }
 .management-dialog .admin-create-user { margin-bottom: 12px; }
-.management-dialog :is(.admin-users-list, .admin-chats-list, .installed-models-list) {
+.management-dialog :is(.admin-users-list, .admin-chats-list) {
   max-height: none;
   overflow: visible;
   gap: 0;
   padding: 0;
 }
-.management-dialog :is(.admin-user-row, .admin-chat-row, .installed-model-item) {
+.management-dialog :is(.admin-user-row, .admin-chat-row) {
   padding: 12px 0;
   border: 0;
   border-top: 1px solid var(--management-line);
@@ -6742,7 +6664,7 @@ dialog.management-dialog::backdrop { background: #000a; backdrop-filter: blur(5p
   background: transparent;
   overflow-wrap: anywhere;
 }
-.management-dialog :is(.admin-card, .cloud-manager-card, .model-pull-form) {
+.management-dialog :is(.admin-card, .cloud-manager-card) {
   margin: 0;
   padding: 10px 0 16px;
   border: 0;
@@ -6832,7 +6754,7 @@ dialog.management-dialog::backdrop { background: #000a; backdrop-filter: blur(5p
   font-family: ui-monospace, monospace;
   text-transform: uppercase;
 }
-.management-dialog :is(.cloud-manager-card + .cloud-manager-card, .management-local-models, .admin-card + .admin-card) {
+.management-dialog :is(.cloud-manager-card + .cloud-manager-card, .admin-card + .admin-card) {
   padding-top: 15px;
   margin-top: 5px;
   border-top: 1px solid var(--management-line);
@@ -6847,11 +6769,6 @@ dialog.management-dialog::backdrop { background: #000a; backdrop-filter: blur(5p
   padding-inline: 12px;
   background: var(--management-active);
 }
-.management-dialog .management-local-models h3,
-.management-dialog .model-manager-list-head h4 { margin: 0; font-size: 15px; }
-.management-dialog .model-manager-list-head { margin-top: 8px; }
-.management-dialog .model-pull-form .inline-form input { min-width: min(100%, 170px); }
-.management-dialog .model-pull-form p { overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .management-dialog .admin-tab-btn { font-size: 12px; }
   .management-dialog .cloud-form-grid { grid-template-columns: minmax(0, 1fr); }

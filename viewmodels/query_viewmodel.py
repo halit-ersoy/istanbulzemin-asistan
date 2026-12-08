@@ -464,6 +464,7 @@ class QueryViewModel:
         provider_names = {
             "local_qwen3": "Yerel model",
             "cloud_gemini": "Bulut modeli (Gemini)",
+            "cloud_api": "Bulut modeli (API)",
             "cloud_antigravity_cli": "Antigravity CLI",
             "python_analytics": "Kaynak hücrelerle hesaplama",
             "research_agent": "Kaynak araştırması",
@@ -788,6 +789,14 @@ class QueryViewModel:
 
         return _tracked_iter()
 
+    def _assistant_model_label(self, prefer_cloud, local_model, cloud_model):
+        provider = self.engine.provider
+        if not prefer_cloud:
+            return local_model or provider.ollama_model
+        if cloud_model or getattr(provider, "default_api_model", ""):
+            return provider.cloud_model_label(cloud_model)
+        return provider.cloud_readiness()["model"]
+
     def ask_assistant(
         self,
         question: str,
@@ -803,12 +812,13 @@ class QueryViewModel:
         attachment_ids: Optional[Sequence[str]] = None,
         *,
         allow_official_documents: bool = True,
+        cloud_model: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
         enforce_scope: bool = False,
     ) -> dict[str, Any]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
-        used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
+        used_model = self._assistant_model_label(prefer_cloud, local_model, cloud_model)
         eff_question, resolved_atts, att_meta = self._resolve_turn_attachments(
             question,
             attachment_ids,
@@ -842,6 +852,8 @@ class QueryViewModel:
                 "conversation_history": prior,
                 "archive_top_k": archive_top_k,
             }
+            if cloud_model:
+                run_kw["cloud_model"] = cloud_model
             if prepared_ctx is not None and self._accepts_kwarg(self.assistant_service.run, "prepared_context"):
                 run_kw["prepared_context"] = prepared_ctx
             if sid is not None and self._accepts_kwarg(self.assistant_service.run, "session_id"):
@@ -880,12 +892,13 @@ class QueryViewModel:
         attachment_ids: Optional[Sequence[str]] = None,
         *,
         allow_official_documents: bool = True,
+        cloud_model: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
         enforce_scope: bool = False,
     ) -> Iterator[dict[str, Any]]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
-        used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
+        used_model = self._assistant_model_label(prefer_cloud, local_model, cloud_model)
         clean_sid = (session_id or "").strip() or None
         if enforce_scope and clean_sid:
             if self.engine.catalog.check_chat_session_access(
@@ -915,6 +928,8 @@ class QueryViewModel:
                 "conversation_history": [],
                 "archive_top_k": archive_top_k,
             }
+            if cloud_model:
+                stream_kw["cloud_model"] = cloud_model
             if cancel_event is not None and self._accepts_kwarg(self.assistant_service.stream_run, "cancel_event"):
                 stream_kw["cancel_event"] = cancel_event
             if resolved_atts and self._accepts_kwarg(self.assistant_service.stream_run, "attachments"):
@@ -975,6 +990,8 @@ class QueryViewModel:
                     "conversation_history": prior,
                     "archive_top_k": archive_top_k,
                 }
+                if cloud_model:
+                    stream_kw["cloud_model"] = cloud_model
                 if prepared_ctx is not None and self._accepts_kwarg(self.assistant_service.stream_run, "prepared_context"):
                     stream_kw["prepared_context"] = prepared_ctx
                 if self._accepts_kwarg(self.assistant_service.stream_run, "cancel_event"):

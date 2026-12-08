@@ -187,34 +187,7 @@ def test_ollama_and_provider_num_gpu_options(monkeypatch):
     ol.embed_texts(["test auto"])
     assert "options" not in posts[-1]["json"]
 
-    ol.generate_structured_json(
-        "Basit JSON don",
-        {"type": "object", "properties": {"summary": {"type": "string"}}},
-        min_predict=64,
-    )
-    assert posts[-1]["json"]["options"]["num_gpu"] == 999
-
-    prov = ProviderModel(SecurityPolicy(allowed_roots=[]))
-    assert prov._build_ollama_options(4096, 128, False, num_gpu=0)["num_gpu"] == 0
-    assert prov._build_ollama_options(4096, 128, False, num_gpu=999)["num_gpu"] == 999
-    assert "num_gpu" not in prov._build_ollama_options(4096, 128, False, num_gpu=None)
-
-    prov_posts: list[dict[str, Any]] = []
-
-    def _fake_prov_post(url: str, *, json: dict[str, Any] | None = None, **kwargs):
-        prov_posts.append(json or {})
-        return FakeResp({"response": "yanit", "thinking": ""})
-
-    monkeypatch.setattr("models.provider_model.httpx.post", _fake_prov_post)
-    prov.ollama_device = "cpu"
-    prov._post_ollama_generate("soru", model="qwen3.5:4b")
-    assert prov_posts[-1]["options"]["num_gpu"] == 0
-    prov.ollama_device = "gpu"
-    prov._post_ollama_generate("soru", model="qwen3.5:4b")
-    assert prov_posts[-1]["options"]["num_gpu"] == 999
-    prov.ollama_device = "auto"
-    prov._post_ollama_generate("soru", model="qwen3.5:4b")
-    assert "num_gpu" not in prov_posts[-1]["options"]
+    assert all(item["url"].endswith("/api/embed") for item in posts)
 
 
 def test_compute_service_endpoints_persistence_and_scan_override(tmp_path: Path):
@@ -249,8 +222,6 @@ def test_compute_service_endpoints_persistence_and_scan_override(tmp_path: Path)
             "pdf_backend",
             "ocr_threads",
             "embedding_device",
-            "deep_analysis_device",
-            "chat_device",
             "qdrant_mode",
         }.issubset(workload_keys)
 
@@ -275,22 +246,19 @@ def test_compute_service_endpoints_persistence_and_scan_override(tmp_path: Path)
         assert prefs["ocr_threads"] == 4
         assert prefs["pdf_backend"] == "native"
         assert prefs["embedding_device"] == "cpu"
-        assert prefs["deep_analysis_device"] == "gpu"
-        assert prefs["chat_device"] == "cpu"
+        assert {"deep_analysis_device", "chat_device"}.isdisjoint(workload_keys)
+        assert {"deep_analysis_device", "chat_device"}.isdisjoint(prefs)
 
         assert engine.structure_service.ocr_device == "cpu"
         assert engine.structure_service.ocr_threads == 4
         assert engine.structure_service.pdf_backend == "native"
         assert engine.ollama.embedding_device == "cpu"
-        assert engine.ollama.llm_device == "gpu"
-        assert engine.provider.ollama_device == "cpu"
 
         # Test izole compute-settings.json yüklemesi
         saved_path = tmp_path / "compute-settings.json"
         assert saved_path.is_file()
         reloaded = ComputeService(engine, settings_path=saved_path)
         assert reloaded.preferences.ocr_threads == 4
-        assert reloaded.preferences.deep_analysis_device == "gpu"
 
         # Güvensiz harici Qdrant adresi reddedilmeli
         bad_q = client.put(

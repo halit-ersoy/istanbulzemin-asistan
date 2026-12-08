@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import inspect
+import functools
 import json
 import logging
 import re
@@ -2970,26 +2971,24 @@ class GeneralAssistantService:
         session_id: Optional[str] = None,
         attachments: Optional[list[dict[str, Any]]] = None,
         allow_official_documents: bool = True,
+        cloud_model: Optional[str] = None,
     ) -> Iterator[dict[str, Any]]:
         """Seçili modelin sohbeti ve araç seçimini yönettiği otonom asistan akışını yürütür."""
         run_started_t = time.perf_counter()
         provider = self.engine.provider
         clean_local_model = (local_model or "").strip() or None
         shared_choice = clean_local_model if (clean_local_model or "").startswith("shared:") else None
-        shared_service = getattr(self, "shared_model_service", None)
-
+        if clean_local_model and not shared_choice:
+            raise ValueError("Sohbet için bulut veya paylaşılan bir model seçin.")
         def stream_local_model(prompt, **kwargs):
-            if not shared_choice:
-                yield from provider.stream_ollama_api(prompt, **kwargs)
-            elif shared_service is None:
-                yield {"type": "error", "message": "Paylaşılan model bu sunucuda etkin değil."}
-            else:
-                yield from shared_service.stream(
-                    shared_choice, prompt, think=kwargs.get("think_override", False),
+            if shared_choice:
+                yield from self.engine.shared_models.stream(
+                    shared_choice, prompt, think=bool(kwargs.get("think_override")),
                     cancel_event=kwargs.get("cancel_event"), deadline=kwargs.get("deadline"),
                 )
-        if clean_local_model and "cloud" in clean_local_model.lower():
-            raise ValueError("Yerel asistan çağrısı için bulut modeli seçilemez.")
+            else:
+                yield from provider.stream_ollama_api(prompt, **kwargs)
+
         scope = review_scope(question) if allow_archive_search else None
         if (
             scope is not None and re.search(r"\b(?:excel|xlsx)\b", question, re.IGNORECASE)
@@ -3004,16 +3003,29 @@ class GeneralAssistantService:
         provider_name = self._select_model_provider(
             prefer_cloud=prefer_cloud and shared_choice is None and (scope is None or wide_cloud_allowed),
         )
+        if cloud_model:
+            if cloud_model != 'gemini':
+                provider.validate_api_model(cloud_model)
+            if provider_name != "cloud_gemini":
+                raise ValueError("Bu istek için bulut aktarımına izin verilmiyor.")
+        external_choice = cloud_model or getattr(provider, "default_api_model", "")
+        cloud_stream = provider.stream_gemini_api
+        if external_choice:
+            cloud_stream = functools.partial(cloud_stream, model="" if external_choice == "gemini" else external_choice)
+
         archive_budget = LookupBudget()
         review_coverage = None
         synthesis_deadline = None
-        active_local_name = clean_local_model or provider.ollama_model
+        active_local_name = clean_local_model or "Paylaşılan model seçilmedi"
         if think_mode is None and archive_top_k is None:
             task_text = normalize_turkish(question.lower())
             think_mode = bool(re.search(r"kar[sş]ila[sş]tir|analiz|ayrintili|kapsamli|celis|denetle|gerekce", task_text))
         effective_think = provider.get_think_enabled() if think_mode is None else bool(think_mode)
-        model_label = provider.cloud_readiness()["model"] if provider_name == "cloud_gemini" else active_local_name
-        model_selected_provider = provider_name
+        is_external = provider_name == "cloud_gemini" and external_choice.startswith("api:")
+        model_label = active_local_name
+        if provider_name == "cloud_gemini":
+            model_label = provider.cloud_model_label(external_choice) if is_external else provider.cloud_readiness()["model"]
+        model_selected_provider = "cloud_api" if is_external else provider_name
         model_selected_name = model_label
 
         # Açık UI görev devam ettirme (task_id üzerinden)
@@ -3037,7 +3049,7 @@ class GeneralAssistantService:
 
         def _extract_archive_group(prompt: str, deadline: float) -> Optional[str]:
             if provider_name == "cloud_gemini":
-                stream_group = provider.stream_gemini_api
+                stream_group = cloud_stream
                 kwargs: dict[str, Any] = {}
             else:
                 stream_group = stream_local_model if shared_choice else provider.stream_ollama_api
@@ -3110,7 +3122,7 @@ class GeneralAssistantService:
             "stage": "plan",
             "task_id": active_task_id,
             "message": (
-                "YZ Asistan başlatıldı (Bulut Gemini)…"
+                f"YZ Asistan başlatıldı ({model_label})…"
                 if provider_name == "cloud_gemini"
                 else f"YZ Asistan başlatıldı ({active_local_name} · Düşünme: {'Açık' if effective_think else 'Kapalı'})…"
             ),
@@ -3526,9 +3538,9 @@ class GeneralAssistantService:
             ollama_kw: dict[str, Any] = {"multi_step": True}
             gemini_kw: dict[str, Any] = {}
             if provider_name == "cloud_gemini":
-                if self._accepts_kwarg(provider.stream_gemini_api, "cancel_event"):
+                if self._accepts_kwarg(cloud_stream, "cancel_event"):
                     gemini_kw["cancel_event"] = effective_cancel_event
-                if self._accepts_kwarg(provider.stream_gemini_api, "deadline"):
+                if self._accepts_kwarg(cloud_stream, "deadline"):
                     if synthesis_deadline is not None:
                         gemini_kw["deadline"] = synthesis_deadline
                     elif archive_budget.deadline:
@@ -3560,7 +3572,7 @@ class GeneralAssistantService:
 
             try:
                 stream_iter = (
-                    provider.stream_gemini_api(prompt, **gemini_kw)
+                    cloud_stream(prompt, **gemini_kw)
                     if provider_name == "cloud_gemini"
                     else stream_local_model(prompt, **ollama_kw)
                 )
@@ -4432,9 +4444,9 @@ class GeneralAssistantService:
             synth_ollama_kw: dict[str, Any] = {"multi_step": True}
             synth_gemini_kw: dict[str, Any] = {}
             if provider_name == "cloud_gemini":
-                if self._accepts_kwarg(provider.stream_gemini_api, "cancel_event"):
+                if self._accepts_kwarg(cloud_stream, "cancel_event"):
                     synth_gemini_kw["cancel_event"] = effective_cancel_event
-                if archive_tool_called and self._accepts_kwarg(provider.stream_gemini_api, "deadline"):
+                if archive_tool_called and self._accepts_kwarg(cloud_stream, "deadline"):
                     synth_gemini_kw["deadline"] = synthesis_deadline or time.monotonic() + SYNTHESIS_SECONDS
             else:
                 if clean_local_model:
@@ -4448,7 +4460,7 @@ class GeneralAssistantService:
             synth_tokens: list[str] = []
             try:
                 synth_iter = (
-                    provider.stream_gemini_api(synth_prompt, **synth_gemini_kw)
+                    cloud_stream(synth_prompt, **synth_gemini_kw)
                     if provider_name == "cloud_gemini"
                     else stream_local_model(synth_prompt, **synth_ollama_kw)
                 )
@@ -5472,7 +5484,7 @@ class GeneralAssistantService:
         if ctx_used:
             extra_coverage["context_used"] = ctx_used
 
-        effective_provider_used = provider_name
+        effective_provider_used = model_selected_provider
         for dr in reversed(delegated_results):
             if dr.get("provider_used"):
                 effective_provider_used = str(dr["provider_used"])
@@ -5650,6 +5662,7 @@ class GeneralAssistantService:
         session_id: Optional[str] = None,
         attachments: Optional[list[dict[str, Any]]] = None,
         allow_official_documents: bool = True,
+        cloud_model: Optional[str] = None,
     ) -> dict[str, Any]:
         """Otonom asistanı senkron olarak çalıştırır ve son çıktıyı döner."""
         final_payload: dict[str, Any] = {}
@@ -5671,6 +5684,7 @@ class GeneralAssistantService:
             session_id=session_id,
             attachments=attachments,
             allow_official_documents=allow_official_documents,
+            cloud_model=cloud_model,
         ):
             if ev.get("type") in ("done", "cancelled"):
                 final_payload = ev.get("payload") or {}

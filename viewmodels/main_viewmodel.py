@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import threading
 from typing import Any, Iterator, Optional
 
 from models.engine_model import EngineModel
@@ -146,20 +145,7 @@ class MainViewModel:
     def get_system_status(self, *, include_archive_details: bool = True) -> dict[str, Any]:
         emb_ready = self.engine.ollama.embedding_readiness()
         runtime_profile = dict(getattr(self.engine, "runtime_profile", {}) or {})
-        if emb_ready.get("service_available") is False:
-            ollama_online = False
-            local_models = (
-                self.engine.ollama.fallback_local_llm_models()
-                if hasattr(self.engine.ollama, "fallback_local_llm_models")
-                else self.engine.ollama.list_local_llm_models()
-            )
-        else:
-            ollama_online = (
-                bool(emb_ready.get("service_available"))
-                if "service_available" in emb_ready
-                else self.engine.ollama.is_available()
-            )
-            local_models = self.engine.ollama.list_local_llm_models()
+        ollama_online = bool(emb_ready.get("service_available"))
         think_enabled = self.engine.provider.get_think_enabled()
 
         if include_archive_details:
@@ -233,11 +219,9 @@ class MainViewModel:
             "embedding_query_format": emb_ready.get("query_format"),
             "embedding_document_format": emb_ready.get("document_format"),
             "last_retrieval_status": getattr(self.engine.retrieval_service, "last_retrieval_status", None),
-            "research_model": self.engine.provider.ollama_model,
-            "deep_model": self.engine.ollama.llm_model,
-            "deep_think_enabled": bool(getattr(self.engine.ollama, "deep_think_enabled", False)),
+            "deep_model": self.engine.deep_model.llm_model,
+            "deep_think_enabled": self.engine.deep_model.deep_think_enabled,
             "think_enabled": think_enabled,
-            "local_models": local_models,
             "cloud_provider": (
                 self.engine.provider.cloud_readiness()
                 if callable(getattr(self.engine.provider, "cloud_readiness", None))
@@ -254,42 +238,15 @@ class MainViewModel:
         }
 
     def get_workspace_models(self) -> dict[str, Any]:
-        ollama = self.engine.ollama
         provider = self.engine.provider
-        inventory = getattr(ollama, "get_startup_model_inventory", None)
-        if callable(inventory):
-            online, models = inventory()
-        else:
-            online, models = ollama.is_available(), ollama.list_local_llm_models()
         cloud = provider.cloud_readiness() if callable(getattr(provider, "cloud_readiness", None)) else {}
         return {
-            "active_model": provider.ollama_model,
             "think_enabled": provider.get_think_enabled(),
-            "deep_model": ollama.llm_model,
-            "deep_think_enabled": bool(getattr(ollama, "deep_think_enabled", False)),
-            "ollama_online": online,
-            "models": models,
             "cloud_provider": {
                 key: cloud[key] for key in
                 ("ready", "active_backend", "model", "gemini_model", "agy_model", "configured_backend")
                 if key in cloud
             },
-        }
-
-    def get_local_models_state(self) -> dict[str, Any]:
-        """Yerel Ollama sohbet modellerini ve aktif model/düşünme ayarını döner."""
-        return {
-            "active_model": self.engine.provider.ollama_model,
-            "deep_model": self.engine.ollama.llm_model,
-            "think_enabled": self.engine.provider.get_think_enabled(),
-            "deep_think_enabled": bool(getattr(self.engine.ollama, "deep_think_enabled", False)),
-            "ollama_online": self.engine.ollama.is_available(),
-            "models": self.engine.ollama.list_local_llm_models(),
-            "cloud_provider": (
-                self.engine.provider.cloud_readiness()
-                if callable(getattr(self.engine.provider, "cloud_readiness", None))
-                else {"ready": False, "active_backend": "none"}
-            ),
         }
 
     def get_cloud_model_settings(self, *, probe_cli: bool = False) -> dict[str, Any]:
@@ -335,89 +292,6 @@ class MainViewModel:
             gemini_model=gemini_model,
             agy_model=agy_model,
         )
-
-    def update_local_model_settings(
-        self,
-        model: Optional[str] = None,
-        think_enabled: Optional[bool] = None,
-    ) -> dict[str, Any]:
-        """Aktif yerel modeli ve düşünme (thinking) modunu çalışma zamanında günceller."""
-        if model is not None:
-            clean_model = model.strip()
-            if not clean_model:
-                raise ValueError("Yerel model adı boş olamaz.")
-            if "cloud" in clean_model.lower():
-                raise ValueError("Yerel çalışma modu için bulut modeli seçilemez.")
-            self.engine.provider.ollama_model = clean_model
-        if think_enabled is not None:
-            self.engine.provider.think_enabled = bool(think_enabled)
-        state = self.get_local_models_state()
-        state["message"] = (
-            f"Yerel sohbet modeli: {state['active_model']} · "
-            f"Düşünme modu: {'Açık' if state['think_enabled'] else 'Kapalı'}"
-        )
-        return state
-
-    def pull_local_model(self, reference: str) -> dict[str, Any]:
-        """HuggingFace bağlantısı veya Ollama adıyla yeni yerel modeli indirir."""
-        res = self.engine.ollama.pull_model(reference, stream=False)
-        state = self.get_local_models_state()
-        pulled_model = str(res.get("model") or reference)
-        return {
-            **state,
-            "pulled_model": pulled_model,
-            "status": res.get("status", "success"),
-            "percent": 100.0,
-            "message": f"Model indirildi ve kullanıma hazır: {pulled_model}",
-        }
-
-    def stream_pull_local_model(
-        self,
-        reference: str,
-        cancel_event: Optional[threading.Event] = None,
-    ) -> Iterator[dict[str, Any]]:
-        """HuggingFace bağlantısı veya Ollama adıyla model indirme ilerlemesini akışla döner."""
-        for ev in self.engine.ollama.stream_pull_model(reference, cancel_event=cancel_event):
-            if ev.get("type") == "done":
-                state = self.get_local_models_state()
-                pulled_model = str(ev.get("model") or reference)
-                yield {
-                    **ev,
-                    **state,
-                    "pulled_model": pulled_model,
-                    "message": f"Model indirildi ve kullanıma hazır: {pulled_model}",
-                }
-            else:
-                yield ev
-
-    def delete_local_model(self, model_name: str) -> dict[str, Any]:
-        """Kurulu yerel modeli siler; aktif model silindiyse kalan ilk modele geçer."""
-        clean_target = str(model_name or "").strip()
-        del_res = self.engine.ollama.delete_model(clean_target)
-        remaining = [
-            m
-            for m in (del_res.get("models") or [])
-            if not self.engine.ollama._model_matches(str(m.get("name") or ""), clean_target)
-        ]
-        fallback_name = str(remaining[0].get("name") or "") if remaining else ""
-        switched = False
-        if self.engine.ollama._model_matches(self.engine.provider.ollama_model, clean_target):
-            self.engine.provider.ollama_model = fallback_name
-            switched = True
-        if self.engine.ollama._model_matches(self.engine.ollama.llm_model, clean_target):
-            self.engine.ollama.llm_model = fallback_name
-            switched = True
-        state = self.get_local_models_state()
-        msg = f"Model sistemden kaldırıldı: {clean_target}"
-        if switched and state.get("active_model"):
-            msg += f" · Aktif model '{state['active_model']}' olarak güncellendi."
-        return {
-            **state,
-            "deleted": True,
-            "deleted_model": clean_target,
-            "switched_active": switched,
-            "message": msg,
-        }
 
     def get_voice_status(self) -> dict[str, Any]:
         """Yerel sesli okuma (TTS) ve dikte (STT) model durumlarını döner."""

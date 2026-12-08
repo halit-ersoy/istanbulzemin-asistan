@@ -263,18 +263,14 @@ $gitEnvLine`powershell -NoProfile -ExecutionPolicy Bypass -File "$resolvedApp\sc
 [System.IO.File]::WriteAllText($startUpdaterCmd, ($updaterCmdContent -replace "`r?`n", "`r`n"), $utf8NoBom)
 
 # 5. Ollama ve model hazirlik denetimi
-Write-Host "[5/5] Ollama ve gerekli modeller (embeddinggemma-2:270m, qwen3.5:4b) kontrol ediliyor..."
+Write-Host "[5/5] Ollama ve embeddinggemma-2:270m kontrol ediliyor..."
 try {
     $tagsResp = Invoke-RestMethod -Uri "$OllamaUrl/api/tags" -TimeoutSec 4
     $modelNames = @($tagsResp.models | ForEach-Object { $_.name })
     $hasEg2 = $modelNames | Where-Object { $_ -like 'embeddinggemma-2:270m*' }
-    $hasQwen = $modelNames | Where-Object { $_ -like 'qwen3.5:4b*' }
     Write-Host "Ollama erisilebilir ($OllamaUrl). Modeller: $($modelNames -join ', ')"
     if (-not $hasEg2) {
         Write-Warning "embeddinggemma-2:270m bulunamadi! 'ollama pull embeddinggemma-2:270m' veya model klasorunu kopyalayin."
-    }
-    if (-not $hasQwen) {
-        Write-Warning "qwen3.5:4b bulunamadi! Derin analiz icin 'ollama pull qwen3.5:4b' calistirin."
     }
 } catch {
     Write-Warning "Ollama su an $OllamaUrl adresinde yanit vermedi (uygulama acilirken work\phase3\ollama varsa otomatik baslatilacak veya sistem Ollama servisi kullanilacir)."

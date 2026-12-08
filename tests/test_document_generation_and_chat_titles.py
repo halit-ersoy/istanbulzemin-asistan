@@ -726,12 +726,12 @@ def test_scenario3_comparison_report_pdf_and_targeted_explanation_edit(tmp_path:
 
 
 # ---------------------------------------------------------------------------
-# SENARYO 4: Yerel YZ asenkron sohbet başlığı, çevrimdışı yedek ve kullanıcı başlığı kilidi
+# SENARYO 4: Otomatik sohbet başlığı ve kullanıcı başlığı kilidi
 # ---------------------------------------------------------------------------
 
 
-def test_scenario4_chat_titles_async_local_llm_fallback_and_user_lock(tmp_path: Path) -> None:
-    # 4a) Yerel YZ açık (gecikmeli model): PDF teslimi gecikmeden döner, başlık arka planda güncellenir
+def test_scenario4_chat_title_without_shared_model_and_user_lock(tmp_path: Path) -> None:
+    # 4a) Sunucuda Ollama açık olsa da paylaşım seçilmeden başlık yerel LLM'e gönderilmez.
     client_ai, main_vm_ai, catalog_ai = _build_temp_app(
         tmp_path / "ai_on",
         ollama_running=True,
@@ -766,18 +766,16 @@ def test_scenario4_chat_titles_async_local_llm_fallback_and_user_lock(tmp_path: 
     payload_ai = _extract_done_payload(resp_ai.text)
     assert payload_ai["status"] == "completed"
     assert payload_ai["pdf_export"] is not None
-    # Asenkron yerel başlık üretimi PDF teslimini geciktirmemeli!
-    # (Yine de arka plan iş parçacığının tamamlanmasını bekleyip kalıcılığı doğrula)
     main_vm_ai.query_vm.assistant_service.chat_title_service.wait_for_pending(chat_ai, timeout=3.0)
 
     sess_ai = client_ai.get(f"/api/chats/{chat_ai}").json()
-    assert sess_ai["title"] == "RAMS Ayazağa – Nuri Şahin’in Şantiye Şefi Ataması"
-    assert sess_ai["title_source"] == "auto_llm"
+    assert "nuri sahin" in normalize_turkish(sess_ai["title"].lower())
+    assert sess_ai["title_source"] == "auto_fallback"
     assert sess_ai["title_locked"] is False
     # Sol liste (/api/chats) ile başlık senkron olmalı
     list_ai = client_ai.get("/api/chats").json()
     match_ai = next(s for s in list_ai if s["id"] == chat_ai)
-    assert match_ai["title"] == "RAMS Ayazağa – Nuri Şahin’in Şantiye Şefi Ataması"
+    assert match_ai["title"] == sess_ai["title"]
     assert elapsed >= 0.0  # sanity check
 
     # 4b) Yerel model kapalıyken: okunabilir Türkçe yedek başlık, ortasından kesme yok, T.C. yok

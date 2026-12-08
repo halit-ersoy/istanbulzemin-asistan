@@ -239,3 +239,88 @@ def test_workstation_app_shares_model_in_background(tmp_path, monkeypatch):
             assert office.get("/api/models/shared").json() == []
     finally:
         vm.close()
+
+def test_deep_analysis_dispatches_only_to_connected_shared_model(tmp_path, monkeypatch):
+    from threading import Event
+
+    vm, app, _ = _build_env(tmp_path)
+    completed = Event()
+    results = []
+    schema = {"type": "object", "properties": {"summary": {"type": "string"}}}
+    model_name = "qwen3.8:4b"
+
+    def run_cycle(**kwargs):
+        assert kwargs["model_digest"]
+        model = vm.engine.worker.service.model
+        results.append(model.generate_structured_json("Derin analiz denemesi", schema))
+        completed.set()
+        return {}
+
+    monkeypatch.setattr(vm.engine.worker, "run_worker_cycle", run_cycle)
+    try:
+        with TestClient(app, base_url="https://testserver") as client:
+            assert client.post("/api/auth/login", json={
+                "email": "admin@istanbulzemin.com", "password": "12345678",
+            }).status_code == 200
+            assert client.post("/api/jobs/start").status_code == 409
+            for direct in (model_name, "gemini-3.5-flash-lite"):
+                assert client.post("/api/jobs/start", json={"model": direct}).status_code == 409
+            assert client.post("/api/assistant/ask", json={
+                "question": "Test", "local_model": model_name,
+            }).status_code == 422
+            assert client.post("/api/models/local/pull", json={"reference": model_name}).status_code == 404
+
+            share = client.post("/api/models/shared", json={"label": "Analiz PC", "model": model_name}).json()
+            root = "/api/models/shared/" + share["id"]
+            choice = "shared:" + share["id"]
+            assert client.post("/api/jobs/start", json={"model": choice}).status_code == 409
+
+            headers = {"Authorization": "Bearer " + share["token"]}
+            assert client.post(root + "/poll", headers=headers, json={"model": model_name}).json() == {"job": None}
+            assert client.post("/api/jobs/start", json={"model": choice, "think_enabled": True}).json()["started"]
+
+            job = None
+            deadline = time.monotonic() + 6
+            while not job and time.monotonic() < deadline:
+                job = client.post(root + "/poll", headers=headers, json={"model": model_name}).json()["job"]
+                if not job:
+                    time.sleep(0.02)
+            assert job is not None
+            assert job["json_schema"] == schema
+            assert job["think"] is True
+            assert client.post(root + "/report", headers=headers, json={
+                "job_id": job["id"],
+                "events": [{"type": "token", "delta": '{"summary":"test"}'}],
+                "finished": True,
+            }).json()["accepted"]
+            assert completed.wait(timeout=6)
+            assert results == [{"summary": "test"}]
+    finally:
+        vm.close()
+
+
+def test_mail_legacy_model_and_cloud_policy_do_not_trigger_cloud_fallback(tmp_path, monkeypatch):
+    from services.mail_assistant_service import MailAssistantService
+
+    vm, _, _ = _build_env(tmp_path)
+    calls = []
+    try:
+        service = MailAssistantService(vm.engine)
+        vm.engine.security_policy.allow_cloud_for_confidential = False
+        monkeypatch.setattr(vm.engine.provider, "call_gemini_api", lambda *a, **k: calls.append("cloud") or "ok")
+
+        assert service._invoke_model_for_draft("Hassas", force_local=True)[0] is None
+        assert service._invoke_model_for_draft("Eski", force_local=False, preferred_model="local:qwen3:8b")[0] is None
+        assert calls == []
+        assert service._invoke_model_for_draft("Genel", force_local=False)[2] == "cloud_gemini"
+
+        worker = vm.engine.shared_models.register("E-posta PC", "qwen3:8b")
+        vm.engine.shared_models.poll(worker["id"], worker["token"], "qwen3:8b")
+        choice = "shared:" + worker["id"]
+        monkeypatch.setattr(vm.engine.provider, "call_ollama_api", lambda prompt, model, **kw: "ok" if model == choice else None)
+        assert service._invoke_model_for_draft("Hassas", force_local=True, preferred_model=choice) == (
+            "ok", "E-posta PC", "shared_model",
+        )
+        assert calls == ["cloud"]
+    finally:
+        vm.close()

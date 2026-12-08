@@ -30,8 +30,6 @@ class ComputePreferences:
     ocr_threads: int = 0
     pdf_backend: str = "auto"
     embedding_device: str = "auto"
-    deep_analysis_device: str = "auto"
-    chat_device: str = "auto"
     qdrant_mode: str = "embedded_cpu"
     qdrant_url: str = ""
 
@@ -47,18 +45,6 @@ class ComputePreferences:
             emb_dev = "gpu"
         if emb_dev not in _VALID_DEVICES:
             emb_dev = "auto"
-
-        deep_dev = str(self.deep_analysis_device or "auto").strip().lower()
-        if deep_dev == "cuda":
-            deep_dev = "gpu"
-        if deep_dev not in _VALID_DEVICES:
-            deep_dev = "auto"
-
-        chat_dev = str(self.chat_device or "auto").strip().lower()
-        if chat_dev == "cuda":
-            chat_dev = "gpu"
-        if chat_dev not in _VALID_DEVICES:
-            chat_dev = "auto"
 
         pdf_b = str(self.pdf_backend or "auto").strip().lower()
         if pdf_b not in _VALID_PDF_BACKENDS:
@@ -79,8 +65,6 @@ class ComputePreferences:
             ocr_threads=threads,
             pdf_backend=pdf_b,
             embedding_device=emb_dev,
-            deep_analysis_device=deep_dev,
-            chat_device=chat_dev,
             qdrant_mode=q_mode,
             qdrant_url=q_url,
         )
@@ -277,14 +261,11 @@ class ComputeService:
         struct = getattr(self.engine, "structure_service", None)
         vec = getattr(self.engine, "vector_store", None)
         ol = getattr(self.engine, "ollama", None)
-        prov = getattr(self.engine, "provider", None)
         prefs = ComputePreferences(
             ocr_device=getattr(struct, "ocr_device", "auto") or "auto",
             ocr_threads=int(getattr(struct, "ocr_threads", 0) or 0),
             pdf_backend=getattr(struct, "pdf_backend", "auto") or "auto",
             embedding_device=getattr(ol, "embedding_device", "auto") or "auto",
-            deep_analysis_device=getattr(ol, "llm_device", "auto") or "auto",
-            chat_device=getattr(prov, "ollama_device", "auto") or "auto",
             qdrant_mode="server_cpu" if getattr(vec, "mode", "") == "remote" else "embedded_cpu",
             qdrant_url=str(getattr(vec, "qdrant_url", "") or ""),
         )
@@ -304,8 +285,6 @@ class ComputeService:
                         ocr_threads=raw.get("ocr_threads", prefs.ocr_threads),
                         pdf_backend=raw.get("pdf_backend", prefs.pdf_backend),
                         embedding_device=raw.get("embedding_device", prefs.embedding_device),
-                        deep_analysis_device=raw.get("deep_analysis_device", prefs.deep_analysis_device),
-                        chat_device=raw.get("chat_device", prefs.chat_device),
                         qdrant_mode=raw.get("qdrant_mode", prefs.qdrant_mode),
                         qdrant_url=raw.get("qdrant_url", prefs.qdrant_url),
                     )
@@ -339,11 +318,6 @@ class ComputeService:
             ol = getattr(self.engine, "ollama", None)
             if ol is not None:
                 ol.embedding_device = clean.embedding_device
-                ol.llm_device = clean.deep_analysis_device
-
-            prov = getattr(self.engine, "provider", None)
-            if prov is not None:
-                prov.ollama_device = clean.chat_device
 
             if reconnect_qdrant:
                 self._apply_qdrant_mode(clean)
@@ -407,7 +381,7 @@ class ComputeService:
 
     def update_preferences(self, updates: dict[str, Any]) -> dict[str, Any]:
         cur = self.preferences.to_dict()
-        for key in ("ocr_device", "ocr_threads", "pdf_backend", "embedding_device", "deep_analysis_device", "chat_device", "qdrant_mode", "qdrant_url"):
+        for key in ("ocr_device", "ocr_threads", "pdf_backend", "embedding_device", "qdrant_mode", "qdrant_url"):
             if key in updates and updates[key] is not None:
                 cur[key] = updates[key]
         qdrant_changed = (
@@ -446,6 +420,8 @@ class ComputeService:
                     )
                     if ps_resp.status_code == 200:
                         for m in ps_resp.json().get("models") or []:
+                            if not ol.embedding_models_match(m.get("name") or m.get("model"), ol.embedding_model):
+                                continue
                             size_vram = int(m.get("size_vram") or 0)
                             size_tot = int(m.get("size") or 0)
                             ollama_running.append(
@@ -637,64 +613,6 @@ class ComputeService:
                         "available": True,
                         "recommended": not has_gpu,
                         "detail": "GPU belleğini serbest bırakır, sistem RAM/CPU kullanır.",
-                    },
-                ],
-            },
-            {
-                "key": "deep_analysis_device",
-                "title": "Derin Analiz (Yerel LLM)",
-                "description": "Hafta sonu / arka plan belge ve bölüm anlam kartı üretimi.",
-                "current": prefs.deep_analysis_device,
-                "options": [
-                    {
-                        "value": "auto",
-                        "label": "Otomatik (Önerilen)",
-                        "available": True,
-                        "recommended": True,
-                        "detail": "VRAM yeterliyse GPU'ya yükler, taşarsa CPU ile paylaşır.",
-                    },
-                    {
-                        "value": "gpu",
-                        "label": f"GPU ({gpu_name})" if has_gpu else "GPU (Bulunamadı)",
-                        "available": has_gpu,
-                        "recommended": has_gpu,
-                        "detail": "Tüm katmanları GPU VRAM'e almaya çalışır." if has_gpu else "NVIDIA GPU algılanmadı.",
-                    },
-                    {
-                        "value": "cpu",
-                        "label": "Yalnız CPU (num_gpu=0)",
-                        "available": True,
-                        "recommended": not has_gpu,
-                        "detail": "Ekran kartını diğer işlere ayırarak işlemcide çalıştırır.",
-                    },
-                ],
-            },
-            {
-                "key": "chat_device",
-                "title": "Yerel Sohbet ve Araştırma Yanıtları",
-                "description": "Sohbet ekranında yerel Ollama modeli ile yanıt ve sorgu planlama üretimi.",
-                "current": prefs.chat_device,
-                "options": [
-                    {
-                        "value": "auto",
-                        "label": "Otomatik (Önerilen)",
-                        "available": True,
-                        "recommended": True,
-                        "detail": "Ollama otomatik GPU/CPU dengelemesi.",
-                    },
-                    {
-                        "value": "gpu",
-                        "label": f"GPU ({gpu_name})" if has_gpu else "GPU (Bulunamadı)",
-                        "available": has_gpu,
-                        "recommended": has_gpu,
-                        "detail": "En düşük yanıt gecikmesi için GPU katmanları." if has_gpu else "NVIDIA GPU algılanmadı.",
-                    },
-                    {
-                        "value": "cpu",
-                        "label": "Yalnız CPU (num_gpu=0)",
-                        "available": True,
-                        "recommended": not has_gpu,
-                        "detail": "Modeli GPU kullanmadan sistem belleğinde çalıştırır.",
                     },
                 ],
             },
