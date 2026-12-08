@@ -313,13 +313,18 @@ def default_stop_app(
         logger.log("INFO", "Çalışan main.py süreci bulunamadı; durdurma adımı atlanıyor.")
         return True
 
+    graceful_accepted = False
     try:
         status, data = _http_json_request(stop_url, method="POST", timeout=5.0)
+        graceful_accepted = 200 <= status < 300
         logger.log("INFO", f"Güvenli durdurma sinyali gönderildi (HTTP {status}, aktif iş: {data.get('active_work')}).")
+    except urllib.error.HTTPError as exc:
+        logger.log("WARN", f"HTTP güvenli durdurma isteği reddedildi (HTTP {exc.code}); görev/süreç durdurmaya geçiliyor.")
     except Exception as exc:
         logger.log("WARN", f"HTTP güvenli durdurma isteği gönderilemedi ({exc}); süreç/görev kontrolü yapılıyor.")
 
-    deadline = time.monotonic() + max(5.0, float(grace_timeout_seconds))
+    wait_seconds = max(5.0, float(grace_timeout_seconds)) if graceful_accepted else 1.5
+    deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
         alive = _find_repo_main_pids(repo_dir)
         if not alive:
@@ -358,7 +363,7 @@ def default_stop_app(
                     time.sleep(0.6)
             logger.log("INFO", "Uygulama süreci güvenli şekilde kapandı.")
             return True
-        time.sleep(1.0)
+        time.sleep(0.5 if not graceful_accepted else 1.0)
 
     if task_name and os.name == "nt":
         logger.log("WARN", f"Zamanlanmış görev durduruluyor: {task_name}")
@@ -375,7 +380,14 @@ def default_stop_app(
         logger.log("WARN", f"Zaman aşımı sonrası kalan süreçler sonlandırılıyor: {remaining}")
         for pid in remaining:
             _terminate_pid(pid)
-        time.sleep(1.5)
+        term_deadline = time.monotonic() + 6.0
+        while time.monotonic() < term_deadline:
+            still_alive = _find_repo_main_pids(repo_dir)
+            if not still_alive:
+                return True
+            for pid in still_alive:
+                _terminate_pid(pid)
+            time.sleep(0.5)
     return len(_find_repo_main_pids(repo_dir)) == 0
 
 

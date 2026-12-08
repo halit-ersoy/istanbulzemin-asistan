@@ -378,3 +378,37 @@ def test_voice_requirements_change_triggers_deps(tmp_path: Path):
     )
     assert res["last_status"] == "updated"
     assert events == ["deps"]
+
+
+def test_default_stop_app_skips_long_wait_on_http_401(tmp_path: Path, monkeypatch):
+    import urllib.error
+    from scripts import github_live_updater as glu
+
+    calls = {"terminate": [], "polls": 0}
+
+    def fake_find_pids(_repo_dir: Path) -> list[int]:
+        calls["polls"] += 1
+        return [] if calls["terminate"] else [4242]
+
+    def fake_http(*_args, **_kwargs):
+        raise urllib.error.HTTPError("http://127.0.0.1:80/api/system/graceful-stop", 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(glu, "_find_repo_main_pids", fake_find_pids)
+    monkeypatch.setattr(glu, "_http_json_request", fake_http)
+    monkeypatch.setattr(glu, "_terminate_pid", lambda pid: calls["terminate"].append(pid))
+    monkeypatch.setattr(glu.time, "sleep", lambda _secs: None)
+
+    fake_monotonic_vals = iter([0.0, 0.2, 2.0, 2.1, 2.2])
+    monkeypatch.setattr(glu.time, "monotonic", lambda: next(fake_monotonic_vals, 10.0))
+
+    logger = glu._FileLogger(tmp_path / "updater.log")
+    ok = glu.default_stop_app(
+        repo_dir=tmp_path,
+        stop_url="http://127.0.0.1:80/api/system/graceful-stop",
+        task_name=None,
+        grace_timeout_seconds=120,
+        logger=logger,
+    )
+    assert ok is True
+    assert calls["terminate"] == [4242]
+

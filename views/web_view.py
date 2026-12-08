@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -81,8 +82,36 @@ def _read_git_head_sha(repo_dir: Path) -> str:
     return ""
 
 
+def _find_git_exe() -> str:
+    env_git = os.getenv("ISTANBULZEMIN_GIT_EXE", "").strip()
+    if env_git and Path(env_git).is_file():
+        return env_git
+    on_path = shutil.which("git")
+    if on_path:
+        return on_path
+    candidates = [
+        Path(r"C:\Program Files\Git\cmd\git.exe"),
+        Path(r"C:\Program Files (x86)\Git\cmd\git.exe"),
+        Path.home() / "AppData" / "Local" / "Programs" / "Git" / "cmd" / "git.exe",
+    ]
+    users_dir = Path(r"C:\Users")
+    if users_dir.is_dir():
+        try:
+            for user_sub in users_dir.iterdir():
+                candidates.append(user_sub / "AppData" / "Local" / "Programs" / "Git" / "cmd" / "git.exe")
+        except OSError:
+            pass
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return env_git or "git"
+
+
 def _run_git_version_cmd(repo_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    git_bin = os.getenv("ISTANBULZEMIN_GIT_EXE", "").strip() or "git"
+    git_bin = _find_git_exe()
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.setdefault("LC_ALL", "C.UTF-8")
