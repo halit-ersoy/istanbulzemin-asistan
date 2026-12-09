@@ -4014,11 +4014,55 @@ function startNewChat({focus=true}={}){
    deletingChatIds.delete(sessionId);
   }
  }
+ function createIzLoaderEl(size=22){
+  const ns='http://www.w3.org/2000/svg';
+  const svg=document.createElementNS(ns,'svg');
+  svg.setAttribute('class','iz-loader');
+  svg.setAttribute('width',String(size));
+  svg.setAttribute('height',String(size));
+  svg.setAttribute('viewBox','0 0 48 48');
+  svg.setAttribute('aria-hidden','true');
+
+  const drill=document.createElementNS(ns,'g');
+  drill.setAttribute('class','drill');
+  const head=document.createElementNS(ns,'rect');
+  head.setAttribute('class','iz-loader-head');
+  head.setAttribute('x','21');head.setAttribute('y','3');head.setAttribute('width','6');head.setAttribute('height','6');head.setAttribute('rx','1');
+  const shaft=document.createElementNS(ns,'rect');
+  shaft.setAttribute('class','iz-loader-shaft');
+  shaft.setAttribute('x','21');shaft.setAttribute('y','12');shaft.setAttribute('width','6');shaft.setAttribute('height','20');shaft.setAttribute('rx','1');
+  const bit=document.createElementNS(ns,'path');
+  bit.setAttribute('class','iz-loader-bit');
+  bit.setAttribute('d','M24 25 L15 28 L33 32 L15 36 L24 42 L29 36 L24 25 Z');
+  drill.append(head,shaft,bit);
+
+  const waves=document.createElementNS(ns,'g');
+  waves.setAttribute('stroke-width','2');
+  waves.setAttribute('stroke-linecap','round');
+  waves.setAttribute('fill','none');
+  const ground=document.createElementNS(ns,'path');
+  ground.setAttribute('class','iz-loader-ground');
+  ground.setAttribute('d','M5 39 H13 M35 39 H43');
+  const wave=document.createElementNS(ns,'path');
+  wave.setAttribute('class','wave iz-loader-wave');
+  wave.setAttribute('d','M9 44 H16 M32 44 H39');
+  waves.append(ground,wave);
+
+  svg.append(drill,waves);
+  return svg;
+ }
+ function createLoadingMarkEl(){
+  const spinner=document.createElement('span');
+  spinner.className='loading-mark';
+  spinner.setAttribute('aria-hidden','true');
+  spinner.append(createIzLoaderEl(22));
+  return spinner;
+ }
  async function resumeBulkResearchTask(bulkTaskId,host,questionText){
   if(!bulkTaskId||!host||state.chatBusy)return;
   state.chatBusy=true;
   const statusBar=document.createElement('div');statusBar.className='stream-status';
-  const spinner=document.createElement('span');spinner.className='loading-mark';spinner.setAttribute('aria-hidden','true');
+  const spinner=createLoadingMarkEl();
   const statusText=document.createElement('span');statusText.textContent='Toplu araştırma kaldığı yerden sürdürülüyor…';
   statusBar.append(spinner,statusText);
   const liveBody=document.createElement('div');liveBody.className='answer-content';
@@ -4081,7 +4125,7 @@ function startNewChat({focus=true}={}){
   savePendingPftTask({taskId:pftTaskId,sessionId:state.activeSessionId,question:questionText||''});
   let cancelledByUser=false;
   const statusBar=document.createElement('div');statusBar.className='stream-status';
-  const spinner=document.createElement('span');spinner.className='loading-mark';spinner.setAttribute('aria-hidden','true');
+  const spinner=createLoadingMarkEl();
   const statusText=document.createElement('span');statusText.textContent='Kişi listesi doğrulaması kaldığı satırdan sürdürülüyor…';
   const heartbeatBadge=document.createElement('span');heartbeatBadge.className='stream-heartbeat';heartbeatBadge.hidden=true;
   statusBar.append(spinner,statusText,heartbeatBadge);
@@ -4298,9 +4342,7 @@ function startNewChat({focus=true}={}){
   details.open=true;
   const summary=document.createElement('summary');
   summary.className='assistant-activity-summary stream-status';
-  const spinner=document.createElement('span');
-  spinner.className='loading-mark';
-  spinner.setAttribute('aria-hidden','true');
+  const spinner=createLoadingMarkEl();
   const statusText=document.createElement('span');
   statusText.className='activity-status-text';
   statusText.textContent='Yanıt hazırlanıyor…';

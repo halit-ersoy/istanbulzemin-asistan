@@ -5964,14 +5964,18 @@ body[data-theme="obsidian"] .app-splash .prism-star.app-splash-star,
   background: #263450;
 }
 .app-splash[data-state="error"]::before,
-.app-splash[data-state="error"] .app-splash-star i {
+.app-splash[data-state="error"] .app-splash-star i,
+.app-splash[data-state="error"] .iz-loader .drill,
+.app-splash[data-state="error"] .iz-loader .wave {
   animation: none;
 }
 @media (prefers-reduced-motion: reduce) {
   .app-splash,
   .app-splash::before,
   .app-splash .prism-star::before,
-  .app-splash .prism-star i {
+  .app-splash .prism-star i,
+  .iz-loader .drill,
+  .iz-loader .wave {
     transition: none;
     animation: none;
   }
@@ -7483,4 +7487,113 @@ body[data-theme="obsidian"] .studio-controls .composer-mic-btn.is-recording {
   flex-direction: column;
   gap: 6px;
 }
+
+.iz-loader {
+  display: block;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  overflow: visible;
+}
+.iz-loader .iz-loader-head {
+  fill: #a8c7fa;
+}
+.iz-loader .iz-loader-shaft {
+  fill: #e3e7f2;
+}
+.iz-loader .iz-loader-bit {
+  fill: #4ad4a5;
+}
+.iz-loader .iz-loader-ground {
+  stroke: #4ad4a5;
+}
+.iz-loader .iz-loader-wave {
+  stroke: #5cc8ff;
+}
+.iz-loader .drill {
+  animation: drilling 0.8s ease-in-out infinite;
+}
+.iz-loader .wave {
+  transform-origin: 24px 44px;
+  animation: vibration 0.8s ease-out infinite;
+}
+
+@keyframes drilling {
+  0%, 100% {
+    transform: translateY(-2px);
+  }
+  50% {
+    transform: translateY(3px);
+  }
+}
+
+@keyframes vibration {
+  0% {
+    opacity: 0;
+    transform: scaleX(0.65);
+  }
+  45% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: scaleX(1.15);
+  }
+}
+
+.app-splash-logo {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  margin: 0 auto 2px;
+  display: grid;
+  place-items: center;
+}
+.app-splash-logo::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(74, 212, 165, 0.28), rgba(92, 200, 255, 0.24), transparent 72%);
+  filter: blur(16px);
+  opacity: 0.85;
+  pointer-events: none;
+}
+.app-splash-logo .iz-loader {
+  position: relative;
+  width: 60px;
+  height: 60px;
+}
+.app-splash[data-state="error"] .app-splash-logo::before {
+  opacity: 0.25;
+}
+
+.stream-status .loading-mark {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  animation: none;
+  margin-right: 0;
+}
+.stream-status .loading-mark::before {
+  content: none;
+  display: none;
+}
+.stream-status .loading-mark .iz-loader {
+  width: 22px;
+  height: 22px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iz-loader .drill,
+  .iz-loader .wave {
+    animation: none !important;
+  }
+}
+
 

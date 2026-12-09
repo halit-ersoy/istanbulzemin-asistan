@@ -761,3 +761,29 @@ def test_faz9_15_subtle_bottom_right_app_version_increments_per_update(tmp_path:
         assert "position: fixed;" in res_css.text
     finally:
         main_vm.close()
+
+
+def test_iz_loader_svg_and_css_present(tmp_path: Path) -> None:
+    main_vm = MainViewModel(allowed_roots=[tmp_path], db_path=tmp_path / "loader_web.db")
+    try:
+        client = TestClient(create_app(main_vm))
+        res_html = client.get("/")
+        assert res_html.status_code == 200
+        assert '<div class="app-splash-logo" aria-hidden="true"><svg class="iz-loader"' in res_html.text
+        assert "prism-star app-splash-star" not in res_html.text
+
+        res_css = client.get("/static/dashboard.css")
+        assert res_css.status_code == 200
+        assert ".iz-loader .drill" in res_css.text
+        assert "@keyframes drilling" in res_css.text
+        assert "@keyframes vibration" in res_css.text
+        assert ".iz-loader-bit" in res_css.text
+        assert ".stream-status .loading-mark .iz-loader" in res_css.text
+
+        res_js = client.get("/static/dashboard.js")
+        assert res_js.status_code == 200
+        assert "createIzLoaderEl" in res_js.text
+        assert "createLoadingMarkEl" in res_js.text
+    finally:
+        main_vm.close()
+
