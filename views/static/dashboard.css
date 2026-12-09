@@ -7389,6 +7389,8 @@ body[data-theme="obsidian"] .studio-controls .composer-mic-btn.is-recording {
   color: #e88e8e;
 }
 .activity-action-icon {
+  width: 16px;
+  height: 16px;
   flex: none;
   margin-top: 2px;
 }

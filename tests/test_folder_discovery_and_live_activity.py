@@ -330,6 +330,20 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
                 assert done_check["icons"][:len(live_check["icons"])] == live_check["icons"]
                 assert "radye temel" in done_check["answer"].lower()
 
+                activity_layout = browser.eval_js(
+                    """(() => {
+                        const details = document.querySelector('.assistant-activity.is-done');
+                        details.querySelector('summary').click();
+                        return Array.from(details.querySelectorAll('.activity-action-chip'), row => {
+                            const { width, height } = row.querySelector('.activity-action-icon').getBoundingClientRect();
+                            const text = document.createRange();
+                            text.selectNodeContents(row.querySelector('.activity-action-text'));
+                            return [width, height, text.getClientRects().length];
+                        });
+                    })()"""
+                )
+                assert activity_layout == [[16, 16, 1], [16, 16, 1]]
+
                 # Sayfa yenileme sonrası SQLite geçmişinden de aynı açılır-kapanır çalışma özeti yüklenmeli
                 browser.reload()
                 assert browser.wait_for(
