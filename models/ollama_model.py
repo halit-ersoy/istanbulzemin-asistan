@@ -110,6 +110,10 @@ class OllamaModel:
         finally:
             self._stream_progress_local.fn = prev
 
+    @property
+    def interactive_query_active(self) -> bool:
+        return self._interactive_query_depth > 0
+
     @contextmanager
     def interactive_query_priority(self) -> Iterator[None]:
         """Kaynak araştırması ve sohbet sorgularının arka plan vektörleme ile çakışmadan öncelik almasını sağlar."""

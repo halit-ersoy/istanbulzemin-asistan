@@ -1,7 +1,8 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
+import threading
 from unittest.mock import Mock
+from types import SimpleNamespace
 
 import pytest
 
@@ -106,3 +107,50 @@ def test_incomplete_vector_restore_is_retried_even_if_collection_now_exists(tmp_
     finally:
         cat.close()
 
+
+
+
+def test_daytime_ingestion_yields_to_search_and_night_ignores_cooldown(tmp_path):
+    root = tmp_path / "archive"
+    root.mkdir()
+    cat = CatalogModel(tmp_path / "catalog.db")
+    ollama = SimpleNamespace(interactive_query_active=True)
+    engine = SimpleNamespace(
+        catalog=cat, vector_store=None, ollama=ollama,
+        security_policy=SecurityPolicy(allowed_roots=[root]),
+    )
+    now = datetime(2026, 12, 12, 12, tzinfo=ISTANBUL)
+    watcher = ArchiveWatcherService(engine, daytime_throttle=True, clock=lambda: now, force_polling=True)
+    first = threading.Event()
+    second = threading.Event()
+    jobs = iter([{"id": 1}, {"id": 2}])
+    watcher._next_ready_queue_item = Mock(side_effect=lambda _cat: next(jobs, None))
+    watcher._process_one_item = Mock(side_effect=lambda _cat, item: (first if item["id"] == 1 else second).set())
+    try:
+        cat._conn.execute("INSERT INTO archive_index_control (id, pause_reason) VALUES (1, 'schedule')")
+        cat._conn.commit()
+        watcher.start(run_startup_reconcile=False)
+        watcher._apply_index_schedule()
+        state = watcher.get_worker_state()
+        assert state["indexing_mode"] == "low"
+        assert state["indexing_window_open"] and not state["is_paused"]
+        assert state["waiting_for_search"]
+        assert not first.wait(0.3)
+
+        ollama.interactive_query_active = False
+        assert first.wait(2)
+        assert not second.wait(0.4)
+
+        now = datetime(2026, 12, 12, 22, tzinfo=ISTANBUL)
+        assert second.wait(2)
+        assert watcher.get_worker_state()["indexing_mode"] == "full"
+
+        now = datetime(2026, 12, 13, 12, tzinfo=ISTANBUL)
+        assert watcher.get_worker_state()["indexing_mode"] == "full"
+        watcher.pause()
+        watcher._apply_index_schedule()
+        assert watcher.get_worker_state()["pause_reason"] == "manual"
+        assert watcher.get_worker_state()["is_paused"]
+    finally:
+        watcher.stop()
+        cat.close()

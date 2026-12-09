@@ -1334,11 +1334,13 @@ class QueryViewModel:
         lock = self._get_session_lock(session_id)
         with (lock if lock is not None else nullcontext()):
             sid, _, _ = self._prepare_chat_turn(session_id, query, mode="search", model_name="search")
-            results = self.engine.search_multi_level(
-                query=query,
-                top_k=top_k,
-                max_per_document=max_per_document,
-            )
+            priority = getattr(getattr(self.engine, "ollama", None), "interactive_query_priority", nullcontext)
+            with priority():
+                results = self.engine.search_multi_level(
+                    query=query,
+                    top_k=top_k,
+                    max_per_document=max_per_document,
+                )
             items = [r.to_dict() for r in results]
             if sid:
                 answer = (

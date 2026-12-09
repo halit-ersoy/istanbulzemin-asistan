@@ -356,7 +356,7 @@ def build_app(
         allow_cloud_for_confidential=True,
         allow_unrestricted_paths=os.getenv("ISTANBULZEMIN_UNRESTRICTED_PATHS", "1") == "1",
         defer_vector_connect=defer_vector_connect,
-        archive_indexing_schedule=True,
+        archive_daytime_throttle=True,
     )
     if start_watcher:
         vm.start_archive_automation(run_startup_reconcile=True)

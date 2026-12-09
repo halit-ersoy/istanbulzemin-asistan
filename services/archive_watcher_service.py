@@ -493,6 +493,7 @@ class ArchiveWatcherService:
         use_native_watcher: bool = True,
         force_polling: bool = False,
         indexing_schedule: bool = False,
+        daytime_throttle: bool = False,
         clock: Optional[Callable[[], datetime]] = None,
         offline_probe: Optional[Callable[[str], bool]] = None,
         rdcw_probe: Optional[Callable[[str], bool]] = None,
@@ -509,7 +510,8 @@ class ArchiveWatcherService:
         self.force_polling = bool(force_polling)
         self._offline_probe = offline_probe
         self._rdcw_probe = rdcw_probe
-        self.indexing_schedule = bool(indexing_schedule)
+        self.indexing_schedule = bool(indexing_schedule or daytime_throttle)
+        self.daytime_throttle = bool(daytime_throttle)
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._index_control_lock = threading.RLock()
         self._pause_reason = ""
@@ -583,7 +585,15 @@ class ArchiveWatcherService:
         return bool(self._pause_event.is_set() or self._paused)
 
     def _index_window(self) -> tuple[bool, Optional[datetime]]:
-        return archive_index_window(self._clock()) if self.indexing_schedule else (True, None)
+        if self.indexing_schedule and not self.daytime_throttle:
+            return archive_index_window(self._clock())
+        return True, None
+
+    def _daytime_limited(self) -> bool:
+        return self.daytime_throttle and not archive_index_window(self._clock())[0]
+
+    def _foreground_search_active(self) -> bool:
+        return self.daytime_throttle and getattr(self.engine.ollama, "interactive_query_active", False)
 
     def _is_pause_requested(self) -> bool:
         return self._pause_event.is_set() or not self._index_window()[0]
@@ -1198,6 +1208,9 @@ class ArchiveWatcherService:
         window_open, next_start = self._index_window()
         return {
             "indexing_schedule": self.indexing_schedule,
+            "daytime_throttle": self.daytime_throttle,
+            "indexing_mode": "low" if self._daytime_limited() else "full",
+            "waiting_for_search": self._foreground_search_active(),
             "indexing_window_open": window_open,
             "next_indexing_start": next_start.isoformat() if next_start else None,
             "pause_reason": self._pause_reason or ("" if window_open else "schedule"),
@@ -1473,12 +1486,17 @@ class ArchiveWatcherService:
 
         # Polling modundaysa veya recheck gerekiyorsa walk snapshot karşılaştır
         protected = self._protected_paths()
+
+        def defer_poll() -> bool:
+            return self._is_cancelled() or self._foreground_search_active()
+
         now_snap, walk_errors, _ = self._walk_root_safely(
             root,
             protected=protected,
-            cancel_check=self._is_cancelled,
+            cancel_check=defer_poll,
         )
-        if self._is_cancelled():
+        if defer_poll():
+            self._last_poll_at.pop(sid, None)
             return
 
         error_scopes = self._error_scopes_from_walk_errors(walk_errors)
@@ -1536,13 +1554,13 @@ class ArchiveWatcherService:
         cat, should_close = self._new_catalog()
         try:
             while not self._stop_event.is_set():
-                if self._is_pause_requested() or self._pausing:
+                if self._is_pause_requested() or self._pausing or self._foreground_search_active():
                     self._stop_event.wait(min(0.25, self.poll_interval_sec))
                     continue
                 now_m = time.monotonic()
                 sources = cat.list_archive_sources(active_only=True)
                 for src in sources:
-                    if self._is_cancelled():
+                    if self._is_cancelled() or self._foreground_search_active():
                         break
                     sid = str(src["source_id"])
                     stype = str(src.get("source_type") or "local")
@@ -1562,7 +1580,7 @@ class ArchiveWatcherService:
                                 if w:
                                     w.stop()
 
-                if not self._is_cancelled() and not self._pausing and (
+                if not self._is_cancelled() and not self._pausing and not self._foreground_search_active() and (
                     (now_m - self._last_reconcile_at) >= self.reconcile_interval_sec or self._reconcile_needed_sources
                 ):
                     self._last_reconcile_at = now_m
@@ -1571,8 +1589,9 @@ class ArchiveWatcherService:
                     try:
                         if pending_sids:
                             for psid in pending_sids:
-                                if self._is_cancelled() or self._pausing:
-                                    break
+                                if self._is_cancelled() or self._pausing or self._foreground_search_active():
+                                    self._reconcile_needed_sources.add(psid)
+                                    continue
                                 self.reconcile_sources(source_id=psid, catalog=cat, create_run=False)
                         else:
                             self.reconcile_sources(catalog=cat, create_run=False)
@@ -2361,6 +2380,7 @@ class ArchiveWatcherService:
         last_vec_cleanup_at = 0.0
         seed_checked = not self.indexing_schedule
         next_seed_check = 0.0
+        next_ingest_at = 0.0
         try:
             while not (self._stop_event.is_set() or self._stop_requested):
                 if self._is_pause_requested() or self._pausing:
@@ -2373,6 +2393,11 @@ class ArchiveWatcherService:
                     self._wake_event.wait(timeout=0.2)
                     self._wake_event.clear()
                     continue
+                if self._foreground_search_active() or (
+                    self._daytime_limited() and time.monotonic() < next_ingest_at
+                ):
+                    self._stop_event.wait(0.2)
+                    continue
                 try:
                     if not seed_checked and time.monotonic() >= next_seed_check:
                         next_seed_check = time.monotonic() + 15.0
@@ -2384,7 +2409,12 @@ class ArchiveWatcherService:
                         continue
                     item = self._next_ready_queue_item(cat)
                     if item is not None:
+                        if self._foreground_search_active():
+                            continue
+                        started_at = time.monotonic()
                         self._process_one_item(cat, item)
+                        finished_at = time.monotonic()
+                        next_ingest_at = finished_at + min(30.0, max(5.0, finished_at - started_at))
                         continue
                     if self._stop_event.is_set() or self._stop_requested or self._is_pause_requested():
                         continue
@@ -3145,7 +3175,14 @@ class ArchiveWatcherService:
                 "unchanged_verified": 0,
             }
 
+            deferred_sources = {str(src["source_id"]) for src in sources}
+
+            def defer_reconcile() -> bool:
+                return not self._index_window()[0] or (not create_run and self._foreground_search_active())
+
             def defer_report() -> dict[str, Any]:
+                if not create_run:
+                    self._reconcile_needed_sources.update(deferred_sources)
                 if run_id:
                     cat.update_archive_run(
                         run_id, status="paused", current_stage="paused", eta_note=self._pause_note(),
@@ -3156,7 +3193,7 @@ class ArchiveWatcherService:
 
             all_docs = cat.get_all_documents()
             for src in sources:
-                if not self._index_window()[0]:
+                if defer_reconcile():
                     return defer_report()
                 sid = str(src["source_id"])
                 root = str(src["root_path"])
@@ -3177,15 +3214,16 @@ class ArchiveWatcherService:
                             error_message=err or "Kaynak çevrimdışı",
                             wait_reason="Kaynak çevrimdışı; önceki envanter korundu.",
                         )
+                    deferred_sources.discard(sid)
                     continue
 
                 if prev_status == "offline":
                     report["reconnected_sources"].append(sid)
 
                 disk_files, walk_errors, walk_verified = self._walk_root_safely(
-                    root, protected=protected, cancel_check=lambda: not self._index_window()[0]
+                    root, protected=protected, cancel_check=defer_reconcile
                 )
-                if not self._index_window()[0]:
+                if defer_reconcile():
                     return defer_report()
                 error_scopes = self._error_scopes_from_walk_errors(walk_errors)
 
@@ -3238,7 +3276,7 @@ class ArchiveWatcherService:
                 disk_files_norm = {os.path.normcase(k) for k in disk_files}
 
                 for fpath, (fsize, fmtime) in disk_files.items():
-                    if not self._index_window()[0]:
+                    if defer_reconcile():
                         return defer_report()
                     doc = source_docs.get(fpath) or source_docs_norm.get(os.path.normcase(fpath))
                     needs_ingest = False
@@ -3305,7 +3343,7 @@ class ArchiveWatcherService:
 
                 # Yalnız erişim hatası kapsamı dışında kalan, gerçekten silinmiş dosyaları kaldır
                 for doc_path, doc in source_docs.items():
-                    if not self._index_window()[0]:
+                    if defer_reconcile():
                         return defer_report()
                     if doc_path not in disk_files and os.path.normcase(doc_path) not in disk_files_norm:
                         if not walk_verified and self._is_path_in_error_scopes(doc_path, error_scopes):
@@ -3321,6 +3359,7 @@ class ArchiveWatcherService:
 
                 now_iso = datetime.now(timezone.utc).isoformat()
                 cat.update_archive_source_state(sid, last_reconcile_at=now_iso)
+                deferred_sources.discard(sid)
                 if not report["queued_files"]:
                     if walk_verified:
                         cat.update_archive_source_state(sid, last_scan_at=now_iso, last_success_scan_at=now_iso)

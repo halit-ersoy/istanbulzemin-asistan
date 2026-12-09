@@ -5320,6 +5320,13 @@ function scheduleArchiveOpsPoll(delayMs){
  },delayMs);
 }
 function archiveScheduleText(worker){
+ if(worker?.daytime_throttle){
+  if(worker.pause_reason==='manual')return 'Elle duraklatıldı.';
+  if(worker.waiting_for_search)return 'Arşiv aramasına öncelik veriliyor.';
+  return worker.indexing_mode==='low'
+   ? 'İndeksleme düşük hızda · 22.00’de tam hıza geçer.'
+   : 'İndeksleme tam hızda · Pazar 24 saat tam hız.';
+ }
  if(worker?.indexing_window_open!==false)return '';
  return worker.pause_reason==='manual'
   ? 'Elle duraklatıldı · İndeksleme saatleri 22.00–08.00, pazar 24 saat.'

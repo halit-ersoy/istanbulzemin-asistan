@@ -33,9 +33,11 @@ class MainViewModel:
         profile_name: Optional[str] = None,
         defer_vector_connect: bool = False,
         archive_indexing_schedule: bool = False,
+        archive_daytime_throttle: bool = False,
     ) -> None:
         self._closed = False
         self._archive_indexing_schedule = archive_indexing_schedule
+        self._archive_daytime_throttle = archive_daytime_throttle
         if engine is not None:
             self.engine = engine
             self.security_policy = engine.filesystem.security_policy
@@ -54,7 +56,7 @@ class MainViewModel:
                 embedding_model=embedding_model,
                 profile_name=profile_name,
                 defer_vector_connect=defer_vector_connect,
-                defer_archive_vector_writes=archive_indexing_schedule,
+                defer_archive_vector_writes=archive_indexing_schedule or archive_daytime_throttle,
             )
         from viewmodels.source_viewmodel import SourceViewModel
         from services.auth_service import AuthService
@@ -69,7 +71,11 @@ class MainViewModel:
         except Exception:
             pass
         self.jobs_vm = JobsViewModel(self.engine)
-        self.archive_ops_vm = ArchiveOpsViewModel(self.engine, indexing_schedule=self._archive_indexing_schedule)
+        self.archive_ops_vm = ArchiveOpsViewModel(
+            self.engine,
+            indexing_schedule=self._archive_indexing_schedule,
+            daytime_throttle=self._archive_daytime_throttle,
+        )
         from viewmodels.mail_viewmodel import MailViewModel
         self.mail_vm = MailViewModel(self.engine)
         from services.compute_service import ComputeService
@@ -127,7 +133,11 @@ class MainViewModel:
         except Exception:
             pass
         self.jobs_vm = JobsViewModel(self.engine)
-        self.archive_ops_vm = ArchiveOpsViewModel(self.engine, indexing_schedule=self._archive_indexing_schedule)
+        self.archive_ops_vm = ArchiveOpsViewModel(
+            self.engine,
+            indexing_schedule=self._archive_indexing_schedule,
+            daytime_throttle=self._archive_daytime_throttle,
+        )
         self.mail_vm = MailViewModel(self.engine)
         self.compute_service = ComputeService(self.engine)
         if getattr(self.security_policy, "allowed_roots", None):

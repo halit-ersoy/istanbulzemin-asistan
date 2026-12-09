@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import copy
 import inspect
@@ -4748,31 +4749,33 @@ class GeneralAssistantService:
                     prev_ev_len = len(evidence_entries)
                     turn_tool_meta: dict[str, Any] = {}
                     tool_started_t = time.perf_counter()
-                    result_text, new_sources, file_made = self._run_tool(
-                        tool_name=tool_name,
-                        args=args,
-                        allow_web_search=allow_web_search,
-                        allow_archive_search=allow_archive_search,
-                        sources=sources,
-                        seen_source_keys=seen_source_keys,
-                        executed_scripts=executed_scripts,
-                        created_pdfs=created_pdfs,
-                        created_outputs=created_outputs,
-                        archive_top_k=archive_top_k,
-                        evidence_entries=evidence_entries,
-                        calculations=calculations,
-                        question=question,
-                        save_to_desktop=save_to_desktop,
-                        doc_coverage_tracker=doc_coverage_tracker,
-                        cancel_event=effective_cancel_event,
-                        prepared_context=prepared_context,
-                        active_task_id=active_task_id,
-                        session_id=session_id,
-                        export_pdf=export_pdf,
-                        tool_meta_out=turn_tool_meta,
-                        archive_budget=archive_budget,
-                        local_table_access=provider_name != "cloud_gemini",
-                    )
+                    priority = getattr(getattr(self.engine, "ollama", None), "interactive_query_priority", nullcontext)
+                    with (priority() if norm_tool in LOOKUP_TOOLS else nullcontext()):
+                        result_text, new_sources, file_made = self._run_tool(
+                            tool_name=tool_name,
+                            args=args,
+                            allow_web_search=allow_web_search,
+                            allow_archive_search=allow_archive_search,
+                            sources=sources,
+                            seen_source_keys=seen_source_keys,
+                            executed_scripts=executed_scripts,
+                            created_pdfs=created_pdfs,
+                            created_outputs=created_outputs,
+                            archive_top_k=archive_top_k,
+                            evidence_entries=evidence_entries,
+                            calculations=calculations,
+                            question=question,
+                            save_to_desktop=save_to_desktop,
+                            doc_coverage_tracker=doc_coverage_tracker,
+                            cancel_event=effective_cancel_event,
+                            prepared_context=prepared_context,
+                            active_task_id=active_task_id,
+                            session_id=session_id,
+                            export_pdf=export_pdf,
+                            tool_meta_out=turn_tool_meta,
+                            archive_budget=archive_budget,
+                            local_table_access=provider_name != "cloud_gemini",
+                        )
 
                     for _ddid in (turn_tool_meta.get("discovered_doc_ids") or []):
                         try:
