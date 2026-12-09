@@ -142,4 +142,4 @@ def stream_text(choice, prompt, key, *, workspace="", deadline=None, cancel_even
         if stopped:
             yield stopped
             return
-    yield {"type": "error", "message": f"{title} tamamlanmış bir yanıt döndürmedi.", "truncated": sent}
+    yield {"type": "error", "message": f"{title} tamamlanmış bir yanıt döndürmedi."}

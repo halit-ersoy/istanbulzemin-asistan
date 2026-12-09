@@ -418,3 +418,143 @@ def test_query_embedding_ttl_cache_avoids_duplicate_remote_calls() -> None:
     # Belge/chunk rolü önbelleğe alınmaz
     model.embed_text("Beykoz 1541 parsel jetgrout", input_role="document")
     assert len(calls) == 2
+
+
+def _attach_real_gemini_provider(vm: Any, tmp_path: Path, name: str) -> Any:
+    from models.provider_model import ProviderModel
+
+    real_provider = ProviderModel(
+        SecurityPolicy(allow_cloud_for_internal=True),
+        gemini_api_key="dummy-key",
+        gemini_backend="rest",
+        cloud_settings_path=tmp_path / f"{name}_cloud.json",
+    )
+    vm.engine.provider = real_provider
+    return real_provider
+
+
+def test_gemini_sse_high_demand_error_not_marked_length_truncated(tmp_path: Path, monkeypatch) -> None:
+    _, vm, _ = _build_temp_app(tmp_path, db_name="high_demand_trunc.db")
+    _attach_real_gemini_provider(vm, tmp_path, "high_demand_trunc")
+
+    class _FakeSSEResp:
+        def __init__(self, status_code: int, lines: list[str]) -> None:
+            self.status_code = status_code
+            self._lines = lines
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def iter_lines(self):
+            return iter(self._lines)
+
+        def read(self):
+            return b""
+
+    lines = [
+        "data: " + json.dumps({"candidates": [{"content": {"parts": [{"text": "Excel Dosyasının Sayfa Yapısı ve İç"}]}}]}),
+        "data: " + json.dumps({"error": {"message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later."}}),
+    ]
+    monkeypatch.setattr("models.provider_model.httpx.stream", lambda *a, **k: _FakeSSEResp(200, lines))
+
+    raw_events = list(vm.engine.provider.stream_gemini_api("test"))
+    err_ev = next(e for e in raw_events if e["type"] == "error")
+    assert err_ev.get("truncated") is False
+    assert err_ev.get("retryable") is True
+
+    events = list(
+        vm.query_vm.assistant_service.stream_run(
+            "daha ayrintili olsun. sayfa sayfa olsun.",
+            allow_archive_search=False,
+            allow_web_search=False,
+            prefer_cloud=True,
+        )
+    )
+    done = next(e["payload"] for e in events if e["type"] == "done")
+    assert done["status"] == "partial"
+    assert done["coverage"]["truncated"] is True
+    assert not any("uzunluk/bağlam" in w.lower() for w in done["warnings"])
+    assert any("high demand" in w.lower() for w in done["warnings"])
+
+
+def test_gemini_sse_pre_token_high_demand_retries_once_and_succeeds(tmp_path: Path, monkeypatch) -> None:
+    _, vm, _ = _build_temp_app(tmp_path, db_name="high_demand_retry.db")
+    _attach_real_gemini_provider(vm, tmp_path, "high_demand_retry")
+    calls = {"n": 0}
+
+    class _FakeSSEResp:
+        def __init__(self, status_code: int, lines: list[str]) -> None:
+            self.status_code = status_code
+            self._lines = lines
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def iter_lines(self):
+            return iter(self._lines)
+
+        def read(self):
+            return b""
+
+    def _fake_stream(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _FakeSSEResp(200, [
+                "data: " + json.dumps({"error": {"message": "This model is currently experiencing high demand. Please try again later."}}),
+            ])
+        return _FakeSSEResp(200, [
+            "data: " + json.dumps({"candidates": [{"content": {"parts": [{"text": "Başarıyla tamamlandı."}]}, "finishReason": "STOP"}]}),
+        ])
+
+    monkeypatch.setattr("models.provider_model.httpx.stream", _fake_stream)
+
+    raw_events = list(vm.engine.provider.stream_gemini_api("test"))
+    assert calls["n"] == 2
+    assert not any(e["type"] == "error" for e in raw_events)
+    assert "".join(e["delta"] for e in raw_events if e["type"] == "token") == "Başarıyla tamamlandı."
+
+
+def test_gemini_sse_max_tokens_still_marks_length_truncated(tmp_path: Path, monkeypatch) -> None:
+    _, vm, _ = _build_temp_app(tmp_path, db_name="max_tokens_trunc.db")
+    _attach_real_gemini_provider(vm, tmp_path, "max_tokens_trunc")
+
+    class _FakeSSEResp:
+        def __init__(self, status_code: int, lines: list[str]) -> None:
+            self.status_code = status_code
+            self._lines = lines
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def iter_lines(self):
+            return iter(self._lines)
+
+        def read(self):
+            return b""
+
+    lines = [
+        "data: " + json.dumps({"candidates": [{"content": {"parts": [{"text": "Kısmi çıktı"}]}, "finishReason": "MAX_TOKENS"}]}),
+    ]
+    monkeypatch.setattr("models.provider_model.httpx.stream", lambda *a, **k: _FakeSSEResp(200, lines))
+
+    events = list(
+        vm.query_vm.assistant_service.stream_run(
+            "uzun bir rapor yaz",
+            allow_archive_search=False,
+            allow_web_search=False,
+            prefer_cloud=True,
+        )
+    )
+    done = next(e["payload"] for e in events if e["type"] == "done")
+    assert done["status"] == "partial"
+    assert any("uzunluk/bağlam sınırında kesildi" in w.lower() for w in done["warnings"])
+

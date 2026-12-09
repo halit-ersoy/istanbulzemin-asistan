@@ -1551,6 +1551,47 @@ class ProviderModel:
             model, prompt, think=bool(think_override), cancel_event=cancel_event, deadline=deadline,
         )
 
+    @staticmethod
+    def _is_length_truncation_message(msg: str) -> bool:
+        low = str(msg or "").lower()
+        return any(
+            tok in low
+            for tok in (
+                "max_tokens",
+                "max_output_tokens",
+                "token limit",
+                "token sınır",
+                "context length",
+                "context_length",
+                "maximum context",
+                "uzunluk",
+                "bağlam sınır",
+                "finish_reason=length",
+                "done_reason=length",
+            )
+        )
+
+    @staticmethod
+    def _is_transient_cloud_error(msg: str, status_code: Optional[int] = None) -> bool:
+        if status_code in {429, 500, 502, 503, 504}:
+            return True
+        low = str(msg or "").lower()
+        return any(
+            tok in low
+            for tok in (
+                "high demand",
+                "spikes in demand",
+                "overloaded",
+                "unavailable",
+                "try again later",
+                "resource exhausted",
+                "rate limit",
+                "too many requests",
+                "timeout",
+                "timed out",
+            )
+        )
+
     def stream_gemini_api(
         self,
         prompt: str,
@@ -1581,73 +1622,129 @@ class ProviderModel:
             )
             num_ctx = 262144 if target_model.lower().startswith("gemma-4-") else 1000000
             yield {"type": "meta", "model": target_model, "num_ctx": num_ctx}
-            timeout = min(60.0, max(0.1, deadline - time.monotonic())) if deadline is not None else 60.0
-            try:
-                with httpx.stream(
-                    "POST",
-                    url,
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
-                    timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
-                    trust_env=False,
-                ) as resp:
-                    if resp.status_code == 200:
-                        self.last_cloud_backend = "gemini_rest_api"
-                        self.last_cloud_error = None
-                        saw_bad_finish: Optional[str] = None
-                        for raw_line in resp.iter_lines():
-                            if cancel_event is not None and cancel_event.is_set():
-                                yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
-                                return
-                            if deadline is not None and time.monotonic() >= deadline:
-                                yield {"type": "error", "truncated": True, "message": "Bulut model süre bütçesi doldu."}
-                                return
-                            line = (raw_line or "").strip()
-                            if not line.startswith("data:"):
-                                continue
-                            payload_str = line[5:].strip()
-                            if not payload_str or payload_str == "[DONE]":
-                                continue
-                            try:
-                                data = json.loads(payload_str)
-                            except ValueError:
-                                continue
-                            if isinstance(data, dict) and data.get("error"):
-                                err_obj = data["error"]
-                                msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-                                yield {"type": "error", "truncated": True, "message": f"Bulut akış hatası: {msg}"}
-                                return
-                            cands = data.get("candidates") or []
-                            if cands:
-                                parts = (cands[0].get("content") or {}).get("parts") or []
-                                for p in parts:
-                                    txt = str(p.get("text") or "")
-                                    if not txt:
-                                        continue
-                                    if p.get("thought"):
-                                        yield {"type": "thinking", "delta": txt}
-                                    else:
-                                        yield {"type": "token", "delta": txt}
-                                fr = str(cands[0].get("finishReason") or "").strip().upper()
-                                if fr and fr not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
-                                    saw_bad_finish = fr
-                        if saw_bad_finish:
-                            yield {
-                                "type": "error",
-                                "truncated": saw_bad_finish == "MAX_TOKENS",
-                                "finish_reason": saw_bad_finish,
-                                "message": f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish}).",
-                            }
-                        return
-                    try:
-                        resp.read()
-                    except Exception:
-                        pass
-                    self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
-            except Exception as exc:
+
+            def _can_retry_transient() -> bool:
                 if cancel_event is not None and cancel_event.is_set():
-                    yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
-                    return
-                self.last_cloud_error = f"REST akış hatası: {type(exc).__name__}"
+                    return False
+                if deadline is not None and (deadline - time.monotonic()) <= 4.0:
+                    return False
+                return True
+
+            def _wait_before_retry() -> bool:
+                delay = 0.35
+                if deadline is not None:
+                    delay = min(delay, max(0.05, deadline - time.monotonic() - 3.5))
+                if cancel_event is not None:
+                    return not cancel_event.wait(delay)
+                time.sleep(delay)
+                return True
+
+            for attempt in range(2):
+                timeout = min(60.0, max(0.1, deadline - time.monotonic())) if deadline is not None else 60.0
+                emitted_delta = False
+                should_retry = False
+                try:
+                    with httpx.stream(
+                        "POST",
+                        url,
+                        json={"contents": [{"parts": [{"text": prompt}]}]},
+                        timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
+                        trust_env=False,
+                    ) as resp:
+                        if resp.status_code == 200:
+                            self.last_cloud_backend = "gemini_rest_api"
+                            self.last_cloud_error = None
+                            saw_bad_finish: Optional[str] = None
+                            for raw_line in resp.iter_lines():
+                                if cancel_event is not None and cancel_event.is_set():
+                                    yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                                    return
+                                if deadline is not None and time.monotonic() >= deadline:
+                                    yield {"type": "error", "message": "Bulut model süre bütçesi doldu."}
+                                    return
+                                line = (raw_line or "").strip()
+                                if not line.startswith("data:"):
+                                    continue
+                                payload_str = line[5:].strip()
+                                if not payload_str or payload_str == "[DONE]":
+                                    continue
+                                try:
+                                    data = json.loads(payload_str)
+                                except ValueError:
+                                    continue
+                                if isinstance(data, dict) and data.get("error"):
+                                    err_obj = data["error"]
+                                    msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                                    is_len = self._is_length_truncation_message(msg)
+                                    is_transient = self._is_transient_cloud_error(msg)
+                                    if attempt == 0 and not emitted_delta and is_transient and _can_retry_transient():
+                                        self.last_cloud_error = f"Bulut akış hatası: {msg}"
+                                        should_retry = True
+                                        break
+                                    yield {
+                                        "type": "error",
+                                        "truncated": is_len,
+                                        "retryable": is_transient,
+                                        "message": f"Bulut akış hatası: {msg}",
+                                    }
+                                    return
+                                cands = data.get("candidates") or []
+                                if cands:
+                                    parts = (cands[0].get("content") or {}).get("parts") or []
+                                    for p in parts:
+                                        txt = str(p.get("text") or "")
+                                        if not txt:
+                                            continue
+                                        emitted_delta = True
+                                        if p.get("thought"):
+                                            yield {"type": "thinking", "delta": txt}
+                                        else:
+                                            yield {"type": "token", "delta": txt}
+                                    fr = str(cands[0].get("finishReason") or "").strip().upper()
+                                    if fr and fr not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
+                                        saw_bad_finish = fr
+                            if should_retry:
+                                if not _wait_before_retry():
+                                    yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                                    return
+                                continue
+                            if saw_bad_finish:
+                                yield {
+                                    "type": "error",
+                                    "truncated": saw_bad_finish == "MAX_TOKENS",
+                                    "finish_reason": saw_bad_finish,
+                                    "message": f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish}).",
+                                }
+                            return
+                        try:
+                            resp.read()
+                        except Exception:
+                            pass
+                        self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
+                        if (
+                            attempt == 0
+                            and self._is_transient_cloud_error(self.last_cloud_error or "", status_code=resp.status_code)
+                            and _can_retry_transient()
+                        ):
+                            should_retry = True
+                except Exception as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                        return
+                    self.last_cloud_error = f"REST akış hatası: {type(exc).__name__}"
+                    if (
+                        attempt == 0
+                        and not emitted_delta
+                        and self._is_transient_cloud_error(f"{type(exc).__name__} {exc}")
+                        and _can_retry_transient()
+                    ):
+                        should_retry = True
+                if should_retry:
+                    if not _wait_before_retry():
+                        yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                        return
+                    continue
+                break
 
         if cancel_event is not None and cancel_event.is_set():
             yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}

@@ -6577,6 +6577,13 @@ class GeneralAssistantService:
                 warnings.append("Arşiv aramasında eşleşen kanıt bulunamadı.")
         if stream_truncated:
             warnings.append("Model yanıtı uzunluk/bağlam sınırında kesildiği için çıktı kısmi olarak işaretlendi.")
+        elif stream_error:
+            if not any(
+                tok in w.lower()
+                for w in warnings
+                for tok in ("kesil", "akış", "hata", "zaman aşımı", "süre bütçesi", "demand")
+            ):
+                warnings.append("Sağlayıcı akışı tamamlanamadan kesildiği için çıktı kısmi olarak işaretlendi.")
 
         if final_answer_text and not streamed_raw_tokens and not is_cancelled and not _is_cancelled():
             yield {"type": "token", "delta": final_answer_text}
