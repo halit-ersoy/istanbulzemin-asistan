@@ -12,10 +12,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import copy
 import inspect
 import functools
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -282,13 +284,18 @@ class GeneralAssistantService:
             if hasattr(self.engine.catalog, "search_cells_rows"):
                 missing = [t for t in tokens if t not in full_norm]
                 if missing:
-                    c_res = self.engine.catalog.search_cells_rows(
-                        " ".join(tokens), limit=20, doc_id=int(doc_id)
-                    )
-                    for cr in c_res.get("rows") or []:
-                        full_norm += "\n" + normalize_turkish(str(cr.get("text") or "").lower())
-                    if all(t in full_norm for t in tokens):
-                        return True
+                    has_cells = conn.execute(
+                        "SELECT 1 FROM cells WHERE doc_id = ? LIMIT 1",
+                        (int(doc_id),),
+                    ).fetchone()
+                    if has_cells:
+                        c_res = self.engine.catalog.search_cells_rows(
+                            " ".join(tokens), limit=20, doc_id=int(doc_id)
+                        )
+                        for cr in c_res.get("rows") or []:
+                            full_norm += "\n" + normalize_turkish(str(cr.get("text") or "").lower())
+                        if all(t in full_norm for t in tokens):
+                            return True
             return False
         except Exception:
             return False
@@ -333,22 +340,44 @@ class GeneralAssistantService:
             if t not in stop_q
         ]
 
+        blob_cache: dict[int, str] = {}
+        doc_token_cache: dict[tuple[int, tuple[str, ...]], bool] = {}
+
+        def _hit_blob(h_obj: Any) -> str:
+            hid = id(h_obj)
+            cached_b = blob_cache.get(hid)
+            if cached_b is not None:
+                return cached_b
+            b = normalize_turkish(
+                f"{getattr(h_obj, 'file_name', '')} {getattr(h_obj, 'section_title', '')} {getattr(h_obj, 'snippet', '')}".lower()
+            )
+            blob_cache[hid] = b
+            return b
+
+        def _cached_doc_has_tokens(did: int, toks: list[str], blob: str) -> bool:
+            if all(t in blob for t in toks):
+                return True
+            ck = (int(did), tuple(toks))
+            if ck in doc_token_cache:
+                return doc_token_cache[ck]
+            res = self._doc_contains_all_tokens(int(did), toks, blob)
+            doc_token_cache[ck] = res
+            return res
+
         if not qual_tokens and len(q_tokens) >= 3:
-            # Örn. "Bayrampaşa Yeşil Cami" -> ilk belirteç ("bayrampasa") olası yer niteleyicisi, kalanı çekirdek ad
+            # Örn. "Bayrampaşa Yeşil Cami" -> ilk belirteç ("bayrampasa") olası yer niteleyicisi, kalanı çekirdek ad.
+            # Yalnızca çekirdek adı taşıyan ama ilk belirteci içermeyen gerçek adaş aday varsa niteleyici filtre uygula.
             cand_qual = [q_tokens[0]]
             cand_core = q_tokens[1:]
-            # Arşivdeki tüm belgeler ilk belirteci zaten içeriyorsa niteleyici elemeye gerek yok
-            kept_all: list[Any] = []
             missing_lead: list[Any] = []
             for h in hits:
-                blob = normalize_turkish(
-                    f"{getattr(h, 'file_name', '')} {getattr(h, 'section_title', '')} {getattr(h, 'snippet', '')}".lower()
-                )
-                if self._doc_contains_all_tokens(int(h.doc_id), cand_qual, blob):
-                    kept_all.append(h)
-                elif all(ct in blob for ct in cand_core):
-                    missing_lead.append(h)
-            if kept_all or missing_lead:
+                blob = _hit_blob(h)
+                if all(t in blob for t in cand_qual):
+                    continue
+                if all(ct in blob for ct in cand_core):
+                    if not _cached_doc_has_tokens(int(h.doc_id), cand_qual, blob):
+                        missing_lead.append(h)
+            if missing_lead:
                 qual_tokens = cand_qual
                 core_tokens = cand_core
 
@@ -356,10 +385,8 @@ class GeneralAssistantService:
             kept: list[Any] = []
             rejected_namesakes: list[str] = []
             for h in hits:
-                blob = normalize_turkish(
-                    f"{getattr(h, 'file_name', '')} {getattr(h, 'section_title', '')} {getattr(h, 'snippet', '')}".lower()
-                )
-                if self._doc_contains_all_tokens(int(h.doc_id), qual_tokens, blob):
+                blob = _hit_blob(h)
+                if _cached_doc_has_tokens(int(h.doc_id), qual_tokens, blob):
                     kept.append(h)
                 elif core_tokens and all(ct in blob for ct in core_tokens):
                     fn = str(getattr(h, "file_name", f"doc_{h.doc_id}"))
@@ -455,6 +482,413 @@ class GeneralAssistantService:
         if len(cand_map) >= 2:
             return hits, [], list(cand_map.values())
         return hits, [], []
+
+    @staticmethod
+    def _merge_and_curate_archive_hits(hits: list[Any], query: str = "") -> list[Any]:
+        """Aynı belge ve sayfa/komşu parçalardaki yinelenen kesitleri birleştirir ve sorgu ilgisine göre sıralar."""
+        if not hits or len(hits) <= 1:
+            return list(hits or [])
+        norm_q = normalize_turkish((query or "").lower())
+        q_tokens = [t for t in re.findall(r"[a-z0-9]+", norm_q) if len(t) >= 2]
+        if not q_tokens:
+            q_tokens = [t for t in re.findall(r"[a-z0-9]+", norm_q) if t]
+
+        groups: dict[tuple[Any, ...], list[Any]] = {}
+        group_order: list[tuple[Any, ...]] = []
+        last_chunk_by_doc_ver: dict[tuple[Any, Any], tuple[int, tuple[Any, ...]]] = {}
+
+        for hit in hits:
+            did = getattr(hit, "doc_id", None)
+            vid = getattr(hit, "version_id", None)
+            pg = getattr(hit, "page_number", None)
+            cidx = getattr(hit, "chunk_index", None)
+            if pg is not None:
+                gkey = ("pg", did, vid, int(pg))
+            elif cidx is not None:
+                c_int = int(cidx)
+                dv = (did, vid)
+                prev_info = last_chunk_by_doc_ver.get(dv)
+                if prev_info is not None and abs(c_int - prev_info[0]) <= 1:
+                    gkey = prev_info[1]
+                else:
+                    gkey = ("ck", did, vid, c_int)
+                last_chunk_by_doc_ver[dv] = (c_int, gkey)
+            else:
+                gkey = ("raw", did, vid, len(group_order))
+
+            if gkey not in groups:
+                groups[gkey] = []
+                group_order.append(gkey)
+            groups[gkey].append(hit)
+
+        merged_hits: list[Any] = []
+        seen_global_texts: set[str] = set()
+        for gkey in group_order:
+            bucket = groups[gkey]
+            base = copy.copy(bucket[0])
+            best_score = max(float(getattr(h, "score", 0.0) or 0.0) for h in bucket)
+            parts: list[str] = []
+            seen_norm_parts: set[str] = set()
+            for item in bucket:
+                raw_snip = str(getattr(item, "snippet", "") or "").strip()
+                if not raw_snip:
+                    continue
+                norm_p = " ".join(normalize_turkish(raw_snip.lower()).split())
+                sig = norm_p[:240]
+                if sig in seen_norm_parts:
+                    continue
+                if any(norm_p in existing or existing in norm_p for existing in seen_norm_parts if len(existing) >= 40 and len(norm_p) >= 40):
+                    # Daha kısa tekrar yerine uzun olanı tercih et
+                    if not any(len(norm_p) > len(ex) and ex in norm_p for ex in seen_norm_parts):
+                        continue
+                seen_norm_parts.add(sig)
+                parts.append(raw_snip)
+                if len(parts) >= 2:
+                    break
+
+            merged_snip = "\n\n".join(parts) if parts else str(getattr(base, "snippet", "") or "").strip()
+            norm_full = " ".join(normalize_turkish(merged_snip.lower()).split())
+            global_sig = f"{getattr(base, 'doc_id', None)}:{norm_full[:260]}"
+            if norm_full and global_sig in seen_global_texts:
+                continue
+            seen_global_texts.add(global_sig)
+
+            tok_hits = sum(1 for t in q_tokens if t in norm_full) if q_tokens else 0
+            try:
+                base.snippet = merged_snip
+                base.score = best_score + (0.08 * tok_hits)
+            except Exception:
+                pass
+            merged_hits.append((tok_hits, best_score, len(merged_hits), base))
+
+        # Yüksek sorgu kapsamı + RRF skoruna göre kararlı sırala
+        merged_hits.sort(key=lambda row: (-row[0], -row[1], row[2]))
+        return [row[3] for row in merged_hits]
+
+    @staticmethod
+    def _curate_evidence_entries(
+        entries: list[dict[str, Any]],
+        query: str = "",
+        *,
+        max_items: int = 16,
+    ) -> list[dict[str, Any]]:
+        """Aynı kaynak/bölümden tekrarlanan kanıtları birleştirir ve farklı belgelerden dengeli seçim yapar."""
+        if not entries:
+            return []
+        norm_q = normalize_turkish((query or "").lower())
+        q_tokens = [t for t in re.findall(r"[a-z0-9]+", norm_q) if len(t) >= 2]
+        if not q_tokens:
+            q_tokens = [t for t in re.findall(r"[a-z0-9]+", norm_q) if t]
+
+        merged_map: dict[tuple[Any, ...], dict[str, Any]] = {}
+        merged_order: list[tuple[Any, ...]] = []
+        for idx, raw_entry in enumerate(entries):
+            if not isinstance(raw_entry, dict):
+                continue
+            txt = str(raw_entry.get("text") or raw_entry.get("content") or raw_entry.get("snippet") or "").strip()
+            if not txt:
+                continue
+            src_type = str(raw_entry.get("source_type") or "archive")
+            did = raw_entry.get("doc_id")
+            vid = raw_entry.get("version_id")
+            pg = raw_entry.get("page_number")
+            sec = str(raw_entry.get("sheet_name") or raw_entry.get("section_id") or "").strip()
+            ridx = raw_entry.get("row_index")
+            url = str(raw_entry.get("url") or "").strip()
+            att_id = str(raw_entry.get("attachment_id") or "").strip()
+            if url and did is None:
+                mkey: tuple[Any, ...] = ("web", url)
+            elif att_id:
+                mkey = ("att", att_id)
+            elif did is not None:
+                mkey = (src_type, did, vid, pg, sec if ridx is not None else "", ridx) if pg is not None or ridx is not None else (src_type, did, vid, sec, idx)
+            else:
+                mkey = (src_type, str(raw_entry.get("file_name") or ""), pg, sec, idx)
+
+            if mkey not in merged_map:
+                cloned = dict(raw_entry)
+                cloned["text"] = txt
+                cloned["_parts"] = [txt]
+                cloned["_norm_parts"] = {" ".join(normalize_turkish(txt.lower()).split())[:220]}
+                cloned["_order"] = idx
+                merged_map[mkey] = cloned
+                merged_order.append(mkey)
+            else:
+                existing = merged_map[mkey]
+                norm_t = " ".join(normalize_turkish(txt.lower()).split())[:220]
+                if norm_t not in existing["_norm_parts"] and len(existing["_parts"]) < 3:
+                    existing["_norm_parts"].add(norm_t)
+                    existing["_parts"].append(txt)
+                    existing["text"] = "\n".join(existing["_parts"])
+
+        if not merged_order:
+            return []
+
+        buckets: dict[tuple[Any, ...], list[tuple[int, int, dict[str, Any]]]] = {}
+        bucket_order: list[tuple[Any, ...]] = []
+        for mkey in merged_order:
+            item = merged_map[mkey]
+            item.pop("_parts", None)
+            item.pop("_norm_parts", None)
+            ord_idx = int(item.pop("_order", 0))
+            full_norm = normalize_turkish(str(item.get("text") or "").lower())
+            tok_hits = sum(1 for t in q_tokens if t in full_norm) if q_tokens else 0
+            if item.get("is_delegated_summary") or item.get("source_type") == "attached":
+                tok_hits += 2
+            doc_bucket_key = (
+                str(item.get("source_type") or "archive"),
+                item.get("doc_id")
+                or item.get("url")
+                or item.get("attachment_id")
+                or str(item.get("file_name") or ord_idx),
+            )
+            if doc_bucket_key not in buckets:
+                buckets[doc_bucket_key] = []
+                bucket_order.append(doc_bucket_key)
+            buckets[doc_bucket_key].append((tok_hits, -ord_idx, item))
+
+        # Önce her farklı belgeden en alakalı kanıtı round-robin seç, böylece hiçbir belge sessizce elenmez
+        for bkey in bucket_order:
+            buckets[bkey].sort(key=lambda r: (-r[0], -r[1]))
+        bucket_order.sort(key=lambda bk: (-buckets[bk][0][0], -buckets[bk][0][1]))
+
+        effective_cap = max(max_items, min(24, len(bucket_order)))
+        selected: list[dict[str, Any]] = []
+        depth = 0
+        while len(selected) < effective_cap:
+            added_any = False
+            for bkey in bucket_order:
+                rows = buckets[bkey]
+                if depth < len(rows):
+                    selected.append(rows[depth][2])
+                    added_any = True
+                    if len(selected) >= effective_cap:
+                        break
+            if not added_any:
+                break
+            depth += 1
+        return selected
+
+    @staticmethod
+    def _dedupe_tool_history_entries(history: list[dict[str, str]]) -> list[dict[str, str]]:
+        """Birden çok arşiv/tablo aracından gelen yinelenen kesitleri istemden ayıklar (kaynak başlıklarını korur)."""
+        if not history:
+            return []
+        seen_sigs: set[str] = set()
+        cleaned_history: list[dict[str, str]] = []
+        for entry in history:
+            role = str(entry.get("role") or "")
+            content = str(entry.get("content") or "")
+            low_role = role.lower()
+            if low_role not in {"araç sonucu (search_archive)", "araç sonucu (search_archive_tables)"}:
+                cleaned_history.append(dict(entry))
+                continue
+            blocks = content.split("\n\n")
+            kept_blocks: list[str] = []
+            dropped_count = 0
+            for blk in blocks:
+                if blk.startswith(("[Arşiv ", "[Tablo ")):
+                    head, _, body = blk.partition("\n")
+                    norm_body = " ".join(normalize_turkish(body.lower()).split())
+                    m_did = re.search(r"doc_id=(\d+)", head)
+                    m_pg = re.search(r"(?:sayfa|satır)=([^\s|]+)", head)
+                    sig = f"{m_did.group(1) if m_did else '-'}:{m_pg.group(1) if m_pg else '-'}:{norm_body[:200]}"
+                    if norm_body and sig in seen_sigs:
+                        dropped_count += 1
+                        continue
+                    seen_sigs.add(sig)
+                kept_blocks.append(blk)
+            if dropped_count:
+                kept_blocks.append(f"[Not: Yinelenen {dropped_count} kesit tekrar gösterilmedi.]")
+            cleaned_history.append({**entry, "content": "\n\n".join(kept_blocks)})
+        return cleaned_history
+
+    @staticmethod
+    def _build_partial_findings_markdown(
+        curated_entries: list[dict[str, Any]],
+        sources: list[dict[str, Any]],
+        *,
+        error_detail: str = "",
+    ) -> str:
+        """Son model çağrısı zaman aşımına uğradığında doğrulanan kanıt ve kaynakları kısmi yanıt olarak düzenler."""
+        lines = [
+            "### Kısmi Yanıt — Doğrulanabilen Arşiv Bulguları",
+            "",
+            "Nihai model sentez adımı süre/bağlantı sınırı nedeniyle tamamlanamadı; araçlarla doğrulanan bulgular ve kaynaklar aşağıdadır:",
+        ]
+        if error_detail:
+            lines.append(f"*(Durum: {error_detail})*")
+        lines.append("")
+
+        represented_keys: set[tuple[Any, ...]] = set()
+        for entry in (curated_entries or [])[:16]:
+            if not isinstance(entry, dict):
+                continue
+            did = entry.get("doc_id")
+            fname = str(entry.get("file_name") or entry.get("title") or entry.get("url") or "Arşiv belgesi").strip()
+            pg = entry.get("page_number")
+            sec = str(entry.get("sheet_name") or entry.get("section_id") or "").strip()
+            ridx = entry.get("row_index")
+            url = str(entry.get("url") or "").strip()
+            ref_parts = [f"**{fname}**"]
+            if did is not None:
+                ref_parts.append(f"`doc_id={did}`")
+            if pg is not None:
+                ref_parts.append(f"Sayfa {pg}")
+            if sec and "satir:" not in sec.lower():
+                ref_parts.append(sec)
+            if ridx is not None:
+                ref_parts.append(f"Satır {ridx}")
+            if url and did is None:
+                ref_parts.append(url)
+            excerpt = _clean_conflict_excerpt_text(entry.get("text") or entry.get("snippet") or "", limit=260)
+            lines.append(f"- {' · '.join(ref_parts)}: {excerpt}" if excerpt else f"- {' · '.join(ref_parts)}")
+            represented_keys.add((did, pg, url or None))
+
+        extra_source_lines: list[str] = []
+        seen_extra: set[tuple[Any, ...]] = set()
+        for src in sources or []:
+            if not isinstance(src, dict):
+                continue
+            did = src.get("doc_id")
+            pg = src.get("page_number")
+            url = str(src.get("url") or "").strip() or None
+            rkey = (did, pg, url)
+            if rkey in represented_keys or rkey in seen_extra:
+                continue
+            seen_extra.add(rkey)
+            fname = str(src.get("file_name") or src.get("title") or url or "Kaynak").strip()
+            parts = [f"**{fname}**"]
+            if did is not None:
+                parts.append(f"`doc_id={did}`")
+            if pg is not None:
+                parts.append(f"Sayfa {pg}")
+            if src.get("section_title") and str(src.get("section_title")) != "Arşiv belgesi":
+                parts.append(str(src["section_title"]))
+            if url and did is None:
+                parts.append(url)
+            extra_source_lines.append(f"- {' · '.join(parts)}")
+
+        if extra_source_lines:
+            lines.extend(["", "#### Korunan Ek Kaynaklar", *extra_source_lines[:12]])
+        return "\n".join(lines).strip()
+
+    def _select_single_synthesis_fallback(
+        self,
+        *,
+        provider: Any,
+        provider_name: str,
+        external_choice: str,
+        shared_choice: Optional[str],
+        evidence_entries: list[dict[str, Any]],
+        sources: list[dict[str, Any]],
+        question: str,
+        remaining_wall_s: float,
+    ) -> Optional[dict[str, Any]]:
+        """Mevcut ayarlarda kullanılabilir ve gizlilik politikasına uygun tek bir yedek sağlayıcı seçer."""
+        if remaining_wall_s < 15.0:
+            return None
+
+        doc_pairs: list[tuple[int, str]] = []
+        raw_texts: list[str] = []
+        seen_dids: set[int] = set()
+        for item in [*(evidence_entries or []), *(sources or [])]:
+            if not isinstance(item, dict):
+                continue
+            did = item.get("doc_id")
+            if did is not None:
+                try:
+                    idid = int(did)
+                    if idid not in seen_dids:
+                        seen_dids.add(idid)
+                        doc_pairs.append((idid, str(item.get("file_name") or "")))
+                except (TypeError, ValueError):
+                    pass
+            txt = str(item.get("text") or item.get("snippet") or "").strip()
+            if txt and len(raw_texts) < 12:
+                raw_texts.append(txt[:800])
+
+        doc_conf: dict[int, Any] = {}
+        if seen_dids and hasattr(self.engine, "catalog"):
+            get_by_ids = getattr(self.engine.catalog, "get_documents_by_ids", None)
+            if callable(get_by_ids):
+                try:
+                    for did_k, drow in (get_by_ids(list(seen_dids)) or {}).items():
+                        lvl = drow.get("confidentiality")
+                        if lvl:
+                            doc_conf[int(did_k)] = lvl
+                except Exception:
+                    pass
+
+        sel_fn = getattr(provider, "_select_provider", None)
+        if callable(sel_fn):
+            try:
+                sel_p, _ = sel_fn(question, raw_texts, doc_pairs, doc_conf, prefer_cloud=True)
+                cloud_ok = (sel_p == "cloud_gemini")
+            except Exception:
+                cloud_ok = (provider_name == "cloud_gemini")
+        else:
+            cloud_ok = (provider_name == "cloud_gemini")
+
+        if cloud_ok:
+            api_settings_fn = getattr(provider, "api_model_settings", None)
+            if callable(api_settings_fn):
+                try:
+                    for m in (api_settings_fn().get("models") or []):
+                        m_choice = str(m.get("choice") or "").strip()
+                        if m.get("ready") and m_choice and m_choice != (external_choice or ""):
+                            return {
+                                "kind": "cloud_gemini",
+                                "model": m_choice,
+                                "backend_override": None,
+                                "label": str(m.get("label") or m_choice),
+                                "provider_used": "cloud_api",
+                            }
+                except Exception:
+                    pass
+
+            if provider_name == "cloud_gemini" and not str(external_choice or "").startswith("api:"):
+                last_be = getattr(provider, "last_cloud_backend", None)
+                cfg_be = str(getattr(provider, "gemini_backend", "auto") or "auto").strip().lower()
+                has_rest_key = bool(getattr(provider, "gemini_api_key", None) or os.getenv("GEMINI_API_KEY", "").strip())
+                resolve_cli = getattr(provider, "_resolve_antigravity_cli", None)
+                has_cli = bool(callable(resolve_cli) and resolve_cli() is not None)
+                used_cli = (last_be == "antigravity_cli") or (last_be is None and cfg_be == "antigravity_cli")
+                used_rest = (last_be == "gemini_rest_api") or (last_be is None and cfg_be == "rest")
+                if used_cli and has_rest_key:
+                    return {
+                        "kind": "cloud_gemini",
+                        "model": "",
+                        "backend_override": "rest",
+                        "label": f"Gemini REST API ({getattr(provider, 'gemini_model', 'gemini')})",
+                        "provider_used": "cloud_gemini",
+                    }
+                if used_rest and has_cli:
+                    return {
+                        "kind": "cloud_gemini",
+                        "model": "",
+                        "backend_override": "antigravity_cli",
+                        "label": f"Antigravity CLI ({getattr(provider, 'agy_model', 'agy')})",
+                        "provider_used": "cloud_gemini",
+                    }
+
+        shared_svc = getattr(self.engine, "shared_models", None)
+        list_models_fn = getattr(shared_svc, "list_models", None) if shared_svc is not None else None
+        if callable(list_models_fn):
+            try:
+                for sm in (list_models_fn() or []):
+                    if sm.get("online"):
+                        sm_choice = f"shared:{sm.get('id')}"
+                        if sm_choice != (shared_choice or ""):
+                            return {
+                                "kind": "shared",
+                                "choice": sm_choice,
+                                "label": str(sm.get("name") or sm_choice),
+                                "provider_used": "local_qwen3",
+                            }
+            except Exception:
+                pass
+        return None
 
     @staticmethod
     def _user_requested_archive_only(question: str) -> bool:
@@ -1341,18 +1775,23 @@ class GeneralAssistantService:
                 '- Kullanıcı bu mesaja dışarıdan dosya eklediyse öncelikle "EKLİ KULLANICI DOSYALARI" bölümündeki çıkarılmış içeriği incele ve kaynak olarak dosya adını an; tablo hesaplaması, veri dönüştürme veya ikili dosya analizi gerekirse `run_python` içinde verilen tam dosya yolunu okuyabilirsin.'
             )
 
+        tools_section = (
+            "ARAÇLAR: Bu son sentez adımında yeni araç çağrısı devre dışıdır; yalnızca toplanan araç sonuçlarına dayanarak nihai Türkçe Markdown yanıtını yaz."
+            if final_synthesis_only
+            else "ARAÇLAR:\n" + "\n".join(tools_doc)
+        )
         system_prompt = (
             "Sen İstanbulzemin Asistanısın (resmî yazışmalarda ürünü düzenleyen kurum/yetkili olarak yazma). "
             "Araştırmayı ve sohbeti bizzat sen yönetiyorsun: hangi aramaların yapılacağına, hangi belgelerin ne kadar okunacağına ve daha fazla kaynağa ihtiyaç olup olmadığına kendin karar ver; kuruma özgü iddiaları araç sonuçlarına dayandır ve doğru, düzenli Türkçe yanıt oluştur.\n\n"
-            "ARAÇLAR:\n"
-            + "\n".join(tools_doc)
+            + tools_section
             + "\n\nKURALLAR:\n"
             + "\n".join(rules_lines)
             + "\n"
         )
 
         hist_blocks: list[str] = []
-        for entry in compact_history(history):
+        deduped_history = self._dedupe_tool_history_entries(history)
+        for entry in compact_history(deduped_history):
             hist_blocks.append(f"[{entry['role']}]\n{entry['content']}")
 
         extra = ""
@@ -2357,7 +2796,11 @@ class GeneralAssistantService:
             raw_k = args.get("top_k") if args.get("top_k") is not None else args.get("limit")
             automatic = archive_top_k is None
             bounded = archive_budget is not None
-            default_page = archive_top_k or (12 if bounded else 24)
+            try:
+                offset = max(0, int(args.get("offset") or 0))
+            except (TypeError, ValueError):
+                offset = 0
+            default_page = archive_top_k or (10 if (bounded and offset == 0) else (12 if bounded else 24))
             try:
                 requested = int(raw_k) if raw_k is not None else default_page
             except (TypeError, ValueError):
@@ -2365,10 +2808,6 @@ class GeneralAssistantService:
             page_size = max(1, min(24 if bounded and automatic else 100, requested))
             if bounded and automatic:
                 page_size = min(page_size, LOOKUP_HITS - len(archive_budget.shown_hits))
-            try:
-                offset = max(0, int(args.get("offset") or 0))
-            except (TypeError, ValueError):
-                offset = 0
             raw_per_doc = args.get("per_doc")
             if raw_per_doc is not None:
                 try:
@@ -2413,7 +2852,7 @@ class GeneralAssistantService:
                     f"için '{t_ent}' adına kanıt olarak aktarılmadı."
                 ), new_sources, False
 
-            hits = kept_hits
+            hits = self._merge_and_curate_archive_hits(kept_hits, query=query)
             lines = []
             if len(ambig_candidates) >= 2:
                 opts_lbl = ", ".join(str(c.get("entity") or c.get("label")) for c in ambig_candidates[:5])
@@ -2693,17 +3132,21 @@ class GeneralAssistantService:
                 except (ValueError, TypeError):
                     doc_row = None
             if doc_row is None and file_name:
-                target_norm = normalize_turkish(file_name.lower())
-                all_docs = self.engine.catalog.get_all_documents()
-                for d in all_docs:
-                    if target_norm in normalize_turkish(str(d["file_name"]).lower()):
-                        doc_row = d
-                        break
-                if doc_row is None:
+                finder_fn = getattr(self.engine.catalog, "find_document_by_name_or_path", None)
+                if callable(finder_fn):
+                    doc_row = finder_fn(file_name)
+                if doc_row is None and not callable(finder_fn):
+                    target_norm = normalize_turkish(file_name.lower())
+                    all_docs = self.engine.catalog.get_all_documents()
                     for d in all_docs:
-                        if target_norm in normalize_turkish(str(d.get("file_path") or "").lower()):
+                        if target_norm in normalize_turkish(str(d["file_name"]).lower()):
                             doc_row = d
                             break
+                    if doc_row is None:
+                        for d in all_docs:
+                            if target_norm in normalize_turkish(str(d.get("file_path") or "").lower()):
+                                doc_row = d
+                                break
             if doc_row is None:
                 return "Belge bulunamadı. Önce `search_archive` veya `find_archive_documents` ile geçerli `doc_id` arayın.", new_sources, False
 
@@ -3610,6 +4053,7 @@ class GeneralAssistantService:
             }
 
         turn_error: Optional[str] = None
+        last_prompt_chars = 0
         step = 0
         while step < max_steps:
             if _is_cancelled():
@@ -3657,6 +4101,7 @@ class GeneralAssistantService:
                 allow_official_documents=allow_official_documents,
                 wide_review=scope is not None and review_coverage is None,
             )
+            last_prompt_chars = len(prompt)
 
             yield {
                 "type": "status",
@@ -4690,6 +5135,7 @@ class GeneralAssistantService:
                 attachments=clean_attachments,
                 allow_official_documents=allow_official_documents,
             )
+            last_prompt_chars = len(synth_prompt)
             yield {
                 "type": "status",
                 "stage": "synthesize",
@@ -4763,6 +5209,173 @@ class GeneralAssistantService:
                         final_answer_text = cleaned_synth
                         last_step_was_tool = False
                         model_actions.append({"step": step + 1, "action": "final_answer", "status": "ok"})
+
+        curated_evidence = self._curate_evidence_entries(evidence_entries, query=question, max_items=16) if evidence_entries else []
+        partial_timeout_recovery = False
+        fallback_attempted_info: Optional[dict[str, Any]] = None
+        early_python_failed = bool(
+            not created_outputs
+            and any(
+                (not sc.get("ok")) or sc.get("retry_blocked_on_partial") or sc.get("rejected_outputs")
+                for sc in executed_scripts
+            )
+        )
+        if (
+            turn_error
+            and not final_answer_text
+            and not is_cancelled
+            and not created_outputs
+            and not delegated_results
+            and not early_python_failed
+            and not clarification_requested
+            and not delegated_interactive_cards
+            and delegated_explicit_cancelled is None
+            and (curated_evidence or sources)
+        ):
+            total_turn_budget_s = 180.0
+            remaining_wall_s = max(0.0, total_turn_budget_s - (time.perf_counter() - run_started_t))
+            fb_cand = self._select_single_synthesis_fallback(
+                provider=provider,
+                provider_name=provider_name,
+                external_choice=external_choice,
+                shared_choice=shared_choice,
+                evidence_entries=curated_evidence or evidence_entries,
+                sources=sources,
+                question=question,
+                remaining_wall_s=remaining_wall_s,
+            )
+            if fb_cand is not None:
+                fallback_attempted_info = {
+                    "provider": fb_cand.get("provider_used"),
+                    "label": fb_cand.get("label"),
+                    "succeeded": False,
+                }
+                fb_ev_lines: list[str] = []
+                for idx_e, ev_it in enumerate(curated_evidence[:16], start=1):
+                    did = ev_it.get("doc_id")
+                    fn = str(ev_it.get("file_name") or ev_it.get("title") or ev_it.get("url") or "Kaynak").strip()
+                    pg = ev_it.get("page_number")
+                    sec = str(ev_it.get("sheet_name") or ev_it.get("section_id") or "").strip()
+                    ridx = ev_it.get("row_index")
+                    hdr = f"[Kanıt {idx_e}] " + (f"doc_id={did} | " if did is not None else "") + f"dosya={fn}"
+                    if pg is not None:
+                        hdr += f" | sayfa={pg}"
+                    if sec and "satir:" not in sec.lower():
+                        hdr += f" | bölüm={sec}"
+                    if ridx is not None:
+                        hdr += f" | satır={ridx}"
+                    body_txt = clip(str(ev_it.get("text") or ev_it.get("snippet") or "").strip(), 900)
+                    if body_txt:
+                        fb_ev_lines.append(f"{hdr}\n{body_txt}")
+                fb_history: list[dict[str, str]] = [
+                    dict(h) for h in history
+                    if str(h.get("role") or "").lower() not in {"araç sonucu (search_archive)", "araç sonucu (search_archive_tables)"}
+                ]
+                if fb_ev_lines:
+                    fb_history.append({
+                        "role": "ARAÇ SONUCU (curated_evidence)",
+                        "content": "\n\n".join(fb_ev_lines),
+                    })
+                fb_prompt = self._build_agent_prompt(
+                    question=question,
+                    history=fb_history,
+                    allow_web_search=False,
+                    allow_archive_search=allow_archive_search,
+                    conversation_history=conversation_history,
+                    prepared_context=prepared_context,
+                    pending_disambiguation=pending_disambiguation,
+                    final_synthesis_only=True,
+                    attachments=clean_attachments,
+                    allow_official_documents=allow_official_documents,
+                )
+                last_prompt_chars = len(fb_prompt)
+                yield {
+                    "type": "status",
+                    "stage": "synthesize_fallback",
+                    "task_id": active_task_id,
+                    "message": f"Birincil model yanıt veremedi; yedek sağlayıcı ({fb_cand['label']}) bir kez deneniyor…",
+                }
+                fb_deadline = time.monotonic() + min(45.0, max(15.0, remaining_wall_s - 2.0))
+                fb_tokens: list[str] = []
+                fb_err: Optional[str] = None
+                try:
+                    if fb_cand["kind"] == "cloud_gemini":
+                        fb_kw: dict[str, Any] = {}
+                        if self._accepts_kwarg(provider.stream_gemini_api, "cancel_event"):
+                            fb_kw["cancel_event"] = effective_cancel_event
+                        if self._accepts_kwarg(provider.stream_gemini_api, "deadline"):
+                            fb_kw["deadline"] = fb_deadline
+                        if fb_cand.get("model") and self._accepts_kwarg(provider.stream_gemini_api, "model"):
+                            fb_kw["model"] = fb_cand["model"]
+                        if fb_cand.get("backend_override") and self._accepts_kwarg(provider.stream_gemini_api, "backend_override"):
+                            fb_kw["backend_override"] = fb_cand["backend_override"]
+                        fb_iter = provider.stream_gemini_api(fb_prompt, **fb_kw)
+                    else:
+                        fb_iter = self.engine.shared_models.stream(
+                            fb_cand["choice"],
+                            fb_prompt,
+                            think=bool(think_mode) if think_mode is not None else False,
+                            cancel_event=effective_cancel_event,
+                            deadline=fb_deadline,
+                        )
+                    for ev in fb_iter:
+                        if _is_cancelled() or ev.get("type") == "cancelled":
+                            is_cancelled = True
+                            break
+                        ev_type = ev.get("type")
+                        if ev_type == "thinking":
+                            delta = str(ev.get("delta") or "")
+                            if delta:
+                                thinking_parts.append(delta)
+                                yield ev
+                        elif ev_type == "token":
+                            delta = str(ev.get("delta") or "")
+                            if delta:
+                                fb_tokens.append(delta)
+                        elif ev_type == "error":
+                            fb_err = str(ev.get("message") or "Yedek model akışı tamamlanamadı.")
+                except Exception as exc:
+                    fb_err = f"Yedek model çağrısı başarısız oldu: {exc}"
+
+                if not is_cancelled and fb_tokens:
+                    fb_raw = provider._strip_thinking_trace("".join(fb_tokens))
+                    fb_parsed = self._extract_tool_calls(fb_raw)
+                    fb_ans = ""
+                    if fb_parsed.get("final_answer"):
+                        fb_ans = str(fb_parsed["final_answer"]).strip()
+                    elif not fb_parsed.get("tool_calls") and not self._looks_like_malformed_tool_call(fb_raw):
+                        fb_ans = re.sub(
+                            r"^```(?:markdown|md)\s*\n(.*?)\n```\s*$",
+                            r"\1",
+                            fb_raw.strip(),
+                            flags=re.DOTALL | re.IGNORECASE,
+                        ).strip()
+                    if fb_ans:
+                        final_answer_text = fb_ans
+                        last_step_was_tool = False
+                        stream_error = False
+                        turn_error = None
+                        model_selected_provider = str(fb_cand.get("provider_used") or model_selected_provider)
+                        fallback_attempted_info["succeeded"] = True
+                        model_actions.append({"step": step + 1, "action": "fallback_synthesis", "status": "ok"})
+                        notes.append(
+                            f"Birincil model zaman aşımı/hatası sonrası yedek sağlayıcı ({fb_cand['label']}) ile yanıt tamamlandı."
+                        )
+                        _record_activity("action", f"Yedek sağlayıcı ile yanıt tamamlandı: {fb_cand['label']}", step_no=step + 1, status="ok")
+                if not final_answer_text and fb_err:
+                    stream_warnings.append(fb_err)
+                    notes.append(fb_err)
+
+            if not final_answer_text and not is_cancelled:
+                partial_timeout_recovery = True
+                last_step_was_tool = False
+                final_answer_text = self._build_partial_findings_markdown(
+                    curated_evidence,
+                    sources,
+                    error_detail=str(turn_error or ""),
+                )
+                notes.append("Son model çağrısı zaman aşımına uğradığı için doğrulanan bulgular kaynaklarıyla kısmi sonuç olarak korundu.")
+                _record_activity("action", "Zaman aşımı sonrası doğrulanan bulgular kısmi yanıt olarak korundu", step_no=step + 1, status="partial")
 
         budget_exceeded = bool(
             step >= max_steps
@@ -5010,6 +5623,15 @@ class GeneralAssistantService:
                 yield {"type": "token", "delta": final_answer_text}
                 streamed_raw_tokens = True
                 self.task_registry.fail_step(active_task_id, "validate", err_detail[:400])
+        elif partial_timeout_recovery:
+            verified = False
+            is_fallback = False
+            abstained = False
+            self.task_registry.complete_step(
+                active_task_id,
+                "validate",
+                output_data={"verified": False, "partial_timeout_recovery": True},
+            )
         else:
             def _collect_attribution_errors(ans_txt: str) -> list[str]:
                 errs: list[str] = []
@@ -5679,26 +6301,32 @@ class GeneralAssistantService:
             streamed_raw_tokens = True
 
         # Yalnızca nihai yanıtı gerçekten destekleyen atıfları koru, gürültüyü buda
-        # (Devredilen alt servislerin zaten doğruladığı atıflar korunur.)
+        # (Devredilen alt servislerin veya zaman aşımı kısmi korumasının kaynakları eksiksiz korunur.)
         if sources and not is_cancelled and not model_failed:
-            pruned_sources = prune_supporting_citations(
-                question,
-                final_answer_text,
-                sources,
-                evidence_entries,
-                rejected_namesakes=tool_meta_acc.get("archive_namesake_files") or (),
-            )
-            if delegated_citation_keys:
-                kept_keys = {_source_dedup_key(c) for c in pruned_sources if isinstance(c, dict)}
-                for orig_s in sources:
-                    if isinstance(orig_s, dict) and _source_dedup_key(orig_s) in delegated_citation_keys:
-                        if _source_dedup_key(orig_s) not in kept_keys:
-                            pruned_sources.append(orig_s)
-                            kept_keys.add(_source_dedup_key(orig_s))
-            enriched_pruned = enrich_citations(pruned_sources, self.engine.catalog)
-            if enriched_pruned != sources:
-                sources = enriched_pruned
-                yield {"type": "sources", "sources": list(sources)}
+            if partial_timeout_recovery:
+                enriched_kept = enrich_citations(sources, self.engine.catalog)
+                if enriched_kept != sources:
+                    sources = enriched_kept
+                    yield {"type": "sources", "sources": list(sources)}
+            else:
+                pruned_sources = prune_supporting_citations(
+                    question,
+                    final_answer_text,
+                    sources,
+                    evidence_entries,
+                    rejected_namesakes=tool_meta_acc.get("archive_namesake_files") or (),
+                )
+                if delegated_citation_keys:
+                    kept_keys = {_source_dedup_key(c) for c in pruned_sources if isinstance(c, dict)}
+                    for orig_s in sources:
+                        if isinstance(orig_s, dict) and _source_dedup_key(orig_s) in delegated_citation_keys:
+                            if _source_dedup_key(orig_s) not in kept_keys:
+                                pruned_sources.append(orig_s)
+                                kept_keys.add(_source_dedup_key(orig_s))
+                enriched_pruned = enrich_citations(pruned_sources, self.engine.catalog)
+                if enriched_pruned != sources:
+                    sources = enriched_pruned
+                    yield {"type": "sources", "sources": list(sources)}
 
         # Eğer PDF istendiyse (veya export_pdf/save_to_desktop açıksa) ve başarısız/reddedilen Python üretimi yoksa yedek oluştur
         pdf_info: Optional[dict[str, Any]] = (
@@ -5791,10 +6419,25 @@ class GeneralAssistantService:
         if grounding_res is not None:
             exec_plan["grounding_check"] = grounding_res
 
+        unique_ev_docs = len({
+            (e.get("source_type"), e.get("doc_id") or e.get("url") or e.get("attachment_id") or e.get("file_name"))
+            for e in evidence_entries
+            if e.get("text")
+        })
         extra_coverage: dict[str, Any] = {
             "task_id": active_task_id,
             "execution_plan": exec_plan,
+            "synthesis_input": {
+                "prompt_chars": int(last_prompt_chars),
+                "unique_docs": int(unique_ev_docs),
+                "raw_evidence_items": len(evidence_entries),
+                "curated_evidence_items": len(curated_evidence),
+            },
         }
+        if fallback_attempted_info is not None:
+            extra_coverage["synthesis_fallback"] = fallback_attempted_info
+        if partial_timeout_recovery:
+            extra_coverage["sources_preserved_on_timeout"] = True
         if review_coverage is not None:
             extra_coverage["archive_review"] = review_coverage
             if not is_cancelled and not needs_clarification:
@@ -5908,10 +6551,11 @@ class GeneralAssistantService:
             contract["status"] = "failed"
         elif (
             (
-                delegated_has_partial or archive_budget.limited or archive_budget.hits_limited
+                partial_timeout_recovery
+                or delegated_has_partial or archive_budget.limited or archive_budget.hits_limited
                 or (review_coverage is not None and not review_coverage["complete"])
             )
-            and not needs_clarification and not is_cancelled and contract["status"] == "completed"
+            and not needs_clarification and not is_cancelled and contract["status"] in {"completed", "partial"}
         ):
             contract["status"] = "partial"
             contract["coverage"]["verified"] = False

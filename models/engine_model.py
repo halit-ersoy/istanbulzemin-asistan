@@ -1175,42 +1175,82 @@ class EngineModel:
     def _expand_short_hits(self, hits: list[SearchHit]) -> list[SearchHit]:
         """Kısa/parçalı belgeleri (ör. bölünmüş SGK İGB/İAB ve Excel formlarını) tam veya genişletilmiş komşu bağlamıyla zenginleştirir."""
         out = list(hits)
+        target_hits = [(idx, h) for idx, h in enumerate(out[:30]) if h.chunk_id > 0]
+        if not target_hits:
+            return out
+
         full_doc_expanded: set[int] = set()
         searchable_sql = (
             self.catalog._searchable_version_sql("d", "c")
             if hasattr(self.catalog, "_searchable_version_sql")
             else "c.version_id IN (SELECT id FROM document_versions WHERE is_active = 1)"
         )
-        for idx, hit in enumerate(out[:30]):
-            if hit.chunk_id <= 0:
-                continue
+
+        # Toplu parça sayısı ve kısa belge yüklemesi (tekil sıralı sorgular yerine 2 toplu SQL)
+        unique_dids = sorted({int(h.doc_id) for _, h in target_hits})
+        counts_by_doc_ver: dict[tuple[int, Optional[int]], int] = {}
+        counts_by_doc: dict[int, int] = {}
+        for start in range(0, len(unique_dids), 400):
+            batch_dids = unique_dids[start:start + 400]
+            ph = ",".join("?" for _ in batch_dids)
+            for cr in self.catalog._conn.execute(
+                f"""
+                SELECT c.doc_id, c.version_id, COUNT(*) AS cnt
+                FROM chunks c
+                JOIN documents d ON d.id = c.doc_id
+                WHERE c.doc_id IN ({ph}) AND d.is_deleted = 0
+                  AND {searchable_sql}
+                GROUP BY c.doc_id, c.version_id
+                """,
+                tuple(batch_dids),
+            ).fetchall():
+                did_c = int(cr["doc_id"])
+                vid_c = int(cr["version_id"]) if cr["version_id"] is not None else None
+                cnt_c = int(cr["cnt"])
+                counts_by_doc_ver[(did_c, vid_c)] = cnt_c
+                counts_by_doc[did_c] = counts_by_doc.get(did_c, 0) + cnt_c
+
+        short_dids = sorted(
+            {
+                int(h.doc_id)
+                for _, h in target_hits
+                if (
+                    counts_by_doc_ver.get((int(h.doc_id), int(h.version_id)), 0)
+                    if h.version_id is not None
+                    else counts_by_doc.get(int(h.doc_id), 0)
+                )
+                in range(1, 61)
+            }
+        )
+        short_doc_rows_map: dict[tuple[int, Optional[int]], list[Any]] = {}
+        short_doc_all_rows_map: dict[int, list[Any]] = {}
+        for start in range(0, len(short_dids), 200):
+            batch_sdids = short_dids[start:start + 200]
+            ph = ",".join("?" for _ in batch_sdids)
+            for dr in self.catalog._conn.execute(
+                f"""
+                SELECT c.doc_id, c.version_id, c.chunk_index, c.text
+                FROM chunks c
+                JOIN documents d ON d.id = c.doc_id
+                WHERE c.doc_id IN ({ph}) AND d.is_deleted = 0
+                  AND {searchable_sql}
+                ORDER BY c.doc_id, c.chunk_index
+                """,
+                tuple(batch_sdids),
+            ).fetchall():
+                did_r = int(dr["doc_id"])
+                vid_r = int(dr["version_id"]) if dr["version_id"] is not None else None
+                short_doc_rows_map.setdefault((did_r, vid_r), []).append(dr)
+                short_doc_all_rows_map.setdefault(did_r, []).append(dr)
+
+        for idx, hit in target_hits:
             if hit.doc_id in full_doc_expanded:
                 continue
 
             if hit.version_id is not None:
-                doc_rows = self.catalog._conn.execute(
-                    f"""
-                    SELECT c.chunk_index, c.text FROM chunks c
-                    JOIN documents d ON d.id = c.doc_id
-                    WHERE c.doc_id = ? AND d.is_deleted = 0
-                      AND c.version_id = ? AND {searchable_sql}
-                    ORDER BY c.chunk_index
-                    LIMIT 61
-                    """,
-                    (hit.doc_id, int(hit.version_id)),
-                ).fetchall()
+                doc_rows = short_doc_rows_map.get((int(hit.doc_id), int(hit.version_id)), [])
             else:
-                doc_rows = self.catalog._conn.execute(
-                    f"""
-                    SELECT c.chunk_index, c.text FROM chunks c
-                    JOIN documents d ON d.id = c.doc_id
-                    WHERE c.doc_id = ? AND d.is_deleted = 0
-                      AND {searchable_sql}
-                    ORDER BY c.chunk_index
-                    LIMIT 61
-                    """,
-                    (hit.doc_id,),
-                ).fetchall()
+                doc_rows = short_doc_all_rows_map.get(int(hit.doc_id), [])
 
             expanded_snip = ""
             if doc_rows and len(doc_rows) <= 60:

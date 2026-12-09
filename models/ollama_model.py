@@ -80,6 +80,8 @@ class OllamaModel:
         self._stream_progress_local = threading.local()
         self._interactive_cond = threading.Condition()
         self._interactive_query_depth: int = 0
+        self._query_embed_lock = threading.Lock()
+        self._query_embed_cache: dict[tuple[str, str, str, str], tuple[float, list[float], str]] = {}
 
     @staticmethod
     def device_to_num_gpu(device: Optional[str]) -> Optional[int]:
@@ -761,6 +763,26 @@ class OllamaModel:
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> list[float]:
         """Metin için yoğun vektör üretir; Ollama/embedding modeli kapalıysa deterministik n-gram hashing vektörü döner."""
+        role_norm = str(input_role or "document").strip().lower()
+        can_cache_query = (
+            role_norm == "query"
+            and use_remote_if_available
+            and cancel_check is None
+            and "embed_texts" not in self.__dict__
+            and httpx.post is _ORIGINAL_HTTPX_POST
+            and bool(text and text.strip())
+        )
+        cache_key = (self.base_url, self.embedding_model, str(title or ""), text.strip())
+        if can_cache_query:
+            now_m = time.monotonic()
+            with self._query_embed_lock:
+                cached = self._query_embed_cache.get(cache_key)
+                if cached is not None and (now_m - cached[0]) <= 30.0:
+                    vec_copy, model_used = list(cached[1]), cached[2]
+                    self.last_embed_model_used = model_used
+                    self.last_embed_used_fallback = False
+                    return vec_copy
+
         if self.is_embeddinggemma2_model(self.embedding_model):
             vectors, model_used = self.embed_texts(
                 [text],
@@ -778,7 +800,15 @@ class OllamaModel:
                 cancel_check=cancel_check,
             )
         self.last_embed_model_used = model_used
-        self.last_embed_used_fallback = str(model_used or "").startswith("deterministic-hash-")
+        used_fallback = str(model_used or "").startswith("deterministic-hash-")
+        self.last_embed_used_fallback = used_fallback
+        if can_cache_query and not used_fallback and vectors and vectors[0]:
+            now_m = time.monotonic()
+            with self._query_embed_lock:
+                if len(self._query_embed_cache) >= 64:
+                    oldest_key = min(self._query_embed_cache, key=lambda k: self._query_embed_cache[k][0])
+                    self._query_embed_cache.pop(oldest_key, None)
+                self._query_embed_cache[cache_key] = (now_m, list(vectors[0]), str(model_used or ""))
         return vectors[0]
 
     @staticmethod

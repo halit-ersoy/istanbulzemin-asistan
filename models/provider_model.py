@@ -1558,6 +1558,7 @@ class ProviderModel:
         cancel_event: Optional[threading.Event] = None,
         deadline: Optional[float] = None,
         model: Optional[str] = None,
+        backend_override: Optional[str] = None,
     ) -> Iterator[dict[str, Any]]:
         """Bulut Gemini yanıtını desteklenen arka uç üzerinden akışla (veya CLI fallback ile) üretir."""
         if cancel_event is not None and cancel_event.is_set():
@@ -1567,10 +1568,11 @@ class ProviderModel:
         if choice and choice.startswith("api:"):
             yield from self._stream_external_api(choice, prompt, cancel_event=cancel_event, deadline=deadline)
             return
+        eff_backend = str(backend_override or self.gemini_backend or "auto").strip().lower()
         self.last_cloud_backend = None
         key = api_key or self.gemini_api_key or os.getenv("GEMINI_API_KEY")
         rest_attempted = False
-        if self.gemini_backend in {"auto", "rest"} and key:
+        if eff_backend in {"auto", "rest"} and key:
             rest_attempted = True
             target_model = _normalize_gemini_rest_model(model or self.gemini_model)
             url = (
@@ -1651,11 +1653,11 @@ class ProviderModel:
             yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
             return
         # Antigravity CLI fallback (REST zaten denendi ve başarısız olduysa yalnızca agy.exe mevcutsa CLI'ya düş)
-        if self.gemini_backend == "rest" or (rest_attempted and (deadline is not None or self._resolve_antigravity_cli() is None)):
+        if eff_backend == "rest" or (rest_attempted and (deadline is not None or self._resolve_antigravity_cli() is None)):
             yield {"type": "error", "message": self.last_cloud_error or "Bulut akışı tamamlanamadı."}
             return
         yield {"type": "meta", "model": self.agy_model, "num_ctx": 200000}
-        if deadline is not None and self.gemini_backend != "rest":
+        if deadline is not None and eff_backend != "rest":
             text = self._call_antigravity_cli(prompt, deadline=deadline)
         elif rest_attempted:
             text = self._call_antigravity_cli(prompt)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -186,6 +187,9 @@ class CatalogModel:
         self._lock_total_hold_ms = 0.0
         self._lock_max_wait_ms = 0.0
         self._lock_max_hold_ms = 0.0
+        self._doc_path_index_lock = threading.RLock()
+        self._doc_path_index_sig: Optional[tuple[Any, ...]] = None
+        self._doc_path_index_rows: list[dict[str, Any]] = []
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -2851,6 +2855,83 @@ class CatalogModel:
                 reason=reason,
             )
 
+    def _get_doc_path_index(self) -> list[dict[str, Any]]:
+        """Klasör yolu/dosya adı eşleştirmesi için hafif bellek içi belge dizinini (imza tabanlı yenilemeli) döner."""
+        cur = self._conn.cursor()
+        sig_row = cur.execute(
+            """
+            SELECT COUNT(*) AS cnt,
+                   COALESCE(MAX(id), 0) AS max_id,
+                   COALESCE(SUM(CASE WHEN is_deleted = 0 THEN 1 ELSE 0 END), 0) AS active_cnt,
+                   COALESCE(SUM(CASE WHEN is_deleted = 0 AND is_indexed = 1 THEN 1 ELSE 0 END), 0) AS idx_cnt,
+                   COALESCE(SUM(COALESCE(searchable_version_id, 0)), 0) AS ver_sum
+            FROM documents
+            """
+        ).fetchone()
+        sig = (
+            int(sig_row["cnt"]),
+            int(sig_row["max_id"]),
+            int(sig_row["active_cnt"]),
+            int(sig_row["idx_cnt"]),
+            int(sig_row["ver_sum"]),
+        )
+        with self._doc_path_index_lock:
+            if self._doc_path_index_sig == sig:
+                return self._doc_path_index_rows
+            rows = cur.execute(
+                """
+                SELECT id, file_name, file_path, extension, category, page_or_sheet_count, is_indexed, searchable_version_id
+                FROM documents
+                WHERE is_deleted = 0
+                """
+            ).fetchall()
+            indexed_rows: list[dict[str, Any]] = []
+            for r in rows:
+                fn = str(r["file_name"] or "")
+                fp = str(r["file_path"] or "")
+                fn_norm = normalize_turkish(fn.lower())
+                fp_norm = normalize_turkish(fp.lower())
+                indexed_rows.append(
+                    {
+                        "id": int(r["id"]),
+                        "file_name": fn,
+                        "file_path": fp,
+                        "extension": r["extension"],
+                        "category": r["category"],
+                        "page_or_sheet_count": r["page_or_sheet_count"],
+                        "is_indexed": bool(r["is_indexed"]),
+                        "searchable_version_id": r["searchable_version_id"],
+                        "fn_norm": fn_norm,
+                        "fp_norm": fp_norm,
+                        "fn_words": frozenset(re.findall(r"[a-z0-9]+", fn_norm)),
+                        "fp_words": frozenset(re.findall(r"[a-z0-9]+", fp_norm)),
+                        "fp_compact": re.sub(r"[\s/\\_-]+", "", fp_norm),
+                    }
+                )
+            self._doc_path_index_rows = indexed_rows
+            self._doc_path_index_sig = sig
+            return self._doc_path_index_rows
+
+    def find_document_by_name_or_path(self, file_name_or_path: str) -> Optional[dict[str, Any]]:
+        """Dosya adı veya yoluna göre tekil belgeyi tüm katalogu okumadan hızlıca bulur."""
+        target_norm = normalize_turkish((file_name_or_path or "").strip().lower())
+        if not target_norm:
+            return None
+        entries = self._get_doc_path_index()
+        matched_id: Optional[int] = None
+        for d in entries:
+            if target_norm in d["fn_norm"]:
+                matched_id = int(d["id"])
+                break
+        if matched_id is None:
+            for d in entries:
+                if target_norm in d["fp_norm"]:
+                    matched_id = int(d["id"])
+                    break
+        if matched_id is None:
+            return None
+        return self.get_document_by_id(matched_id)
+
     def search_fts5(self, query: str, top_k: int = 10) -> list[SearchHit]:
         """SQLite FTS5 üzerinde hem orijinal hem Türkçe normalize edilmiş sorguyla arama yapar."""
         stopwords = {
@@ -2863,6 +2944,11 @@ class CatalogModel:
             "nolu", "numarali", "deneyi", "sonucu", "projesinde", "projesinin", "bolge",
             "miktar", "miktari", "toplam", "oran", "orani", "tablosunda", "sozlesmesinde",
         }
+        soft_domain_stems = (
+            "rapor", "zemin", "etut", "etud", "temel", "proje", "hesap",
+            "parsel", "belediye", "oneri", "iyilestir", "belge", "dosya",
+            "tablo", "kayit", "liste", "bilgi", "incele", "analiz", "muhend",
+        )
         # Tireli/alt çizgili kodları (örn. IZM-2024-101, Beykoz_1459-50_Iksa_Kuyu_REV1) hem bütün hem parça olarak yakala
         raw_tokens = re.findall(r"[a-zA-Z0-9çğıöşüÇĞİÖŞÜ]+(?:[-_][a-zA-Z0-9çğıöşüÇĞİÖŞÜ]+)*", query)
         if not raw_tokens:
@@ -2870,6 +2956,7 @@ class CatalogModel:
 
         fts_terms: list[str] = []
         and_groups: list[str] = []
+        distinctive_and_groups: list[str] = []
         non_digit_norms: list[str] = []
         path_tokens: list[str] = []
         for t in raw_tokens:
@@ -2897,13 +2984,16 @@ class CatalogModel:
                             sub_or.append(f'"{nsp}"*')
                         fts_terms.append(f'"{sp}"*')
                 fts_terms.extend(variants)
-                and_groups.append(f"({' OR '.join(dict.fromkeys(sub_or))})")
+                grp_expr = f"({' OR '.join(dict.fromkeys(sub_or))})"
+                and_groups.append(grp_expr)
+                distinctive_and_groups.append(grp_expr)
                 non_digit_norms.append(norm_t)
                 path_tokens.append(norm_t)
             elif norm_t.isdigit():
                 if len(norm_t) >= 3:
                     fts_terms.append(f'"{norm_t}"')
                     and_groups.append(f'"{norm_t}"')
+                    distinctive_and_groups.append(f'"{norm_t}"')
                     path_tokens.append(norm_t)
                 elif len(norm_t) >= 2:
                     path_tokens.append(norm_t)
@@ -2914,7 +3004,10 @@ class CatalogModel:
                 if norm_t != t.lower():
                     variants.append(f'"{norm_t}"*')
                 fts_terms.extend(variants)
-                and_groups.append(f"({' OR '.join(variants)})")
+                grp_expr = f"({' OR '.join(variants)})"
+                and_groups.append(grp_expr)
+                if norm_t != "ada" and not any(norm_t.startswith(st) for st in soft_domain_stems):
+                    distinctive_and_groups.append(grp_expr)
 
         if not fts_terms and not path_tokens:
             return []
@@ -2922,14 +3015,22 @@ class CatalogModel:
         cur = self._conn.cursor()
         candidate_rows: list[tuple[sqlite3.Row, float]] = []
         seen_chunk_ids: set[int] = set()
+        ver_sql = self._searchable_version_sql("d", "c")
 
-        def _fetch_fts(expr: str, limit_n: int, extra_boost: float = 0.0) -> None:
-            if not expr:
-                return
+        def _fetch_fts(expr: str, limit_n: int, extra_boost: float = 0.0) -> int:
+            if not expr or limit_n <= 0:
+                return 0
+            cte_limit = min(2500, max(int(limit_n) * 4, 400))
             try:
-                ver_sql = self._searchable_version_sql("d", "c")
                 rows = cur.execute(
                     f"""
+                    WITH fts_cands AS MATERIALIZED (
+                        SELECT rowid AS cid, bm25(chunks_fts) AS raw_bm25
+                        FROM chunks_fts
+                        WHERE chunks_fts MATCH ?
+                        ORDER BY raw_bm25
+                        LIMIT ?
+                    )
                     SELECT
                         c.id AS chunk_id,
                         c.doc_id,
@@ -2942,47 +3043,59 @@ class CatalogModel:
                         c.section_id,
                         d.file_path,
                         d.file_name,
-                        bm25(chunks_fts) AS raw_bm25
-                    FROM chunks_fts
-                    JOIN chunks c ON chunks_fts.rowid = c.id
+                        fts_cands.raw_bm25
+                    FROM fts_cands
+                    JOIN chunks c ON fts_cands.cid = c.id
                     JOIN documents d ON c.doc_id = d.id
-                    WHERE chunks_fts MATCH ? AND d.is_indexed = 1 AND d.is_deleted = 0
+                    WHERE d.is_indexed = 1 AND d.is_deleted = 0
                       AND {ver_sql}
-                    ORDER BY raw_bm25
+                    ORDER BY fts_cands.raw_bm25
                     LIMIT ?
                     """,
-                    (expr, limit_n),
+                    (expr, cte_limit, limit_n),
                 ).fetchall()
             except sqlite3.OperationalError:
-                return
+                return 0
+            added = 0
             for r in rows:
                 cid = int(r["chunk_id"])
                 if cid not in seen_chunk_ids:
                     seen_chunk_ids.add(cid)
                     candidate_rows.append((r, extra_boost))
+                    added += 1
+            return added
 
         # 1) Tüm anlamlı terimleri içeren AND eşleşmesi varsa önce onları çek
+        and_added = 0
         if len(and_groups) >= 2:
-            _fetch_fts(" AND ".join(and_groups), max(top_k, 15), extra_boost=0.25)
+            and_added += _fetch_fts(" AND ".join(and_groups), max(top_k, 15), extra_boost=0.25)
 
-        # 2) Genel OR eşleşmesi
+        # 1b) Çekimli/genel alan sözcükleri yüzünden tam AND az döndüyse ayırt edici terimlerle seçici AND çalıştır
+        if (
+            and_added < max(top_k, 10)
+            and 2 <= len(distinctive_and_groups) < len(and_groups)
+        ):
+            and_added += _fetch_fts(" AND ".join(distinctive_and_groups), max(top_k, 20), extra_boost=0.18)
+
+        # 2) Genel OR eşleşmesi (FTS sıralamalı CTE üzerinden hızlı üst aday çekimi)
         if fts_terms:
-            or_limit = top_k * 3 if len(non_digit_norms) >= 2 else top_k
+            or_limit = top_k * 2 if and_added >= top_k else (top_k * 3 if len(non_digit_norms) >= 2 else top_k)
             _fetch_fts(" OR ".join(dict.fromkeys(fts_terms)), or_limit, extra_boost=0.0)
 
         # 3) Dosya adı veya klasör yolu (file_path) sorgu terimlerini taşıyan indekslenmiş belgelerin temsilci parçalarını da ekle
         # (Örn: PDF dosyası "ZEMİN ETÜDÜ.pdf" gibi genel ad taşısa bile proje kodu klasör adında yer alabilir)
         core_tokens = list(dict.fromkeys(path_tokens or non_digit_norms))
         if core_tokens:
-            doc_rows = cur.execute(
-                "SELECT id, file_name, file_path FROM documents WHERE is_indexed = 1 AND is_deleted = 0"
-            ).fetchall()
+            doc_index = self._get_doc_path_index()
             matched_doc_ids: list[tuple[float, int]] = []
-            for dr in doc_rows:
-                fn_norm = normalize_turkish(str(dr["file_name"] or "").lower())
-                fp_norm = normalize_turkish(str(dr["file_path"] or "").lower())
-                fn_words = set(re.findall(r"[a-z0-9]+", fn_norm))
-                fp_words = set(re.findall(r"[a-z0-9]+", fp_norm))
+            req_hits = min(len(core_tokens), 2) if len(core_tokens) >= 2 else 1
+            for dr in doc_index:
+                if not dr["is_indexed"]:
+                    continue
+                fn_norm = dr["fn_norm"]
+                fp_norm = dr["fp_norm"]
+                fn_words = dr["fn_words"]
+                fp_words = dr["fp_words"]
                 fn_hits = sum(
                     1
                     for tok in core_tokens
@@ -2998,14 +3111,12 @@ class CatalogModel:
                     or (len(tok) >= 5 and any(w.startswith(tok[:5]) for w in fp_words))
                 )
                 best_hits = max(fn_hits, fp_hits)
-                req_hits = min(len(core_tokens), 2) if len(core_tokens) >= 2 else 1
                 if best_hits >= req_hits:
                     # Klasör adı/dosya adı tam eşleşmesine ekstra öncelik ver
                     rank_score = float(fp_hits) + (0.5 if fn_hits >= req_hits else 0.0)
                     matched_doc_ids.append((rank_score, int(dr["id"])))
 
             matched_doc_ids.sort(key=lambda x: x[0], reverse=True)
-            ver_sql = self._searchable_version_sql("d", "c")
             for fn_hits, did in matched_doc_ids[: min(top_k, 12)]:
                 d_chunks = cur.execute(
                     f"""
@@ -3118,20 +3229,13 @@ class CatalogModel:
         if not tokens:
             return []
 
-        cur = self._conn.cursor()
-        rows = cur.execute(
-            """
-            SELECT id, file_name, file_path, extension, category, page_or_sheet_count, is_indexed, searchable_version_id
-            FROM documents
-            WHERE is_deleted = 0
-            """
-        ).fetchall()
+        rows = self._get_doc_path_index()
 
         fts_doc_hits: dict[int, float] = {}
         try:
             fts_terms = [t for t in tokens if (not t.isdigit() or len(t) >= 3)]
             if fts_terms:
-                fts_doc_hits = self.search_fts5_doc_ids(fts_terms[:8], limit=max(limit * 3, 80))
+                fts_doc_hits = self.search_fts5_doc_ids([" ".join(fts_terms[:8])], limit=max(limit * 3, 80))
         except Exception:
             fts_doc_hits = {}
 
@@ -3139,16 +3243,16 @@ class CatalogModel:
         compact_q = re.sub(r"\s+", "", clean_q)
         for r in rows:
             did = int(r["id"])
-            fn = str(r["file_name"] or "")
-            fp = str(r["file_path"] or "")
-            fn_norm = normalize_turkish(fn.lower())
-            fp_norm = normalize_turkish(fp.lower())
-            fp_words = set(re.findall(r"[a-z0-9]+", fp_norm))
-            fn_words = set(re.findall(r"[a-z0-9]+", fn_norm))
+            fn = r["file_name"]
+            fp = r["file_path"]
+            fn_norm = r["fn_norm"]
+            fp_norm = r["fp_norm"]
+            fp_words = r["fp_words"]
+            fn_words = r["fn_words"]
 
             exact_phrase_hit = (
                 (len(clean_q) >= 4 and (clean_q in fp_norm or clean_q in fn_norm))
-                or (len(compact_q) >= 5 and compact_q in re.sub(r"[\s/\\_-]+", "", fp_norm))
+                or (len(compact_q) >= 5 and compact_q in r["fp_compact"])
             )
             tok_hits = 0
             fn_tok_hits = 0
@@ -7470,12 +7574,19 @@ class CatalogModel:
                 else " OR ".join(dict.fromkeys(fts_parts))
             )
             try:
+                inner_limit = (
+                    min(4000, max(safe_limit * 8, 600))
+                    if safe_limit <= 500
+                    else max(safe_limit * 4, 25000)
+                )
                 rows = cur.execute(
                     f"""
                     WITH fts_hits AS MATERIALIZED (
                         SELECT rowid AS cid, bm25(chunks_fts) AS row_bm25
                         FROM chunks_fts
                         WHERE chunks_fts MATCH ?
+                        ORDER BY row_bm25
+                        LIMIT ?
                     )
                     SELECT c.doc_id, MIN(fts_hits.row_bm25) AS best_bm25
                     FROM fts_hits
@@ -7490,7 +7601,7 @@ class CatalogModel:
                     ORDER BY best_bm25
                     LIMIT ?
                     """,
-                    (expr, safe_limit),
+                    (expr, inner_limit, safe_limit),
                 ).fetchall()
             except sqlite3.OperationalError:
                 continue
@@ -7640,59 +7751,209 @@ class CatalogModel:
 
         safe_limit = max(1, min(120, int(limit)))
         safe_offset = max(0, int(offset))
-        fts_match = " OR ".join(f'"{tok}"*' for tok in clean_tokens)
         ver_sql = self._searchable_version_sql("d", "cl")
 
-        where_parts = ["d.is_deleted = 0"]
-        filter_params: list[Any] = []
         if doc_id is not None:
-            where_parts.append("cl.doc_id = ?")
-            filter_params.append(int(doc_id))
-        if version_id is not None:
-            where_parts.append("cl.version_id = ?")
-            filter_params.append(int(version_id))
+            fts_match = " OR ".join(f'"{tok}"*' for tok in clean_tokens)
+            where_parts = ["d.is_deleted = 0", "cl.doc_id = ?"]
+            filter_params: list[Any] = [int(doc_id)]
+            if version_id is not None:
+                where_parts.append("cl.version_id = ?")
+                filter_params.append(int(version_id))
+            else:
+                where_parts.append(
+                    f"((cl.version_id IS NULL AND COALESCE(d.vector_status, 'unmeasured') != 'activation_pending') OR {ver_sql})"
+                )
+            where_sql = " AND ".join(where_parts)
+            token_hit_expr = " + ".join(
+                "(CASE WHEN MAX(CASE WHEN (hits.f_norm LIKE ?) THEN 1 ELSE 0 END) > 0 THEN 1 ELSE 0 END)"
+                for _ in clean_tokens
+            )
+            sql = f"""
+                WITH hits AS MATERIALIZED (
+                    SELECT rowid AS cid, (coalesce(norm_value, '') || ' ' || coalesce(norm_header, '')) AS f_norm
+                    FROM cells_fts
+                    WHERE cells_fts MATCH ?
+                )
+                SELECT cl.doc_id,
+                       cl.version_id,
+                       d.file_name,
+                       d.file_path,
+                       cl.sheet_name,
+                       cl.row_index,
+                       COUNT(*) AS match_count,
+                       ({token_hit_expr}) AS token_hits
+                FROM hits
+                JOIN cells cl ON cl.id = hits.cid
+                JOIN documents d ON d.id = cl.doc_id
+                WHERE {where_sql}
+                GROUP BY cl.doc_id, COALESCE(cl.version_id, -1), cl.sheet_name, cl.row_index
+                ORDER BY token_hits DESC, match_count DESC, cl.doc_id, cl.row_index
+            """
+            params: tuple[Any, ...] = (
+                fts_match,
+                *[f"%{tok}%" for tok in clean_tokens],
+                *filter_params,
+            )
+            try:
+                all_groups = [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+            except sqlite3.OperationalError:
+                return {"rows": [], "total_matched": 0, "has_more": False, "next_offset": None}
         else:
-            where_parts.append(
-                f"((cl.version_id IS NULL AND COALESCE(d.vector_status, 'unmeasured') != 'activation_pending') OR {ver_sql})"
-            )
-        where_sql = " AND ".join(where_parts)
+            # Genel arşiv tablo araması: bm25 veya tam tarama olmadan belirteç başına FTS5 rowid + IDF önceliği
+            per_tok_cids: list[tuple[str, list[int]]] = []
+            tok_df: dict[str, int] = {}
+            cid_weights: dict[int, float] = {}
+            cid_tok_sets: dict[int, set[str]] = {}
+            for tok in clean_tokens:
+                try:
+                    crows = self._conn.execute(
+                        "SELECT rowid AS cid FROM cells_fts WHERE cells_fts MATCH ? LIMIT 12000",
+                        (f'"{tok}"*',),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    crows = []
+                cids = [int(r["cid"]) for r in crows]
+                if not cids:
+                    continue
+                per_tok_cids.append((tok, cids))
+                tok_df[tok] = len(cids)
+                w = 1.0 / math.log2(len(cids) + 2)
+                for cid in cids:
+                    cid_weights[cid] = cid_weights.get(cid, 0.0) + w
+                    cid_tok_sets.setdefault(cid, set()).add(tok)
 
-        token_hit_expr = " + ".join(
-            "(CASE WHEN MAX(CASE WHEN (hits.f_norm LIKE ?) THEN 1 ELSE 0 END) > 0 THEN 1 ELSE 0 END)"
-            for _ in clean_tokens
-        )
-        cte_limit_sql = "" if doc_id is not None else "LIMIT 80000"
-        sql = f"""
-            WITH hits AS MATERIALIZED (
-                SELECT rowid AS cid, (coalesce(norm_value, '') || ' ' || coalesce(norm_header, '')) AS f_norm
-                FROM cells_fts
-                WHERE cells_fts MATCH ?
-                {cte_limit_sql}
-            )
-            SELECT cl.doc_id,
-                   cl.version_id,
-                   d.file_name,
-                   d.file_path,
-                   cl.sheet_name,
-                   cl.row_index,
-                   COUNT(*) AS match_count,
-                   ({token_hit_expr}) AS token_hits
-            FROM hits
-            JOIN cells cl ON cl.id = hits.cid
-            JOIN documents d ON d.id = cl.doc_id
-            WHERE {where_sql}
-            GROUP BY cl.doc_id, COALESCE(cl.version_id, -1), cl.sheet_name, cl.row_index
-            ORDER BY token_hits DESC, match_count DESC, cl.doc_id, cl.row_index
-        """
-        params: tuple[Any, ...] = (
-            fts_match,
-            *[f"%{tok}%" for tok in clean_tokens],
-            *filter_params,
-        )
-        try:
-            all_groups = [dict(r) for r in self._conn.execute(sql, params).fetchall()]
-        except sqlite3.OperationalError:
-            return {"rows": [], "total_matched": 0, "has_more": False, "next_offset": None}
+            if not per_tok_cids:
+                return {"rows": [], "total_matched": 0, "has_more": False, "next_offset": None}
+
+            max_cands = min(12000, max(6000, (safe_offset + safe_limit) * 60))
+            selected_cids: list[int] = []
+            selected_set: set[int] = set()
+
+            multi_cids = [cid for cid, tset in cid_tok_sets.items() if len(tset) >= 2]
+            multi_cids.sort(key=lambda cid: (len(cid_tok_sets[cid]), cid_weights.get(cid, 0.0)), reverse=True)
+            for cid in multi_cids:
+                if len(selected_cids) >= max_cands:
+                    break
+                selected_cids.append(cid)
+                selected_set.add(cid)
+
+            per_tok_cids.sort(key=lambda item: len(item[1]))
+            for tok, cids in per_tok_cids:
+                if len(selected_cids) >= max_cands:
+                    break
+                per_tok_cap = len(cids) if len(cids) <= 2500 else min(2500, max_cands - len(selected_cids))
+                taken = 0
+                for cid in cids:
+                    if taken >= per_tok_cap or len(selected_cids) >= max_cands:
+                        break
+                    if cid not in selected_set:
+                        selected_cids.append(cid)
+                        selected_set.add(cid)
+                        taken += 1
+
+            cell_rows: list[sqlite3.Row] = []
+            for start in range(0, len(selected_cids), 900):
+                batch = selected_cids[start:start + 900]
+                ph = ",".join("?" for _ in batch)
+                cell_rows.extend(
+                    self._conn.execute(
+                        f"SELECT id, doc_id, version_id, sheet_name, row_index FROM cells WHERE id IN ({ph})",
+                        tuple(batch),
+                    ).fetchall()
+                )
+
+            if not cell_rows:
+                return {"rows": [], "total_matched": 0, "has_more": False, "next_offset": None}
+
+            matched_dids = sorted({int(cr["doc_id"]) for cr in cell_rows})
+            docs_by_id: dict[int, dict[str, Any]] = {}
+            need_active_ver_dids: list[int] = []
+            for start in range(0, len(matched_dids), 900):
+                dbatch = matched_dids[start:start + 900]
+                dph = ",".join("?" for _ in dbatch)
+                for dr in self._conn.execute(
+                    f"""
+                    SELECT id, file_name, file_path, searchable_version_id, vector_status
+                    FROM documents
+                    WHERE id IN ({dph}) AND is_deleted = 0
+                    """,
+                    tuple(dbatch),
+                ).fetchall():
+                    did_k = int(dr["id"])
+                    vstat = str(dr["vector_status"] or "unmeasured")
+                    docs_by_id[did_k] = {
+                        "file_name": str(dr["file_name"]),
+                        "file_path": str(dr["file_path"]),
+                        "searchable_version_id": dr["searchable_version_id"],
+                        "vector_status": vstat,
+                    }
+                    if dr["searchable_version_id"] is None and vstat != "activation_pending":
+                        need_active_ver_dids.append(did_k)
+
+            active_vids_by_doc: dict[int, set[int]] = {}
+            for start in range(0, len(need_active_ver_dids), 900):
+                vbatch = need_active_ver_dids[start:start + 900]
+                vph = ",".join("?" for _ in vbatch)
+                for vr in self._conn.execute(
+                    f"SELECT doc_id, id FROM document_versions WHERE doc_id IN ({vph}) AND is_active = 1",
+                    tuple(vbatch),
+                ).fetchall():
+                    active_vids_by_doc.setdefault(int(vr["doc_id"]), set()).add(int(vr["id"]))
+
+            grouped: dict[tuple[int, Optional[int], str, int], dict[str, Any]] = {}
+            req_vid = int(version_id) if version_id is not None else None
+            for cr in cell_rows:
+                did_c = int(cr["doc_id"])
+                dmeta = docs_by_id.get(did_c)
+                if dmeta is None:
+                    continue
+                vid_c = int(cr["version_id"]) if cr["version_id"] is not None else None
+                if req_vid is not None:
+                    if vid_c != req_vid:
+                        continue
+                else:
+                    svid = dmeta["searchable_version_id"]
+                    vstat = dmeta["vector_status"]
+                    if vid_c is None:
+                        if vstat == "activation_pending":
+                            continue
+                    elif svid is not None:
+                        if vid_c != int(svid):
+                            continue
+                    else:
+                        if vstat == "activation_pending" or vid_c not in active_vids_by_doc.get(did_c, set()):
+                            continue
+                sh_c = str(cr["sheet_name"])
+                ridx_c = int(cr["row_index"])
+                gkey = (did_c, vid_c, sh_c, ridx_c)
+                gentry = grouped.get(gkey)
+                if gentry is None:
+                    gentry = {
+                        "doc_id": did_c,
+                        "version_id": vid_c,
+                        "file_name": dmeta["file_name"],
+                        "file_path": dmeta["file_path"],
+                        "sheet_name": sh_c,
+                        "row_index": ridx_c,
+                        "match_count": 0,
+                        "_toks": set(),
+                    }
+                    grouped[gkey] = gentry
+                gentry["match_count"] += 1
+                gentry["_toks"].update(cid_tok_sets.get(int(cr["id"]), ()))
+
+            ranked_groups: list[tuple[tuple[int, float, int, int, int], dict[str, Any]]] = []
+            for gentry in grouped.values():
+                tset = gentry.pop("_toks")
+                t_hits = len(tset)
+                idf_sc = sum(1.0 / math.log2(tok_df.get(t, 1) + 2) for t in tset)
+                gentry["token_hits"] = t_hits
+                ranked_groups.append(
+                    ((t_hits, idf_sc, gentry["match_count"], -gentry["doc_id"], -gentry["row_index"]), gentry)
+                )
+            ranked_groups.sort(key=lambda item: item[0], reverse=True)
+            all_groups = [g for _, g in ranked_groups]
 
         total_matched = len(all_groups)
         page_groups = all_groups[safe_offset:safe_offset + safe_limit]
@@ -7760,6 +8021,11 @@ class CatalogModel:
                     "col_index": c.get("col_index"),
                 })
             row_txt = f"[Sayfa: {sh} | Satır: {ridx}] " + (" | ".join(kv_parts) if kv_parts else "(Boş satır)")
+            row_norm_full = normalize_turkish(row_txt.lower())
+            row_tok_hits = max(
+                int(g["token_hits"]),
+                sum(1 for tok in clean_tokens if tok in row_norm_full),
+            )
             out_rows.append({
                 "doc_id": did_g,
                 "version_id": vid_g,
@@ -7767,7 +8033,7 @@ class CatalogModel:
                 "file_path": str(g["file_path"]),
                 "sheet_name": sh,
                 "row_index": ridx,
-                "token_hits": int(g["token_hits"]),
+                "token_hits": row_tok_hits,
                 "match_count": int(g["match_count"]),
                 "cells": clean_cells,
                 "text": row_txt,
