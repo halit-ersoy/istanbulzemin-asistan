@@ -1060,3 +1060,98 @@ elif mode == "reopen_qdrant_up":
     assert step_b3["v2_pts"] == 0
     assert step_b3["total_pts"] == 3
 
+
+def test_009_part8_staging_cleanup_foreign_key_indexes_and_speed(tmp_path: Path):
+    """Yarım kalmış staging temizliğinde FK alt sütunlarının indekslenmiş ve hızlı olduğunu doğrular."""
+    from types import SimpleNamespace
+    from services.deep_index_service import DeepIndexService
+
+    db_path = tmp_path / "fk_perf.db"
+    catalog = CatalogModel(db_path)
+    DeepIndexService._init_storage_tables(SimpleNamespace(catalog=catalog))
+
+    expected_indexed_fks = {
+        ("document_versions", "doc_id"),
+        ("sections", "doc_id"),
+        ("section_profiles", "section_db_id"),
+        ("document_profiles", "doc_id"),
+        ("extracted_facts", "chunk_id"),
+        ("extracted_facts", "section_db_id"),
+        ("processing_jobs", "section_db_id"),
+        ("analysis_runs", "job_id"),
+        ("analysis_evidence", "run_id"),
+        ("analysis_evidence", "fact_id"),
+        ("email_drafts", "account_id"),
+    }
+    for table_name, col_name in expected_indexed_fks:
+        leading_cols: set[str] = set()
+        for idx_row in catalog._conn.execute(f'PRAGMA index_list("{table_name}")').fetchall():
+            idx_name = idx_row[1]
+            info_rows = catalog._conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
+            if info_rows:
+                leading_cols.add(str(info_rows[0][2]))
+        assert col_name in leading_cols, f"{table_name}.{col_name} FK sütunu indekslenmemiş!"
+
+    # 10.000+ satırlı arka plan verisi + 600 bölümlü yarım kalmış staging sürümü oluştur
+    conn = catalog._conn
+    now_iso = "2026-12-09T10:00:00+00:00"
+    with catalog.atomic(label="seed_fk_perf"):
+        conn.execute(
+            "INSERT INTO documents(id, file_path, file_name, extension, category, size_bytes, health_status, is_indexed, vector_status) "
+            "VALUES (1, 'ok.pdf', 'ok.pdf', '.pdf', 'geoteknik', 100, 'healthy', 1, 'synced'), "
+            "(2, 'staging.pdf', 'staging.pdf', '.pdf', 'geoteknik', 200, 'healthy', 0, 'staging')"
+        )
+        conn.execute(
+            "INSERT INTO document_versions(id, doc_id, version_number, sha256, size_bytes, modified_at, recorded_at, is_active, vector_status) "
+            "VALUES (1, 1, 1, 'h1', 100, ?, ?, 1, 'synced'), "
+            "(2, 2, 1, 'h2', 200, ?, ?, 0, 'staging')",
+            (now_iso, now_iso, now_iso, now_iso),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO index_versions(id, version_tag, llm_model, embedding_model, prompt_template_version, chunking_strategy, created_at, is_current) "
+            "VALUES (1, 'v1', 'm1', 'e1', 'p1', 'c1', ?, 1)",
+            (now_iso,),
+        )
+        conn.execute(
+            "INSERT INTO sections(id, doc_id, version_id, section_id, title, level, section_path, element_type, page_start, page_end, char_start, char_end, content) "
+            "VALUES (1, 1, 1, 's1', 'S1', 1, 'S1', 'section', 1, 1, 0, 10, 'content')"
+        )
+        conn.execute(
+            "INSERT INTO chunks(id, doc_id, version_id, chunk_index, text, normalized_text, char_start, char_end, section_id) "
+            "VALUES (1, 1, 1, 0, 'txt', 'txt', 0, 3, 's1')"
+        )
+        conn.executemany(
+            "INSERT INTO section_profiles(doc_id, version_id, index_version_id, section_db_id, section_id, section_title, section_path, page_start, page_end, char_start, char_end, summary, normalized_summary, created_at) "
+            "VALUES (1, 1, 1, 1, 's1', 'S1', 'S1', 1, 1, 0, 10, 's', 's', ?)",
+            [(now_iso,) for _ in range(10000)],
+        )
+        conn.executemany(
+            "INSERT INTO processing_jobs(doc_id, version_id, index_version_id, section_db_id, job_type, status) VALUES (1, 1, 1, 1, 'deep', 'completed')",
+            [() for _ in range(10000)],
+        )
+        conn.executemany(
+            "INSERT INTO extracted_facts(doc_id, version_id, chunk_id, section_db_id, fact_type, fact_key, fact_value, evidence_quote, created_at) "
+            "VALUES (1, 1, 1, 1, 'note', 'k', 'v', 'q', ?)",
+            [(now_iso,) for _ in range(4000)],
+        )
+        conn.executemany(
+            "INSERT INTO sections(id, doc_id, version_id, section_id, title, level, section_path, element_type, page_start, page_end, char_start, char_end, content) "
+            "VALUES (?, 2, 2, ?, 'Sec', 1, 'Sec', 'section', 1, 1, 0, 10, 'stg')",
+            [(1000 + i, f"stg_{i}") for i in range(600)],
+        )
+        conn.executemany(
+            "INSERT INTO chunks(id, doc_id, version_id, chunk_index, text, normalized_text, char_start, char_end, section_id) "
+            "VALUES (?, 2, 2, ?, 'stg_txt', 'stg_txt', 0, 7, ?)",
+            [(1000 + i, i, f"stg_{i}") for i in range(600)],
+        )
+
+    t0 = time.perf_counter()
+    rec = catalog.recover_interrupted_archive_runs_and_queue()
+    elapsed = time.perf_counter() - t0
+
+    assert rec["cleaned_staging_versions"] == 1
+    assert conn.execute("SELECT COUNT(*) FROM document_versions WHERE doc_id = 2").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM documents WHERE id = 2").fetchone()[0] == 0
+    assert elapsed < 1.0, f"Staging temizliği çok yavaş sürdü ({elapsed:.3f}s)"
+
+

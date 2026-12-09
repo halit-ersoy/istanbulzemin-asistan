@@ -729,6 +729,13 @@ class CatalogModel:
             CREATE INDEX IF NOT EXISTS idx_section_profiles_ver_idx ON section_profiles(version_id,index_version_id);
             CREATE INDEX IF NOT EXISTS idx_document_profiles_ver_idx ON document_profiles(version_id,index_version_id);
             CREATE INDEX IF NOT EXISTS idx_facts_version ON extracted_facts(doc_id,version_id);
+            CREATE INDEX IF NOT EXISTS idx_document_versions_doc ON document_versions(doc_id);
+            CREATE INDEX IF NOT EXISTS idx_sections_doc ON sections(doc_id);
+            CREATE INDEX IF NOT EXISTS idx_section_profiles_section_db ON section_profiles(section_db_id);
+            CREATE INDEX IF NOT EXISTS idx_document_profiles_doc ON document_profiles(doc_id);
+            CREATE INDEX IF NOT EXISTS idx_facts_chunk_id ON extracted_facts(chunk_id);
+            CREATE INDEX IF NOT EXISTS idx_facts_section_db ON extracted_facts(section_db_id);
+            CREATE INDEX IF NOT EXISTS idx_jobs_section_db ON processing_jobs(section_db_id);
             CREATE TABLE IF NOT EXISTS vector_reindex_checkpoints (
                 job_key TEXT PRIMARY KEY,
                 target_model TEXT NOT NULL,
@@ -1279,6 +1286,7 @@ class CatalogModel:
             );
             CREATE INDEX IF NOT EXISTS idx_email_drafts_owner_status ON email_drafts(owner_user_id, status, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_email_drafts_source ON email_drafts(source_message_id);
+            CREATE INDEX IF NOT EXISTS idx_email_drafts_account ON email_drafts(account_id);
 
             CREATE TABLE IF NOT EXISTS mail_oauth_apps (
                 provider TEXT PRIMARY KEY,

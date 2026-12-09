@@ -220,6 +220,9 @@ class DeepIndexService:
                 rejection_reason TEXT, fact_id INTEGER REFERENCES extracted_facts(id)
             )"""
         )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_analysis_runs_job ON analysis_runs(job_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_analysis_evidence_run ON analysis_evidence(run_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_analysis_evidence_fact ON analysis_evidence(fact_id)")
 
     def _emit_progress(self, payload: dict[str, Any]) -> None:
         cb = getattr(self, "on_progress", None)
