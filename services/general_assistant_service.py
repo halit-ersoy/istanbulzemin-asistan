@@ -28,6 +28,7 @@ from typing import Any, Callable, Iterator, Optional
 
 from models.catalog_model import normalize_turkish
 from models.engine_model import EngineModel
+from models.schemas import ConfidentialityLevel
 from services.answer_validation import (
     answer_indicates_missing_info,
     build_verified_person_table_markdown,
@@ -45,11 +46,12 @@ from services.archive_review_service import (
 )
 from services.bulk_research_service import BulkResearchService, is_bulk_research_request
 from services.chat_title_service import ChatTitleService
-from services.clock_service import DEFAULT_TIMEZONE, get_current_time_info
+from services.clock_service import DEFAULT_TIMEZONE, get_current_time_info, resolve_timezone
 from services.conversation_context_service import (
     expand_paragraph_deterministically,
     shorten_paragraph_deterministically,
 )
+from services.mail_assistant_service import MailAssistantService
 from services.official_document_service import (
     OfficialDocumentService,
     detect_tc_preference,
@@ -161,10 +163,12 @@ class GeneralAssistantService:
         pdf_export: Optional[PdfExportService] = None,
         python_executor: Optional[PythonExecutorService] = None,
         clock_provider: Optional[Callable[..., datetime]] = None,
+        mail_service: Optional[MailAssistantService] = None,
     ) -> None:
         self.engine = engine
         self.web_search = web_search or WebSearchService()
         self.clock_provider = clock_provider
+        self.mail_service = mail_service or MailAssistantService(self.engine)
         self.task_registry = TaskRegistryService(self.engine.catalog)
         db_path = getattr(engine.catalog, "db_path", ":memory:")
         if db_path and str(db_path) != ":memory:":
@@ -597,10 +601,13 @@ class GeneralAssistantService:
             ridx = raw_entry.get("row_index")
             url = str(raw_entry.get("url") or "").strip()
             att_id = str(raw_entry.get("attachment_id") or "").strip()
+            email_mid = raw_entry.get("email_message_id")
             if url and did is None:
                 mkey: tuple[Any, ...] = ("web", url)
             elif att_id:
                 mkey = ("att", att_id)
+            elif email_mid is not None:
+                mkey = ("email", int(email_mid))
             elif did is not None:
                 mkey = (src_type, did, vid, pg, sec if ridx is not None else "", ridx) if pg is not None or ridx is not None else (src_type, did, vid, sec, idx)
             else:
@@ -641,6 +648,7 @@ class GeneralAssistantService:
                 item.get("doc_id")
                 or item.get("url")
                 or item.get("attachment_id")
+                or item.get("email_message_id")
                 or str(item.get("file_name") or ord_idx),
             )
             if doc_bucket_key not in buckets:
@@ -1280,6 +1288,7 @@ class GeneralAssistantService:
             return True
         if (s.lstrip().startswith("{") or s.lstrip().startswith("[")) and re.search(
             r'"(?:tool|name)"\s*:\s*"(?:run_python|search_archive|read_archive_document|web_search|get_current_time|'
+            r'list_inbox_emails|search_emails|'
             r'research_person_profiles|run_bulk_archive_research|prepare_official_document|'
             r'recall_session_history|edit_session_draft|ask_clarification|final_answer)"',
             s,
@@ -1678,6 +1687,7 @@ class GeneralAssistantService:
         attachments: Optional[list[dict[str, Any]]] = None,
         allow_official_documents: bool = True,
         wide_review: bool = False,
+        allow_mail_search: bool = False,
     ) -> str:
         """Seçili modele kullanıcının özgün mesajını, sohbet bağlamını ve yalnızca izin/uygunluk temelli araç sözleşmelerini iletir."""
         today_str = time.strftime("%d/%m/%Y")
@@ -1687,6 +1697,18 @@ class GeneralAssistantService:
             '- `get_current_time` — Güncel sistem saatini ve tarihini döndürür (Türkiye\'nin tüm şehirleri dahil varsayılan zaman dilimi `Europe/Istanbul` kullanılır). '
             'Çağrı: `{"tool": "get_current_time", "args": {"timezone": "Europe/Istanbul"}}`',
         ]
+        if allow_mail_search:
+            tools_doc.extend(
+                [
+                    '- `list_inbox_emails` — Kullanıcının yetkili E-posta Asistanı gelen kutusundaki (`inbox`) senkronize e-postaları yeniden eskiye doğru listeler (salt-okunur; `limit`: 1–20 arası varsayılan 5, isteğe bağlı `account_id`). '
+                    '"Son gelen e-posta ne?", "En yeni 3 maili göster" gibi gelen kutusu sorularında kullan; varsayılan olarak gönderen, konu, tarih ve senkronize kayıtlar arasındaki ileti tarihine (`sent_at`) göre sıralama notunu belirt. '
+                    'Çağrı: `{"tool": "list_inbox_emails", "args": {"limit": 5}}`',
+                    '- `search_emails` — Kullanıcının senkronize e-posta kayıtlarında konu, içerik, gönderen, tarih aralığı ve klasöre göre salt-okunur arama yapar '
+                    '(`query`: konu/içerik anahtar kelimeleri, `sender`: gönderen adı/e-posta/firma, `date_from`/`date_to`: `YYYY-MM-DD`, `account_id`, `folder_role`: `"inbox"` veya `"sent"`, `top_k`: 1–20 arası varsayılan 8). '
+                    '"Geçen ay X firmasından gelen teklif mailini bul" gibi sorularda gerekirse `get_current_time` ile tarihi doğrulayıp açık filtrelerle çağır; gönderen, konu, tarih ve kısa eşleşme özetini yaz. '
+                    'Çağrı: `{"tool": "search_emails", "args": {"query": "teklif", "sender": "X"}}`',
+                ]
+            )
         if allow_archive_search:
             tools_doc.extend(
                 [
@@ -1761,6 +1783,14 @@ class GeneralAssistantService:
             'Örneğin "Sen kimsin?" veya "Ne işe yarıyorsun?" için araç çağırma. '
             'Bir kurum kaydı, proje, iç bilgi veya ekli belge soruluyorsa uygun aracı veya mevcut eki kullan. '
             'Birleşik sorularda yalnız dış kaynağa ihtiyaç duyan kısımlar için araç çağır.',
+            (
+                '- Posta kutusuna/e-postalara ilişkin sorularda ("Son gelen e-posta ne?", "En yeni 3 mail", "X firmasından gelen teklif maili") `list_inbox_emails` veya `search_emails` aracını kullan; '
+                'e-posta aracı sonuç bulamadığında, hesap bağlı/senkronize olmadığında veya hata döndüğünde ASLA `search_archive` ile otomatik yedek arama yapma ve durumu kullanıcıya açıkça bildir. '
+                'Sözleşme/şartname/rapor içi e-posta maddeleri soruluyorsa (ör. "Sözleşmede e-posta bildirimiyle ilgili madde nedir?") e-posta aracını değil arşiv araçlarını (`search_archive`, `read_archive_document`) kullan. '
+                'E-posta araçları salt-okunurdur; bu sohbette e-posta gönderme, silme veya taslak oluşturma yapma.'
+                if allow_mail_search
+                else '- E-posta Asistanı erişimi bu oturumda kapalıdır veya kullanıcı anonimdir. Kullanıcı kendi gelen kutusunu/e-postalarını sorarsa oturum açması gerektiğini açıkça söyle ve bunun yerine `search_archive` ile arama YAPMA.'
+            ),
             '- Tek veya çoklu araç gerektiğinde SADECE geçerli JSON (`{"tool": "...", "args": {...}, "status_note": "..."}` veya `[{"tool": "...", "args": {...}, "status_note": "..."}, ...]`) ya da `<run_python>...</run_python>` döndür; JSON içine isteğe bağlı `"status_note"` (kullanıcıya ne yaptığını ve sıradaki adımını bildiren 1 kısa Türkçe cümle) ve `"subgoals": [...]` ekleyebilirsin.',
             '- Bağlamda `Hedef belgeler:` (`doc_id=...`) verilmişse veya ilk `search_archive` sonucunda istenen proje/klasör adı çıkmadıysa hemen kapsamı genişlet: `find_archive_documents` ile klasör yollarında (`file_path`) proje/ada-parsel araması yap ve bulunan ya da bağlamda verilen `doc_id` belgelerini doğrudan `read_archive_document` (`query` veya `offset`/`next_cursor` ile) okuyup doğrula.',
             '- Kişi, kurum veya kayıt sorularında tek bir aramayla yetinme: ilk sonuçlarda istenen alan (ör. T.C. Kimlik No, telefon, görev, ücret, tarih) eksikse `search_archive` (`offset`, daha geniş `top_k`/`per_doc`, farklı/tamamlayıcı sorgular), `find_archive_documents`, `search_archive_tables` ve aday belgelerde `read_archive_document` kullanarak ek kaynak talep et ve çapraz doğrula.',
@@ -2658,6 +2688,8 @@ class GeneralAssistantService:
         tool_meta_out: Optional[dict[str, Any]] = None,
         archive_budget: Optional[LookupBudget] = None,
         local_table_access: bool = False,
+        allow_mail_search: bool = False,
+        mail_owner_user_id: Optional[str] = None,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
         tname = tool_name.strip().lower()
@@ -2681,6 +2713,205 @@ class GeneralAssistantService:
                     }
                 )
             return json.dumps(clk, ensure_ascii=False), new_sources, False
+
+        if tname in {"list_inbox_emails", "search_emails"}:
+            clean_owner = str(mail_owner_user_id or "").strip()
+            if not allow_mail_search or not clean_owner:
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": "Yetkisiz veya anonim e-posta erişimi reddedildi"}
+                    )
+                return (
+                    "REDDEDİLDİ: E-posta verilerine erişim için doğrulanmış oturum gerekir; "
+                    "anonim veya yetkisiz sohbetlerde posta kutusu sorgulanamaz. "
+                    "Bu durum için belge arşivinde fallback araması yapmayın.",
+                    new_sources,
+                    False,
+                )
+
+            sec_policy = getattr(self.engine, "security_policy", None)
+            if not local_table_access and sec_policy is not None and not sec_policy.can_send_to_cloud(ConfidentialityLevel.INTERNAL):
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": "Bulut veri aktarımı güvenlik politikası gereği e-posta verileri kapalı"}
+                    )
+                return (
+                    "REDDEDİLDİ: Güvenlik politikası (`allow_cloud_for_internal=False`) gereği "
+                    "kurum içi e-posta verileri bulut modeline aktarılamıyor. "
+                    "Lütfen yerel model seçin; belge arşivinde fallback araması yapmayın.",
+                    new_sources,
+                    False,
+                )
+
+            req_account_id = str(args.get("account_id") or "").strip() or None
+            try:
+                if tname == "list_inbox_emails":
+                    try:
+                        req_limit = int(args.get("limit") or 5)
+                    except (TypeError, ValueError):
+                        req_limit = 5
+                    mail_res = self.mail_service.list_inbox_messages_for_assistant(
+                        clean_owner,
+                        account_id=req_account_id,
+                        limit=max(1, min(20, req_limit)),
+                    )
+                else:
+                    try:
+                        req_limit = int(args.get("top_k") or args.get("limit") or 8)
+                    except (TypeError, ValueError):
+                        req_limit = 8
+                    mail_res = self.mail_service.search_messages_for_assistant(
+                        clean_owner,
+                        query=str(args.get("query") or args.get("q") or "").strip(),
+                        sender=str(args.get("sender") or args.get("sender_email") or "").strip(),
+                        date_from=args.get("date_from"),
+                        date_to=args.get("date_to"),
+                        account_id=req_account_id,
+                        folder_role=args.get("folder_role"),
+                        limit=max(1, min(20, req_limit)),
+                    )
+            except (LookupError, PermissionError) as exc:
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": str(exc)}
+                    )
+                return (
+                    f"REDDEDİLDİ: {exc} Bu durum için belge arşivinde fallback araması yapmayın.",
+                    new_sources,
+                    False,
+                )
+
+            m_status = str(mail_res.get("status") or "")
+            if m_status == "no_account":
+                return (
+                    "Durum: no_account\n"
+                    "Bağlı bir e-posta hesabı bulunamadı. Kullanıcının E-posta Asistanı ekranından bir posta hesabı bağlaması gerekiyor. "
+                    "(Belge arşivinde fallback araması yapmayın.)",
+                    new_sources,
+                    False,
+                )
+            if m_status == "not_synced":
+                return (
+                    "Durum: not_synced\n"
+                    "Bağlı e-posta hesabı henüz senkronize edilmemiş (0 ileti). Kullanıcının E-posta Asistanı üzerinden senkronizasyon başlatması gerekiyor. "
+                    "(Belge arşivinde fallback araması yapmayın.)",
+                    new_sources,
+                    False,
+                )
+            items = list(mail_res.get("items") or [])
+            if m_status == "empty" or not items:
+                empty_msg = (
+                    "Senkronize edilmiş gelen kutusunda (`inbox`) e-posta kaydı bulunamadı."
+                    if tname == "list_inbox_emails"
+                    else "Belirtilen arama ve filtrelere uygun senkronize e-posta bulunamadı."
+                )
+                return (
+                    f"Durum: empty\n{empty_msg} (Belge arşivinde fallback araması yapmayın.)",
+                    new_sources,
+                    False,
+                )
+
+            cloud_conf_allowed = (
+                True
+                if (local_table_access or sec_policy is None)
+                else sec_policy.can_send_to_cloud(ConfidentialityLevel.CONFIDENTIAL)
+            )
+            _, tz_tr = resolve_timezone(DEFAULT_TIMEZONE)
+            lines: list[str] = []
+            if tname == "list_inbox_emails":
+                lines.append(
+                    f"Gelen kutusu (`inbox`) senkronize kayıtlar arasındaki ileti tarihine (`sent_at`) göre sıralandı "
+                    f"({len(items)} ileti gösteriliyor). Sıralama notu: {mail_res.get('ordering_note', '')}"
+                )
+            else:
+                lines.append(
+                    f"E-posta aramasında {mail_res.get('total_matched', len(items))} eşleşme bulundu "
+                    f"({len(items)} sonuç gösteriliyor)."
+                )
+
+            for idx, item in enumerate(items, start=1):
+                mid = int(item["id"])
+                sender_name = str(item.get("sender_name") or "").strip()
+                sender_email = str(item.get("sender_email") or "").strip()
+                sender_disp = f"{sender_name} <{sender_email}>" if (sender_name and sender_email) else (sender_email or sender_name or "Bilinmeyen gönderen")
+                subj = str(item.get("subject") or "(Konu yok)").strip()
+                raw_sent = str(item.get("sent_at") or "").strip()
+                sent_ts = float(item.get("sent_at_ts") or 0.0)
+                date_disp = raw_sent
+                if sent_ts > 0:
+                    try:
+                        dt_tr = datetime.fromtimestamp(sent_ts, tz=timezone.utc).astimezone(tz_tr)
+                        date_disp = dt_tr.strftime("%d.%m.%Y %H:%M")
+                    except Exception:
+                        pass
+                role_val = str(item.get("folder_role") or "inbox")
+                role_tr = "Gelen Kutusu (inbox)" if role_val == "inbox" else "Gönderilen (sent)"
+                is_conf = str(item.get("confidentiality") or "internal") == ConfidentialityLevel.CONFIDENTIAL.value
+                raw_summary = str(item.get("snippet") if tname == "list_inbox_emails" else item.get("match_summary") or "").strip()
+                if is_conf and not cloud_conf_allowed:
+                    subj_disp = "[Gizli konu — bulut politikası gereği maskelendi]"
+                    summary_disp = "[Gizli e-posta içeriği bulut modeline aktarılamıyor; ayrıntı için yerel model kullanın.]"
+                else:
+                    subj_disp = subj
+                    summary_disp = raw_summary
+                reasons_txt = ", ".join(item.get("match_reasons") or [])
+
+                line_block = (
+                    f"[{idx}] Konu: {subj_disp} | Gönderen: {sender_disp} | "
+                    f"Tarih: {date_disp} (sent_at={raw_sent}) | Klasör: {role_tr} | "
+                    f"Hesap: {item.get('account_email') or '-'}"
+                )
+                if reasons_txt:
+                    line_block += f" | Eşleşme: {reasons_txt}"
+                if summary_disp:
+                    line_block += f"\nÖzet: {summary_disp}"
+                lines.append(line_block)
+
+                if not (is_conf and not cloud_conf_allowed):
+                    ev_text = (
+                        f"Konu: {subj}\n"
+                        f"Gönderen: {sender_disp}\n"
+                        f"Tarih: {date_disp} ({raw_sent})\n"
+                        f"Klasör: {role_tr}\n"
+                        f"Hesap: {item.get('account_email') or ''}\n"
+                        f"Özet: {summary_disp}"
+                    ).strip()
+                    if evidence_entries is not None:
+                        evidence_entries.append(
+                            {
+                                "source_type": "email",
+                                "email_message_id": mid,
+                                "account_id": item.get("account_id"),
+                                "file_name": f"{sender_disp} — {subj}",
+                                "section_id": f"email:{mid}",
+                                "section_title": f"E-posta ({role_tr} · {date_disp})",
+                                "snippet": summary_disp,
+                                "text": ev_text,
+                            }
+                        )
+                    src_key = f"email:{mid}"
+                    if src_key not in seen_source_keys:
+                        seen_source_keys.add(src_key)
+                        src = {
+                            "doc_id": None,
+                            "email_message_id": mid,
+                            "account_id": item.get("account_id"),
+                            "file_name": f"{sender_disp} — {subj}",
+                            "file_path": f"E-posta Hesabı: {item.get('account_email') or ''}",
+                            "page_number": None,
+                            "section_title": f"E-posta ({role_tr} · {date_disp})",
+                            "chunk_index": None,
+                            "score": float(item.get("score") or 1.0),
+                            "source_type": "email",
+                            "snippet": summary_disp,
+                            "excerpt": summary_disp,
+                        }
+                        sources.append(src)
+                        new_sources.append(src)
+
+            if tool_meta_out is not None:
+                tool_meta_out["mail_count"] = len(items)
+            return "\n\n".join(lines), new_sources, False
 
         if tname == "web_search":
             query = str(args.get("query") or args.get("q") or "").strip()
@@ -3531,9 +3762,16 @@ class GeneralAssistantService:
         attachments: Optional[list[dict[str, Any]]] = None,
         allow_official_documents: bool = True,
         cloud_model: Optional[str] = None,
+        allow_mail_search: bool = True,
+        mail_owner_user_id: Optional[str] = None,
+        owner_user_id: Optional[str] = None,
+        enforce_scope: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """Seçili modelin sohbeti ve araç seçimini yönettiği otonom asistan akışını yürütür."""
         run_started_t = time.perf_counter()
+        _raw_mail_owner = mail_owner_user_id if mail_owner_user_id is not None else owner_user_id
+        resolved_mail_owner_id = (str(_raw_mail_owner).strip() if _raw_mail_owner is not None else "") or None
+        effective_allow_mail = bool(allow_mail_search and resolved_mail_owner_id)
         provider = self.engine.provider
         clean_local_model = (local_model or "").strip() or None
         shared_choice = clean_local_model if (clean_local_model or "").startswith("shared:") else None
@@ -3760,6 +3998,7 @@ class GeneralAssistantService:
         transient_python_warnings: list[str] = []
         archive_tool_called = False
         web_tool_called = False
+        mail_tool_called = False
         is_cancelled = False
         clarification_requested = False
         disambig_card: Optional[dict[str, Any]] = None
@@ -3785,6 +4024,7 @@ class GeneralAssistantService:
                     continue
                 s_key = (
                     src.get("url")
+                    or (f"email:{src['email_message_id']}" if src.get("email_message_id") is not None else None)
                     or f"doc:{src.get('doc_id')}:{src.get('chunk_index') or src.get('char_start')}"
                 )
                 if s_key not in seen_source_keys:
@@ -3802,6 +4042,8 @@ class GeneralAssistantService:
                 archive_tool_called = True
             if step_out.get("web_tool_called"):
                 web_tool_called = True
+            if step_out.get("mail_tool_called"):
+                mail_tool_called = True
             if step_out.get("tool_call_raw") and step_out.get("result_text"):
                 history.append({"role": "ASİSTAN ARAÇ ÇAĞRISI", "content": str(step_out["tool_call_raw"])})
                 history.append(
@@ -3864,6 +4106,8 @@ class GeneralAssistantService:
                 tool_meta_acc["executed_tools"].append(t_label)
 
         def _source_dedup_key(src: dict[str, Any]) -> str:
+            if src.get("email_message_id") is not None:
+                return f"email:{int(src['email_message_id'])}"
             if src.get("attachment_id"):
                 return f"att:{src['attachment_id']}"
             if src.get("url") and src.get("doc_id") is None:
@@ -4101,6 +4345,7 @@ class GeneralAssistantService:
                 attachments=clean_attachments,
                 allow_official_documents=allow_official_documents,
                 wide_review=scope is not None and review_coverage is None,
+                allow_mail_search=effective_allow_mail,
             )
             last_prompt_chars = len(prompt)
 
@@ -4710,6 +4955,8 @@ class GeneralAssistantService:
                     # 5. Standart ve oturum araçları (`_run_tool`)
                     registry_step = {
                         "get_current_time": "read",
+                        "list_inbox_emails": "read",
+                        "search_emails": "search",
                         "search_archive": "search",
                         "find_archive_documents": "search",
                         "search_archive_tables": "search",
@@ -4723,6 +4970,8 @@ class GeneralAssistantService:
 
                     status_labels = {
                         "get_current_time": "Sistem saati okunuyor…",
+                        "list_inbox_emails": "E-posta gelen kutusu okunuyor…",
+                        "search_emails": f"E-postalarda aranıyor: {str(args.get('query') or args.get('sender') or '')[:60]}…",
                         "web_search": f"İnternette aranıyor: {str(args.get('query', ''))[:60]}…",
                         "search_archive": f"Arşivde aranıyor: {str(args.get('query', ''))[:60]}…",
                         "find_archive_documents": f"Klasör ve belge adları taranıyor: {str(args.get('query', ''))[:60]}…",
@@ -4750,7 +4999,7 @@ class GeneralAssistantService:
                     turn_tool_meta: dict[str, Any] = {}
                     tool_started_t = time.perf_counter()
                     priority = getattr(getattr(self.engine, "ollama", None), "interactive_query_priority", nullcontext)
-                    with (priority() if norm_tool in LOOKUP_TOOLS else nullcontext()):
+                    with (priority() if (norm_tool in LOOKUP_TOOLS or norm_tool in {"list_inbox_emails", "search_emails"}) else nullcontext()):
                         result_text, new_sources, file_made = self._run_tool(
                             tool_name=tool_name,
                             args=args,
@@ -4775,6 +5024,8 @@ class GeneralAssistantService:
                             tool_meta_out=turn_tool_meta,
                             archive_budget=archive_budget,
                             local_table_access=provider_name != "cloud_gemini",
+                            allow_mail_search=effective_allow_mail,
+                            mail_owner_user_id=resolved_mail_owner_id,
                         )
 
                     for _ddid in (turn_tool_meta.get("discovered_doc_ids") or []):
@@ -4789,6 +5040,8 @@ class GeneralAssistantService:
                         _append_executed_tool(norm_tool)
                         if norm_tool in {
                             "get_current_time",
+                            "list_inbox_emails",
+                            "search_emails",
                             "web_search",
                             "search_archive",
                             "find_archive_documents",
@@ -4938,10 +5191,20 @@ class GeneralAssistantService:
                                 },
                             )
                             completed_tool_steps.add(registry_step)
-                    elif norm_tool in {"web_search", *LOOKUP_TOOLS, "recall_session_history", "edit_session_draft"}:
+                    elif norm_tool in {"web_search", *LOOKUP_TOOLS, "list_inbox_emails", "search_emails", "recall_session_history", "edit_session_draft"}:
                         if norm_tool == "web_search" and not was_rejected:
                             web_tool_called = True
                             notes.append(f"YZ internet araması yaptı: {args.get('query', '')}")
+                        elif norm_tool in {"list_inbox_emails", "search_emails"}:
+                            mail_tool_called = True
+                            if was_rejected:
+                                notes.append(f"YZ e-posta erişim denemesi reddedildi ({norm_tool}).")
+                            elif norm_tool == "list_inbox_emails":
+                                notes.append("YZ E-posta Asistanı gelen kutusunu listeledi.")
+                            else:
+                                notes.append(
+                                    f"YZ E-posta Asistanı araması yaptı: {args.get('query') or args.get('sender') or ''}"
+                                )
                         elif norm_tool == "search_archive":
                             archive_tool_called = True
                             notes.append(f"YZ arşiv araması yaptı: {args.get('query', '')}")
@@ -4979,6 +5242,7 @@ class GeneralAssistantService:
                                     "evidence_entries": list(evidence_entries[prev_ev_len:]),
                                     "archive_tool_called": archive_tool_called,
                                     "web_tool_called": web_tool_called,
+                                    "mail_tool_called": mail_tool_called,
                                 },
                                 source_versions=new_sources,
                             )
@@ -4989,6 +5253,13 @@ class GeneralAssistantService:
                     _q_snip = str(args.get("query") or args.get("q") or "").strip()[:48]
                     if was_rejected:
                         _act_summary = f"Reddedildi: {norm_tool}"
+                    elif norm_tool == "list_inbox_emails":
+                        _mcnt = int(turn_tool_meta.get("mail_count") or 0)
+                        _act_summary = f"Gelen kutusu listelendi ({_mcnt} e-posta)"
+                    elif norm_tool == "search_emails":
+                        _mcnt = int(turn_tool_meta.get("mail_count") or 0)
+                        _mq = str(args.get("query") or args.get("q") or args.get("sender") or "").strip()[:48]
+                        _act_summary = f"E-postalarda arandı: \"{_mq}\" ({_mcnt} eşleşme)" if _mq else f"E-postalarda arandı ({_mcnt} eşleşme)"
                     elif norm_tool == "search_archive":
                         _act_summary = f"Arşivde arandı: \"{_q_snip}\" ({_ev_added} kesit)" if _q_snip else f"Arşivde arandı ({_ev_added} kesit)"
                     elif norm_tool == "find_archive_documents":
@@ -5137,6 +5408,7 @@ class GeneralAssistantService:
                 final_synthesis_only=True,
                 attachments=clean_attachments,
                 allow_official_documents=allow_official_documents,
+                allow_mail_search=effective_allow_mail,
             )
             last_prompt_chars = len(synth_prompt)
             yield {
@@ -5412,12 +5684,19 @@ class GeneralAssistantService:
 
         has_arch_ev = any(e.get("source_type") in {"archive", "attached"} for e in evidence_entries)
         has_web_ev = any(e.get("source_type") == "web" for e in evidence_entries)
-        if has_arch_ev and has_web_ev:
+        has_email_ev = any(e.get("source_type") == "email" for e in evidence_entries)
+        if (has_arch_ev or has_web_ev) and has_email_ev:
+            knowledge_type = "mixed"
+        elif has_email_ev:
+            knowledge_type = "email"
+        elif has_arch_ev and has_web_ev:
             knowledge_type = "mixed"
         elif has_web_ev and not has_arch_ev:
             knowledge_type = "web"
         elif has_arch_ev or (archive_tool_called and not web_tool_called):
             knowledge_type = "archive"
+        elif mail_tool_called and not archive_tool_called and not web_tool_called:
+            knowledge_type = "email"
         elif web_tool_called:
             knowledge_type = "web"
         else:
@@ -6423,7 +6702,14 @@ class GeneralAssistantService:
             exec_plan["grounding_check"] = grounding_res
 
         unique_ev_docs = len({
-            (e.get("source_type"), e.get("doc_id") or e.get("url") or e.get("attachment_id") or e.get("file_name"))
+            (
+                e.get("source_type"),
+                e.get("doc_id")
+                or e.get("email_message_id")
+                or e.get("url")
+                or e.get("attachment_id")
+                or e.get("file_name"),
+            )
             for e in evidence_entries
             if e.get("text")
         })
@@ -6679,6 +6965,10 @@ class GeneralAssistantService:
         attachments: Optional[list[dict[str, Any]]] = None,
         allow_official_documents: bool = True,
         cloud_model: Optional[str] = None,
+        allow_mail_search: bool = True,
+        mail_owner_user_id: Optional[str] = None,
+        owner_user_id: Optional[str] = None,
+        enforce_scope: bool = False,
     ) -> dict[str, Any]:
         """Otonom asistanı senkron olarak çalıştırır ve son çıktıyı döner."""
         final_payload: dict[str, Any] = {}
@@ -6701,6 +6991,10 @@ class GeneralAssistantService:
             attachments=attachments,
             allow_official_documents=allow_official_documents,
             cloud_model=cloud_model,
+            allow_mail_search=allow_mail_search,
+            mail_owner_user_id=mail_owner_user_id,
+            owner_user_id=owner_user_id,
+            enforce_scope=enforce_scope,
         ):
             if ev.get("type") in ("done", "cancelled"):
                 final_payload = ev.get("payload") or {}

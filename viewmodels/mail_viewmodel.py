@@ -202,6 +202,42 @@ class MailViewModel:
             top_k=top_k,
         )
 
+    def list_inbox_for_assistant(
+        self,
+        owner_user_id: str,
+        *,
+        account_id: Optional[str] = None,
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        return self.service.list_inbox_messages_for_assistant(
+            owner_user_id,
+            account_id=account_id,
+            limit=limit,
+        )
+
+    def search_for_assistant(
+        self,
+        owner_user_id: str,
+        *,
+        query: str = "",
+        sender: str = "",
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        account_id: Optional[str] = None,
+        folder_role: Optional[str] = None,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        return self.service.search_messages_for_assistant(
+            owner_user_id,
+            query=query,
+            sender=sender,
+            date_from=date_from,
+            date_to=date_to,
+            account_id=account_id,
+            folder_role=folder_role,
+            limit=limit,
+        )
+
     def list_drafts(
         self,
         owner_user_id: str,

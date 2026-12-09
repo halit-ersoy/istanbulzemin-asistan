@@ -272,6 +272,7 @@ class AssistantRequest(BaseModel):
     cloud_model: Optional[str] = Field(default=None, max_length=120)
     allow_web_search: bool = True
     allow_archive_search: bool = True
+    allow_mail_search: bool = True
     export_pdf: bool = False
     save_to_desktop: bool = False
     local_model: Optional[str] = Field(default=None, max_length=120)
@@ -2237,8 +2238,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         if is_anon and req.prefer_cloud and getattr(main_vm.engine.provider, "default_api_model", ""):
             cloud_choice = 'gemini'
         eff_allow_archive = False if is_anon else req.allow_archive_search
+        eff_allow_mail = False if is_anon else req.allow_mail_search
         eff_allow_official = False if is_anon else True
         eff_save_desktop = False if is_anon else req.save_to_desktop
+        mail_owner_id = scope["owner_user_id"] if auth_enforced else _mail_owner_id(request)
         base_kw: dict[str, Any] = {
             "question": req.question,
             "prefer_cloud": req.prefer_cloud,
@@ -2255,6 +2258,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             base_kw["cloud_model"] = cloud_choice
         if _accepts_kwarg(main_vm.query_vm.ask_assistant, "allow_official_documents"):
             base_kw["allow_official_documents"] = eff_allow_official
+        if _accepts_kwarg(main_vm.query_vm.ask_assistant, "allow_mail_search"):
+            base_kw["allow_mail_search"] = eff_allow_mail
+        if _accepts_kwarg(main_vm.query_vm.ask_assistant, "mail_owner_user_id"):
+            base_kw["mail_owner_user_id"] = mail_owner_id
         if _accepts_kwarg(main_vm.query_vm.ask_assistant, "attachment_ids"):
             base_kw["attachment_ids"] = req.attachment_ids
         kw = _query_kw_with_scope(main_vm.query_vm.ask_assistant, base_kw, scope)
@@ -2282,8 +2289,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         if is_anon and req.prefer_cloud and getattr(main_vm.engine.provider, "default_api_model", ""):
             cloud_choice = 'gemini'
         eff_allow_archive = False if is_anon else req.allow_archive_search
+        eff_allow_mail = False if is_anon else req.allow_mail_search
         eff_allow_official = False if is_anon else True
         eff_save_desktop = False if is_anon else req.save_to_desktop
+        mail_owner_id = scope["owner_user_id"] if auth_enforced else _mail_owner_id(request)
 
         def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
             base_kw: dict[str, Any] = {
@@ -2302,6 +2311,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 base_kw["cloud_model"] = cloud_choice
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "allow_official_documents"):
                 base_kw["allow_official_documents"] = eff_allow_official
+            if _accepts_kwarg(main_vm.query_vm.stream_assistant, "allow_mail_search"):
+                base_kw["allow_mail_search"] = eff_allow_mail
+            if _accepts_kwarg(main_vm.query_vm.stream_assistant, "mail_owner_user_id"):
+                base_kw["mail_owner_user_id"] = mail_owner_id
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "attachment_ids"):
                 base_kw["attachment_ids"] = req.attachment_ids
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "cancel_event"):

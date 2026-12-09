@@ -813,6 +813,8 @@ class QueryViewModel:
         attachment_ids: Optional[Sequence[str]] = None,
         *,
         allow_official_documents: bool = True,
+        allow_mail_search: bool = True,
+        mail_owner_user_id: Optional[str] = None,
         cloud_model: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
@@ -863,6 +865,14 @@ class QueryViewModel:
                 run_kw["attachments"] = resolved_atts
             if self._accepts_kwarg(self.assistant_service.run, "allow_official_documents"):
                 run_kw["allow_official_documents"] = allow_official_documents
+            if self._accepts_kwarg(self.assistant_service.run, "allow_mail_search"):
+                run_kw["allow_mail_search"] = allow_mail_search
+            if self._accepts_kwarg(self.assistant_service.run, "mail_owner_user_id"):
+                run_kw["mail_owner_user_id"] = mail_owner_user_id
+            if self._accepts_kwarg(self.assistant_service.run, "owner_user_id"):
+                run_kw["owner_user_id"] = owner_user_id
+            if self._accepts_kwarg(self.assistant_service.run, "enforce_scope"):
+                run_kw["enforce_scope"] = enforce_scope
             payload = self.assistant_service.run(**run_kw)
             meta_str = self._format_stream_meta(mode, payload, None if prefer_cloud else used_model, think_mode, None)
             self._finalize_chat_turn(
@@ -893,6 +903,8 @@ class QueryViewModel:
         attachment_ids: Optional[Sequence[str]] = None,
         *,
         allow_official_documents: bool = True,
+        allow_mail_search: bool = True,
+        mail_owner_user_id: Optional[str] = None,
         cloud_model: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
@@ -937,6 +949,14 @@ class QueryViewModel:
                 stream_kw["attachments"] = resolved_atts
             if self._accepts_kwarg(self.assistant_service.stream_run, "allow_official_documents"):
                 stream_kw["allow_official_documents"] = allow_official_documents
+            if self._accepts_kwarg(self.assistant_service.stream_run, "allow_mail_search"):
+                stream_kw["allow_mail_search"] = allow_mail_search
+            if self._accepts_kwarg(self.assistant_service.stream_run, "mail_owner_user_id"):
+                stream_kw["mail_owner_user_id"] = mail_owner_user_id
+            if self._accepts_kwarg(self.assistant_service.stream_run, "owner_user_id"):
+                stream_kw["owner_user_id"] = owner_user_id
+            if self._accepts_kwarg(self.assistant_service.stream_run, "enforce_scope"):
+                stream_kw["enforce_scope"] = enforce_scope
             return self.assistant_service.stream_run(**stream_kw)
 
         from services.task_registry_service import TaskRegistryService
@@ -1003,6 +1023,14 @@ class QueryViewModel:
                     stream_kw["attachments"] = resolved_atts
                 if self._accepts_kwarg(self.assistant_service.stream_run, "allow_official_documents"):
                     stream_kw["allow_official_documents"] = allow_official_documents
+                if self._accepts_kwarg(self.assistant_service.stream_run, "allow_mail_search"):
+                    stream_kw["allow_mail_search"] = allow_mail_search
+                if self._accepts_kwarg(self.assistant_service.stream_run, "mail_owner_user_id"):
+                    stream_kw["mail_owner_user_id"] = mail_owner_user_id
+                if self._accepts_kwarg(self.assistant_service.stream_run, "owner_user_id"):
+                    stream_kw["owner_user_id"] = owner_user_id
+                if self._accepts_kwarg(self.assistant_service.stream_run, "enforce_scope"):
+                    stream_kw["enforce_scope"] = enforce_scope
                 raw_iter = self.assistant_service.stream_run(**stream_kw)
                 sess = self.engine.catalog.get_chat_session(sid) if sid else None
                 if sess:

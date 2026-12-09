@@ -35,7 +35,8 @@ from qdrant_client import models as qdrant_models
 
 from models.catalog_model import normalize_turkish
 from models.provider_model import ProviderModel
-from models.schemas import ConfidentialityLevel, FileHealthStatus
+from models.schemas import ConfidentialityLevel, FileHealthStatus, SecurityPolicy
+from services.clock_service import DEFAULT_TIMEZONE, resolve_timezone
 from services.mail_connector import (
     MailConnector,
     detect_noreply_signal,
@@ -2588,7 +2589,7 @@ class MailAssistantService:
         if folder_role and folder_role != "all":
             sql += " AND m.folder_role = ?"
             params.append(str(folder_role))
-        sql += " ORDER BY m.sent_at_ts DESC LIMIT ?"
+        sql += " ORDER BY m.sent_at_ts DESC, m.id DESC LIMIT ?"
         params.append(max(1, min(400, int(limit))))
         rows = self.catalog._conn.execute(sql, tuple(params)).fetchall()
         out: list[dict[str, Any]] = []
@@ -2608,3 +2609,395 @@ class MailAssistantService:
             d["vector_synced"] = bool(d.get("vector_synced"))
             out.append(d)
         return out
+
+    # ------------------------------------------------------------------
+    # Genel Sohbet Asistanı için Salt-Okunur Posta Kutusu Sorguları
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_assistant_date_bound(raw_val: Any, *, end_of_day: bool = False) -> Optional[float]:
+        txt = str(raw_val or "").strip()
+        if not txt:
+            return None
+        _, tz_tr = resolve_timezone(DEFAULT_TIMEZONE)
+        date_only_formats = ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y")
+        for fmt in date_only_formats:
+            try:
+                dt = datetime.strptime(txt, fmt)
+                if end_of_day:
+                    dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+                return dt.replace(tzinfo=tz_tr).timestamp()
+            except ValueError:
+                pass
+        try:
+            norm_iso = txt[:-1] + "+00:00" if txt.endswith("Z") else txt
+            dt = datetime.fromisoformat(norm_iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=tz_tr)
+            return dt.timestamp()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _build_email_match_summary(
+        subject: str,
+        snippet: str,
+        body_text: str,
+        query_tokens: Sequence[str],
+        *,
+        max_len: int = 280,
+    ) -> str:
+        collapsed_body = " ".join(str(body_text or "").split()).strip()
+        collapsed_snip = " ".join(str(snippet or "").split()).strip()
+        base = collapsed_body or collapsed_snip
+        if not base:
+            return " ".join(str(subject or "").split())[:max_len]
+        if query_tokens:
+            norm_base = normalize_turkish(base.lower())
+            best_pos = -1
+            for tok in query_tokens:
+                pos = norm_base.find(tok)
+                if pos >= 0 and (best_pos < 0 or pos < best_pos):
+                    best_pos = pos
+            if best_pos > 40:
+                start = max(0, best_pos - 60)
+                if start > 0:
+                    sp = base.find(" ", start)
+                    if sp > 0 and sp - start < 20:
+                        start = sp + 1
+                excerpt = base[start : start + max_len].strip()
+                if start > 0:
+                    excerpt = "…" + excerpt
+                if start + max_len < len(base):
+                    excerpt = excerpt.rstrip(".,; ") + "…"
+                return excerpt
+        if len(base) <= max_len:
+            return base
+        cut = base[:max_len].rsplit(" ", 1)[0].strip()
+        if len(cut) < max_len // 2:
+            cut = base[:max_len].strip()
+        return cut + "…"
+
+    @staticmethod
+    def _sender_filter_tokens(raw_sender: str) -> list[str]:
+        norm = normalize_turkish(str(raw_sender or "").lower()).strip()
+        if not norm:
+            return []
+        stop = {"firma", "firmasi", "sirket", "sirketi", "ltd", "sti", "as", "inc", "corp", "tarafindan", "gelen"}
+        toks = [t for t in re.findall(r"[a-z0-9._@+-]+", norm) if t]
+        filtered = [t for t in toks if t not in stop]
+        return filtered or toks
+
+    def inspect_mailbox_status_for_assistant(
+        self,
+        owner_user_id: str,
+        *,
+        account_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        clean_owner = str(owner_user_id or "").strip()
+        if not clean_owner:
+            raise PermissionError("E-posta verilerine erişim için doğrulanmış kullanıcı oturumu gereklidir.")
+
+        if account_id:
+            self._get_account_row(str(account_id).strip(), clean_owner)
+
+        accounts_all = self.list_accounts(clean_owner)
+        scoped_accounts = (
+            [a for a in accounts_all if str(a.get("id")) == str(account_id).strip()]
+            if account_id
+            else accounts_all
+        )
+        minimal_accounts = [
+            {
+                "id": str(a["id"]),
+                "email_address": str(a.get("email_address") or ""),
+                "display_name": str(a.get("display_name") or ""),
+                "enabled": bool(a.get("enabled")),
+                "last_sync_at": a.get("last_sync_at"),
+            }
+            for a in scoped_accounts
+        ]
+
+        sql = """
+            SELECT
+                COUNT(*) AS total_messages,
+                SUM(CASE WHEN folder_role = 'inbox' THEN 1 ELSE 0 END) AS inbox_messages
+            FROM email_messages
+            WHERE owner_user_id = ?
+        """
+        params: list[Any] = [clean_owner]
+        if account_id:
+            sql += " AND account_id = ?"
+            params.append(str(account_id).strip())
+        row = self.catalog._conn.execute(sql, tuple(params)).fetchone()
+        total_msgs = int((row["total_messages"] if row else 0) or 0)
+        inbox_msgs = int((row["inbox_messages"] if row else 0) or 0)
+        has_accounts = bool(minimal_accounts)
+        has_synced = any(bool(a.get("last_sync_at")) for a in minimal_accounts) or total_msgs > 0
+
+        if not has_accounts:
+            status = "no_account"
+        elif not has_synced and total_msgs == 0:
+            status = "not_synced"
+        else:
+            status = "ok"
+
+        return {
+            "status": status,
+            "has_accounts": has_accounts,
+            "has_synced_account": has_synced,
+            "total_messages": total_msgs,
+            "inbox_messages": inbox_msgs,
+            "accounts": minimal_accounts,
+        }
+
+    def list_inbox_messages_for_assistant(
+        self,
+        owner_user_id: str,
+        *,
+        account_id: Optional[str] = None,
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        status_info = self.inspect_mailbox_status_for_assistant(
+            owner_user_id,
+            account_id=account_id,
+        )
+        ordering_note = (
+            "E-postalar, harici ulaşma zamanı (INTERNALDATE) yerine senkronize kayıtlar "
+            "arasındaki ileti tarihine (sent_at) göre yeniden eskiye sıralanmıştır."
+        )
+        if status_info["status"] != "ok":
+            return {
+                **status_info,
+                "items": [],
+                "ordering": "synced_message_date",
+                "ordering_note": ordering_note,
+            }
+
+        eff_limit = max(1, min(20, int(limit or 5)))
+        sql = """
+            SELECT m.id, m.account_id, a.email_address AS account_email,
+                   m.folder_role, m.sender_name, m.sender_email, m.subject,
+                   m.snippet, m.body_text, m.sent_at, m.sent_at_ts, m.is_read
+            FROM email_messages m
+            JOIN email_accounts a ON a.id = m.account_id
+            WHERE m.owner_user_id = ? AND m.folder_role = 'inbox'
+        """
+        params: list[Any] = [str(owner_user_id).strip()]
+        if account_id:
+            sql += " AND m.account_id = ?"
+            params.append(str(account_id).strip())
+        sql += " ORDER BY m.sent_at_ts DESC, m.id DESC LIMIT ?"
+        params.append(eff_limit)
+
+        rows = self.catalog._conn.execute(sql, tuple(params)).fetchall()
+        sec_policy = getattr(self.engine, "security_policy", None) or SecurityPolicy()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            subj = str(r["subject"] or "").strip() or "(Konu yok)"
+            body = str(r["body_text"] or "")
+            snip = str(r["snippet"] or "").strip()
+            summary = self._build_email_match_summary(subj, snip, body, (), max_len=280)
+            conf_level = sec_policy.classify_confidentiality(
+                Path("email_message.txt"),
+                f"{subj}\n{body[:4000]}",
+            )
+            items.append(
+                {
+                    "id": int(r["id"]),
+                    "account_id": str(r["account_id"]),
+                    "account_email": str(r["account_email"] or ""),
+                    "folder_role": "inbox",
+                    "sender_name": str(r["sender_name"] or "").strip(),
+                    "sender_email": str(r["sender_email"] or "").strip(),
+                    "subject": subj,
+                    "sent_at": str(r["sent_at"] or "").strip(),
+                    "sent_at_ts": float(r["sent_at_ts"] or 0.0),
+                    "snippet": summary,
+                    "is_read": bool(r["is_read"]),
+                    "confidentiality": conf_level.value,
+                }
+            )
+
+        out_status = "ok" if items else "empty"
+        return {
+            **status_info,
+            "status": out_status,
+            "items": items,
+            "ordering": "synced_message_date",
+            "ordering_note": ordering_note,
+        }
+
+    def search_messages_for_assistant(
+        self,
+        owner_user_id: str,
+        *,
+        query: str = "",
+        sender: str = "",
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        account_id: Optional[str] = None,
+        folder_role: Optional[str] = None,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        status_info = self.inspect_mailbox_status_for_assistant(
+            owner_user_id,
+            account_id=account_id,
+        )
+        if status_info["status"] != "ok":
+            return {
+                **status_info,
+                "items": [],
+                "total_matched": 0,
+                "ordering": "synced_message_date",
+            }
+
+        clean_owner = str(owner_user_id).strip()
+        clean_q = str(query or "").strip()
+        clean_sender = str(sender or "").strip()
+        eff_limit = max(1, min(20, int(limit or 8)))
+
+        from_ts = self._parse_assistant_date_bound(date_from, end_of_day=False)
+        to_ts = self._parse_assistant_date_bound(date_to, end_of_day=True)
+        norm_role = str(folder_role or "").strip().lower()
+        if norm_role not in {"inbox", "sent"}:
+            norm_role = ""
+
+        sql = """
+            SELECT m.id, m.account_id, a.email_address AS account_email,
+                   m.folder_role, m.sender_name, m.sender_email, m.recipient_emails_json,
+                   m.subject, m.snippet, m.body_text, m.sent_at, m.sent_at_ts, m.is_read
+            FROM email_messages m
+            JOIN email_accounts a ON a.id = m.account_id
+            WHERE m.owner_user_id = ?
+        """
+        params: list[Any] = [clean_owner]
+        if account_id:
+            sql += " AND m.account_id = ?"
+            params.append(str(account_id).strip())
+        if norm_role:
+            sql += " AND m.folder_role = ?"
+            params.append(norm_role)
+        if from_ts is not None:
+            sql += " AND m.sent_at_ts >= ?"
+            params.append(float(from_ts))
+        if to_ts is not None:
+            sql += " AND m.sent_at_ts <= ?"
+            params.append(float(to_ts))
+        sql += " ORDER BY m.sent_at_ts DESC, m.id DESC"
+
+        rows = self.catalog._conn.execute(sql, tuple(params)).fetchall()
+        sender_toks = self._sender_filter_tokens(clean_sender)
+        sender_norm_full = normalize_turkish(clean_sender.lower()).strip()
+
+        filtered_rows: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                recips = json.loads(d.get("recipient_emails_json") or "[]")
+            except Exception:
+                recips = []
+            d["recipient_emails"] = recips if isinstance(recips, list) else []
+            if sender_toks:
+                party_parts = [str(d.get("sender_name") or ""), str(d.get("sender_email") or "")]
+                if d.get("folder_role") == "sent":
+                    party_parts.extend(str(x) for x in d["recipient_emails"])
+                party_blob = normalize_turkish(" ".join(party_parts).lower())
+                if sender_norm_full not in party_blob and not all(tok in party_blob for tok in sender_toks):
+                    continue
+            filtered_rows.append(d)
+
+        if not filtered_rows:
+            return {
+                **status_info,
+                "status": "empty",
+                "items": [],
+                "total_matched": 0,
+                "ordering": "synced_message_date",
+            }
+
+        mail_noise = {
+            "mail", "maili", "mailler", "mailleri", "eposta", "posta", "ileti", "iletisi",
+            "gelen", "giden", "bul", "goster", "getir", "soyle", "listele", "mesaj", "mesaji",
+        }
+        raw_q_toks = [t for t in re.findall(r"[a-z0-9]{2,}", normalize_turkish(clean_q.lower())) if t]
+        content_toks = [t for t in raw_q_toks if t not in mail_noise]
+        eff_q_toks = content_toks or raw_q_toks
+
+        memory_by_id: dict[int, dict[str, Any]] = {}
+        if clean_q:
+            mem_hits = self.search_mail_memory(
+                clean_owner,
+                clean_q,
+                account_id=str(account_id).strip() if account_id else None,
+                top_k=max(24, eff_limit * 4),
+            )
+            memory_by_id = {int(h["id"]): h for h in mem_hits}
+
+        scored: list[tuple[float, float, int, dict[str, Any]]] = []
+        sec_policy = getattr(self.engine, "security_policy", None) or SecurityPolicy()
+        for d in filtered_rows:
+            mid = int(d["id"])
+            subj = str(d.get("subject") or "").strip() or "(Konu yok)"
+            body = str(d.get("body_text") or "")
+            snip = str(d.get("snippet") or "").strip()
+            mem = memory_by_id.get(mid)
+            mem_score = float(mem.get("score") or 0.0) if mem else 0.0
+            reasons = list(mem.get("match_reasons") or []) if mem else []
+
+            hay = normalize_turkish(
+                f"{subj} {d.get('sender_name') or ''} {d.get('sender_email') or ''} {snip} {body}".lower()
+            )
+            tok_hits = sum(1 for tok in eff_q_toks if tok in hay) if eff_q_toks else 0
+            subj_hits = sum(1 for tok in eff_q_toks if tok in normalize_turkish(subj.lower())) if eff_q_toks else 0
+
+            if eff_q_toks:
+                # Açık sorgu varsa en az 1 içerik kelimesi veya anlamsal bellek eşleşmesi bekle
+                if tok_hits == 0 and mem_score <= 0.0:
+                    continue
+                if tok_hits > 0 and "İçerik/konu eşleşmesi" not in reasons:
+                    reasons.append("İçerik/konu eşleşmesi")
+                total_score = mem_score + (0.35 * tok_hits) + (0.25 * subj_hits)
+            else:
+                if sender_toks:
+                    reasons.append("Gönderen filtresi")
+                if from_ts is not None or to_ts is not None:
+                    reasons.append("Tarih filtresi")
+                total_score = 1.0
+
+            summary = self._build_email_match_summary(subj, snip, body, eff_q_toks, max_len=280)
+            conf_level = sec_policy.classify_confidentiality(
+                Path("email_message.txt"),
+                f"{subj}\n{body[:4000]}",
+            )
+            item = {
+                "id": mid,
+                "account_id": str(d["account_id"]),
+                "account_email": str(d.get("account_email") or ""),
+                "folder_role": str(d.get("folder_role") or "inbox"),
+                "sender_name": str(d.get("sender_name") or "").strip(),
+                "sender_email": str(d.get("sender_email") or "").strip(),
+                "subject": subj,
+                "sent_at": str(d.get("sent_at") or "").strip(),
+                "sent_at_ts": float(d.get("sent_at_ts") or 0.0),
+                "match_summary": summary,
+                "score": round(total_score, 4),
+                "match_reasons": sorted(set(reasons)),
+                "is_read": bool(d.get("is_read")),
+                "confidentiality": conf_level.value,
+            }
+            scored.append((total_score, float(d.get("sent_at_ts") or 0.0), mid, item))
+
+        if eff_q_toks:
+            scored.sort(key=lambda row: (-row[0], -row[1], -row[2]))
+        else:
+            scored.sort(key=lambda row: (-row[1], -row[2]))
+
+        items = [row[3] for row in scored[:eff_limit]]
+        return {
+            **status_info,
+            "status": "ok" if items else "empty",
+            "items": items,
+            "total_matched": len(scored),
+            "ordering": "relevance_and_date" if eff_q_toks else "synced_message_date",
+        }

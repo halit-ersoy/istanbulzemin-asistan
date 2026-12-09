@@ -4291,7 +4291,8 @@ _GENERIC_ENTITY_SKIP = {
     "düzelt", "duzelt", "cümledeki", "cumledeki", "yazım", "yazim", "hatasını", "hatasini",
     "ekli", "eklenen", "yuklenen", "dosya", "dosyalar", "dosyayi", "dosyalari", "dosyada",
     "dosyadaki", "belge", "belgeyi", "belgeler", "belgeleri", "incele", "ozetle", "ozet",
-    "analiz", "buna", "sunu",
+    "analiz", "buna", "sunu", "geçen", "gecen", "önceki", "onceki", "ay", "hafta",
+    "mail", "maili", "mailini", "mailler", "eposta", "e-posta",
     "pdf", "excel", "xlsx", "csv", "word", "docx",
 }
 _CORP_CLAUSE_CUES = (
@@ -5142,7 +5143,7 @@ def _claim_matches_location_lines(claim_fold: str, loc_lines: Sequence[str]) -> 
 
 
 def _evidence_supports_corporate_clause(ev: dict[str, Any], clause_norm: str, target_tokens: list[str]) -> bool:
-    if str(ev.get("source_type") or "") not in {"archive", "attached"}:
+    if str(ev.get("source_type") or "") not in {"archive", "attached", "email"}:
         return False
     pos_lines = _positive_lines_for_evidence(str(ev.get("text") or ""))
     if not pos_lines:
@@ -5289,8 +5290,15 @@ def verify_question_grounding(
             })
             continue
 
+        is_mail_mode = (
+            knowledge_type == "email"
+            or (
+                bool(exec_tool_set & {"list_inbox_emails", "search_emails"})
+                and not bool(exec_tool_set & {"search_archive", "read_archive_document", "search_archive_tables"})
+            )
+        )
         codes = _INTERNAL_REF_CODE_RE.findall(cl)
-        is_corp = bool(codes or any(c in cl_unquoted_norm for c in _CORP_CLAUSE_CUES))
+        is_corp = bool(not is_mail_mode and (codes or any(c in cl_unquoted_norm for c in _CORP_CLAUSE_CUES)))
         ent_lbl, ent_toks = _extract_clause_entity(cl)
         if not ent_lbl and last_entity_label and (
             any(w in cl_norm for w in ("burada", "oraya", "orada", "tarihce", "yaptigimiz", "bu yer"))
@@ -5855,6 +5863,7 @@ def prune_supporting_citations(
     ev_text_by_doc: dict[int, str] = {}
     ev_text_by_url: dict[str, str] = {}
     ev_text_by_att: dict[str, str] = {}
+    ev_text_by_email: dict[int, str] = {}
     for ev in evidence_entries:
         txt = str(ev.get("text") or "")
         if ev.get("doc_id") is not None:
@@ -5866,6 +5875,9 @@ def prune_supporting_citations(
         if ev.get("attachment_id"):
             aid = str(ev["attachment_id"])
             ev_text_by_att[aid] = (ev_text_by_att.get(aid, "") + "\n" + txt).strip()
+        if ev.get("email_message_id") is not None:
+            eid = int(ev["email_message_id"])
+            ev_text_by_email[eid] = (ev_text_by_email.get(eid, "") + "\n" + txt).strip()
 
     scored: list[tuple[int, dict[str, Any]]] = []
     for c in base_cits:
@@ -5880,6 +5892,8 @@ def prune_supporting_citations(
             ev_blob = ev_text_by_url[u]
         elif aid and aid in ev_text_by_att:
             ev_blob = ev_text_by_att[aid]
+        elif c.get("email_message_id") is not None and int(c["email_message_id"]) in ev_text_by_email:
+            ev_blob = ev_text_by_email[int(c["email_message_id"])]
         else:
             ev_blob = str(c.get("snippet") or c.get("section_title") or fn)
 
