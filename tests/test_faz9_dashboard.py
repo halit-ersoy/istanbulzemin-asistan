@@ -793,3 +793,28 @@ def test_iz_loader_svg_and_css_present(tmp_path: Path) -> None:
     finally:
         main_vm.close()
 
+
+def test_scope_warnings_console_only_and_inline_export_links(tmp_path: Path) -> None:
+    main_vm = MainViewModel(allowed_roots=[tmp_path], db_path=tmp_path / "inline_export_web.db")
+    try:
+        client = TestClient(create_app(main_vm))
+        res_js = client.get("/static/dashboard.js")
+        assert res_js.status_code == 200
+        js_text = res_js.text
+        assert "Kapsam notu:" not in js_text
+        assert "Araştırma kapsamı" not in js_text
+        assert "const warnBox=document.createElement('div')" not in js_text
+        assert "[Asistan] Kapsam / Akış Hatası:" in js_text
+        assert "[Asistan] Kapsam / Uyarı:" in js_text
+        assert "[Asistan] Kapsam Özeti:" in js_text
+        assert "function renderAnswer(value,sources=[])" in js_text
+        assert "inline-export-link" in js_text
+        assert "remainingExports" in js_text
+
+        res_css = client.get("/static/dashboard.css")
+        assert res_css.status_code == 200
+        assert ".inline-export-link" in res_css.text
+    finally:
+        main_vm.close()
+
+

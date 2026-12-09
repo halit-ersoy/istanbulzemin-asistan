@@ -3730,7 +3730,9 @@ class GeneralAssistantService:
                 )
                 summary_parts.append(
                     f"Doğrulanan ve yayımlanan dosyalar:\n{out_desc}\n\n"
-                    "[BİLGİ: İstenen dosya başarıyla oluşturuldu ve doğrulandı. Tekrar `run_python` çağırma; şimdi kullanıcıya temiz Türkçe Markdown özetini yaz.]"
+                    "[BİLGİ: İstenen dosya başarıyla oluşturuldu ve doğrulandı. Tekrar `run_python` çağırma; şimdi kullanıcıya temiz Türkçe Markdown özetini yaz. "
+                    "İndirme bağlantısını ayrı bir son blok yerine cümle içinde tıklanabilir Markdown bağlantısı olarak ver; örneğin: "
+                    "`Hazırladığım dosyayı [buradan indirebilirsiniz](/api/export/...)` veya `[Dosya Adı](/api/export/...)`.]"
                 )
             elif not res.get("ok"):
                 summary_parts.append(

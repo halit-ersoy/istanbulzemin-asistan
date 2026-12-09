@@ -4449,9 +4449,12 @@ function startNewChat({focus=true}={}){
  const activityEl=buildCompletedActivityBlock(effCoverage,thinking);
  if(activityEl)frag.append(activityEl);
 
+ const rawExports=Array.isArray(fileExports)&&fileExports.length?fileExports:(pdfExport&&pdfExport.download_url?[pdfExport]:[]);
+ const verifiedExports=canExport?rawExports.filter(f=>f&&f.download_url&&(!f.validation||f.validation.valid!==false)):[];
+
  // 1. Kısa Cevap / Ana Yanıt
  const shortSec=document.createElement('section');shortSec.className='answer-section answer-section-primary';
- shortSec.append(renderAnswer((normStatus==='failed'?userFacingIssue(answer):answer)||'Yanıt içeriği boş.',Array.isArray(sources)?sources:[]));
+ shortSec.append(renderAnswer((normStatus==='failed'?userFacingIssue(answer):answer)||'Yanıt içeriği boş.',Array.isArray(sources)?sources:[],verifiedExports));
  frag.append(shortSec);
 
  // 1b. Etkileşimli Soru Kartları (HER ZAMAN Kanıtlar bölümünün üstünde; yüklenemezse açık kurtarma kartı!)
@@ -4524,7 +4527,7 @@ function startNewChat({focus=true}={}){
   detail.append(summary,calcSec);frag.append(detail);
  }
 
- // 4. Kapsam ve Eksikler
+ // 4. Kapsam ve Eksikler (yalnızca tarayıcı konsoluna yazdırılır; kullanıcıya kapsam/hata kutusu gösterilmez)
  const cleanWarnings=Array.isArray(warnings)?warnings.filter(w=>String(w||'').trim()):[];
  const scopeParts=[];
  if(coverage&&coverage.knowledge_type)scopeParts.push(`Bilgi türü: ${scopeMap[coverage.knowledge_type]||coverage.knowledge_type}`);
@@ -4557,30 +4560,26 @@ function startNewChat({focus=true}={}){
   )
  );
  if(cleanWarnings.length||normStatus!=='completed'||hasRichCoverage){
-  const warnBox=document.createElement('div');warnBox.className='warning-banner'+(normStatus==='failed'||normStatus==='cancelled'?' is-failed':(normStatus==='completed'&&!cleanWarnings.length?' is-ok':''));
-  const strong=document.createElement('strong');
-  strong.textContent=normStatus==='failed'?'Doğrulama veya akış hatası:':(normStatus==='cancelled'?'Görev durduruldu:':(normStatus==='needs_clarification'?'Seçim bekleniyor:':(normStatus==='completed'&&!cleanWarnings.length?'Kapsam Özeti:':'Kapsam notu:')));
-  warnBox.append(strong);
-  if(scopeParts.length&&(normStatus!=='completed'||hasRichCoverage)){
-   const sp=document.createElement('p');sp.className='small muted';sp.textContent=scopeParts.join(' · ');warnBox.append(sp);
+  if(typeof console!=='undefined'){
+   const logPayload={
+    status:normStatus,
+    scope:scopeParts,
+    warnings:cleanWarnings,
+    coverage:effCoverage
+   };
+   if(normStatus==='failed'&&console.error)console.error('[Asistan] Kapsam / Akış Hatası:',logPayload);
+   else if(cleanWarnings.length&&console.warn)console.warn('[Asistan] Kapsam / Uyarı:',logPayload);
+   else if(console.info)console.info('[Asistan] Kapsam Özeti:',logPayload);
   }
-  if(cleanWarnings.length){
-   const ul=document.createElement('ul');
-   cleanWarnings.forEach(w=>{const li=document.createElement('li');li.textContent=userFacingIssue(w);ul.append(li);});
-   warnBox.append(ul);
-  }
-  if(normStatus==='completed' && !cleanWarnings.length && !coverage?.missing_evidence && !coverage?.truncated){
-   const details=document.createElement('details');details.className='reply-disclosure';
-   const summary=document.createElement('summary');summary.textContent='Araştırma kapsamı';
-   details.append(summary,warnBox);frag.append(details);
-  }else{frag.append(warnBox);}
  }
 
- // 5. İşlemler (Yalnızca doğrulanmış / bekleyen sorusu olmayan çıktılar için)
+ // 5. İşlemler (Konuşma içinde bağlantısı verilmeyen doğrulanmış çıktılar için yedek banner)
  const pdfHolder=document.createElement('div');
- const rawExports=Array.isArray(fileExports)&&fileExports.length?fileExports:(pdfExport&&pdfExport.download_url?[pdfExport]:[]);
- const verifiedExports=canExport?rawExports.filter(f=>f&&f.download_url&&(!f.validation||f.validation.valid!==false)):[];
- verifiedExports.forEach(f=>pdfHolder.append(buildPdfBanner(f)));
+ const inlineLinkedUrls=new Set(
+  Array.from(shortSec.querySelectorAll('a.inline-export-link[href]')).map(a=>a.getAttribute('href')||'')
+ );
+ const remainingExports=verifiedExports.filter(f=>!inlineLinkedUrls.has(f.download_url));
+ remainingExports.forEach(f=>pdfHolder.append(buildPdfBanner(f)));
  frag.append(pdfHolder);
 
  if(answer){
@@ -6188,6 +6187,56 @@ function closeSourceDialog(){
 function renderAnswer(value,sources=[]){
  const root=document.createElement('div');root.className='answer-content';
  const sourceList=Array.isArray(sources)?sources:[];
+ const rawExports=Array.isArray(arguments[2])?arguments[2]:[];
+ const exportList=rawExports.filter(f=>f&&typeof f.download_url==='string'&&/^\/api\/export\/(?:file|pdf)\/[A-Za-z0-9._-]+(?:\?[^\s)]*)?$/.test(f.download_url)&&(!f.validation||f.validation.valid!==false));
+ const renderedExportUrls=new Set();
+ const createInlineExportAnchor=(label,url,fname)=>{
+  const a=document.createElement('a');
+  a.className='inline-export-link';
+  a.href=url;
+  a.setAttribute('download',fname||'dosya');
+  a.textContent=label;
+  renderedExportUrls.add(url);
+  return a;
+ };
+ const findMatchingExport=(rawStr)=>{
+  const low=String(rawStr||'').toLocaleLowerCase('tr-TR');
+  for(const f of exportList){
+   if(renderedExportUrls.has(f.download_url))continue;
+   const urlName=f.download_url.split('?')[0].split('/').pop()||'';
+   const candidates=[String(f.file_name||'').trim(),urlName].filter(Boolean);
+   for(const cand of candidates){
+    const idx=low.indexOf(cand.toLocaleLowerCase('tr-TR'));
+    if(idx>=0)return {file:f,idx,len:cand.length};
+   }
+  }
+  return null;
+ };
+ const appendTextWithExports=(parentEl,rawStr)=>{
+  const textStr=String(rawStr||'');
+  if(!textStr)return;
+  if(!exportList.length){parentEl.append(document.createTextNode(textStr));return;}
+  const hit=findMatchingExport(textStr);
+  if(hit){
+   if(hit.idx>0)appendTextWithExports(parentEl,textStr.slice(0,hit.idx));
+   parentEl.append(createInlineExportAnchor(textStr.slice(hit.idx,hit.idx+hit.len),hit.file.download_url,hit.file.file_name||'dosya'));
+   if(hit.idx+hit.len<textStr.length)appendTextWithExports(parentEl,textStr.slice(hit.idx+hit.len));
+   return;
+  }
+  const unlinked=exportList.filter(f=>!renderedExportUrls.has(f.download_url));
+  if(unlinked.length===1){
+   const phraseRe=/(buradan\s+indirebilirsiniz|buradan\s+indir(?:in)?|aşağıdan\s+indirebilirsiniz|tıklayarak\s+indirebilirsiniz|aşağıdaki\s+bağlantı(?:dan| üzerinden)(?:\s+indirebilirsiniz)?)/i;
+   const pm=textStr.match(phraseRe);
+   if(pm&&typeof pm.index==='number'){
+    if(pm.index>0)parentEl.append(document.createTextNode(textStr.slice(0,pm.index)));
+    parentEl.append(createInlineExportAnchor(pm[0],unlinked[0].download_url,unlinked[0].file_name||'dosya'));
+    const rest=textStr.slice(pm.index+pm[0].length);
+    if(rest)parentEl.append(document.createTextNode(rest));
+    return;
+   }
+  }
+  parentEl.append(document.createTextNode(textStr));
+ };
  const normSrcName=s=>String(s||'').replace(/\\/g,'/').split('/').pop().replace(/[\u00a0\u202f\s]+/g,' ').trim().toLocaleLowerCase('tr-TR');
  const findSource=(href,label)=>{
   if(!sourceList.length)return null;
@@ -6212,7 +6261,7 @@ function renderAnswer(value,sources=[]){
   return null;
  };
  const inline=(target,text)=>{
-  const pattern=/(\[[^\]]+]\(#source:doc=\d+(?:&ver=\d+)?\)|\[[^\]]+]\((?:https?:\/\/[^)\s]+|file:\/\/[^)\n]+)\)|\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
+  const pattern=/(\[[^\]]+]\(#source:doc=\d+(?:&ver=\d+)?\)|\[[^\]]+]\((?:https?:\/\/[^)\s]+|file:\/\/[^)\n]+|\/api\/export\/(?:file|pdf)\/[^)\s]+)\)|\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
   for(const part of String(text).split(pattern)){
    if(!part)continue;
    const sm=part.match(/^\[([^\]]+)]\(#source:doc=(\d+)(?:&ver=(\d+))?\)$/);
@@ -6225,6 +6274,13 @@ function renderAnswer(value,sources=[]){
     const verId=sm[3]!=null?Number(sm[3]):null;
     btn.addEventListener('click',()=>openSource(docId,verId));
     target.append(btn);
+    continue;
+   }
+   const em=part.match(/^\[([^\]]+)]\((\/api\/export\/(?:file|pdf)\/[A-Za-z0-9._-]+(?:\?[^\s)]*)?)\)$/);
+   if(em){
+    const matchedExp=exportList.find(f=>f.download_url===em[2]);
+    const fname=(matchedExp&&matchedExp.file_name)||em[2].split('?')[0].split('/').pop()||'dosya';
+    target.append(createInlineExportAnchor(em[1],em[2],fname));
     continue;
    }
    const fm=part.match(/^\[([^\]]+)]\((file:\/\/[^)\n]+)\)$/);
@@ -6250,10 +6306,10 @@ function renderAnswer(value,sources=[]){
    }
    const lm=part.match(/^\[([^\]]+)]\((https?:\/\/[^)\s]+)\)$/);
    if(lm){const a=document.createElement('a');a.href=lm[2];a.target='_blank';a.rel='noopener noreferrer';a.textContent=lm[1];target.append(a);}
-   else if(part.startsWith('**')&&part.endsWith('**')&&part.length>4){const el=document.createElement('strong');el.textContent=part.slice(2,-2);target.append(el);}
-   else if(part.startsWith('`')&&part.endsWith('`')&&part.length>2){const el=document.createElement('code');el.textContent=part.slice(1,-1);target.append(el);}
-   else if(part.startsWith('*')&&part.endsWith('*')&&part.length>2){const el=document.createElement('em');el.textContent=part.slice(1,-1);target.append(el);}
-   else target.append(document.createTextNode(part));
+   else if(part.startsWith('**')&&part.endsWith('**')&&part.length>4){const el=document.createElement('strong');appendTextWithExports(el,part.slice(2,-2));target.append(el);}
+   else if(part.startsWith('`')&&part.endsWith('`')&&part.length>2){const el=document.createElement('code');appendTextWithExports(el,part.slice(1,-1));target.append(el);}
+   else if(part.startsWith('*')&&part.endsWith('*')&&part.length>2){const el=document.createElement('em');appendTextWithExports(el,part.slice(1,-1));target.append(el);}
+   else appendTextWithExports(target,part);
   }
  };
  const measureIndent=s=>{let n=0;for(const ch of String(s||'')){if(ch===' ')n+=1;else if(ch==='\t')n+=2;else break;}return n;};
@@ -6264,7 +6320,7 @@ function renderAnswer(value,sources=[]){
   const body=codeLines.join('\n');
   const documentTitle=/^#{1,6}\s+.*(?:atama yaz[ıi]s[ıi]|görevlendirme yaz[ıi]s[ıi]|dilekçe|tutanak|sipariş listesi)/im;
   if(['markdown','md'].includes(codeLanguage)||(['','text','plaintext'].includes(codeLanguage)&&documentTitle.test(body.toLocaleLowerCase('tr-TR')))){
-   const preview=renderAnswer(body,sourceList);
+   const preview=renderAnswer(body,sourceList,exportList.filter(f=>!renderedExportUrls.has(f.download_url)));
    preview.classList.add('document-preview');
    root.append(preview);
   }else{
