@@ -1125,6 +1125,7 @@ class VectorStoreService:
         force_recreate: bool = False,
         embedding_model_label: Optional[str] = None,
         page_size: int = 256,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> dict[str, Any]:
         """SQLite katalogundaki aktif 3 seviye vektörleri sayfalı olarak Qdrant ile senkronize eder."""
         if not self._ready_event.is_set():
@@ -1132,6 +1133,8 @@ class VectorStoreService:
         if not self.enabled:
             return {"synced": 0, "skipped": 0, "vector_dim": None, "enabled": False}
 
+        if cancel_check and cancel_check():
+            return {"cancelled": True}
         cat_meta = catalog.get_active_embedding_metadata() if hasattr(catalog, "get_active_embedding_metadata") else {}
         if cat_meta.get("mixed_models"):
             raise RuntimeError(
@@ -1193,6 +1196,8 @@ class VectorStoreService:
                             skipped += 1
                             continue
                         batch_items.append(self._build_point_from_row(lvl, row, vec, effective_label))
+                    if cancel_check and cancel_check():
+                        return {"cancelled": True, "synced": synced}
                     if batch_items:
                         synced += self.upsert_points(batch_items, recreate_on_dim_mismatch=False, batch_size=page_size)
             return {
@@ -1224,6 +1229,8 @@ class VectorStoreService:
         _collect(2, catalog.get_active_section_profile_rows(), "id")
         _collect(3, catalog.get_all_indexed_chunks_with_embeddings(), "chunk_id")
 
+        if cancel_check and cancel_check():
+            return {"cancelled": True}
         if not candidates:
             if force_recreate and self.collection_exists():
                 with self._client_lock:

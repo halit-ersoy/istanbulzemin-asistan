@@ -1057,6 +1057,12 @@ class CatalogModel:
             );
             CREATE INDEX IF NOT EXISTS idx_archive_sources_active ON archive_sources(is_active, source_id);
 
+            CREATE TABLE IF NOT EXISTS archive_index_control (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                pause_reason TEXT NOT NULL CHECK (pause_reason IN ('', 'manual', 'schedule')),
+                seed_collection TEXT NOT NULL DEFAULT ''
+            );
+
             CREATE TABLE IF NOT EXISTS archive_runs (
                 run_id TEXT PRIMARY KEY,
                 run_kind TEXT NOT NULL,

@@ -1864,7 +1864,9 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/scan")
-    def scan_archive(req: ScanRequest, request: Request) -> dict[str, Any]:
+    def scan_archive(req: ScanRequest, request: Request) -> Any:
+        if main_vm.archive_ops_vm.watcher.indexing_schedule:
+            return start_background_archive_scan(request, ArchiveScanStartRequest(**req.model_dump()))
         _require_user(request)
         overrides = {
             k: v

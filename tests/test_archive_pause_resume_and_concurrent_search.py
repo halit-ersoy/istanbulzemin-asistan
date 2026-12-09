@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 import threading
 import time
 from typing import Any
 
 from fastapi.testclient import TestClient
+import pytest
 
 from models.engine_model import EngineModel
 from models.ollama_model import OperationPausedError
@@ -157,7 +159,10 @@ def _setup_mock_ollama_http(
     engine.runtime_profile["vector_dim"] = dim
 
 
-def test_pause_mid_vectorization_preserves_state_allows_search_and_resumes_cleanly(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_pause_mid_vectorization_preserves_state_allows_search_and_resumes_cleanly(
+    tmp_path: Path, monkeypatch, scheduled: bool
+):
     """Vektörleme ortasında duraklatma: işlem hızlıca durur, önceki belge aranabilir kalır, devam ettirince yinelenmeden tamamlanır."""
     archive = tmp_path / "arsiv_pause_mid"
     archive.mkdir()
@@ -207,8 +212,11 @@ def test_pause_mid_vectorization_preserves_state_allows_search_and_resumes_clean
     second_doc.unlink()
     third_doc.unlink()
 
-    vm = MainViewModel(engine=engine)
-    vm.archive_ops_vm.watcher.stability_window_sec = 0.02
+    vm = MainViewModel(engine=engine, archive_indexing_schedule=scheduled)
+    watcher = vm.archive_ops_vm.watcher
+    now = datetime(2026, 12, 12, 4, 59, tzinfo=timezone.utc)
+    watcher._clock = lambda: now
+    watcher.stability_window_sec = 0.02
     app = create_app(vm)
     client = TestClient(app)
 
@@ -225,10 +233,23 @@ def test_pause_mid_vectorization_preserves_state_allows_search_and_resumes_clean
         assert pause_target_entered.wait(timeout=8.0), "Uzun belge vektörlemesine girilmedi"
 
         t0 = time.monotonic()
-        pause_resp = client.post("/api/archive/pause")
+        if scheduled:
+            now = datetime(2026, 12, 12, 5, tzinfo=timezone.utc)
+            assert _wait_until(
+                lambda: watcher.get_worker_state()["status"] == "paused"
+                and engine.catalog._conn.execute(
+                    "SELECT 1 FROM archive_index_control WHERE id = 1 AND pause_reason = 'schedule'"
+                ).fetchone() is not None,
+                timeout=3,
+            )
+            pause_body = client.get("/api/archive/operations").json()
+            assert pause_body["worker"]["pause_reason"] == "schedule"
+            pause_body["is_paused"] = pause_body["worker"]["is_paused"]
+        else:
+            pause_resp = client.post("/api/archive/pause")
+            assert pause_resp.status_code == 200
+            pause_body = pause_resp.json()
         pause_elapsed = time.monotonic() - t0
-        assert pause_resp.status_code == 200
-        pause_body = pause_resp.json()
         assert pause_elapsed < 3.0
         assert pause_body["is_paused"] is True
         assert pause_body["worker"]["is_paused"] is True
@@ -272,10 +293,13 @@ def test_pause_mid_vectorization_preserves_state_allows_search_and_resumes_clean
         assert ops_paused["paused_run"]["run_id"] == run_id
 
         # Devam ettir -> kalan dosyalar tamamlansın ve önceden indeksli dosya yinelenmesin
-        resume_resp = client.post("/api/archive/resume")
-        assert resume_resp.status_code == 200
-        resume_body = resume_resp.json()
-        assert resume_body["is_paused"] is False
+        if scheduled:
+            now = datetime(2026, 12, 12, 19, tzinfo=timezone.utc)
+            assert _wait_until(lambda: watcher.get_worker_state()["status"] == "running", timeout=3)
+        else:
+            resume_resp = client.post("/api/archive/resume")
+            assert resume_resp.status_code == 200
+            assert resume_resp.json()["is_paused"] is False
 
         assert _wait_until(
             lambda: (client.get(f"/api/archive/runs/{run_id}").json() or {}).get("status") == "completed",

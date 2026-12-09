@@ -169,6 +169,7 @@ class ArchiveOpsViewModel:
             "status": st.get("status"),
             "is_paused": st.get("is_paused"),
             "resumed_runs": st.get("resumed_runs", []),
+            **({"message": st["message"]} if st.get("message") else {}),
         }
 
     def start_background_scan(
@@ -188,6 +189,19 @@ class ArchiveOpsViewModel:
     def reconcile_sources(self, source_id: Optional[str] = None) -> dict[str, Any]:
         return self.watcher.reconcile_sources(source_id=source_id, create_run=True)
 
+    def _mark_retry_run(self, run_id: str) -> None:
+        cat = self.engine.catalog
+        if self.watcher.indexing_schedule and self.watcher._is_pause_requested():
+            run = cat.get_archive_run(run_id)
+            cat.update_archive_run(
+                run_id, status="paused", current_stage="paused", finished_at=None,
+                eta_note=self.watcher._pause_note(),
+                summary_json=self.watcher._paused_summary_json(cat, run_id, run),
+            )
+        else:
+            cat.update_archive_run(run_id, status="running", finished_at=None, current_stage="queued")
+        cat.recalculate_archive_run_counters(run_id)
+
     def retry_queue_item(self, item_id: int) -> dict[str, Any]:
         cat = self.engine.catalog
         row = cat._conn.execute(
@@ -206,8 +220,7 @@ class ArchiveOpsViewModel:
                 stage="queued",
                 wait_reason="Kullanıcı tarafından yeniden deneme istendi.",
             )
-            cat.update_archive_run(str(row["run_id"]), status="running", finished_at=None, current_stage="queued")
-            cat.recalculate_archive_run_counters(str(row["run_id"]))
+            self._mark_retry_run(str(row["run_id"]))
         self.watcher._bump_progress()
         if self.watcher.is_running:
             self.watcher._wake_event.set()
@@ -232,8 +245,7 @@ class ArchiveOpsViewModel:
                     wait_reason="Toplu yeniden deneme istendi.",
                 )
         for rid in touched_runs:
-            cat.update_archive_run(rid, status="running", finished_at=None, current_stage="queued")
-            cat.recalculate_archive_run_counters(rid)
+            self._mark_retry_run(rid)
         self.watcher._bump_progress()
         if self.watcher.is_running:
             self.watcher._wake_event.set()

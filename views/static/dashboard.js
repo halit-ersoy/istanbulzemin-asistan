@@ -5319,6 +5319,12 @@ function scheduleArchiveOpsPoll(delayMs){
   }
  },delayMs);
 }
+function archiveScheduleText(worker){
+ if(worker?.indexing_window_open!==false)return '';
+ return worker.pause_reason==='manual'
+  ? 'Elle duraklatıldı · İndeksleme saatleri 22.00–08.00, pazar 24 saat.'
+  : 'Çalışma saatleri dışında · Arşiv indeksleme 22.00’de devam eder.';
+}
 function renderArchiveLiveCard(data){
  const card=$('archive-live-card');
  if(!card)return;
@@ -5354,13 +5360,13 @@ function renderArchiveLiveCard(data){
  }
  if(resumeBtn){
   resumeBtn.hidden=!isPaused;
-  resumeBtn.disabled=false;
+  resumeBtn.disabled=worker.indexing_window_open===false&&worker.pause_reason!=='manual';
  }
  const elPart=run.elapsed_seconds!=null?`Geçen süre: ${formatDurationTr(run.elapsed_seconds)}`:'';
  const etaPart=isPaused?'':(run.eta_measured&&run.eta_seconds!=null?`Kalan: ${formatDurationTr(run.eta_seconds)}`:(run.eta_note||'Ölçülüyor'));
  const spdLabel=formatScanSpeedTr(run.speed_files_per_sec);
  const spdPart=!isPaused&&spdLabel?`Hız: ${spdLabel}`:'';
- if(metaEl)metaEl.textContent=[elPart,spdPart,isWaiting?'':etaPart].filter(Boolean).join(' · ');
+ if(metaEl)metaEl.textContent=[archiveScheduleText(worker),elPart,spdPart,isWaiting?'':etaPart].filter(Boolean).join(' · ');
  renderScanTelemetryBar($('archive-live-telemetry'),run,{isPaused,isDiscovering:!run.discovery_complete});
  const breakdown=$('archive-live-breakdown');
  breakdown.hidden=!run.discovery_complete;
@@ -5407,7 +5413,11 @@ function renderArchiveLiveCard(data){
   renderArchiveLiveCard(data);
   const worker=data.worker||{};
   const subs=data.subsystems||{};
-  const badge=$('ops-worker-state');
+  const badge=$('ops-worker-state'),schedule=$('ops-indexing-schedule');
+  if(schedule){
+   schedule.hidden=!worker.indexing_schedule;
+   schedule.textContent=archiveScheduleText(worker)||'İndeksleme 22.00–08.00 · Pazar 24 saat · Türkiye saati';
+  }
    if(badge){
     if(worker.lock_conflict){
      badge.textContent='Kilit çakışması';
@@ -5419,7 +5429,7 @@ function renderArchiveLiveCard(data){
      badge.textContent='Duraklatılıyor';
      badge.className='tag is-paused';
     }else if(worker.is_paused||worker.status==='paused'){
-     badge.textContent='Duraklatıldı';
+     badge.textContent=worker.indexing_window_open===false&&worker.pause_reason!=='manual'?'Zamanlama bekleniyor':'Duraklatıldı';
      badge.className='tag is-paused';
     }else if(worker.is_running){
      badge.textContent='Otomatik izleme etkin';
@@ -5442,7 +5452,7 @@ function renderArchiveLiveCard(data){
    }
    if(opsResumeBtn){
     opsResumeBtn.hidden=!isWorkerPaused;
-    opsResumeBtn.disabled=false;
+    opsResumeBtn.disabled=worker.indexing_window_open===false&&worker.pause_reason!=='manual';
    }
    const cat=subs.catalog_fts||{};
    const opsSubCatStatus=$('ops-sub-catalog-status'),opsSubCatDetail=$('ops-sub-catalog-detail');
@@ -5870,12 +5880,12 @@ async function resumeArchiveOperations(){
  if(topbarLivePill)topbarLivePill.addEventListener('click',()=>show(liveBannerState.targetView||'archive-ops'));
  const opsStartScanBtn=$('ops-start-scan-btn'),opsPauseBtn=$('ops-pause-btn'),opsResumeBtn=$('ops-resume-btn'),opsReconcileBtn=$('ops-reconcile-btn'),opsRetryFailedBtn=$('ops-retry-failed-btn'),opsRefreshBtn=$('ops-refresh-btn');
  const archiveLivePauseBtn=$('archive-live-pause-btn'),archiveLiveResumeBtn=$('archive-live-resume-btn');
- if(opsStartScanBtn)opsStartScanBtn.addEventListener('click',async()=>{opsStartScanBtn.disabled=true;try{const run=await api('/api/archive/scans',{run_kind:'initial_scan'});notice(`Tarama başlatıldı (${run.run_id}).`);await refreshArchiveOperations();}catch(err){notice(err.message,true);}finally{opsStartScanBtn.disabled=false;}});
+ if(opsStartScanBtn)opsStartScanBtn.addEventListener('click',async()=>{opsStartScanBtn.disabled=true;try{const run=await api('/api/archive/scans',{run_kind:'initial_scan'});notice(run.status==='paused'?(run.eta_note||'Tarama kuyruğa alındı.'):'Tarama başlatıldı ('+run.run_id+').');await refreshArchiveOperations();}catch(err){notice(err.message,true);}finally{opsStartScanBtn.disabled=false;}});
  if(opsPauseBtn)opsPauseBtn.addEventListener('click',()=>{pauseArchiveOperations().catch(()=>{});});
  if(opsResumeBtn)opsResumeBtn.addEventListener('click',()=>{resumeArchiveOperations().catch(()=>{});});
  if(archiveLivePauseBtn)archiveLivePauseBtn.addEventListener('click',()=>{pauseArchiveOperations().catch(()=>{});});
  if(archiveLiveResumeBtn)archiveLiveResumeBtn.addEventListener('click',()=>{resumeArchiveOperations().catch(()=>{});});
- if(opsReconcileBtn)opsReconcileBtn.addEventListener('click',async()=>{opsReconcileBtn.disabled=true;try{const res=await api('/api/archive/watcher/reconcile',{});const qCnt=Array.isArray(res.queued_files)?res.queued_files.length:(res.queued||0);notice(`Eşitleme tamamlandı: ${number(qCnt)} yeni/güncel dosya sıraya alındı.`);await refreshArchiveOperations();}catch(err){notice(err.message,true);}finally{opsReconcileBtn.disabled=false;}});
+ if(opsReconcileBtn)opsReconcileBtn.addEventListener('click',async()=>{opsReconcileBtn.disabled=true;try{const res=await api('/api/archive/watcher/reconcile',{});const qCnt=Array.isArray(res.queued_files)?res.queued_files.length:(res.queued||0);notice(res.deferred?res.message:'Eşitleme tamamlandı. '+number(qCnt)+' dosya sıraya alındı.');await refreshArchiveOperations();}catch(err){notice(err.message,true);}finally{opsReconcileBtn.disabled=false;}});
  if(opsRetryFailedBtn)opsRetryFailedBtn.addEventListener('click',async()=>{opsRetryFailedBtn.disabled=true;try{const res=await api('/api/archive/queue/retry-failed',{});notice(`${number(res.retried||0)} öğe yeniden deneme sırasına alındı.`);await refreshArchiveOperations();}catch(err){notice(err.message,true);}finally{opsRetryFailedBtn.disabled=false;}});
  if(opsRefreshBtn)opsRefreshBtn.addEventListener('click',()=>{refreshArchiveOperations().catch(err=>notice(err.message,true));});
 })();

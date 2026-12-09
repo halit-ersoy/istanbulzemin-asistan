@@ -75,6 +75,7 @@ class EngineModel:
         embedding_model: Optional[str] = None,
         profile_name: Optional[str] = None,
         defer_vector_connect: bool = False,
+        defer_archive_vector_writes: bool = False,
     ) -> None:
         from models.settings_model import resolve_runtime_profile
 
@@ -141,6 +142,8 @@ class EngineModel:
         )
 
         def _on_vector_store_ready() -> None:
+            if defer_archive_vector_writes:
+                return
             if getattr(self, "_closed", False) or not getattr(self, "vector_store", None) or not self.vector_store.enabled:
                 return
             if hasattr(self.catalog, "has_pending_staged_vector_cleanups"):
