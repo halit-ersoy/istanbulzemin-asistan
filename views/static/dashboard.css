@@ -7596,4 +7596,52 @@ body[data-theme="obsidian"] .studio-controls .composer-mic-btn.is-recording {
   }
 }
 
+.iz-loader.iz-brand-static .drill,
+.iz-loader.iz-brand-static .wave {
+  animation: none;
+}
+.iz-loader.iz-brand-static .wave {
+  opacity: 0.78;
+}
+
+#workspace-menu .drawer-top-bar .brand-mark .iz-loader {
+  width: 24px;
+  height: 24px;
+}
+
+.empty-brand-logo {
+  position: relative;
+  width: 62px;
+  height: 62px;
+  margin: 0 auto 14px;
+  display: grid;
+  place-items: center;
+}
+.empty-brand-logo::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(74, 212, 165, 0.24), rgba(92, 200, 255, 0.18), transparent 72%);
+  filter: blur(14px);
+  opacity: 0.8;
+  pointer-events: none;
+}
+.empty-brand-logo .iz-loader {
+  position: relative;
+  width: 54px;
+  height: 54px;
+}
+
+.auth-brand-logo {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+}
+.auth-brand-logo .iz-loader {
+  width: 32px;
+  height: 32px;
+}
 

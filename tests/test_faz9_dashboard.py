@@ -770,7 +770,10 @@ def test_iz_loader_svg_and_css_present(tmp_path: Path) -> None:
         res_html = client.get("/")
         assert res_html.status_code == 200
         assert '<div class="app-splash-logo" aria-hidden="true"><svg class="iz-loader"' in res_html.text
-        assert "prism-star app-splash-star" not in res_html.text
+        assert '<div class="empty-brand-logo" aria-hidden="true"><svg class="iz-loader iz-brand-static"' in res_html.text
+        assert '<div class="auth-brand-logo" aria-hidden="true"><svg class="iz-loader iz-brand-static"' in res_html.text
+        assert "prism-star" not in res_html.text
+        assert "iz-spark-grad" not in res_html.text
 
         res_css = client.get("/static/dashboard.css")
         assert res_css.status_code == 200
@@ -779,6 +782,9 @@ def test_iz_loader_svg_and_css_present(tmp_path: Path) -> None:
         assert "@keyframes vibration" in res_css.text
         assert ".iz-loader-bit" in res_css.text
         assert ".stream-status .loading-mark .iz-loader" in res_css.text
+        assert ".iz-loader.iz-brand-static" in res_css.text
+        assert ".empty-brand-logo" in res_css.text
+        assert ".auth-brand-logo" in res_css.text
 
         res_js = client.get("/static/dashboard.js")
         assert res_js.status_code == 200
