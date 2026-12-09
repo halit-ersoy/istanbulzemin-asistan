@@ -291,6 +291,20 @@ def parse_raw_email(
         body_text = body_text[:32000].rstrip() + "\n…[kırpıldı]"
     snippet = " ".join(body_text.split())[:320]
 
+    def _header_addr_str(hdr_name: str) -> str:
+        raw_vals = [decode_mime_header(v) for v in (msg.get_all(hdr_name) or []) if v]
+        if not raw_vals:
+            return ""
+        pairs = email.utils.getaddresses(raw_vals)
+        addrs: list[str] = []
+        seen_hdr: set[str] = set()
+        for _n, addr in pairs:
+            clean = (addr or "").strip().lower()
+            if clean and "@" in clean and clean not in seen_hdr:
+                seen_hdr.add(clean)
+                addrs.append(clean)
+        return ", ".join(addrs)
+
     header_subset = {
         "auto-submitted": decode_mime_header(msg.get("Auto-Submitted")),
         "precedence": decode_mime_header(msg.get("Precedence")),
@@ -298,6 +312,11 @@ def parse_raw_email(
         "list-unsubscribe": decode_mime_header(msg.get("List-Unsubscribe")),
         "list-id": decode_mime_header(msg.get("List-ID")),
         "reply-to": decode_mime_header(msg.get("Reply-To")),
+        "delivered-to": _header_addr_str("Delivered-To"),
+        "x-original-to": _header_addr_str("X-Original-To"),
+        "x-forwarded-to": _header_addr_str("X-Forwarded-To"),
+        "x-forwarded-for": _header_addr_str("X-Forwarded-For"),
+        "resent-to": _header_addr_str("Resent-To"),
     }
     if gmail_thread_id:
         header_subset["gmail_thread_id"] = gmail_thread_id

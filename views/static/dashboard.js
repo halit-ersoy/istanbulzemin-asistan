@@ -6609,6 +6609,10 @@ const mailTriageLabels = {
  sent_archive: 'Gönderilen Arşiv',
  skipped_noreply: 'Otomatik / Yanıtsız',
  skipped_no_reply_needed: 'Yanıt Gerekmiyor',
+ skipped_colleague_addressed: 'Başka Üyeye Yönelik',
+ skipped_colleague_thread: 'Üye Yanıtlamış',
+ skipped_shared_forward: 'Ortak Yönlendirme',
+ skipped_colleague_handled: 'Başka Hesap Taslakladı',
  awaiting_attachment_review: 'Ek incelemesi bekliyor',
  model_unavailable: 'Model yanıtı bekliyor',
  draft_needs_review: 'Taslak kontrolü gerekiyor',
@@ -6632,6 +6636,23 @@ const mailUrgencyLabels = {
  normal: 'Normal Öncelik',
  low: 'Düşük Öncelik'
 };
+
+function isMailSharedAddressHint(emailStr) {
+ const clean = String(emailStr || '').trim().toLowerCase();
+ return /^(info|iletisim|destek|ofis|sekreterya|satis|genel|ik|muhasebe)@/i.test(clean);
+}
+
+function updateMailSharedForwardControl() {
+ const sharedEl = $('mail-acc-is-shared');
+ const ignoreEl = $('mail-acc-ignore-shared-forwards');
+ const ignoreWrap = $('mail-acc-ignore-shared-wrap');
+ const isShared = Boolean(sharedEl?.checked);
+ if (ignoreEl) {
+  ignoreEl.disabled = isShared;
+  if (isShared) ignoreEl.checked = false;
+ }
+ if (ignoreWrap) ignoreWrap.hidden = isShared;
+}
 
 function switchMailTab(tabName) {
  const valid = ['drafts', 'history', 'accounts'].includes(tabName) ? tabName : 'drafts';
@@ -6673,6 +6694,7 @@ function updateMailProviderFields() {
  if (imapGrp) imapGrp.hidden = prov !== 'imap_smtp';
  if (oauthGrp) oauthGrp.hidden = !adminOk || prov !== 'google_workspace_oauth';
  if (autoWarn && modeSel) autoWarn.hidden = modeSel.value !== 'auto_reply';
+ updateMailSharedForwardControl();
 }
 
 function resetMailAccountForm() {
@@ -6680,6 +6702,15 @@ function resetMailAccountForm() {
  if (form) form.reset();
  const idEl = $('mail-acc-id');
  if (idEl) idEl.value = '';
+ const sharedEl = $('mail-acc-is-shared');
+ if (sharedEl) {
+  sharedEl.checked = false;
+  delete sharedEl.dataset.userTouched;
+ }
+ const ignoreEl = $('mail-acc-ignore-shared-forwards');
+ if (ignoreEl) ignoreEl.checked = true;
+ const fwdEl = $('mail-acc-shared-forwards');
+ if (fwdEl) fwdEl.value = '';
  const titleEl = $('mail-account-form-title');
  if (titleEl) titleEl.textContent = 'Hesap bilgileri';
  $('mail-manual-summary').textContent = 'Elle bağla';
@@ -6819,6 +6850,7 @@ function renderMailDrafts(drafts) {
   const stClass = d.status === 'pending_approval' ? 'is-pending' : (d.status === 'auto_sent' ? 'is-auto' : (d.status === 'failed' ? 'is-danger' : 'is-sent'));
   const statusBadge = makeMailBadge(mailDraftStatusLabels[d.status] || d.status, stClass);
   badges.append(statusBadge);
+  if (d.account_is_shared) badges.append(makeMailBadge('Ortak Hesap', 'is-auto'));
   if (d.urgency === 'high') badges.append(makeMailBadge(mailUrgencyLabels.high, 'is-pending'));
   const preview = document.createElement('span');
   preview.className = 'mail-preview';
@@ -7169,6 +7201,7 @@ function renderMailMessages(messages, isSearchMode = false) {
 
   const badges = document.createElement('div');
   badges.className = 'mail-badges-row';
+  if (m.account_is_shared) badges.append(makeMailBadge('Ortak Hesap'));
   badges.append(makeMailBadge(m.folder_role === 'sent' ? 'Gönderilen' : 'Gelen', m.folder_role === 'sent' ? 'is-auto' : ''));
   if (m.triage_status) {
    const pending = ['draft_created','awaiting_attachment_review','model_unavailable','draft_needs_review','queued_for_approval'];
@@ -7270,6 +7303,7 @@ function renderMailAccounts(accounts) {
 
   const badges = document.createElement('div');
   badges.className = 'mail-badges-row';
+  if (acc.is_shared) badges.append(makeMailBadge('Ortak Hesap', 'is-auto'));
   badges.append(makeMailBadge(mailProviderLabels[acc.provider_type] || acc.provider_type));
   const isAuto = acc.automation_mode === 'auto_reply';
   badges.append(makeMailBadge(isAuto ? 'Otomatik gönderim' : 'Onaylı gönderim', isAuto ? 'is-auto' : 'is-pending'));
@@ -7384,7 +7418,9 @@ function renderMailAccounts(accounts) {
      automation_mode: nextMode,
      enabled: acc.enabled,
      poll_interval_sec: acc.poll_interval_sec,
-     sync_limit: acc.sync_limit
+     sync_limit: acc.sync_limit,
+     is_shared: Boolean(acc.is_shared),
+     ignore_forwarded_shared: acc.ignore_forwarded_shared !== false
     });
     setInlineFeedback(
      $('mail-global-feedback'),
@@ -7419,6 +7455,16 @@ function renderMailAccounts(accounts) {
    if ($('mail-acc-sync-limit')) $('mail-acc-sync-limit').value = String(acc.sync_limit || 500);
    if ($('mail-acc-poll-interval')) $('mail-acc-poll-interval').value = String(acc.poll_interval_sec || 120);
    if ($('mail-acc-enabled')) $('mail-acc-enabled').checked = Boolean(acc.enabled);
+   if ($('mail-acc-is-shared')) {
+    $('mail-acc-is-shared').checked = Boolean(acc.is_shared);
+    $('mail-acc-is-shared').dataset.userTouched = '1';
+   }
+   if ($('mail-acc-ignore-shared-forwards')) {
+    $('mail-acc-ignore-shared-forwards').checked = acc.ignore_forwarded_shared !== false;
+   }
+   if ($('mail-acc-shared-forwards')) {
+    $('mail-acc-shared-forwards').value = Array.isArray(acc.shared_forward_addresses) ? acc.shared_forward_addresses.join(', ') : '';
+   }
    if ($('mail-acc-password')) {
     $('mail-acc-password').value = '';
     $('mail-acc-password').placeholder = 'Mevcut parolayı korumak için boş bırakın';
@@ -7444,11 +7490,14 @@ function renderMailAccounts(accounts) {
    }
   });
 
-  acts.append(syncBtn, editBtn);
+  const canManage = acc.is_owner !== false || isAdminUser() || Boolean(state.auth?.permissions?.can_manage_users);
+  acts.append(syncBtn);
+  if (canManage) acts.append(editBtn);
   const more = makeMailDisclosure('Diğer işlemler', 'mail-options mail-account-more');
   const secondary = document.createElement('div');
   secondary.className = 'mail-account-actions';
-  secondary.append(procBtn, testBtn, modeBtn, delBtn);
+  secondary.append(procBtn, testBtn);
+  if (canManage) secondary.append(modeBtn, delBtn);
   const archiveStats = document.createElement('p');
   archiveStats.className = 'mail-account-stats';
   archiveStats.textContent = 'Aramaya hazırlanan ileti: ' + number(st.vectorized_messages || 0);
@@ -7613,6 +7662,27 @@ $('mail-memory-clear-btn')?.addEventListener('click', clearMailSearch);
 
 $('mail-acc-provider')?.addEventListener('change', updateMailProviderFields);
 $('mail-acc-mode')?.addEventListener('change', updateMailProviderFields);
+$('mail-acc-is-shared')?.addEventListener('change', event => {
+ event.currentTarget.dataset.userTouched = '1';
+ updateMailSharedForwardControl();
+});
+$('mail-acc-email')?.addEventListener('input', event => {
+ const editing = Boolean(($('mail-acc-id')?.value || '').trim());
+ const sh = $('mail-acc-is-shared');
+ if (!editing && sh && !sh.dataset.userTouched) {
+  sh.checked = isMailSharedAddressHint(event.currentTarget.value);
+  updateMailSharedForwardControl();
+ }
+});
+$('mail-google-is-shared')?.addEventListener('change', event => {
+ event.currentTarget.dataset.userTouched = '1';
+});
+$('mail-google-login-hint')?.addEventListener('input', event => {
+ const sh = $('mail-google-is-shared');
+ if (sh && !sh.dataset.userTouched) {
+  sh.checked = isMailSharedAddressHint(event.currentTarget.value);
+ }
+});
 $('mail-account-reset-btn')?.addEventListener('click', resetMailAccountForm);
 
 $('mail-account-sync-options')?.addEventListener('invalid', event => {
@@ -7626,6 +7696,11 @@ $('mail-account-form')?.addEventListener('submit', async event => {
  setInlineFeedback(fb, '');
  const prov = $('mail-acc-provider')?.value || 'gmail_app';
  const accId = ($('mail-acc-id')?.value || '').trim() || undefined;
+ const rawFwd = ($('mail-acc-shared-forwards')?.value || '').trim();
+ const fwdList = rawFwd
+  ? rawFwd.split(/[,;\n]+/).map(x => x.trim().toLowerCase()).filter(Boolean)
+  : [];
+ const isShared = Boolean($('mail-acc-is-shared')?.checked);
  const payload = {
   id: accId,
   provider_type: prov,
@@ -7634,7 +7709,10 @@ $('mail-account-form')?.addEventListener('submit', async event => {
   automation_mode: $('mail-acc-mode')?.value || 'draft_approval',
   enabled: Boolean($('mail-acc-enabled')?.checked),
   sync_limit: Number($('mail-acc-sync-limit')?.value || 500),
-  poll_interval_sec: Number($('mail-acc-poll-interval')?.value || 120)
+  poll_interval_sec: Number($('mail-acc-poll-interval')?.value || 120),
+  is_shared: isShared,
+  ignore_forwarded_shared: isShared ? false : Boolean($('mail-acc-ignore-shared-forwards')?.checked ?? true),
+  shared_forward_addresses: fwdList
  };
  if (!accId && mailState.defaultDraftModel) {
   payload.draft_model = mailState.defaultDraftModel;
@@ -7776,7 +7854,8 @@ $('mail-google-connect-btn')?.addEventListener('click', async () => {
    login_hint: ($('mail-google-login-hint')?.value || '').trim(),
    draft_model: mailState.defaultDraftModel || '',
    sync_limit: Number($('mail-acc-sync-limit')?.value || 500),
-   poll_interval_sec: Number($('mail-acc-poll-interval')?.value || 120)
+   poll_interval_sec: Number($('mail-acc-poll-interval')?.value || 120),
+   is_shared: Boolean($('mail-google-is-shared')?.checked)
   };
 
   const startRes = await api('/api/mail/google/oauth/start', payload);
@@ -7801,6 +7880,11 @@ $('mail-google-connect-btn')?.addEventListener('click', async () => {
    if (btn) btn.disabled = false;
    if (fallbackBox) fallbackBox.hidden = true;
    if (ok) {
+    const shGoogle = $('mail-google-is-shared');
+    if (shGoogle) {
+     shGoogle.checked = false;
+     delete shGoogle.dataset.userTouched;
+    }
     const label = email ? `${email} Google hesabı bağlandı!` : 'Google hesabı başarıyla bağlandı!';
     setInlineFeedback(fb, msg || label, 'ok');
     setInlineFeedback($('mail-global-feedback'), `${label} Geçmiş taramasını başlatabilirsiniz.`, 'ok');

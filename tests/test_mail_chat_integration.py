@@ -81,6 +81,7 @@ def _seed_mailbox_messages(
     owner_user_id: str,
     account_email: str,
     messages: list[dict[str, Any]],
+    is_shared: bool = False,
 ) -> dict[str, Any]:
     connector = _FakeMailConnector({account_email.lower(): messages})
     svc = MailAssistantService(vm.engine, connector=connector)
@@ -92,6 +93,7 @@ def _seed_mailbox_messages(
             "display_name": "Test Hesabı",
             "password": "super-secret-app-password-999",
             "automation_mode": "draft_approval",
+            "is_shared": bool(is_shared),
         },
         allow_upsert_by_email=True,
     )
@@ -789,3 +791,110 @@ def test_ask_endpoint_and_data_minimization_plus_clock_then_search(tmp_path: Pat
         assert "encrypted_credentials" not in serialized
     finally:
         vm.close()
+
+
+def test_shared_corporate_mailbox_chat_access_while_personal_isolated(tmp_path: Path) -> None:
+    vm, app, _ = _build_env(tmp_path, enforce_auth=True)
+    try:
+        user_enes = vm.auth_service.create_user(
+            email="enes@istanbulzemin.com",
+            full_name="Enes Alkan",
+            password="PasswordEnes123!",
+        )
+        user_yakup = vm.auth_service.create_user(
+            email="yakup@istanbulzemin.com",
+            full_name="Yakup Alkan",
+            password="PasswordYakup123!",
+        )
+        acc_info = _seed_mailbox_messages(
+            vm,
+            owner_user_id=str(user_enes["id"]),
+            account_email="info@istanbulzemin.com",
+            is_shared=True,
+            messages=[
+                parse_raw_email(
+                    _make_mime_with_date(
+                        sender="Müşteri Kurumsal <kurum@ornek.com>",
+                        to="info@istanbulzemin.com",
+                        subject="Info Kurumsal İhale Dosyası",
+                        body_text="Ortak info kutusuna gelen ihale teklif sorusu.",
+                        date_header="Wed, 09 Dec 2026 11:00:00 +0300",
+                        message_id="<chat-shared-info-1@ornek.com>",
+                    ),
+                    external_uid="c-shared-1",
+                    folder_role="inbox",
+                    folder_name="INBOX",
+                    account_email="info@istanbulzemin.com",
+                )
+            ],
+        )
+        acc_enes = _seed_mailbox_messages(
+            vm,
+            owner_user_id=str(user_enes["id"]),
+            account_email="enes@istanbulzemin.com",
+            is_shared=False,
+            messages=[
+                parse_raw_email(
+                    _make_mime_with_date(
+                        sender="Özel Kişi <ozel@kisi.com>",
+                        to="enes@istanbulzemin.com",
+                        subject="Enes Gizli Özel E-posta",
+                        body_text="ENES_OZEL_GIZLI_METIN_888",
+                        date_header="Wed, 09 Dec 2026 12:30:00 +0300",
+                        message_id="<chat-priv-enes-1@kisi.com>",
+                    ),
+                    external_uid="c-priv-1",
+                    folder_role="inbox",
+                    folder_name="INBOX",
+                    account_email="enes@istanbulzemin.com",
+                )
+            ],
+        )
+
+        client_yakup = _build_auth_client_with_session(app, "yakup@istanbulzemin.com", "PasswordYakup123!")
+
+        def respond_yakup_inbox(prompt: str, call: int) -> str:
+            if call == 1:
+                return json.dumps({"tool": "list_inbox_emails", "args": {"limit": 5}}, ensure_ascii=False)
+            assert "Info Kurumsal İhale Dosyası" in prompt
+            assert "ENES_OZEL_GIZLI_METIN_888" not in prompt
+            assert "Enes Gizli Özel E-posta" not in prompt
+            return "Ortak kutudaki en yeni ileti: **Info Kurumsal İhale Dosyası**."
+
+        vm.engine.provider = _ScriptedAssistantProvider(respond_yakup_inbox)
+        p_inbox = _stream_assistant_http(client_yakup, question="Son gelen e-postayı söyle")
+        assert "Info Kurumsal İhale Dosyası" in p_inbox["answer_text"]
+        assert "ENES_OZEL_GIZLI_METIN_888" not in p_inbox["answer_text"]
+
+        def respond_yakup_search_shared(prompt: str, call: int) -> str:
+            if call == 1:
+                return json.dumps(
+                    {"tool": "search_emails", "args": {"query": "ihale", "account_id": acc_info["id"]}},
+                    ensure_ascii=False,
+                )
+            assert "Info Kurumsal İhale Dosyası" in prompt
+            assert "ENES_OZEL_GIZLI_METIN_888" not in prompt
+            return "Ortak hesaptan bulunan ileti: **Info Kurumsal İhale Dosyası**."
+
+        vm.engine.provider = _ScriptedAssistantProvider(respond_yakup_search_shared)
+        p_search = _stream_assistant_http(client_yakup, question="Info kutusunda ihale mailini bul")
+        assert "Info Kurumsal İhale Dosyası" in p_search["answer_text"]
+
+        # Yakup, Enes'in özel account_id'sini verirse reddedilmeli
+        def respond_yakup_denied_private(prompt: str, call: int) -> str:
+            if call == 1:
+                return json.dumps(
+                    {"tool": "search_emails", "args": {"query": "gizli", "account_id": acc_enes["id"]}},
+                    ensure_ascii=False,
+                )
+            assert "REDDEDİLDİ" in prompt
+            assert "ENES_OZEL_GIZLI_METIN_888" not in prompt
+            return "Bu özel e-posta hesabına erişim yetkiniz bulunmuyor."
+
+        vm.engine.provider = _ScriptedAssistantProvider(respond_yakup_denied_private)
+        p_denied = _stream_assistant_http(client_yakup, question="Enes'in özel hesabını ara")
+        assert "yetkiniz bulunmuyor" in p_denied["answer_text"]
+        assert p_denied["coverage"]["email_sources_count"] == 0
+    finally:
+        vm.close()
+

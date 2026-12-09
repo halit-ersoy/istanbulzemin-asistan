@@ -1307,6 +1307,14 @@ class CatalogModel:
         ):
             if col_name not in vc_cols:
                 self._conn.execute(f"ALTER TABLE vector_cleanup_jobs ADD COLUMN {col_name} {col_def}")
+        mail_acc_cols = {
+            r[1]
+            for r in self._conn.execute("PRAGMA table_info(email_accounts)").fetchall()
+        }
+        if "is_shared" not in mail_acc_cols:
+            self._conn.execute("ALTER TABLE email_accounts ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 0")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_accounts_shared ON email_accounts(is_shared, enabled)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_msgs_message_id ON email_messages(message_id_header)")
         self._conn.commit()
 
     def _ensure_mail_search_index(self) -> None:

@@ -496,6 +496,9 @@
               </select>
             </div>
           </div>
+          <div class="mail-check-wrap mail-shared-check">
+            <label class="check"><input id="mail-google-is-shared" type="checkbox"> Ortak kurumsal hesap (ör. info@ — tüm ekip görsün ve yanıtlasın)</label>
+          </div>
           <p id="mail-google-auto-warning" class="warning-banner" hidden>Asistan yanıt gerektiğinde sizin onayınızı beklemeden e-posta gönderir.</p>
         </details>
         <div class="mail-google-cta-wrap">
@@ -626,6 +629,11 @@
             </div>
           </div>
 
+          <div class="mail-check-wrap mail-shared-checks">
+            <label class="check"><input id="mail-acc-is-shared" type="checkbox"> Ortak kurumsal hesap (ör. info@ — tüm ekip görsün ve yanıtlasın)</label>
+            <label class="check" id="mail-acc-ignore-shared-wrap"><input id="mail-acc-ignore-shared-forwards" type="checkbox" checked> Ortak adresten (ör. info@) yönlendirilen genel iletiler için bu kişisel hesapta taslak oluşturma</label>
+          </div>
+
           <details id="mail-account-sync-options" class="mail-options">
             <summary>Tarama ayarları</summary>
             <div class="form-grid mail-sync-options-row">
@@ -636,6 +644,10 @@
               <div>
                 <label for="mail-acc-poll-interval">Kontrol aralığı (saniye)</label>
                 <input id="mail-acc-poll-interval" type="number" min="30" max="3600" value="120">
+              </div>
+              <div>
+                <label for="mail-acc-shared-forwards">Ortak yönlendirme adresleri (isteğe bağlı, virgülle)</label>
+                <input id="mail-acc-shared-forwards" type="text" maxlength="500" placeholder="info@istanbulzemin.com, destek@istanbulzemin.com">
               </div>
               <div class="mail-check-wrap">
                 <label class="check"><input id="mail-acc-enabled" type="checkbox" checked> Otomatik izleme etkin</label>

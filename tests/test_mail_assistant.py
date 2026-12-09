@@ -1293,3 +1293,401 @@ def test_failed_draft_retry_reply_to_sanitization_and_gmail_thread_fallback(tmp_
         vm.close()
 
 
+def test_shared_mailbox_routing_dedup_colleague_detection_and_prompt(tmp_path: Path) -> None:
+    archive_dir = tmp_path / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    vm = MainViewModel(allowed_roots=[archive_dir], db_path=tmp_path / "mail_shared_routing.db")
+    try:
+        _install_fast_deterministic_embeddings(vm)
+        captured_prompts: list[str] = []
+        vm.engine.provider.cloud_readiness = lambda: {"ready": False}  # type: ignore[method-assign]
+
+        def _fake_ollama(prompt: str, **kw) -> str:
+            captured_prompts.append(prompt)
+            return json.dumps(
+                {
+                    "needs_reply": True,
+                    "confidence": 0.9,
+                    "urgency": "normal",
+                    "reason": "Soru yanıtlanmalı.",
+                    "subject": "Re: Kurumsal Yanıt",
+                    "reply_body": "Merhaba, talebiniz işleme alınmıştır. Saygılarımızla.",
+                }
+            )
+
+        vm.engine.provider.call_ollama_api = _fake_ollama  # type: ignore[method-assign]
+        paired = _paired_mail_model(vm)
+
+        # 1) parse_raw_email Delivered-To / X-Original-To / X-Forwarded-To yakalamalı
+        parsed_fwd = parse_raw_email(
+            _make_raw_mime(
+                sender="Müşteri <musteri@ornek.com>",
+                to="info@istanbulzemin.com",
+                subject="Genel Zemin Etüdü Talebi",
+                body_text="Merhaba, teklif talep ediyoruz.",
+                message_id="<shared-general-1@ornek.com>",
+                extra_headers={
+                    "Delivered-To": "yakup@istanbulzemin.com",
+                    "X-Original-To": "info@istanbulzemin.com",
+                    "X-Forwarded-To": "yakup@istanbulzemin.com",
+                },
+            ),
+            external_uid="gen-y-1",
+            folder_role="inbox",
+            account_email="yakup@istanbulzemin.com",
+        )
+        assert parsed_fwd["headers"]["delivered-to"] == "yakup@istanbulzemin.com"
+        assert parsed_fwd["headers"]["x-original-to"] == "info@istanbulzemin.com"
+        assert parsed_fwd["headers"]["x-forwarded-to"] == "yakup@istanbulzemin.com"
+
+        fake_conn = _FakeMailConnector(
+            {
+                "enes@istanbulzemin.com": [],
+                "yakup@istanbulzemin.com": [],
+                "info@istanbulzemin.com": [],
+            }
+        )
+        svc = MailAssistantService(vm.engine, connector=fake_conn)
+
+        acc_enes = svc.save_account(
+            "u_enes",
+            {
+                "provider_type": "gmail_app",
+                "email_address": "enes@istanbulzemin.com",
+                "display_name": "Enes Alkan",
+                "password": "pw1",
+                "automation_mode": "draft_approval",
+                "is_shared": False,
+                "draft_model": paired,
+            },
+        )
+        acc_yakup = svc.save_account(
+            "u_yakup",
+            {
+                "provider_type": "gmail_app",
+                "email_address": "yakup@istanbulzemin.com",
+                "display_name": "Yakup Alkan",
+                "password": "pw2",
+                "automation_mode": "draft_approval",
+                "is_shared": False,
+                "draft_model": paired,
+            },
+        )
+        acc_info = svc.save_account(
+            "u_admin",
+            {
+                "provider_type": "gmail_app",
+                "email_address": "info@istanbulzemin.com",
+                "display_name": "İstanbulzemin Info",
+                "password": "pw3",
+                "automation_mode": "draft_approval",
+                "is_shared": True,
+                "draft_model": paired,
+            },
+        )
+        assert acc_enes["is_shared"] is False
+        assert acc_enes["ignore_forwarded_shared"] is True
+        assert acc_info["is_shared"] is True
+        assert acc_info["ignore_forwarded_shared"] is False
+
+        # Senaryo A: To: enes@ + info@ ve tüm kutulara düşmüş -> sadece enes@ taslak üretir, yakup@ ve info@ atlar
+        raw_to_enes = _make_raw_mime(
+            sender="Müşteri <m1@ornek.com>",
+            to="enes@istanbulzemin.com, info@istanbulzemin.com",
+            subject="Enes Bey Proje Dosyası",
+            body_text="Detayları paylaşabilir misiniz?",
+            message_id="<scen-a@ornek.com>",
+        )
+        for box in ("yakup@istanbulzemin.com", "info@istanbulzemin.com", "enes@istanbulzemin.com"):
+            fake_conn.messages_by_email[box] = [
+                parse_raw_email(raw_to_enes, external_uid="scen-a", folder_role="inbox", account_email=box)
+            ]
+
+        res_yakup_a = svc.sync_account_history(acc_yakup["id"], "u_yakup", process_new=True)
+        res_info_a = svc.sync_account_history(acc_info["id"], "u_admin", process_new=True)
+        res_enes_a = svc.sync_account_history(acc_enes["id"], "u_enes", process_new=True)
+        assert res_yakup_a["process_result"]["draft_created"] == 0
+        assert res_info_a["process_result"]["draft_created"] == 0
+        assert res_enes_a["process_result"]["draft_created"] == 1
+        assert svc.list_messages("u_yakup", account_id=acc_yakup["id"])[0]["triage_status"] == "skipped_colleague_addressed"
+        assert svc.list_messages("u_admin", account_id=acc_info["id"])[0]["triage_status"] == "skipped_colleague_addressed"
+
+        # Senaryo B: To: info@ ama gövde "Merhaba Enes Bey" -> yakup@ ve info@ atlar, enes@ taslak üretir
+        raw_greet_enes = _make_raw_mime(
+            sender="Müşteri <m2@ornek.com>",
+            to="info@istanbulzemin.com",
+            subject="Teklif Revizesi",
+            body_text="Merhaba Enes Bey, güncel teklifi iletir misiniz?",
+            message_id="<scen-b@ornek.com>",
+        )
+        for box in ("yakup@istanbulzemin.com", "info@istanbulzemin.com", "enes@istanbulzemin.com"):
+            fake_conn.messages_by_email[box] = [
+                parse_raw_email(raw_greet_enes, external_uid="scen-b", folder_role="inbox", account_email=box)
+            ]
+
+        svc.sync_account_history(acc_yakup["id"], "u_yakup", process_new=True)
+        svc.sync_account_history(acc_info["id"], "u_admin", process_new=True)
+        res_enes_b = svc.sync_account_history(acc_enes["id"], "u_enes", process_new=True)
+        assert res_enes_b["process_result"]["draft_created"] == 1
+        msg_yakup_b = [m for m in svc.list_messages("u_yakup", account_id=acc_yakup["id"]) if m["subject"] == "Teklif Revizesi"][0]
+        msg_info_b = [m for m in svc.list_messages("u_admin", account_id=acc_info["id"]) if m["subject"] == "Teklif Revizesi"][0]
+        assert msg_yakup_b["triage_status"] == "skipped_colleague_addressed"
+        assert msg_info_b["triage_status"] == "skipped_colleague_addressed"
+
+        # Senaryo B2: Ortak soyadı güvenliği ("Merhaba Alkan Bey" iki Alkan varken yanlışlıkla Enes'e yönlenmez -> info@ taslak üretir)
+        raw_surname = _make_raw_mime(
+            sender="Müşteri <m2b@ornek.com>",
+            to="info@istanbulzemin.com",
+            subject="Soyadı Güvenliği Testi",
+            body_text="Merhaba Alkan Bey, randevu alabilir miyiz?",
+            message_id="<scen-b2@ornek.com>",
+        )
+        for box in ("yakup@istanbulzemin.com", "info@istanbulzemin.com", "enes@istanbulzemin.com"):
+            fake_conn.messages_by_email[box] = [
+                parse_raw_email(raw_surname, external_uid="scen-b2", folder_role="inbox", account_email=box)
+            ]
+        svc.sync_account_history(acc_yakup["id"], "u_yakup", process_new=True)
+        svc.sync_account_history(acc_enes["id"], "u_enes", process_new=True)
+        res_info_b2 = svc.sync_account_history(acc_info["id"], "u_admin", process_new=True)
+        assert res_info_b2["process_result"]["draft_created"] == 1
+        msg_enes_b2 = [m for m in svc.list_messages("u_enes", account_id=acc_enes["id"]) if m["subject"] == "Soyadı Güvenliği Testi"][0]
+        assert msg_enes_b2["triage_status"] == "skipped_shared_forward"
+
+        # Senaryo C: Enes'in daha önce yanıtladığı yazışma dizisine (In-Reply-To) gelen cevap -> yakup@ ve info@ atlar, enes@ taslaklar
+        sent_by_enes = parse_raw_email(
+            _make_raw_mime(
+                sender="Enes Alkan <enes@istanbulzemin.com>",
+                to="m3@ornek.com",
+                subject="Re: Sondaj Programı",
+                body_text="Yarın sahadayız.",
+                message_id="<enes-sent-thread-1@istanbulzemin.com>",
+            ),
+            external_uid="sent-enes-thr-1",
+            folder_role="sent",
+            account_email="enes@istanbulzemin.com",
+        )
+        raw_thread_reply = _make_raw_mime(
+            sender="Müşteri <m3@ornek.com>",
+            to="info@istanbulzemin.com",
+            subject="Re: Sondaj Programı",
+            body_text="Teşekkürler, saat kaçta?",
+            message_id="<scen-c-reply@ornek.com>",
+            extra_headers={
+                "In-Reply-To": "<enes-sent-thread-1@istanbulzemin.com>",
+                "References": "<enes-sent-thread-1@istanbulzemin.com>",
+            },
+        )
+        fake_conn.messages_by_email["enes@istanbulzemin.com"] = [
+            sent_by_enes,
+            parse_raw_email(raw_thread_reply, external_uid="scen-c", folder_role="inbox", account_email="enes@istanbulzemin.com"),
+        ]
+        fake_conn.messages_by_email["yakup@istanbulzemin.com"] = [
+            parse_raw_email(raw_thread_reply, external_uid="scen-c", folder_role="inbox", account_email="yakup@istanbulzemin.com")
+        ]
+        fake_conn.messages_by_email["info@istanbulzemin.com"] = [
+            parse_raw_email(raw_thread_reply, external_uid="scen-c", folder_role="inbox", account_email="info@istanbulzemin.com")
+        ]
+        svc.sync_account_history(acc_enes["id"], "u_enes", process_new=False)
+        svc.sync_account_history(acc_yakup["id"], "u_yakup", process_new=True)
+        svc.sync_account_history(acc_info["id"], "u_admin", process_new=True)
+        res_enes_c = svc.process_account_inbox(acc_enes["id"], "u_enes")
+        assert res_enes_c["draft_created"] == 1
+        assert [m for m in svc.list_messages("u_yakup", account_id=acc_yakup["id"]) if m["subject"] == "Re: Sondaj Programı"][0]["triage_status"] == "skipped_colleague_thread"
+        assert [m for m in svc.list_messages("u_admin", account_id=acc_info["id"]) if m["subject"] == "Re: Sondaj Programı"][0]["triage_status"] == "skipped_colleague_thread"
+
+        # Senaryo D & E: Genel info@ maili (ignore_forwarded_shared=False olsa bile Message-ID tekilleştirmesi çalışmalı + shared prompt kontrolü)
+        svc.save_account(
+            "u_yakup",
+            {
+                "id": acc_yakup["id"],
+                "email_address": "yakup@istanbulzemin.com",
+                "display_name": "Yakup Alkan",
+                "provider_type": "gmail_app",
+                "is_shared": False,
+                "ignore_forwarded_shared": False,
+            },
+        )
+        raw_general_info = _make_raw_mime(
+            sender="Yeni Müşteri <yeni@musteri.com>",
+            to="info@istanbulzemin.com",
+            subject="Kurumsal Zemin Etüdü İsteği",
+            body_text="Merhaba, Kadıköy parselimiz için fiyat teklifi rica ederiz.",
+            message_id="<scen-de@musteri.com>",
+            extra_headers={"X-Original-To": "info@istanbulzemin.com"},
+        )
+        fake_conn.messages_by_email["info@istanbulzemin.com"] = [
+            parse_raw_email(raw_general_info, external_uid="scen-de", folder_role="inbox", account_email="info@istanbulzemin.com")
+        ]
+        fake_conn.messages_by_email["yakup@istanbulzemin.com"] = [
+            parse_raw_email(raw_general_info, external_uid="scen-de", folder_role="inbox", account_email="yakup@istanbulzemin.com")
+        ]
+        captured_prompts.clear()
+        res_info_de = svc.sync_account_history(acc_info["id"], "u_admin", process_new=True)
+        assert res_info_de["process_result"]["draft_created"] == 1
+        assert captured_prompts
+        shared_prompt = captured_prompts[-1]
+        assert "kurumsal ekip imzası" in shared_prompt
+        assert "Alıcılar (To): info@istanbulzemin.com" in shared_prompt
+        assert "Teslim / Yönlendirme: info@istanbulzemin.com" in shared_prompt
+        assert "Kurum içi kayıtlı hesaplar:" in shared_prompt
+
+        res_yakup_de = svc.sync_account_history(acc_yakup["id"], "u_yakup", process_new=True)
+        assert res_yakup_de["process_result"]["draft_created"] == 0
+        msg_yakup_de = [m for m in svc.list_messages("u_yakup", account_id=acc_yakup["id"]) if m["subject"] == "Kurumsal Zemin Etüdü İsteği"][0]
+        assert msg_yakup_de["triage_status"] == "skipped_colleague_handled"
+    finally:
+        vm.close()
+
+
+def test_shared_mailbox_multiuser_api_visibility_and_admin_guard(tmp_path: Path) -> None:
+    archive_dir = tmp_path / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    vm = MainViewModel(allowed_roots=[archive_dir], db_path=tmp_path / "mail_shared_api.db")
+    try:
+        _install_fast_deterministic_embeddings(vm)
+        fake_conn = _FakeMailConnector()
+        vm.mail_vm.service.connector = fake_conn
+
+        app = create_app(vm, enforce_auth=True)
+        admin_client = TestClient(app)
+        assert admin_client.post("/api/auth/login", json={"email": "admin@istanbulzemin.com", "password": "12345678"}).status_code == 200
+        assert admin_client.post("/api/admin/users", json={"email": "enes@istanbulzemin.com", "full_name": "Enes Alkan", "password": "parola123"}).status_code == 200
+        assert admin_client.post("/api/admin/users", json={"email": "yakup@istanbulzemin.com", "full_name": "Yakup Alkan", "password": "parola123"}).status_code == 200
+
+        c_enes = TestClient(app)
+        assert c_enes.post("/api/auth/login", json={"email": "enes@istanbulzemin.com", "password": "parola123"}).status_code == 200
+        c_yakup = TestClient(app)
+        assert c_yakup.post("/api/auth/login", json={"email": "yakup@istanbulzemin.com", "password": "parola123"}).status_code == 200
+
+        paired = _paired_mail_model(vm)
+        assert c_enes.post("/api/mail/model", json={"draft_model": paired}).status_code == 200
+        assert c_yakup.post("/api/mail/model", json={"draft_model": paired}).status_code == 200
+
+        acc_info = c_enes.post(
+            "/api/mail/accounts",
+            json={
+                "provider_type": "gmail_app",
+                "email_address": "info@istanbulzemin.com",
+                "display_name": "İstanbulzemin Info",
+                "password": "info-secret-pw",
+                "automation_mode": "draft_approval",
+                "is_shared": True,
+                "draft_model": paired,
+            },
+        ).json()
+        acc_enes = c_enes.post(
+            "/api/mail/accounts",
+            json={
+                "provider_type": "gmail_app",
+                "email_address": "enes@istanbulzemin.com",
+                "display_name": "Enes Alkan",
+                "password": "enes-secret-pw",
+                "automation_mode": "draft_approval",
+                "is_shared": False,
+                "draft_model": paired,
+            },
+        ).json()
+        acc_yakup = c_yakup.post(
+            "/api/mail/accounts",
+            json={
+                "provider_type": "gmail_app",
+                "email_address": "yakup@istanbulzemin.com",
+                "display_name": "Yakup Alkan",
+                "password": "yakup-secret-pw",
+                "automation_mode": "draft_approval",
+                "is_shared": False,
+                "draft_model": paired,
+            },
+        ).json()
+
+        fake_conn.messages_by_email["info@istanbulzemin.com"] = [
+            parse_raw_email(
+                _make_raw_mime(
+                    sender="Kurum Müşterisi <musteri@kurum.com>",
+                    to="info@istanbulzemin.com",
+                    subject="Ortak Info Talebi",
+                    body_text="Zemin etüdü teklifi istiyoruz.",
+                    message_id="<shared-api-1@kurum.com>",
+                ),
+                external_uid="s-api-1",
+                folder_role="inbox",
+                account_email="info@istanbulzemin.com",
+            )
+        ]
+        fake_conn.messages_by_email["enes@istanbulzemin.com"] = [
+            parse_raw_email(
+                _make_raw_mime(
+                    sender="Özel Gönderen <ozel@kisi.com>",
+                    to="enes@istanbulzemin.com",
+                    subject="Enes Özel Maaş Konusu",
+                    body_text="GIZLI_ENES_OZEL_BILGI_777",
+                    message_id="<priv-enes-1@kisi.com>",
+                ),
+                external_uid="p-enes-1",
+                folder_role="inbox",
+                account_email="enes@istanbulzemin.com",
+            )
+        ]
+
+        vm.engine.provider.cloud_readiness = lambda: {"ready": False}  # type: ignore[method-assign]
+        vm.engine.provider.call_ollama_api = lambda prompt, **kw: json.dumps(  # type: ignore[method-assign]
+            {
+                "needs_reply": True,
+                "confidence": 0.9,
+                "urgency": "normal",
+                "reason": "Kurumsal yanıt.",
+                "subject": "Re: Ortak Info Talebi",
+                "reply_body": "Merhaba, talebiniz alınmıştır. İstanbulzemin Ekibi",
+            }
+        )
+
+        # Yakup ortak info@ hesabını görebilir ve tarayabilir, Enes'in özel hesabını göremez
+        yakup_accs = c_yakup.get("/api/mail/accounts").json()
+        yakup_acc_ids = {a["id"] for a in yakup_accs}
+        assert acc_info["id"] in yakup_acc_ids
+        assert acc_yakup["id"] in yakup_acc_ids
+        assert acc_enes["id"] not in yakup_acc_ids
+        info_from_yakup = [a for a in yakup_accs if a["id"] == acc_info["id"]][0]
+        assert info_from_yakup["is_shared"] is True
+        assert info_from_yakup["is_owner"] is False
+
+        assert c_enes.post(f"/api/mail/accounts/{acc_enes['id']}/sync", json={"process_new": True}).status_code == 200
+        assert c_yakup.post(f"/api/mail/accounts/{acc_info['id']}/sync", json={"process_new": True}).status_code == 200
+
+        yakup_msgs = c_yakup.get("/api/mail/messages").json()
+        assert any(m["subject"] == "Ortak Info Talebi" and m["account_is_shared"] is True for m in yakup_msgs)
+        assert not any("Enes Özel" in m["subject"] for m in yakup_msgs)
+        priv_hits = c_yakup.post("/api/mail/search", json={"query": "GIZLI_ENES_OZEL_BILGI_777"}).json()
+        assert not any("Enes Özel" in (r.get("subject") or "") or "GIZLI_ENES_OZEL_BILGI_777" in (r.get("body_text") or "") for r in priv_hits)
+        assert any(m["subject"] == "Ortak Info Talebi" for m in c_yakup.post("/api/mail/search", json={"query": "Ortak Info Talebi"}).json())
+
+        yakup_drafts = c_yakup.get("/api/mail/drafts").json()
+        assert len(yakup_drafts) == 1
+        assert yakup_drafts[0]["account_is_shared"] is True
+        info_draft_id = yakup_drafts[0]["id"]
+
+        # Yakup, Enes'in özel hesabına erişemez (404), ortak info@ ayarlarını değiştiremez/silemez (403), ama ortak taslağı onaylayıp gönderebilir
+        assert c_yakup.post(f"/api/mail/accounts/{acc_enes['id']}/test").status_code == 404
+        assert c_yakup.post(
+            "/api/mail/accounts",
+            json={"id": acc_info["id"], "email_address": "info@istanbulzemin.com", "provider_type": "gmail_app", "is_shared": True},
+        ).status_code == 403
+        assert c_yakup.delete(f"/api/mail/accounts/{acc_info['id']}").status_code == 403
+
+        approve_info = c_yakup.post(f"/api/mail/drafts/{info_draft_id}/approve", json={})
+        assert approve_info.status_code == 200
+        assert approve_info.json()["status"] == "approved_sent"
+
+        # Yönetici ortak hesabı düzenleyebilir ve silebilir
+        upd_admin = admin_client.post(
+            "/api/mail/accounts",
+            json={"id": acc_info["id"], "email_address": "info@istanbulzemin.com", "display_name": "İstanbulzemin Merkez", "provider_type": "gmail_app", "is_shared": True},
+        )
+        assert upd_admin.status_code == 200
+        assert upd_admin.json()["display_name"] == "İstanbulzemin Merkez"
+        assert admin_client.delete(f"/api/mail/accounts/{acc_info['id']}").status_code == 200
+    finally:
+        vm.close()
+
+
+

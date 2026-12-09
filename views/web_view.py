@@ -544,6 +544,9 @@ class MailAccountSaveRequest(BaseModel):
     provider_type: str = Field(default="imap_smtp", max_length=40)
     automation_mode: str = Field(default="draft_approval", max_length=30)
     enabled: bool = True
+    is_shared: Optional[bool] = None
+    ignore_forwarded_shared: Optional[bool] = None
+    shared_forward_addresses: Optional[list[str]] = None
     poll_interval_sec: int = Field(default=120, ge=30, le=3600)
     sync_limit: int = Field(default=500, ge=20, le=5000)
     imap_host: Optional[str] = Field(default=None, max_length=200)
@@ -618,6 +621,7 @@ class GoogleOAuthStartRequest(BaseModel):
     client_secret: Optional[str] = Field(default=None, max_length=512)
     login_hint: str = Field(default="", max_length=220)
     draft_model: Optional[str] = Field(default=None, max_length=160)
+    is_shared: bool = False
 
 
 class VoiceSpeakRequest(BaseModel):
@@ -3040,6 +3044,12 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
         return resolve_owner_scope(user)
 
+    def _is_mail_admin(request: Request) -> bool:
+        if not auth_enforced:
+            return True
+        user, _, _ = _resolve_auth_context(request)
+        return bool(user and user.get("role") == "admin")
+
     @app.get("/api/mail/overview")
     def get_mail_overview(request: Request) -> dict[str, Any]:
         owner_id = _mail_owner_id(request)
@@ -3059,7 +3069,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 req.draft_model,
                 account_id=req.account_id,
                 apply_to_accounts=req.apply_to_accounts,
+                is_admin=_is_mail_admin(request),
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -3074,7 +3087,13 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def save_mail_account(req: MailAccountSaveRequest, request: Request) -> dict[str, Any]:
         owner_id = _mail_owner_id(request)
         try:
-            return _get_mail_vm().save_account(owner_id, req.model_dump(exclude_none=True))
+            return _get_mail_vm().save_account(
+                owner_id,
+                req.model_dump(exclude_none=True),
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -3084,8 +3103,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def delete_mail_account(account_id: str, request: Request) -> dict[str, Any]:
         owner_id = _mail_owner_id(request)
         try:
-            _get_mail_vm().delete_account(account_id, owner_id)
+            _get_mail_vm().delete_account(account_id, owner_id, is_admin=_is_mail_admin(request))
             return {"deleted": True, "account_id": account_id}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -3162,8 +3183,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         owner_id = _mail_owner_id(request)
         mvm = _get_mail_vm()
         row = main_vm.engine.catalog._conn.execute(
-            "SELECT account_id FROM email_messages WHERE id = ? AND owner_user_id = ?",
-            (int(message_id), owner_id),
+            "SELECT account_id FROM email_messages WHERE id = ?",
+            (int(message_id),),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="E-posta iletisi bulunamadı.")
@@ -3307,6 +3328,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 client_secret=req.client_secret,
                 login_hint=req.login_hint,
                 draft_model=req.draft_model,
+                is_shared=req.is_shared,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

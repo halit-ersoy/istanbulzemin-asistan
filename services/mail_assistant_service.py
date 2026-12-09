@@ -50,6 +50,22 @@ LEGACY_OWNER_USER_ID = "__legacy__"
 
 _VALID_PROVIDERS = {"gmail_app", "google_workspace_oauth", "imap_smtp"}
 _VALID_AUTOMATION_MODES = {"draft_approval", "auto_reply"}
+_DEFAULT_SHARED_LOCAL_PARTS = {
+    "info", "iletisim", "destek", "ofis", "sekreterya", "satis", "genel", "ik", "muhasebe",
+}
+_NAME_STOPWORDS = {
+    "info", "ekip", "ekibi", "admin", "destek", "iletisim", "ofis", "genel",
+    "istanbulzemin", "zemin", "merhaba", "sayin", "bey", "hanim", "test", "mail",
+    "muhasebe", "sekreterya", "satis",
+}
+
+
+def _is_shared_address_hint(email_address: str) -> bool:
+    clean = str(email_address or "").strip().lower()
+    if "@" not in clean:
+        return False
+    local_part = normalize_turkish(clean.split("@", 1)[0])
+    return local_part in _DEFAULT_SHARED_LOCAL_PARTS
 
 _EPHEMERAL_SECRET_KEYS: dict[str, bytes] = {}
 
@@ -295,16 +311,39 @@ class MailAssistantService:
                     out["oauth_client_secret"] = fallback_csec
         return out
 
-    def _sanitize_account(self, row: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _is_row_shared(row: dict[str, Any], cfg: Optional[dict[str, Any]] = None) -> bool:
+        return bool(row.get("is_shared")) or bool((cfg or {}).get("is_shared"))
+
+    def _accessible_accounts_rows(self, owner_user_id: str) -> list[dict[str, Any]]:
+        rows = self.catalog._conn.execute(
+            """
+            SELECT * FROM email_accounts
+            WHERE owner_user_id = ? OR is_shared = 1
+            ORDER BY is_shared ASC, updated_at DESC, created_at DESC
+            """,
+            (str(owner_user_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _accessible_account_ids(self, owner_user_id: str) -> list[str]:
+        return [str(r["id"]) for r in self._accessible_accounts_rows(owner_user_id)]
+
+    def _sanitize_account(self, row: dict[str, Any], *, viewer_user_id: Optional[str] = None) -> dict[str, Any]:
         try:
             cfg = json.loads(row.get("config_json") or "{}")
             if not isinstance(cfg, dict):
                 cfg = {}
         except Exception:
             cfg = {}
+        is_shared = self._is_row_shared(row, cfg)
+        ignore_forwarded_shared = bool(cfg.get("ignore_forwarded_shared", not is_shared))
+        if is_shared:
+            ignore_forwarded_shared = False
+        shared_forward_addresses = _normalize_email_list(cfg.get("shared_forward_addresses"))
         creds = self._decrypt_creds(row)
         stats = self._account_message_stats(str(row["id"]))
-        return {
+        out = {
             "id": str(row["id"]),
             "owner_user_id": str(row["owner_user_id"]),
             "display_name": str(row.get("display_name") or ""),
@@ -312,6 +351,9 @@ class MailAssistantService:
             "provider_type": str(row.get("provider_type") or "imap_smtp"),
             "automation_mode": str(row.get("automation_mode") or "draft_approval"),
             "enabled": bool(row.get("enabled", 1)),
+            "is_shared": is_shared,
+            "ignore_forwarded_shared": ignore_forwarded_shared,
+            "shared_forward_addresses": shared_forward_addresses,
             "poll_interval_sec": int(row.get("poll_interval_sec") or 120),
             "sync_limit": int(row.get("sync_limit") or 500),
             "draft_model": str(cfg.get("draft_model") or ""),
@@ -331,6 +373,9 @@ class MailAssistantService:
             "created_at": row.get("created_at"),
             "updated_at": row.get("updated_at"),
         }
+        if viewer_user_id is not None:
+            out["is_owner"] = str(row["owner_user_id"]) == str(viewer_user_id)
+        return out
 
     def _account_message_stats(self, account_id: str) -> dict[str, int]:
         row = self.catalog._conn.execute(
@@ -368,25 +413,36 @@ class MailAssistantService:
             "auto_sent_count": int((draft_row["auto_sent_count"] if draft_row else 0) or 0),
         }
 
-    def _get_account_row(self, account_id: str, owner_user_id: str) -> dict[str, Any]:
+    def _get_account_row(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        require_manage: bool = False,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         row = self.catalog._conn.execute(
-            "SELECT * FROM email_accounts WHERE id = ? AND owner_user_id = ?",
-            (str(account_id), str(owner_user_id)),
+            "SELECT * FROM email_accounts WHERE id = ?",
+            (str(account_id),),
         ).fetchone()
         if not row:
             raise LookupError("E-posta hesabı bulunamadı veya erişim yetkiniz yok.")
-        return dict(row)
+        d = dict(row)
+        is_owner = str(d["owner_user_id"]) == str(owner_user_id)
+        is_shared = bool(d.get("is_shared"))
+        if not is_owner and not is_shared:
+            raise LookupError("E-posta hesabı bulunamadı veya erişim yetkiniz yok.")
+        if require_manage and not is_owner and not is_admin:
+            raise PermissionError("Ortak hesabın ayarlarını yalnızca hesap sahibi veya yönetici değiştirebilir.")
+        return d
 
     # ------------------------------------------------------------------
     # Hesap Yönetimi & Özet
     # ------------------------------------------------------------------
 
     def list_accounts(self, owner_user_id: str) -> list[dict[str, Any]]:
-        rows = self.catalog._conn.execute(
-            "SELECT * FROM email_accounts WHERE owner_user_id = ? ORDER BY updated_at DESC, created_at DESC",
-            (str(owner_user_id),),
-        ).fetchall()
-        return [self._sanitize_account(dict(r)) for r in rows]
+        rows = self._accessible_accounts_rows(owner_user_id)
+        return [self._sanitize_account(r, viewer_user_id=owner_user_id) for r in rows]
 
     def get_default_draft_model(self, owner_user_id: str) -> str:
         row = self.catalog._conn.execute(
@@ -414,13 +470,14 @@ class MailAssistantService:
         *,
         account_id: Optional[str] = None,
         apply_to_accounts: bool = True,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         norm_model = self._validate_draft_model(draft_model)
         now = _now_iso()
         updated_accounts = 0
 
         if account_id:
-            acc = self._get_account_row(account_id, owner_user_id)
+            acc = self._get_account_row(account_id, owner_user_id, require_manage=True, is_admin=is_admin)
             try:
                 cfg = json.loads(acc.get("config_json") or "{}")
                 if not isinstance(cfg, dict):
@@ -433,8 +490,8 @@ class MailAssistantService:
                 cfg.pop("draft_model", None)
             with self.catalog.atomic("mail_set_account_model"):
                 self.catalog._conn.execute(
-                    "UPDATE email_accounts SET config_json = ?, updated_at = ? WHERE id = ? AND owner_user_id = ?",
-                    (json.dumps(cfg, ensure_ascii=False), now, str(account_id), str(owner_user_id)),
+                    "UPDATE email_accounts SET config_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(cfg, ensure_ascii=False), now, str(account_id)),
                 )
             updated_accounts = 1
         else:
@@ -480,29 +537,35 @@ class MailAssistantService:
 
     def get_overview(self, owner_user_id: str) -> dict[str, Any]:
         accounts = self.list_accounts(owner_user_id)
-        msg_row = self.catalog._conn.execute(
-            """
-            SELECT
-                COUNT(*) AS total_messages,
-                SUM(CASE WHEN folder_role = 'inbox' THEN 1 ELSE 0 END) AS inbox_messages,
-                SUM(CASE WHEN folder_role = 'sent' THEN 1 ELSE 0 END) AS sent_messages,
-                SUM(CASE WHEN vector_synced = 1 THEN 1 ELSE 0 END) AS vectorized_messages
-            FROM email_messages
-            WHERE owner_user_id = ?
-            """,
-            (str(owner_user_id),),
-        ).fetchone()
-        draft_row = self.catalog._conn.execute(
-            """
-            SELECT
-                SUM(CASE WHEN status = 'pending_approval' THEN 1 ELSE 0 END) AS pending_drafts,
-                SUM(CASE WHEN status = 'approved_sent' THEN 1 ELSE 0 END) AS approved_sent_count,
-                SUM(CASE WHEN status = 'auto_sent' THEN 1 ELSE 0 END) AS auto_sent_count
-            FROM email_drafts
-            WHERE owner_user_id = ?
-            """,
-            (str(owner_user_id),),
-        ).fetchone()
+        acc_ids = [str(a["id"]) for a in accounts]
+        if acc_ids:
+            ph = ",".join("?" for _ in acc_ids)
+            msg_row = self.catalog._conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total_messages,
+                    SUM(CASE WHEN folder_role = 'inbox' THEN 1 ELSE 0 END) AS inbox_messages,
+                    SUM(CASE WHEN folder_role = 'sent' THEN 1 ELSE 0 END) AS sent_messages,
+                    SUM(CASE WHEN vector_synced = 1 THEN 1 ELSE 0 END) AS vectorized_messages
+                FROM email_messages
+                WHERE account_id IN ({ph})
+                """,
+                tuple(acc_ids),
+            ).fetchone()
+            draft_row = self.catalog._conn.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN status = 'pending_approval' THEN 1 ELSE 0 END) AS pending_drafts,
+                    SUM(CASE WHEN status = 'approved_sent' THEN 1 ELSE 0 END) AS approved_sent_count,
+                    SUM(CASE WHEN status = 'auto_sent' THEN 1 ELSE 0 END) AS auto_sent_count
+                FROM email_drafts
+                WHERE account_id IN ({ph})
+                """,
+                tuple(acc_ids),
+            ).fetchone()
+        else:
+            msg_row = None
+            draft_row = None
         vs = getattr(self.engine, "vector_store", None)
         vec_enabled = bool(vs and getattr(vs, "enabled", False))
         return {
@@ -527,6 +590,7 @@ class MailAssistantService:
         payload: dict[str, Any],
         *,
         allow_upsert_by_email: bool = False,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         acc_id = str(payload.get("id") or "").strip() or None
         email_address = str(payload.get("email_address") or "").strip().lower()
@@ -548,15 +612,16 @@ class MailAssistantService:
 
         existing: Optional[dict[str, Any]] = None
         if acc_id:
-            existing = self._get_account_row(acc_id, owner_user_id)
+            existing = self._get_account_row(acc_id, owner_user_id, require_manage=True, is_admin=is_admin)
         else:
             dup = self.catalog._conn.execute(
-                "SELECT * FROM email_accounts WHERE owner_user_id = ? AND email_address = ?",
+                "SELECT * FROM email_accounts WHERE (owner_user_id = ? OR is_shared = 1) AND email_address = ?",
                 (str(owner_user_id), email_address),
             ).fetchone()
             if dup:
-                if allow_upsert_by_email:
-                    existing = dict(dup)
+                dup_dict = dict(dup)
+                if allow_upsert_by_email and (str(dup_dict["owner_user_id"]) == str(owner_user_id) or is_admin):
+                    existing = dup_dict
                     acc_id = str(existing["id"])
                 else:
                     raise ValueError(f"Bu e-posta adresi ({email_address}) zaten kayıtlı.")
@@ -595,6 +660,24 @@ class MailAssistantService:
                 new_cfg["draft_model"] = norm_dm
             else:
                 new_cfg.pop("draft_model", None)
+
+        if "is_shared" in payload and payload["is_shared"] is not None:
+            is_shared = bool(payload["is_shared"])
+        elif existing:
+            is_shared = self._is_row_shared(existing, prev_cfg)
+        else:
+            is_shared = False
+        new_cfg["is_shared"] = is_shared
+
+        if is_shared:
+            new_cfg["ignore_forwarded_shared"] = False
+        elif "ignore_forwarded_shared" in payload and payload["ignore_forwarded_shared"] is not None:
+            new_cfg["ignore_forwarded_shared"] = bool(payload["ignore_forwarded_shared"])
+        elif "ignore_forwarded_shared" not in new_cfg:
+            new_cfg["ignore_forwarded_shared"] = True
+
+        if "shared_forward_addresses" in payload and payload["shared_forward_addresses"] is not None:
+            new_cfg["shared_forward_addresses"] = _normalize_email_list(payload["shared_forward_addresses"])
 
         resolved_cfg, _ = resolve_effective_settings(provider_type, email_address, new_cfg, {})
 
@@ -636,10 +719,10 @@ class MailAssistantService:
                     """
                     UPDATE email_accounts
                     SET display_name = ?, email_address = ?, provider_type = ?,
-                        automation_mode = ?, enabled = ?, poll_interval_sec = ?,
-                        sync_limit = ?, config_json = ?, encrypted_credentials = ?,
-                        updated_at = ?
-                    WHERE id = ? AND owner_user_id = ?
+                        automation_mode = ?, enabled = ?, is_shared = ?,
+                        poll_interval_sec = ?, sync_limit = ?, config_json = ?,
+                        encrypted_credentials = ?, updated_at = ?
+                    WHERE id = ?
                     """,
                     (
                         display_name,
@@ -647,13 +730,13 @@ class MailAssistantService:
                         provider_type,
                         automation_mode,
                         1 if enabled else 0,
+                        1 if is_shared else 0,
                         poll_interval_sec,
                         sync_limit,
                         json.dumps(resolved_cfg, ensure_ascii=False),
                         encrypted_blob,
                         now,
                         target_id,
-                        str(owner_user_id),
                     ),
                 )
             else:
@@ -661,9 +744,9 @@ class MailAssistantService:
                     """
                     INSERT INTO email_accounts (
                         id, owner_user_id, display_name, email_address, provider_type,
-                        automation_mode, enabled, poll_interval_sec, sync_limit,
+                        automation_mode, enabled, is_shared, poll_interval_sec, sync_limit,
                         config_json, encrypted_credentials, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         target_id,
@@ -673,6 +756,7 @@ class MailAssistantService:
                         provider_type,
                         automation_mode,
                         1 if enabled else 0,
+                        1 if is_shared else 0,
                         poll_interval_sec,
                         sync_limit,
                         json.dumps(resolved_cfg, ensure_ascii=False),
@@ -682,18 +766,18 @@ class MailAssistantService:
                     ),
                 )
 
-        return self._sanitize_account(self._get_account_row(target_id, owner_user_id))
+        return self._sanitize_account(self._get_account_row(target_id, owner_user_id), viewer_user_id=owner_user_id)
 
-    def delete_account(self, account_id: str, owner_user_id: str) -> bool:
-        self._get_account_row(account_id, owner_user_id)
+    def delete_account(self, account_id: str, owner_user_id: str, *, is_admin: bool = False) -> bool:
+        self._get_account_row(account_id, owner_user_id, require_manage=True, is_admin=is_admin)
         with self.catalog.atomic("mail_delete_account"):
             self.catalog._conn.execute(
-                "DELETE FROM email_messages_fts WHERE account_id = ? AND owner_user_id = ?",
-                (str(account_id), str(owner_user_id)),
+                "DELETE FROM email_messages_fts WHERE account_id = ?",
+                (str(account_id),),
             )
             self.catalog._conn.execute(
-                "DELETE FROM email_accounts WHERE id = ? AND owner_user_id = ?",
-                (str(account_id), str(owner_user_id)),
+                "DELETE FROM email_accounts WHERE id = ?",
+                (str(account_id),),
             )
         self._delete_account_vectors(account_id)
         return True
@@ -822,6 +906,7 @@ class MailAssistantService:
         sync_limit: int = 500,
         poll_interval_sec: int = 120,
         draft_model: Optional[str] = None,
+        is_shared: bool = False,
         client_id: Optional[str] = None,
         client_secret: Optional[str] = None,
         login_hint: str = "",
@@ -867,6 +952,7 @@ class MailAssistantService:
                 "sync_limit": max(20, min(5000, int(sync_limit or 500))),
                 "poll_interval_sec": max(30, min(3600, int(poll_interval_sec or 120))),
                 "draft_model": self._validate_draft_model(draft_model),
+                "is_shared": bool(is_shared),
                 "client_id": cid,
                 "client_secret": csec,
                 "code_verifier": code_verifier,
@@ -957,6 +1043,7 @@ class MailAssistantService:
                 "display_name": str(tok.get("display_name") or "").strip(),
                 "automation_mode": flow["automation_mode"],
                 "enabled": True,
+                "is_shared": bool(flow.get("is_shared")),
                 "sync_limit": flow["sync_limit"],
                 "poll_interval_sec": flow["poll_interval_sec"],
                 "oauth_client_id": flow["client_id"],
@@ -1329,7 +1416,7 @@ class MailAssistantService:
                     """,
                     (
                         account_id,
-                        str(owner_user_id),
+                        str(row["owner_user_id"]),
                         role,
                         str(m.get("folder_name") or ""),
                         ext_uid,
@@ -1449,7 +1536,10 @@ class MailAssistantService:
             "vectorized_count": vectorized_now,
             "message": msg_summary,
             "process_result": process_result,
-            "account": self._sanitize_account(self._get_account_row(account_id, owner_user_id)),
+            "account": self._sanitize_account(
+                self._get_account_row(account_id, owner_user_id),
+                viewer_user_id=owner_user_id,
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -1486,6 +1576,15 @@ class MailAssistantService:
         exclude_msg_id: Optional[int] = None,
         top_k: int = 8,
     ) -> list[dict[str, Any]]:
+        if account_id:
+            self._get_account_row(str(account_id), owner_user_id)
+            scoped_ids = [str(account_id)]
+        else:
+            scoped_ids = self._accessible_account_ids(owner_user_id)
+        if not scoped_ids:
+            return []
+
+        acc_ph = ",".join("?" for _ in scoped_ids)
         clean_q = str(query or "").strip()
         scores: dict[int, float] = {}
         reasons: dict[int, set[str]] = {}
@@ -1500,12 +1599,12 @@ class MailAssistantService:
         # 1) İş parçacığı (Thread) ve Gönderen geçmişi
         if thread_key:
             t_rows = self.catalog._conn.execute(
-                """
+                f"""
                 SELECT id FROM email_messages
-                WHERE owner_user_id = ? AND thread_key = ?
+                WHERE account_id IN ({acc_ph}) AND thread_key = ?
                 ORDER BY sent_at_ts DESC LIMIT 12
                 """,
-                (str(owner_user_id), str(thread_key)),
+                (*scoped_ids, str(thread_key)),
             ).fetchall()
             for rank, r in enumerate(t_rows, start=1):
                 _add(int(r["id"]), 2.2 / (20 + rank), "Aynı yazışma dizisi")
@@ -1513,13 +1612,13 @@ class MailAssistantService:
         if sender_email:
             clean_sender = str(sender_email).strip().lower()
             s_rows = self.catalog._conn.execute(
-                """
+                f"""
                 SELECT id FROM email_messages
-                WHERE owner_user_id = ?
+                WHERE account_id IN ({acc_ph})
                   AND (sender_email = ? OR INSTR(LOWER(recipient_emails_json), ?) > 0)
                 ORDER BY sent_at_ts DESC LIMIT 12
                 """,
-                (str(owner_user_id), clean_sender, clean_sender),
+                (*scoped_ids, clean_sender, clean_sender),
             ).fetchall()
             for rank, r in enumerate(s_rows, start=1):
                 _add(int(r["id"]), 1.1 / (30 + rank), "Aynı kişi/karşı taraf")
@@ -1528,17 +1627,13 @@ class MailAssistantService:
         fts_q = self._build_safe_fts_query(clean_q)
         if fts_q:
             try:
-                sql = """
+                sql = f"""
                     SELECT msg_id, bm25(email_messages_fts) AS rank_score
                     FROM email_messages_fts
-                    WHERE email_messages_fts MATCH ? AND owner_user_id = ?
+                    WHERE email_messages_fts MATCH ? AND account_id IN ({acc_ph})
+                    ORDER BY rank_score LIMIT ?
                 """
-                params: list[Any] = [fts_q, str(owner_user_id)]
-                if account_id:
-                    sql += " AND account_id = ?"
-                    params.append(str(account_id))
-                sql += " ORDER BY rank_score LIMIT ?"
-                params.append(max(20, top_k * 4))
+                params: list[Any] = [fts_q, *scoped_ids, max(20, top_k * 4)]
                 fts_rows = self.catalog._conn.execute(sql, tuple(params)).fetchall()
                 for rank, r in enumerate(fts_rows, start=1):
                     _add(int(r["msg_id"]), 1.2 / (rrf_k + rank), "Anahtar kelime eşleşmesi")
@@ -1560,17 +1655,10 @@ class MailAssistantService:
                         if col_dim == len(q_vec):
                             must_conds = [
                                 qdrant_models.FieldCondition(
-                                    key="owner_user_id",
-                                    match=qdrant_models.MatchValue(value=str(owner_user_id)),
+                                    key="account_id",
+                                    match=qdrant_models.MatchAny(any=scoped_ids),
                                 )
                             ]
-                            if account_id:
-                                must_conds.append(
-                                    qdrant_models.FieldCondition(
-                                        key="account_id",
-                                        match=qdrant_models.MatchValue(value=str(account_id)),
-                                    )
-                                )
                             resp = vs._client.query_points(
                                 collection_name=col_name,
                                 query=[float(x) for x in q_vec],
@@ -1591,8 +1679,8 @@ class MailAssistantService:
         ordered_ids = [mid for mid, _ in sorted(scores.items(), key=lambda item: item[1], reverse=True)[: max(1, top_k * 2)]]
         placeholders = ",".join("?" for _ in ordered_ids)
         rows = self.catalog._conn.execute(
-            f"SELECT * FROM email_messages WHERE id IN ({placeholders}) AND owner_user_id = ?",
-            (*ordered_ids, str(owner_user_id)),
+            f"SELECT * FROM email_messages WHERE id IN ({placeholders}) AND account_id IN ({acc_ph})",
+            (*ordered_ids, *scoped_ids),
         ).fetchall()
         by_id = {int(r["id"]): dict(r) for r in rows}
 
@@ -1703,6 +1791,333 @@ class MailAssistantService:
             )
         return out
 
+    def _list_institutional_accounts(self) -> list[dict[str, Any]]:
+        rows = self.catalog._conn.execute(
+            """
+            SELECT id, owner_user_id, email_address, display_name, is_shared, config_json
+            FROM email_accounts
+            WHERE enabled = 1
+            """
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                cfg = json.loads(d.get("config_json") or "{}")
+                if not isinstance(cfg, dict):
+                    cfg = {}
+            except Exception:
+                cfg = {}
+            out.append(
+                {
+                    "id": str(d["id"]),
+                    "owner_user_id": str(d["owner_user_id"]),
+                    "email_address": str(d.get("email_address") or "").strip().lower(),
+                    "display_name": str(d.get("display_name") or "").strip(),
+                    "is_shared": self._is_row_shared(d, cfg),
+                    "config": cfg,
+                }
+            )
+        return out
+
+    @staticmethod
+    def _colleague_name_tokens(display_name: str, email_address: str) -> tuple[list[str], str]:
+        norm_disp = normalize_turkish(str(display_name or "").lower())
+        name_words = [
+            w for w in re.findall(r"[a-z]{3,}", norm_disp)
+            if w not in _NAME_STOPWORDS
+        ]
+        local_part = str(email_address or "").strip().lower().split("@", 1)[0]
+        local_words = [
+            w for w in re.findall(r"[a-z]{3,}", normalize_turkish(local_part))
+            if w not in _NAME_STOPWORDS
+        ]
+        tokens: list[str] = []
+        seen: set[str] = set()
+        for w in [*name_words, *local_words]:
+            if w not in seen:
+                seen.add(w)
+                tokens.append(w)
+        full_name = " ".join(name_words[:3]) if len(name_words) >= 2 else ""
+        return tokens, full_name
+
+    def _detect_addressed_colleague_in_body(
+        self,
+        subject: str,
+        body_text: str,
+        personal_accounts: Sequence[dict[str, Any]],
+    ) -> Optional[dict[str, Any]]:
+        if not personal_accounts:
+            return None
+        intro_raw = re.split(
+            r"\n\s*(?:from|kimden|g[oö]nderen)\s*:",
+            str(body_text or ""),
+            maxsplit=1,
+            flags=re.I,
+        )[0]
+        intro_norm = normalize_turkish(intro_raw[:500].lower())
+        subj_norm = normalize_turkish(normalize_subject(str(subject or "")).lower())
+
+        matched: list[dict[str, Any]] = []
+        for acc in personal_accounts:
+            tokens, full_name = self._colleague_name_tokens(
+                acc.get("display_name") or "",
+                acc.get("email_address") or "",
+            )
+            hit = False
+            if full_name:
+                full_pat = rf"\b{re.escape(full_name)}\b"
+                if re.search(full_pat, intro_norm) or re.search(full_pat, subj_norm):
+                    hit = True
+            if not hit:
+                for tok in tokens:
+                    ep = re.escape(tok)
+                    body_pat = (
+                        rf"(?:\b(?:merhaba|sayin|selam(?:lar)?|sn\.?|sevgili|degerli|iyi\s+gunler|iyi\s+calismalar|dear|hi|hello)\s+{ep}\b"
+                        rf"|\b{ep}\s+(?:bey|hanim|hnm)\b"
+                        rf"|(?:^|\n)\s*{ep}\s*[,:-])"
+                    )
+                    subj_pat = (
+                        rf"(?:\b{ep}\s+(?:bey|hanim|hnm)\b"
+                        rf"|\b(?:sayin|sn\.?)\s+{ep}\b"
+                        rf"|(?:^|\s)[-/|:]\s*{ep}\b|\b{ep}\s*[-/|:]"
+                        rf"|^{ep}$)"
+                    )
+                    if re.search(body_pat, intro_norm) or re.search(subj_pat, subj_norm):
+                        hit = True
+                        break
+            if hit:
+                matched.append(acc)
+
+        if len(matched) == 1:
+            return matched[0]
+        return None
+
+    def _has_other_account_handled_message(
+        self,
+        current_account_id: str,
+        message_id_header: str,
+    ) -> Optional[str]:
+        clean_mid = str(message_id_header or "").strip()
+        if not clean_mid:
+            return None
+
+        draft_hit = self.catalog._conn.execute(
+            """
+            SELECT a.display_name, a.email_address
+            FROM email_drafts d
+            JOIN email_messages m ON m.id = d.source_message_id
+            JOIN email_accounts a ON a.id = d.account_id
+            WHERE d.account_id != ?
+              AND a.enabled = 1
+              AND m.message_id_header = ?
+              AND d.status IN ('pending_approval', 'approved_sent', 'auto_sent')
+            LIMIT 1
+            """,
+            (str(current_account_id), clean_mid),
+        ).fetchone()
+        if draft_hit:
+            return str(draft_hit["display_name"] or draft_hit["email_address"] or "").strip()
+
+        sent_hit = self.catalog._conn.execute(
+            """
+            SELECT a.display_name, a.email_address
+            FROM email_messages m
+            JOIN email_accounts a ON a.id = m.account_id
+            WHERE m.account_id != ?
+              AND a.enabled = 1
+              AND m.folder_role = 'sent'
+              AND (m.in_reply_to = ? OR INSTR(m.references_header, ?) > 0)
+            LIMIT 1
+            """,
+            (str(current_account_id), clean_mid, clean_mid),
+        ).fetchone()
+        if sent_hit:
+            return str(sent_hit["display_name"] or sent_hit["email_address"] or "").strip()
+
+        inbox_hit = self.catalog._conn.execute(
+            """
+            SELECT a.display_name, a.email_address
+            FROM email_messages m
+            JOIN email_accounts a ON a.id = m.account_id
+            WHERE m.account_id != ?
+              AND a.enabled = 1
+              AND m.folder_role = 'inbox'
+              AND m.message_id_header = ?
+              AND (m.is_replied = 1 OR m.triage_status IN ('draft_created', 'replied', 'auto_replied'))
+            LIMIT 1
+            """,
+            (str(current_account_id), clean_mid),
+        ).fetchone()
+        if inbox_hit:
+            return str(inbox_hit["display_name"] or inbox_hit["email_address"] or "").strip()
+
+        return None
+
+    def _inspect_routing_and_dedup(
+        self,
+        account: dict[str, Any],
+        acct_cfg: dict[str, Any],
+        incoming: dict[str, Any],
+    ) -> Optional[tuple[str, str]]:
+        acc_id = str(account["id"])
+        acc_email = str(account.get("email_address") or "").strip().lower()
+        acc_domain = acc_email.split("@", 1)[1] if "@" in acc_email else ""
+        acc_is_shared = self._is_row_shared(account, acct_cfg)
+        ignore_forwarded_shared = bool(acct_cfg.get("ignore_forwarded_shared", not acc_is_shared))
+        if acc_is_shared:
+            ignore_forwarded_shared = False
+
+        try:
+            to_list = _normalize_email_list(json.loads(incoming.get("recipient_emails_json") or "[]"))
+        except Exception:
+            to_list = []
+        try:
+            cc_list = _normalize_email_list(json.loads(incoming.get("cc_emails_json") or "[]"))
+        except Exception:
+            cc_list = []
+        all_visible = set(to_list) | set(cc_list)
+
+        try:
+            hdrs = json.loads(incoming.get("headers_json") or "{}")
+            if not isinstance(hdrs, dict):
+                hdrs = {}
+        except Exception:
+            hdrs = {}
+        forwarded_addrs: set[str] = set()
+        for hkey in ("delivered-to", "x-original-to", "x-forwarded-to", "resent-to"):
+            forwarded_addrs.update(_normalize_email_list(hdrs.get(hkey)))
+
+        inst_accounts = self._list_institutional_accounts()
+        personal_accounts = [a for a in inst_accounts if not a["is_shared"]]
+        other_personal = [a for a in personal_accounts if a["email_address"] != acc_email]
+        shared_accounts = [a for a in inst_accounts if a["is_shared"]]
+
+        known_shared_addrs: set[str] = {a["email_address"] for a in shared_accounts}
+        known_shared_addrs.update(_normalize_email_list(acct_cfg.get("shared_forward_addresses")))
+        if acc_domain:
+            known_shared_addrs.update(f"{lp}@{acc_domain}" for lp in _DEFAULT_SHARED_LOCAL_PARTS)
+
+        # A) Başka bir kişisel ekip üyesi doğrudan To/Cc içinde hedeflenmişse
+        addressed_colleagues = [a for a in other_personal if a["email_address"] in all_visible]
+        if addressed_colleagues and (acc_email not in all_visible or acc_is_shared):
+            c_lbl = addressed_colleagues[0]["display_name"] or addressed_colleagues[0]["email_address"]
+            return (
+                "skipped_colleague_addressed",
+                f"İleti doğrudan {c_lbl} ({addressed_colleagues[0]['email_address']}) adresine yöneltildiği için atlandı.",
+            )
+
+        # B) Yazışma dizisini daha önce başka bir kişisel ekip üyesi yanıtlamışsa
+        msg_mid_hdr = str(incoming.get("message_id_header") or "").strip()
+        in_reply_to = str(incoming.get("in_reply_to") or "").strip()
+        refs_hdr = str(incoming.get("references_header") or "").strip()
+        ref_ids = [h for h in [in_reply_to, *re.findall(r"<[^>]+>", refs_hdr)] if h]
+        thread_key = str(incoming.get("thread_key") or "").strip()
+        sender_clean = str(incoming.get("sender_email") or "").strip().lower()
+
+        own_replied = False
+        for rid in ref_ids:
+            if self.catalog._conn.execute(
+                "SELECT 1 FROM email_messages WHERE account_id = ? AND folder_role = 'sent' AND message_id_header = ? LIMIT 1",
+                (acc_id, rid),
+            ).fetchone():
+                own_replied = True
+                break
+        if not own_replied and thread_key and not thread_key.startswith("subj:"):
+            if self.catalog._conn.execute(
+                "SELECT 1 FROM email_messages WHERE account_id = ? AND folder_role = 'sent' AND thread_key = ? LIMIT 1",
+                (acc_id, thread_key),
+            ).fetchone():
+                own_replied = True
+
+        if not own_replied:
+            colleague_replier: Optional[str] = None
+            for rid in ref_ids:
+                hit = self.catalog._conn.execute(
+                    """
+                    SELECT a.display_name, a.email_address
+                    FROM email_messages m
+                    JOIN email_accounts a ON a.id = m.account_id
+                    WHERE m.account_id != ? AND a.enabled = 1 AND a.is_shared = 0
+                      AND m.folder_role = 'sent' AND m.message_id_header = ?
+                    LIMIT 1
+                    """,
+                    (acc_id, rid),
+                ).fetchone()
+                if hit:
+                    colleague_replier = str(hit["display_name"] or hit["email_address"])
+                    break
+            if not colleague_replier and thread_key:
+                if not thread_key.startswith("subj:"):
+                    hit = self.catalog._conn.execute(
+                        """
+                        SELECT a.display_name, a.email_address
+                        FROM email_messages m
+                        JOIN email_accounts a ON a.id = m.account_id
+                        WHERE m.account_id != ? AND a.enabled = 1 AND a.is_shared = 0
+                          AND m.folder_role = 'sent' AND m.thread_key = ?
+                        LIMIT 1
+                        """,
+                        (acc_id, thread_key),
+                    ).fetchone()
+                    if hit:
+                        colleague_replier = str(hit["display_name"] or hit["email_address"])
+                elif sender_clean:
+                    hit = self.catalog._conn.execute(
+                        """
+                        SELECT a.display_name, a.email_address
+                        FROM email_messages m
+                        JOIN email_accounts a ON a.id = m.account_id
+                        WHERE m.account_id != ? AND a.enabled = 1 AND a.is_shared = 0
+                          AND m.folder_role = 'sent' AND m.thread_key = ?
+                          AND INSTR(LOWER(m.recipient_emails_json), ?) > 0
+                        LIMIT 1
+                        """,
+                        (acc_id, thread_key, sender_clean),
+                    ).fetchone()
+                    if hit:
+                        colleague_replier = str(hit["display_name"] or hit["email_address"])
+
+            if colleague_replier and (acc_email not in all_visible or acc_is_shared):
+                return (
+                    "skipped_colleague_thread",
+                    f"Bu yazışma dizisini daha önce {colleague_replier} yanıtladığı için taslak oluşturulmadı.",
+                )
+
+        # C) Hitap / konu incelemesiyle belirli bir ekip üyesine yöneltilmişse
+        matched_colleague = self._detect_addressed_colleague_in_body(
+            str(incoming.get("subject") or ""),
+            str(incoming.get("body_text") or ""),
+            personal_accounts,
+        )
+        if matched_colleague and matched_colleague["email_address"] != acc_email:
+            if acc_email not in all_visible or acc_is_shared:
+                c_lbl = matched_colleague["display_name"] or matched_colleague["email_address"]
+                return (
+                    "skipped_colleague_addressed",
+                    f"İleti hitabı doğrudan {c_lbl} ({matched_colleague['email_address']}) adlı ekip üyesine yönelik.",
+                )
+
+        # D) Ortak kurumsal adresten (ör. info@) yönlendirilmiş genel iletiyi kişisel hesapta atla
+        if not acc_is_shared and ignore_forwarded_shared and acc_email not in all_visible:
+            is_self_addressed = bool(matched_colleague and matched_colleague["email_address"] == acc_email)
+            is_shared_routed = bool((all_visible & known_shared_addrs) or (forwarded_addrs & known_shared_addrs))
+            if is_shared_routed and not is_self_addressed and not own_replied:
+                return (
+                    "skipped_shared_forward",
+                    "Ortak kurumsal adrese yönlendirilen genel ileti kişisel hesabınız adına taslaklanmadı.",
+                )
+
+        # E) Aynı Message-ID başka bir hesapta zaten taslaklanmış/yanıtlanmışsa
+        dup_holder = self._has_other_account_handled_message(acc_id, msg_mid_hdr)
+        if dup_holder:
+            return (
+                "skipped_colleague_handled",
+                f"Bu ileti için {dup_holder} hesabında zaten taslak veya yanıt oluşturuldu.",
+            )
+
+        return None
+
     def _build_drafting_prompt(
         self,
         *,
@@ -1712,10 +2127,40 @@ class MailAssistantService:
         archive_hits: list[dict[str, Any]],
         style_samples: list[dict[str, Any]],
         attachment_context: Sequence[str] = (),
+        team_accounts: Sequence[dict[str, Any]] = (),
     ) -> str:
+        try:
+            to_list = _normalize_email_list(json.loads(incoming.get("recipient_emails_json") or "[]"))
+        except Exception:
+            to_list = []
+        try:
+            cc_list = _normalize_email_list(json.loads(incoming.get("cc_emails_json") or "[]"))
+        except Exception:
+            cc_list = []
+        try:
+            hdrs = json.loads(incoming.get("headers_json") or "{}")
+            if not isinstance(hdrs, dict):
+                hdrs = {}
+        except Exception:
+            hdrs = {}
+        fwd_list: list[str] = []
+        for hkey in ("delivered-to", "x-original-to", "x-forwarded-to"):
+            for addr in _normalize_email_list(hdrs.get(hkey)):
+                if addr not in fwd_list:
+                    fwd_list.append(addr)
+
+        recip_lines = ""
+        if to_list:
+            recip_lines += f"Alıcılar (To): {', '.join(to_list)}\n"
+        if cc_list:
+            recip_lines += f"Bilgi (Cc): {', '.join(cc_list)}\n"
+        if fwd_list:
+            recip_lines += f"Teslim / Yönlendirme: {', '.join(fwd_list)}\n"
+
         incoming_block = (
             f"Konu: {incoming.get('subject')}\n"
             f"Gönderen: {incoming.get('sender_name')} <{incoming.get('sender_email')}>\n"
+            f"{recip_lines}"
             f"Tarih: {incoming.get('sent_at')}\n"
             f"İçerik:\n{str(incoming.get('body_text') or '')[:4500]}"
         )
@@ -1738,7 +2183,36 @@ class MailAssistantService:
             for i, s in enumerate(style_samples[:3], start=1)
         ]
 
+        is_shared_acc = self._is_row_shared(account)
         owner_label = account.get("display_name") or account.get("email_address") or "İstanbulzemin Ekibi"
+        team_entries: list[str] = []
+        for ta in team_accounts:
+            ta_mail = str(ta.get("email_address") or "").strip().lower()
+            if not ta_mail:
+                continue
+            ta_name = str(ta.get("display_name") or "").strip()
+            ta_tag = " [Ortak]" if ta.get("is_shared") else ""
+            team_entries.append(f"{ta_name} <{ta_mail}>{ta_tag}" if ta_name else f"{ta_mail}{ta_tag}")
+        team_note = (
+            f" Kurum içi kayıtlı hesaplar: {', '.join(team_entries)}."
+            if len(team_entries) > 1
+            else ""
+        )
+        if is_shared_acc:
+            identity_rule = (
+                f"4. Bu hesap kurumsal ortak e-posta adresidir ({owner_label} <{account.get('email_address')}>). "
+                "Yanıt gövdesinde tek bir çalışan adı yerine kurumsal ekip imzası ('İstanbulzemin Ekibi' veya hesap görünen adı) kullan; "
+                "ileti açıkça başka bir çalışana yöneltilmişse veya onun özel hesabından yanıtlanması gerekiyorsa `needs_reply: false` döndür."
+                + team_note
+            )
+        else:
+            identity_rule = (
+                "4. Geçmiş gönderilen e-postalardaki hitap, imza ve üslup tarzını koru. Hesap sahibi adı/imzası: "
+                f"{owner_label} <{account.get('email_address')}>. "
+                "E-posta açıkça başka bir ekip üyesine yöneltilmiş veya ortak kutudan yanlışlıkla yönlendirilmişse yanıt üretme (`needs_reply: false`)."
+                + team_note
+            )
+
         return (
             "Sen İstanbulzemin kurumunun profesyonel E-posta Taslak ve Otomatik Yanıt Asistanısın.\n"
             "Görevin: Gelen e-postayı incelemek, yanıt gerekip gerekmediğine karar vermek ve gerekiyorsa "
@@ -1751,8 +2225,7 @@ class MailAssistantService:
             "Dışarıya gidecek yanıt gövdesinde arşiv dosyası adı, dosya yolu veya [D1]/[M1] gibi iç kaynak etiketi kullanma. "
             "Arşiv taramasından ya da geçmiş yazışma belleğinden bahsetme. Onaylanmamış bir inceleme yapıldığını veya dönüş yapılacağını söyleme. "
             "Eklerden yalnız aşağıdaki okunmuş içeriği kullan ve ekin tamamı incelenmiş gibi yazma.\n"
-            "4. Geçmiş gönderilen e-postalardaki hitap, imza ve üslup tarzını koru. Hesap sahibi adı/imzası: "
-            f"{owner_label} <{account.get('email_address')}>.\n"
+            f"{identity_rule}\n"
             "5. Yanıtını SADECE geçerli tek bir JSON nesnesi olarak döndür:\n"
             '{"needs_reply": true/false, "confidence": 0.0-1.0, "urgency": "low|normal|high", '
             '"reason": "Neden yanıt gerektiği/gerekmediği ve hangi kaynaklara dayanıldığı (Türkçe)", '
@@ -1917,8 +2390,8 @@ class MailAssistantService:
             acct_cfg = {}
 
         msg_row = self.catalog._conn.execute(
-            "SELECT * FROM email_messages WHERE id = ? AND account_id = ? AND owner_user_id = ?",
-            (int(message_id), str(account_id), str(owner_user_id)),
+            "SELECT * FROM email_messages WHERE id = ? AND account_id = ?",
+            (int(message_id), str(account_id)),
         ).fetchone()
         if not msg_row:
             raise LookupError("E-posta iletisi bulunamadı.")
@@ -1953,6 +2426,12 @@ class MailAssistantService:
                 "SELECT * FROM email_drafts WHERE source_message_id = ? AND status = 'failed' ORDER BY updated_at DESC LIMIT 1",
                 (int(message_id),),
             ).fetchone()
+
+        if not force:
+            routing_skip = self._inspect_routing_and_dedup(account, acct_cfg, incoming)
+            if routing_skip is not None:
+                skip_status, skip_reason = routing_skip
+                return self._record_triage(int(message_id), skip_status, skip_reason, False)
 
         eff_pref = ""
         if draft_model is not None and str(draft_model).strip():
@@ -1992,6 +2471,7 @@ class MailAssistantService:
             top_k=5,
         )
         style_samples = self._get_sent_style_samples(account_id, limit=3)
+        team_accounts = self._list_institutional_accounts()
 
         prompt = self._build_drafting_prompt(
             account=account,
@@ -2000,6 +2480,7 @@ class MailAssistantService:
             archive_hits=archive_hits,
             style_samples=style_samples,
             attachment_context=attachments,
+            team_accounts=team_accounts,
         )
         raw_out, model_used, provider_used = self._invoke_model_for_draft(
             prompt,
@@ -2104,67 +2585,88 @@ class MailAssistantService:
 
         draft_id = str(existing_draft["id"]) if existing_draft else f"draft_{uuid.uuid4().hex[:16]}"
         now = _now_iso()
+        race_skip_reason: Optional[str] = None
 
         with self.catalog.atomic("mail_save_draft"):
-            if existing_draft:
+            if not force:
+                dup_holder = self._has_other_account_handled_message(
+                    str(account_id),
+                    str(incoming.get("message_id_header") or ""),
+                )
+                if dup_holder:
+                    race_skip_reason = f"Bu ileti için {dup_holder} hesabında zaten taslak veya yanıt oluşturuldu."
+                    self.catalog._conn.execute(
+                        "UPDATE email_messages SET triage_status = 'skipped_colleague_handled', triage_reason = ?, needs_reply = 0 WHERE id = ?",
+                        (race_skip_reason, int(message_id)),
+                    )
+            if race_skip_reason is None:
+                if existing_draft:
+                    self.catalog._conn.execute(
+                        """
+                        UPDATE email_drafts
+                        SET recipient_email = ?, subject = ?, body_text = ?, reasoning = ?,
+                            confidence = ?, urgency = ?, sources_json = ?, model_used = ?,
+                            provider_used = ?, status = 'pending_approval', error_message = NULL,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            target_recipient,
+                            decision["subject"],
+                            decision["reply_body"],
+                            decision["reason"],
+                            float(decision["confidence"]),
+                            decision["urgency"],
+                            json.dumps(sources_payload, ensure_ascii=False),
+                            model_used,
+                            provider_used,
+                            now,
+                            draft_id,
+                        ),
+                    )
+                else:
+                    self.catalog._conn.execute(
+                        """
+                        INSERT INTO email_drafts (
+                            id, account_id, owner_user_id, source_message_id, recipient_email,
+                            cc_emails_json, subject, body_text, reasoning, confidence, urgency,
+                            sources_json, model_used, provider_used, status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?)
+                        """,
+                        (
+                            draft_id,
+                            account_id,
+                            str(account["owner_user_id"]),
+                            int(message_id),
+                            target_recipient,
+                            decision["subject"],
+                            decision["reply_body"],
+                            decision["reason"],
+                            float(decision["confidence"]),
+                            decision["urgency"],
+                            json.dumps(sources_payload, ensure_ascii=False),
+                            model_used,
+                            provider_used,
+                            now,
+                            now,
+                        ),
+                    )
                 self.catalog._conn.execute(
                     """
-                    UPDATE email_drafts
-                    SET recipient_email = ?, subject = ?, body_text = ?, reasoning = ?,
-                        confidence = ?, urgency = ?, sources_json = ?, model_used = ?,
-                        provider_used = ?, status = 'pending_approval', error_message = NULL,
-                        updated_at = ?
+                    UPDATE email_messages
+                    SET needs_reply = 1, triage_status = 'draft_created', triage_reason = ?
                     WHERE id = ?
                     """,
-                    (
-                        target_recipient,
-                        decision["subject"],
-                        decision["reply_body"],
-                        decision["reason"],
-                        float(decision["confidence"]),
-                        decision["urgency"],
-                        json.dumps(sources_payload, ensure_ascii=False),
-                        model_used,
-                        provider_used,
-                        now,
-                        draft_id,
-                    ),
+                    (decision["reason"], int(message_id)),
                 )
-            else:
-                self.catalog._conn.execute(
-                    """
-                    INSERT INTO email_drafts (
-                        id, account_id, owner_user_id, source_message_id, recipient_email,
-                        cc_emails_json, subject, body_text, reasoning, confidence, urgency,
-                        sources_json, model_used, provider_used, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?)
-                    """,
-                    (
-                        draft_id,
-                        account_id,
-                        str(owner_user_id),
-                        int(message_id),
-                        target_recipient,
-                        decision["subject"],
-                        decision["reply_body"],
-                        decision["reason"],
-                        float(decision["confidence"]),
-                        decision["urgency"],
-                        json.dumps(sources_payload, ensure_ascii=False),
-                        model_used,
-                        provider_used,
-                        now,
-                        now,
-                    ),
-                )
-            self.catalog._conn.execute(
-                """
-                UPDATE email_messages
-                SET needs_reply = 1, triage_status = 'draft_created', triage_reason = ?
-                WHERE id = ?
-                """,
-                (decision["reason"], int(message_id)),
-            )
+
+        if race_skip_reason is not None:
+            return {
+                "action": "skipped_colleague_handled",
+                "message_id": int(message_id),
+                "reason": race_skip_reason,
+                "draft": None,
+            }
 
         # Tam Yetki (auto_reply) kontrolü — yalnızca gerçek model çıktısı ve güvenli güven skoruyla otomatik gönder
         should_auto_send = (
@@ -2213,7 +2715,7 @@ class MailAssistantService:
         rows = self.catalog._conn.execute(
             """
             SELECT id, is_noreply FROM email_messages
-            WHERE account_id = ? AND owner_user_id = ?
+            WHERE account_id = ?
               AND folder_role = 'inbox'
               AND is_replied = 0
               AND (
@@ -2223,7 +2725,7 @@ class MailAssistantService:
             ORDER BY CASE WHEN triage_status = 'queued_for_approval' THEN 0 ELSE 1 END, sent_at_ts DESC
             LIMIT ?
             """,
-            (account_id, str(owner_user_id), cutoff_ts, max(1, int(max_messages))),
+            (account_id, cutoff_ts, max(1, int(max_messages))),
         ).fetchall()
 
         counts = {"checked": 0, "draft_created": 0, "auto_sent": 0, "skipped": 0, "waiting_review": 0, "errors": 0}
@@ -2274,7 +2776,7 @@ class MailAssistantService:
             SELECT m.sender_name, m.sender_email, m.subject AS orig_subject,
                    m.snippet AS orig_snippet, m.body_text AS orig_body, m.sent_at AS orig_sent_at,
                    a.email_address AS account_email, a.display_name AS account_display_name,
-                   a.automation_mode
+                   a.automation_mode, a.is_shared AS account_is_shared
             FROM email_messages m
             JOIN email_accounts a ON a.id = m.account_id
             WHERE m.id = ?
@@ -2287,6 +2789,7 @@ class MailAssistantService:
             "account_id": str(row["account_id"]),
             "account_email": str(source_mail.get("account_email") or ""),
             "account_display_name": str(source_mail.get("account_display_name") or ""),
+            "account_is_shared": bool(source_mail.get("account_is_shared")),
             "automation_mode": str(source_mail.get("automation_mode") or "draft_approval"),
             "source_message_id": int(row["source_message_id"]),
             "recipient_email": str(row["recipient_email"]),
@@ -2317,11 +2820,12 @@ class MailAssistantService:
 
     def get_draft(self, draft_id: str, owner_user_id: str) -> dict[str, Any]:
         row = self.catalog._conn.execute(
-            "SELECT * FROM email_drafts WHERE id = ? AND owner_user_id = ?",
-            (str(draft_id), str(owner_user_id)),
+            "SELECT * FROM email_drafts WHERE id = ?",
+            (str(draft_id),),
         ).fetchone()
         if not row:
             raise LookupError("E-posta taslağı bulunamadı.")
+        self._get_account_row(str(row["account_id"]), owner_user_id)
         return self._hydrate_draft_row(dict(row))
 
     def list_drafts(
@@ -2332,14 +2836,17 @@ class MailAssistantService:
         account_id: Optional[str] = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM email_drafts WHERE owner_user_id = ?"
-        params: list[Any] = [str(owner_user_id)]
+        acc_ids = self._accessible_account_ids(owner_user_id)
+        if account_id:
+            acc_ids = [str(account_id)] if str(account_id) in acc_ids else []
+        if not acc_ids:
+            return []
+        acc_ph = ",".join("?" for _ in acc_ids)
+        sql = f"SELECT * FROM email_drafts WHERE account_id IN ({acc_ph})"
+        params: list[Any] = [*acc_ids]
         if status and status != "all":
             sql += " AND status = ?"
             params.append(str(status))
-        if account_id:
-            sql += " AND account_id = ?"
-            params.append(str(account_id))
         sql += " ORDER BY updated_at DESC LIMIT ?"
         params.append(max(1, min(500, int(limit))))
         rows = self.catalog._conn.execute(sql, tuple(params)).fetchall()
@@ -2383,7 +2890,7 @@ class MailAssistantService:
                     status = 'pending_approval',
                     error_message = NULL,
                     updated_at = ?
-                WHERE id = ? AND owner_user_id = ?
+                WHERE id = ?
                 """,
                 (
                     new_recip,
@@ -2392,7 +2899,6 @@ class MailAssistantService:
                     new_body,
                     _now_iso(),
                     str(draft_id),
-                    str(owner_user_id),
                 ),
             )
         return self.get_draft(draft_id, owner_user_id)
@@ -2485,17 +2991,17 @@ class MailAssistantService:
                 """
                 UPDATE email_drafts
                 SET status = ?, error_message = NULL, sent_message_id = ?, sent_at = ?, updated_at = ?
-                WHERE id = ? AND owner_user_id = ?
+                WHERE id = ?
                 """,
-                (new_draft_status, sent_mid_hdr, now, now, str(draft_id), str(owner_user_id)),
+                (new_draft_status, sent_mid_hdr, now, now, str(draft_id)),
             )
             self.catalog._conn.execute(
                 """
                 UPDATE email_messages
                 SET is_replied = 1, triage_status = ?
-                WHERE id = ? AND owner_user_id = ?
+                WHERE id = ?
                 """,
-                (new_msg_status, int(draft["source_message_id"]), str(owner_user_id)),
+                (new_msg_status, int(draft["source_message_id"])),
             )
             cur = self.catalog._conn.execute(
                 """
@@ -2510,7 +3016,7 @@ class MailAssistantService:
                 """,
                 (
                     account["id"],
-                    str(owner_user_id),
+                    str(account["owner_user_id"]),
                     ext_sent_uid,
                     sent_mid_hdr,
                     str(src_msg.get("message_id_header") or ""),
@@ -2548,8 +3054,8 @@ class MailAssistantService:
         draft = self.get_draft(draft_id, owner_user_id)
         with self.catalog.atomic("mail_reject_delete_draft"):
             self.catalog._conn.execute(
-                "DELETE FROM email_drafts WHERE id = ? AND owner_user_id = ?",
-                (str(draft_id), str(owner_user_id)),
+                "DELETE FROM email_drafts WHERE id = ?",
+                (str(draft_id),),
             )
             self.catalog._conn.execute(
                 """
@@ -2557,9 +3063,9 @@ class MailAssistantService:
                 SET needs_reply = 0,
                     triage_status = CASE WHEN is_replied = 1 THEN triage_status ELSE 'ignored' END,
                     triage_reason = 'Taslak kullanıcı tarafından reddedildi ve silindi.'
-                WHERE id = ? AND owner_user_id = ?
+                WHERE id = ?
                 """,
-                (int(draft["source_message_id"]), str(owner_user_id)),
+                (int(draft["source_message_id"]),),
             )
         return {"deleted": True, "draft_id": str(draft_id), "source_message_id": int(draft["source_message_id"])}
 
@@ -2571,8 +3077,15 @@ class MailAssistantService:
         folder_role: Optional[str] = None,
         limit: int = 80,
     ) -> list[dict[str, Any]]:
-        sql = """
+        acc_ids = self._accessible_account_ids(owner_user_id)
+        if account_id:
+            acc_ids = [str(account_id)] if str(account_id) in acc_ids else []
+        if not acc_ids:
+            return []
+        acc_ph = ",".join("?" for _ in acc_ids)
+        sql = f"""
             SELECT m.id, m.account_id, a.email_address AS account_email,
+                   a.is_shared AS account_is_shared,
                    m.folder_role, m.folder_name, m.sender_name, m.sender_email,
                    m.recipient_emails_json, m.cc_emails_json, m.subject, m.snippet,
                    m.body_text, m.sent_at, m.sent_at_ts, m.is_noreply, m.is_read,
@@ -2580,12 +3093,9 @@ class MailAssistantService:
                    m.vector_synced, m.thread_key
             FROM email_messages m
             JOIN email_accounts a ON a.id = m.account_id
-            WHERE m.owner_user_id = ?
+            WHERE m.account_id IN ({acc_ph})
         """
-        params: list[Any] = [str(owner_user_id)]
-        if account_id:
-            sql += " AND m.account_id = ?"
-            params.append(str(account_id))
+        params: list[Any] = [*acc_ids]
         if folder_role and folder_role != "all":
             sql += " AND m.folder_role = ?"
             params.append(str(folder_role))
@@ -2603,6 +3113,7 @@ class MailAssistantService:
                 d["cc_emails"] = json.loads(d.pop("cc_emails_json") or "[]")
             except Exception:
                 d["cc_emails"] = []
+            d["account_is_shared"] = bool(d.get("account_is_shared"))
             d["is_noreply"] = bool(d.get("is_noreply"))
             d["is_read"] = bool(d.get("is_read"))
             d["is_replied"] = bool(d.get("is_replied"))
@@ -2712,26 +3223,31 @@ class MailAssistantService:
                 "id": str(a["id"]),
                 "email_address": str(a.get("email_address") or ""),
                 "display_name": str(a.get("display_name") or ""),
+                "is_shared": bool(a.get("is_shared")),
                 "enabled": bool(a.get("enabled")),
                 "last_sync_at": a.get("last_sync_at"),
             }
             for a in scoped_accounts
         ]
 
-        sql = """
-            SELECT
-                COUNT(*) AS total_messages,
-                SUM(CASE WHEN folder_role = 'inbox' THEN 1 ELSE 0 END) AS inbox_messages
-            FROM email_messages
-            WHERE owner_user_id = ?
-        """
-        params: list[Any] = [clean_owner]
-        if account_id:
-            sql += " AND account_id = ?"
-            params.append(str(account_id).strip())
-        row = self.catalog._conn.execute(sql, tuple(params)).fetchone()
-        total_msgs = int((row["total_messages"] if row else 0) or 0)
-        inbox_msgs = int((row["inbox_messages"] if row else 0) or 0)
+        scoped_ids = [str(a["id"]) for a in minimal_accounts]
+        if scoped_ids:
+            acc_ph = ",".join("?" for _ in scoped_ids)
+            row = self.catalog._conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total_messages,
+                    SUM(CASE WHEN folder_role = 'inbox' THEN 1 ELSE 0 END) AS inbox_messages
+                FROM email_messages
+                WHERE account_id IN ({acc_ph})
+                """,
+                tuple(scoped_ids),
+            ).fetchone()
+            total_msgs = int((row["total_messages"] if row else 0) or 0)
+            inbox_msgs = int((row["inbox_messages"] if row else 0) or 0)
+        else:
+            total_msgs = 0
+            inbox_msgs = 0
         has_accounts = bool(minimal_accounts)
         has_synced = any(bool(a.get("last_sync_at")) for a in minimal_accounts) or total_msgs > 0
 
@@ -2766,7 +3282,8 @@ class MailAssistantService:
             "E-postalar, harici ulaşma zamanı (INTERNALDATE) yerine senkronize kayıtlar "
             "arasındaki ileti tarihine (sent_at) göre yeniden eskiye sıralanmıştır."
         )
-        if status_info["status"] != "ok":
+        scoped_ids = [str(a["id"]) for a in status_info.get("accounts") or []]
+        if status_info["status"] != "ok" or not scoped_ids:
             return {
                 **status_info,
                 "items": [],
@@ -2775,20 +3292,18 @@ class MailAssistantService:
             }
 
         eff_limit = max(1, min(20, int(limit or 5)))
-        sql = """
+        acc_ph = ",".join("?" for _ in scoped_ids)
+        sql = f"""
             SELECT m.id, m.account_id, a.email_address AS account_email,
+                   a.is_shared AS account_is_shared,
                    m.folder_role, m.sender_name, m.sender_email, m.subject,
                    m.snippet, m.body_text, m.sent_at, m.sent_at_ts, m.is_read
             FROM email_messages m
             JOIN email_accounts a ON a.id = m.account_id
-            WHERE m.owner_user_id = ? AND m.folder_role = 'inbox'
+            WHERE m.account_id IN ({acc_ph}) AND m.folder_role = 'inbox'
+            ORDER BY m.sent_at_ts DESC, m.id DESC LIMIT ?
         """
-        params: list[Any] = [str(owner_user_id).strip()]
-        if account_id:
-            sql += " AND m.account_id = ?"
-            params.append(str(account_id).strip())
-        sql += " ORDER BY m.sent_at_ts DESC, m.id DESC LIMIT ?"
-        params.append(eff_limit)
+        params: list[Any] = [*scoped_ids, eff_limit]
 
         rows = self.catalog._conn.execute(sql, tuple(params)).fetchall()
         sec_policy = getattr(self.engine, "security_policy", None) or SecurityPolicy()
@@ -2807,6 +3322,7 @@ class MailAssistantService:
                     "id": int(r["id"]),
                     "account_id": str(r["account_id"]),
                     "account_email": str(r["account_email"] or ""),
+                    "account_is_shared": bool(r["account_is_shared"]),
                     "folder_role": "inbox",
                     "sender_name": str(r["sender_name"] or "").strip(),
                     "sender_email": str(r["sender_email"] or "").strip(),
@@ -2844,7 +3360,8 @@ class MailAssistantService:
             owner_user_id,
             account_id=account_id,
         )
-        if status_info["status"] != "ok":
+        scoped_ids = [str(a["id"]) for a in status_info.get("accounts") or []]
+        if status_info["status"] != "ok" or not scoped_ids:
             return {
                 **status_info,
                 "items": [],
@@ -2863,18 +3380,17 @@ class MailAssistantService:
         if norm_role not in {"inbox", "sent"}:
             norm_role = ""
 
-        sql = """
+        acc_ph = ",".join("?" for _ in scoped_ids)
+        sql = f"""
             SELECT m.id, m.account_id, a.email_address AS account_email,
+                   a.is_shared AS account_is_shared,
                    m.folder_role, m.sender_name, m.sender_email, m.recipient_emails_json,
                    m.subject, m.snippet, m.body_text, m.sent_at, m.sent_at_ts, m.is_read
             FROM email_messages m
             JOIN email_accounts a ON a.id = m.account_id
-            WHERE m.owner_user_id = ?
+            WHERE m.account_id IN ({acc_ph})
         """
-        params: list[Any] = [clean_owner]
-        if account_id:
-            sql += " AND m.account_id = ?"
-            params.append(str(account_id).strip())
+        params: list[Any] = [*scoped_ids]
         if norm_role:
             sql += " AND m.folder_role = ?"
             params.append(norm_role)
@@ -2974,6 +3490,7 @@ class MailAssistantService:
                 "id": mid,
                 "account_id": str(d["account_id"]),
                 "account_email": str(d.get("account_email") or ""),
+                "account_is_shared": bool(d.get("account_is_shared")),
                 "folder_role": str(d.get("folder_role") or "inbox"),
                 "sender_name": str(d.get("sender_name") or "").strip(),
                 "sender_email": str(d.get("sender_email") or "").strip(),

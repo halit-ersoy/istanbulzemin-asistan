@@ -37,25 +37,33 @@ class MailViewModel:
         *,
         account_id: Optional[str] = None,
         apply_to_accounts: bool = True,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         return self.service.set_draft_model_preference(
             owner_user_id,
             draft_model,
             account_id=account_id,
             apply_to_accounts=apply_to_accounts,
+            is_admin=is_admin,
         )
 
     def list_accounts(self, owner_user_id: str) -> list[dict[str, Any]]:
         return self.service.list_accounts(owner_user_id)
 
-    def save_account(self, owner_user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        acc = self.service.save_account(owner_user_id, payload)
+    def save_account(
+        self,
+        owner_user_id: str,
+        payload: dict[str, Any],
+        *,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        acc = self.service.save_account(owner_user_id, payload, is_admin=is_admin)
         if acc.get("enabled") and not os.getenv("PYTEST_CURRENT_TEST") and not self._closed:
             self.start_worker()
         return acc
 
-    def delete_account(self, account_id: str, owner_user_id: str) -> bool:
-        return self.service.delete_account(account_id, owner_user_id)
+    def delete_account(self, account_id: str, owner_user_id: str, *, is_admin: bool = False) -> bool:
+        return self.service.delete_account(account_id, owner_user_id, is_admin=is_admin)
 
     def test_account_connection(self, account_id: str, owner_user_id: str) -> dict[str, Any]:
         return self.service.test_account_connection(account_id, owner_user_id)
@@ -91,6 +99,7 @@ class MailViewModel:
         client_secret: Optional[str] = None,
         login_hint: str = "",
         draft_model: Optional[str] = None,
+        is_shared: bool = False,
     ) -> dict[str, Any]:
         return self.service.start_google_oauth_flow(
             owner_user_id,
@@ -102,6 +111,7 @@ class MailViewModel:
             client_secret=client_secret,
             login_hint=login_hint,
             draft_model=draft_model,
+            is_shared=is_shared,
         )
 
     def complete_google_oauth_callback(
@@ -304,7 +314,7 @@ class MailViewModel:
             return 0
         try:
             rows = self.engine.catalog._conn.execute(
-                "SELECT id, owner_user_id, poll_interval_sec, last_sync_at FROM email_accounts WHERE enabled = 1"
+                "SELECT id, owner_user_id, poll_interval_sec, last_sync_at FROM email_accounts WHERE enabled = 1 ORDER BY is_shared ASC, last_sync_at ASC"
             ).fetchall()
         except Exception:
             return 0

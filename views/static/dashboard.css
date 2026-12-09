@@ -7472,3 +7472,15 @@ body[data-theme="obsidian"] .studio-controls .composer-mic-btn.is-recording {
     font-size: 9px;
   }
 }
+
+.mail-shared-check {
+  margin-top: 8px;
+}
+
+.mail-shared-checks {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
