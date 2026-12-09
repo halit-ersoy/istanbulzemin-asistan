@@ -1007,3 +1007,34 @@ def test_person_research_partial_then_independent_clock_completes(tmp_path: Path
         assert done_payload.get("executed_scripts") == []
     finally:
         main_vm.close()
+
+
+def test_assistant_identity_answer_prepares_only_session_context(monkeypatch):
+    vm = MainViewModel(engine=EngineModel(security_policy=SecurityPolicy()))
+    try:
+        def fake_model(prompt, **kwargs):
+            assert "arşivdeki bir bilgiye ihtiyaç duyup duymadığına sen karar ver" in prompt
+            yield {"type": "token", "delta": "Ben İstanbulzemin Asistanıyım."}
+
+        model = MagicMock(side_effect=fake_model)
+        catalog_scan = MagicMock(side_effect=AssertionError("Catalog read before model tool choice"))
+        monkeypatch.setattr(vm.engine.provider, "stream_gemini_api", model)
+        monkeypatch.setattr(vm.engine.catalog, "get_all_documents", catalog_scan)
+        client = TestClient(create_app(vm, enforce_auth=False))
+        for question in ("Sen kimsin?", "Görev tanımını yaz. Ne işe yarıyorsun?"):
+            response = client.post("/api/assistant/stream", json={
+                "question": question,
+                "session_id": "identity-routing-test",
+                "prefer_cloud": True,
+                "allow_archive_search": True,
+                "allow_web_search": False,
+            })
+            assert response.status_code == 200
+            events = [json.loads(line) for line in response.text.splitlines()]
+            assert events[-1]["type"] == "done", events
+            assert "İstanbulzemin Asistanıyım" in events[-1]["payload"]["answer_text"]
+            assert not events[-1]["payload"].get("citations")
+        assert model.call_count == 2
+        catalog_scan.assert_not_called()
+    finally:
+        vm.close()

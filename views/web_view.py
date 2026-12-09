@@ -1891,7 +1891,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.get("/api/live/progress/stream")
     @app.get("/api/archive/operations/stream")
-    async def stream_live_progress(
+    def stream_live_progress(
         request: Request,
         max_events: Optional[int] = None,
         doc_limit: int = 120,
@@ -2262,7 +2262,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         return _attach_anon_cookie(resp, request, new_anon)
 
     @app.post("/api/assistant/stream")
-    async def stream_general_assistant(req: AssistantRequest, request: Request) -> StreamingResponse:
+    def stream_general_assistant(req: AssistantRequest, request: Request) -> StreamingResponse:
         if not req.question.strip() and not req.attachment_ids:
             raise HTTPException(
                 status_code=422,

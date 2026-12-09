@@ -865,6 +865,7 @@ class ConversationContextService:
         current_query: str,
         prior_messages: Optional[Sequence[dict[str, Any]]] = None,
         explicit_filters: Optional[dict[str, Any]] = None,
+        resolve_archive_names: bool = True,
     ) -> PreparedConversationContext:
         raw_q = (current_query or "").strip()
         if not raw_q:
@@ -888,8 +889,8 @@ class ConversationContextService:
             if hasattr(self.catalog, "list_session_document_questions"):
                 session_db_questions = self.catalog.list_session_document_questions(session_id)
 
-        indexed_docs: Optional[list[dict[str, Any]]] = None
-        if self.catalog is not None:
+        indexed_docs: list[dict[str, Any]] = []
+        if self.catalog is not None and resolve_archive_names:
             indexed_docs = [
                 d for d in self.catalog.get_all_documents()
                 if d.get("is_indexed") == 1 and not d.get("is_deleted")

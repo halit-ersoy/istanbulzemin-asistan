@@ -643,7 +643,9 @@ class VectorStoreService:
                     vectors_config=models.VectorParams(
                         size=vector_dim,
                         distance=models.Distance.COSINE,
+                        on_disk=True if self.qdrant_url else None,
                     ),
+                    on_disk_payload=True if self.qdrant_url else None,
                 )
                 self.collection_name = target_name
                 self._invalidate_count_cache(clear_dim=True)

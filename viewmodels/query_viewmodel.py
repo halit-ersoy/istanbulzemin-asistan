@@ -336,6 +336,7 @@ class QueryViewModel:
             session_id=sid,
             current_query=question,
             prior_messages=prior_context_msgs,
+            resolve_archive_names=mode not in {"assistant", "assistant_cloud"},
         )
         clean_att_meta = [dict(a) for a in (attachments or []) if isinstance(a, dict)]
         if clean_att_meta:
@@ -1737,5 +1738,3 @@ class QueryViewModel:
                     lock.release()
 
         return _tracked()
-
-
