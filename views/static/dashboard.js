@@ -4261,6 +4261,21 @@ function startNewChat({focus=true}={}){
   const secs=totalSec%60;
   return secs?`${mins} dk ${secs} sn`:`${mins} dk`;
  }
+ const activityToolIcons=new Map([
+  ['run_python','m5 7 5 5-5 5m8 0h6'],
+  ['search_archive','M3 5h12v4H3zM4 9v10h6m-3-7h4M19 15a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm-1 2 3 3'],
+  ['review_archive_scope','M3 5h18v4H3zM5 9v11h14V9m-10 6 2 2 4-4'],
+  ['find_archive_documents','M3 19V5h6l2 3h10v11z'],
+  ['read_archive_document','M6 3h8l4 4v14H6zM14 3v5h4m-9 4h6m-6 4h6'],
+  ['search_archive_tables','M3 5h18v14H3zm0 5h18m-18 4h18M9 5v14m6-14v14'],
+  ['calculate_archive_table','M6 3h12v18H6zm3 5h6m-6 4h1m4 0h1m-6 4h1m4 0h1'],
+  ['web_search','M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM3 12h18m-9-9c-5 5-5 13 0 18 5-5 5-13 0-18z'],
+  ['list_inbox_emails','M3 14 6 5h12l3 9v5H3zm0 0h5l2 2h4l2-2h5'],
+  ['search_emails','M13 18H3V6h18v5M3 7l9 6 9-6m-2 10a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm-1 2 3 3'],
+  ['get_current_time','M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zm-9-5v5l3 2'],
+  ['recall_session_history','M3 5v5h5m-5 0a9 9 0 1 1 1 7m8-10v5l3 2'],
+  ['edit_session_draft','M11 5H5v14h14v-6m-9 2 1-4 7-7 3 3-7 7z']
+ ]);
  function buildActivityItemEl(item){
   const kind=String(item&&item.kind||'action');
   const txt=String(item&&item.text||'').trim();
@@ -4274,10 +4289,8 @@ function startNewChat({focus=true}={}){
   const chip=document.createElement('div');
   chip.className='activity-action-chip';
   if(item&&item.status)chip.dataset.status=String(item.status);
-  const icon=document.createElement('span');
-  icon.className='activity-term-icon';
-  icon.setAttribute('aria-hidden','true');
-  icon.textContent='>_';
+  const icon=createSvgIcon(activityToolIcons.get(item.tool)||'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01','0 0 24 24',16);
+  icon.classList.add('activity-action-icon');
   const label=document.createElement('span');
   label.className='activity-action-text';
   label.textContent=txt;

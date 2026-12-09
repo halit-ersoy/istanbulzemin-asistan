@@ -293,14 +293,15 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
                             hasStatusBar: Boolean(live && live.querySelector('.stream-status')),
                             notes: Array.from(live.querySelectorAll('.activity-note')).map(x => x.textContent.trim()),
                             chips: Array.from(live.querySelectorAll('.activity-action-chip .activity-action-text')).map(x => x.textContent.trim()),
-                            icons: Array.from(live.querySelectorAll('.activity-action-chip .activity-term-icon')).map(x => x.textContent.trim()),
+                            icons: Array.from(live.querySelectorAll('svg.activity-action-icon[aria-hidden="true"] path'),
+                                path => path.getAttribute('d')),
                         };
                     })()"""
                 )
                 assert live_check["isOpen"] is True
                 assert live_check["hasStatusBar"] is True
                 assert any("Beykoz 1459-50" in n for n in live_check["notes"])
-                assert any(i == ">_" for i in live_check["icons"])
+                assert live_check["icons"]
 
                 assert browser.wait_for(
                     "Boolean(document.querySelector('.assistant-activity.is-done')) && !document.querySelector('.stream-status')",
@@ -315,6 +316,7 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
                             summary: det.querySelector('.activity-summary-label')?.textContent?.trim() || '',
                             notes: Array.from(det.querySelectorAll('.activity-note')).map(x => x.textContent.trim()),
                             chips: Array.from(det.querySelectorAll('.activity-action-chip .activity-action-text')).map(x => x.textContent.trim()),
+                            icons: Array.from(det.querySelectorAll('svg.activity-action-icon path'), path => path.getAttribute('d')),
                             answer: document.querySelector('.chat-turn.assistant .answer-content')?.innerText || '',
                         };
                     })()"""
@@ -324,6 +326,8 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
                 assert "2 işlem" in done_check["summary"]
                 assert len(done_check["notes"]) == 2
                 assert len(done_check["chips"]) == 2
+                assert len(set(done_check["icons"])) == 2
+                assert done_check["icons"][:len(live_check["icons"])] == live_check["icons"]
                 assert "radye temel" in done_check["answer"].lower()
 
                 # Sayfa yenileme sonrası SQLite geçmişinden de aynı açılır-kapanır çalışma özeti yüklenmeli
@@ -332,6 +336,10 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
                     "Boolean(document.querySelector('.assistant-activity.is-done .activity-action-chip'))",
                     timeout=8.0,
                 ), "Sayfa yenileme sonrası çalışma akışı geçmişi yüklenmedi"
+                assert browser.eval_js(
+                    "Array.from(document.querySelectorAll('.assistant-activity.is-done svg.activity-action-icon path'), "
+                    "path => path.getAttribute('d'))"
+                ) == done_check["icons"]
                 assert browser.exceptions == []
     finally:
         vm.close()

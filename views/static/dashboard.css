@@ -7388,23 +7388,9 @@ body[data-theme="obsidian"] .studio-controls .composer-mic-btn.is-recording {
 .activity-action-chip[data-status="error"] {
   color: #e88e8e;
 }
-.activity-term-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.activity-action-icon {
   flex: none;
-  min-width: 22px;
-  height: 18px;
-  padding: 0 4px;
-  margin-top: 1px;
-  border-radius: 5px;
-  border: 1px solid rgba(160, 168, 190, 0.28);
-  background: rgba(255, 255, 255, 0.03);
-  color: #9ba2b4;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
+  margin-top: 2px;
 }
 .activity-action-text {
   word-break: break-word;
