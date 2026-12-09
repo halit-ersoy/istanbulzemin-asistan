@@ -2903,12 +2903,12 @@ function renderSources(sources){$('studio-sources').hidden=!sources.length;$('so
   if(pendingError)throw pendingError;
  }
  function buildPdfBanner(fileObj){
-  const box=document.createElement('div');box.className='pdf-banner';
-  const msg=document.createElement('span');
+  const line=document.createElement('p');line.className='pdf-banner';
   const fname=fileObj.file_name||'dosya';
-  msg.textContent=fileObj.desktop_path?`Dosya hazır ve masaüstüne kaydedildi: ${fileObj.desktop_path}`:`Dosya hazırlandı: ${fname}`;
-  const link=document.createElement('a');link.href=fileObj.download_url;link.download=fname;link.textContent=`${fname} İndir ↓`;
-  box.append(msg,link);return box;
+  const link=document.createElement('a');link.className='inline-export-link';link.href=fileObj.download_url;link.download=fname;link.textContent=fname;
+  const description=fileObj.desktop_path?` masaüstüne kaydedildi (${fileObj.desktop_path}).`:' hazır.';
+  line.append(link,description);
+  return line;
  }
  function makeIdempotencyKey(){
   if(typeof crypto!=='undefined'&&crypto.randomUUID)return crypto.randomUUID();
@@ -4454,7 +4454,13 @@ function startNewChat({focus=true}={}){
 
  // 1. Kısa Cevap / Ana Yanıt
  const shortSec=document.createElement('section');shortSec.className='answer-section answer-section-primary';
- shortSec.append(renderAnswer((normStatus==='failed'?userFacingIssue(answer):answer)||'Yanıt içeriği boş.',Array.isArray(sources)?sources:[],verifiedExports));
+ const answerContent=renderAnswer((normStatus==='failed'?userFacingIssue(answer):answer)||'Yanıt içeriği boş.',Array.isArray(sources)?sources:[],verifiedExports);
+ const inlineLinkedUrls=new Set(
+  Array.from(answerContent.querySelectorAll('a.inline-export-link[href]')).map(a=>a.getAttribute('href'))
+ );
+ const remainingExports=verifiedExports.filter(f=>!inlineLinkedUrls.has(f.download_url));
+ remainingExports.forEach(f=>answerContent.append(buildPdfBanner(f)));
+ shortSec.append(answerContent);
  frag.append(shortSec);
 
  // 1b. Etkileşimli Soru Kartları (HER ZAMAN Kanıtlar bölümünün üstünde; yüklenemezse açık kurtarma kartı!)
@@ -4573,13 +4579,8 @@ function startNewChat({focus=true}={}){
   }
  }
 
- // 5. İşlemler (Konuşma içinde bağlantısı verilmeyen doğrulanmış çıktılar için yedek banner)
- const pdfHolder=document.createElement('div');
- const inlineLinkedUrls=new Set(
-  Array.from(shortSec.querySelectorAll('a.inline-export-link[href]')).map(a=>a.getAttribute('href')||'')
- );
- const remainingExports=verifiedExports.filter(f=>!inlineLinkedUrls.has(f.download_url));
- remainingExports.forEach(f=>pdfHolder.append(buildPdfBanner(f)));
+ // 5. İşlemler
+ const pdfHolder=document.createElement('div');pdfHolder.className='answer-content';
  frag.append(pdfHolder);
 
  if(answer){
