@@ -54,6 +54,7 @@ from services.document_structure_service import DocumentStructureService
 from services.query_planner_service import QueryPlannerService
 from services.relation_service import RelationService
 from services.research_service import ResearchService
+from services.retrieval_ranking import document_reference_boosts
 from services.retrieval_service import MultiLevelSearchResult, RetrievalService
 from services.vector_store_service import VectorStoreService, sync_catalog_vectors
 from workers.indexing_worker import IndexingWorker
@@ -797,11 +798,15 @@ class EngineModel:
         }
         max_doc_matched = max((len(toks) for toks in doc_q_matches.values()), default=0)
         doc_best_rrf: dict[int, float] = {}
+        document_excerpts: dict[int, tuple[str, list[str]]] = {}
         for cid, hit in merged.items():
+            _, excerpts = document_excerpts.setdefault(hit.doc_id, (hit.file_name, []))
+            excerpts.append(hit.snippet)
             s10 = rrf_scores[cid] * 10.0
             if s10 > doc_best_rrf.get(hit.doc_id, 0.0):
                 doc_best_rrf[hit.doc_id] = s10
 
+        reference_boosts = document_reference_boosts(query, document_excerpts)
         base_scores: dict[int, float] = {}
         for cid, hit in merged.items():
             s10 = rrf_scores[cid] * 10.0
@@ -815,7 +820,7 @@ class EngineModel:
                 d_cnt = len(doc_q_matches.get(hit.doc_id, set()))
                 if d_cnt < len(q_token_set):
                     s10 = s10 * (0.35 + 0.35 * (d_cnt / len(q_token_set)))
-            base_scores[cid] = s10
+            base_scores[cid] = s10 + 10.0 * reference_boosts.get(hit.doc_id, 0.0)
 
         selected: list[SearchHit] = []
         remaining = set(merged.keys())

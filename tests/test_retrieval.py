@@ -31,11 +31,12 @@ from models.schemas import (
     FileCategory,
     FileHealthStatus,
     FileInventoryRecord,
+    SearchHit,
     SectionProfileCard,
     SecurityPolicy,
     StructuralElementType,
 )
-from services.retrieval_service import RetrievalService
+from services.retrieval_service import MultiLevelSearchResult, RetrievalService
 from viewmodels.main_viewmodel import MainViewModel
 from views.web_view import create_app
 
@@ -393,6 +394,44 @@ def test_faz4_06_exact_project_code_prioritized(test_env):
     assert len(results) > 0
     top = results[0]
     assert top.doc_id == test_env["doc2_id"]
+
+
+@pytest.mark.parametrize(("query", "similar_name", "target_name", "similar_text", "target_text"), [
+    ("(Mart Denetim Raporu.pdf) içinde bulgu nedir?", "Denetim Raporu.pdf", "Mart Denetim Raporu.pdf", "bulgu", "bulgu"),
+    ("(Denetim Raporu.pdf) içinde bulgu nedir?", "Denetim Raporu.xlsx", "Denetim Raporu.pdf", "bulgu", "bulgu"),
+    ("Şantiye Raporu.pdf içindeki bulgu", "Şantiye Raporu.xlsx", "S\u0327antiye Raporu.pdf", "bulgu", "bulgu"),
+    ("20/06/2022 tarihli form", "Form 21.06.22.pdf", "Form 20.06.22.pdf", "form", "form"),
+    ("20/06/2022 tarihli form", "Form_2022-06-21.pdf", "Form_2022-06-20.pdf", "form", "form"),
+    ("FGH2022000335643 numaralı fatura", "Fatura B.pdf", "Fatura A.pdf", "FGH20220003356434", "FGH2022000335643"),
+    ("ABK-2024-123 kodlu proje", "Rapor ABK-2024-1234.pdf", "Rapor ABK_2024_123.pdf", "rapor", "rapor"),
+    ("4. döneminde verilen beyanname", "Beyan 2.Dönem.pdf", "Beyan 4.Dönem.pdf", "beyan", "beyan"),
+])
+def test_explicit_document_references_break_close_rankings(query, similar_name, target_name, similar_text, target_text):
+    service = RetrievalService(catalog=None, ollama=None)
+    similar = MultiLevelSearchResult(3, 1, 0, similar_name, similar_text, '', similar_name)
+    target = MultiLevelSearchResult(3, 2, 0, target_name, target_text, '', target_name)
+    target_second_chunk = MultiLevelSearchResult(3, 2, 0, target_name, 'İkinci kesit', '', target_name)
+    items = {'similar': similar, 'target': target, 'target_second': target_second_chunk}
+    scores = {'similar': 0.0246, 'target': 0.0242, 'target_second': 0.0240}
+
+    results = service._rank_multi_level_candidates(query, scores, items, top_k=3, max_per_document=1)
+
+    assert [hit.doc_id for hit in results] == [2, 1]
+    results = service._rank_multi_level_candidates('genel bilgi', scores, items, top_k=3, max_per_document=1)
+    assert [hit.doc_id for hit in results] == [1, 2]
+
+
+def test_chat_hybrid_search_prefers_requested_file(test_env, monkeypatch):
+    engine = test_env["engine"]
+    nearby = SearchHit(doc_id=1, file_path="", file_name="Denetim.pdf", chunk_id=1, chunk_index=0,
+                       score=1.0, search_source="fts5", snippet="Denetim raporu ve bulgular")
+    exact = SearchHit(doc_id=2, file_path="", file_name="Denetim.xlsx", chunk_id=2, chunk_index=0,
+                      score=0.9, search_source="fts5", snippet="Denetim raporu ve bulgular")
+    monkeypatch.setattr(engine.catalog, "search_fts5", lambda *args, **kwargs: [nearby, exact])
+    monkeypatch.setattr(engine, "search_vector", lambda *args, **kwargs: [nearby, exact])
+
+    assert engine.search_hybrid_rrf("Denetim raporu ve bulgular", top_k=1)[0].doc_id == 1
+    assert engine.search_hybrid_rrf("Denetim.xlsx içindeki bulgular", top_k=1)[0].doc_id == 2
 
 
 def test_faz4_07_turkish_normalization_and_case_insensitivity(test_env):

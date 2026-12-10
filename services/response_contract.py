@@ -33,7 +33,7 @@ def enrich_citations(
 
     doc_meta_cache: dict[int, dict[str, Any]] = {}
     ver_meta_cache: dict[int, dict[str, Any]] = {}
-    chunk_meta_cache: dict[tuple[int, int], dict[str, Any]] = {}
+    chunk_meta_cache: dict[tuple[int, Optional[int], int], dict[str, Any]] = {}
     cell_rows_cache: dict[tuple[int, int], list[dict[str, Any]]] = {}
 
     if catalog is not None and getattr(catalog, "_conn", None) is not None:
@@ -89,6 +89,7 @@ def enrich_citations(
                 if hasattr(catalog, "_searchable_version_sql")
                 else "c.version_id IN (SELECT id FROM document_versions WHERE is_active = 1)"
             )
+            explicit_chunk_versions = f" OR c.version_id IN ({','.join('?' for _ in explicit_vids)})" if explicit_vids else ""
             c_rows = conn.execute(
                 f"""
                 SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.version_id, c.section_id,
@@ -97,12 +98,12 @@ def enrich_citations(
                 JOIN documents d ON d.id = c.doc_id
                 WHERE c.doc_id IN ({placeholders})
                   AND d.is_deleted = 0
-                  AND {searchable_sql}
+                  AND ({searchable_sql}{explicit_chunk_versions})
                 """,
-                tuple(unique_dids),
+                (*unique_dids, *explicit_vids),
             ).fetchall()
             for r in c_rows:
-                chunk_meta_cache[(int(r["doc_id"]), int(r["chunk_index"]))] = {
+                chunk_meta_cache[(int(r["doc_id"]), r["version_id"], int(r["chunk_index"]))] = {
                     "chunk_id": int(r["chunk_id"]) if r["chunk_id"] is not None else None,
                     "version_id": int(r["version_id"]) if r["version_id"] is not None else None,
                     "section_id": r["section_id"],
@@ -163,7 +164,8 @@ def enrich_citations(
                 c_idx = item.get("chunk_index")
                 if c_idx is not None:
                     try:
-                        c_meta = chunk_meta_cache.get((did, int(c_idx)), {})
+                        lookup_vid = int(item["version_id"]) if item.get("version_id") is not None else None
+                        c_meta = chunk_meta_cache.get((did, lookup_vid, int(c_idx)), {})
                     except (TypeError, ValueError):
                         c_meta = {}
                     for k in ("chunk_id", "version_id", "section_id", "page_number", "char_start", "char_end"):
@@ -178,7 +180,7 @@ def enrich_citations(
 
                 fname_low = str(item.get("file_name") or d_meta.get("file_name") or "").lower()
                 is_excel = fname_low.endswith((".xlsx", ".xls", ".csv")) or bool(item.get("sheet_name") or item.get("cell_address"))
-                if is_excel and (not item.get("sheet_name") or not item.get("cell_address") or item.get("source_value") is None):
+                if is_excel and item.get("row_index") is None and (not item.get("sheet_name") or not item.get("cell_address") or item.get("source_value") is None):
                     cells_list = _load_cells(did, item.get("version_id"))
                     if cells_list:
                         want_sheet = str(item.get("sheet_name") or item.get("section_title") or "").strip().casefold()
@@ -192,22 +194,17 @@ def enrich_citations(
                                 ):
                                     matched_cell = cr
                                     break
-                        if matched_cell is None:
+                        if matched_cell is None and not want_cell and snip_txt:
+                            excerpt_matches = []
                             for cr in cells_list:
                                 sh = str(cr.get("sheet_name") or "")
                                 if want_sheet and want_sheet not in sh.casefold():
                                     continue
                                 val = str(cr.get("cached_value") if cr.get("cached_value") not in (None, "") else cr.get("raw_value") or "").strip()
                                 if val and len(val) >= 2 and val.casefold() in snip_txt and int(cr.get("row_index") or 0) > 0:
-                                    matched_cell = cr
-                                    break
-                        if matched_cell is None and want_sheet:
-                            for cr in cells_list:
-                                if want_sheet in str(cr.get("sheet_name") or "").casefold():
-                                    matched_cell = cr
-                                    break
-                        if matched_cell is None:
-                            matched_cell = next((cr for cr in cells_list if int(cr.get("row_index") or 0) > 0), cells_list[0])
+                                    excerpt_matches.append(cr)
+                            if len(excerpt_matches) == 1:
+                                matched_cell = excerpt_matches[0]
                         if matched_cell is not None:
                             if not item.get("sheet_name") and matched_cell.get("sheet_name"):
                                 item["sheet_name"] = matched_cell["sheet_name"]

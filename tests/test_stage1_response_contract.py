@@ -391,7 +391,8 @@ def test_b01_research_budget_and_chat_persistence_and_pdf_and_ui(tmp_path: Path,
         css_text = Path("views/static/dashboard.css").read_text(encoding="utf-8")
         assert "Taslak yanıt üretiliyor (henüz doğrulanmadı)" in js_text
         assert "status-${statusMap[normStatus]?normStatus:'partial'}" in js_text
-        assert "completed:'Doğrulandı'" in js_text and "partial:'Kısmi / Eksik'" in js_text and "failed:'Başarısız / Hata'" in js_text
+        assert "completed:'Yanıt tamamlandı'" in js_text and "partial:'Kısmi yanıt'" in js_text
+        assert "verification-pill" in js_text and "file-status-pill" in js_text
         assert ".draft-badge" in css_text and ".warning-banner" in css_text
         assert ".status-completed" in css_text and ".status-partial" in css_text and ".status-failed" in css_text
 

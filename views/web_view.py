@@ -2893,11 +2893,23 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         except LookupError as exc:
             raise HTTPException(404,str(exc))
 
+    @app.get("/api/archive/documents/{doc_id}/versions/{version_id}/location")
+    def version_location(doc_id: int, version_id: int, request: Request, page: Optional[int] = None,
+                         sheet: Optional[str] = None, cell: Optional[str] = None, row: Optional[int] = None):
+        _require_user(request)
+        try:
+            return main_vm.source_vm.location(doc_id, version_id, page=page, sheet=sheet, cell=cell, row=row)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc))
+
     @app.get("/api/archive/documents/{doc_id}/versions/{version_id}/original")
-    def original_document(doc_id: int, version_id: int, request: Request):
+    def original_document(doc_id: int, version_id: int, request: Request, inline_pdf: bool = False):
         _require_user(request)
         try:
             path=main_vm.source_vm.current_original(doc_id,version_id)
+            if inline_pdf and path.suffix.lower() == '.pdf':
+                return FileResponse(path, filename=path.name, media_type='application/pdf',
+                                    content_disposition_type='inline')
             return FileResponse(path,filename=path.name,media_type='application/octet-stream')
         except LookupError as exc:
             raise HTTPException(404,str(exc))

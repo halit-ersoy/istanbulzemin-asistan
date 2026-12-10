@@ -3663,6 +3663,8 @@ class GeneralAssistantService:
                         "file_name": fname,
                         "page_number": None,
                         "section_id": f"{sh}#satir:{ridx}",
+                        "sheet_name": sh,
+                        "row_index": ridx,
                         "text": rtxt,
                         "cells": list(r.get("cells") or []),
                     })
@@ -3675,6 +3677,8 @@ class GeneralAssistantService:
                         "file_path": fpath,
                         "page_number": None,
                         "section_title": f"{sh} · Satır {ridx}" if sh else f"Satır {ridx}",
+                        "sheet_name": sh,
+                        "row_index": ridx,
                         "chunk_index": None,
                         "version_id": vid,
                         "score": float(r.get("token_hits") or 1.0),
@@ -3720,6 +3724,8 @@ class GeneralAssistantService:
             source = {
                 "doc_id": doc_id, "file_name": doc["file_name"], "file_path": doc["file_path"],
                 "section_title": table.sheet_name, "version_id": version, "source_type": "archive",
+                "sheet_name": table.sheet_name,
+                "cell_address": cells[0]["cell_address"] if cells else None,
             }
             if result.row_count:
                 key = f"metric:{doc_id}:{version}:{table.sheet_name}"

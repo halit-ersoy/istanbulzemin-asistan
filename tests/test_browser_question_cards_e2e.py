@@ -373,6 +373,83 @@ class _TestServer:
         self.thread.join(timeout=5)
 
 
+def test_browser_opens_cited_locations_and_separates_file_status(tmp_path: Path):
+    from services.response_contract import enrich_citations
+
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "sources.db")
+    install_offline_mock_provider(vm)
+    try:
+        pdf, old_version = _seed_doc(vm, archive, file_name="Rapor.pdf", modified_at="2026-04-10T09:00:00",
+                                     chunks=[(1, "Kapak sayfası"), (2, "Eski su seviyesi 4,2 m.")])
+        _, current_version = _seed_doc(vm, archive, file_name="Rapor.pdf", modified_at="2026-04-11T09:00:00",
+                                      version_number=2, chunks=[(2, "Yeni su seviyesi 8 m.")])
+        with pymupdf.open() as document:
+            document.new_page()
+            document.new_page().insert_text((72, 72), "8 m")
+            document.save(archive / "Rapor.pdf")
+        conn = vm.engine.catalog._conn
+        conn.execute("UPDATE document_versions SET sha256 = ? WHERE id = ?",
+                     (vm.engine.filesystem.compute_sha256(archive / "Rapor.pdf"), current_version))
+        book, book_version = _seed_doc(vm, archive, file_name="Olcum.xlsx", modified_at="2026-04-12T09:00:00",
+                                      category=FileCategory.EXCEL, chunks=[(1, "Ölçüm verisi")])
+        conn.executemany("""
+            INSERT INTO cells (doc_id, version_id, sheet_name, cell_address, row_index, col_index, raw_value, data_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'number')
+        """, [(book, book_version, "Yeraltı Suyu", "B4", 4, 2, "4,2"),
+              (book, book_version, "Yeraltı Suyu", "B5", 5, 2, "8"),
+              (book, book_version, "Başka Sayfa", "B4", 4, 2, "999")])
+        conn.commit()
+        historical = enrich_citations([{"doc_id": pdf, "version_id": old_version, "chunk_index": 0}], vm.engine.catalog)
+        assert historical[0]["page_number"] == 1
+        unlocated = enrich_citations([{"doc_id": book, "version_id": book_version}], vm.engine.catalog)
+        assert unlocated[0]["cell_address"] is None
+        sources = [
+            {"doc_id": pdf, "version_id": old_version, "file_name": "Rapor.pdf", "page_number": 2,
+             "excerpt": "Eski su seviyesi 4,2 m."},
+            {"doc_id": book, "version_id": book_version, "file_name": "Olcum.xlsx", "cell_address": "'Yeraltı Suyu'!B4:B5"},
+            {"doc_id": pdf, "version_id": current_version, "file_name": "Rapor.pdf", "page_number": 2},
+        ]
+        response = {"answer": f"[Ölçüm, s. 2](#source:doc={pdf}&ver={old_version})\n\n`Olcum.xlsx`\n\nÖzet.pdf hazır.",
+                    "sources": sources, "status": "partial", "coverage": {"verified": False, "missing_evidence": True},
+                    "fileExports": [{"download_url": "/api/export/file/example.pdf", "file_name": "Özet.pdf"}]}
+        with _TestServer(create_app(vm)) as srv, _CDPBrowser() as browser:
+            browser.navigate(f"{srv.base_url}/#research")
+            browser.eval_js(f"""(() => {{
+                const turn = document.createElement('div');
+                turn.className = 'chat-turn assistant';
+                document.getElementById('answer').append(turn);
+                renderCompletedAnswer({{...{json.dumps(response)}, target:turn}});
+            }})()""")
+            assert browser.eval_js("document.querySelector('.file-status-pill').innerText") == "PDF hazır"
+            assert browser.eval_js("document.querySelector('.verification-pill').innerText") == "Kanıt doğrulaması eksik"
+            assert browser.eval_js("document.querySelector('.answer-status-note').innerText").endswith("kanıt bulunamadı.")
+            browser.eval_js("document.querySelector('.inline-source-link').click()")
+            assert browser.wait_for("document.querySelector('#source-text mark')?.textContent === 'Eski su seviyesi 4,2 m.'")
+            assert browser.eval_js("document.getElementById('source-text').textContent") == "Eski su seviyesi 4,2 m."
+            assert browser.eval_js("document.getElementById('source-pdf-page').hidden") is True
+            browser.eval_js("document.getElementById('source-close').click(); document.querySelectorAll('.inline-source-link')[1].click()")
+            assert browser.wait_for("!document.getElementById('source-cells').hidden")
+            assert browser.eval_js("Array.from(document.querySelectorAll('#source-cells tbody tr'), r => [r.cells[0].textContent,r.cells[2].textContent])") == [["B4", "4,2"], ["B5", "8"]]
+            browser.eval_js("document.getElementById('source-close').click(); document.querySelectorAll('.evidence-chip')[2].click()")
+            assert browser.wait_for("document.getElementById('source-text').textContent === 'Yeni su seviyesi 8 m.'")
+            pdf_href = browser.eval_js("document.getElementById('source-pdf-page').href")
+            assert f"/versions/{current_version}/original?inline_pdf=true#page=2" in pdf_href
+            with urllib.request.urlopen(pdf_href.split('#')[0], timeout=5) as result:
+                assert result.headers.get_content_type() == "application/pdf"
+                assert result.headers["Content-Disposition"].startswith("inline")
+            browser.eval_js("document.getElementById('source-close').click()")
+            browser.eval_js(f"""renderCompletedAnswer({{
+                ...{json.dumps(response)}, target:document.querySelector('.chat-turn.assistant:has(.file-status-pill)'),
+                status:'completed', coverage:{{verified:true, knowledge_type:'archive'}}
+            }})""")
+            assert browser.eval_js("document.querySelector('.verification-pill').innerText") == "Kanıt doğrulandı"
+            assert browser.eval_js("document.querySelector('.file-status-pill').closest('.meta').getBoundingClientRect().height > 1")
+    finally:
+        vm.close()
+
+
 def test_browser_question_card_e2e_full_flows(tmp_path: Path):
     archive = tmp_path / "archive"
     archive.mkdir(exist_ok=True)

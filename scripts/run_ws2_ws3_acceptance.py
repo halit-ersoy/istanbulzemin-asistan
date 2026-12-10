@@ -2,6 +2,7 @@ r"""İstanbulzemin AI — WS2 (Görülmemiş 100 Soru Arama) & WS3 (Canlı Gemin
 
 Kullanım:
   .\.venv\Scripts\python.exe -u scripts\run_ws2_ws3_acceptance.py --mode ws2
+  .\.venv\Scripts\python.exe -u scripts\run_ws2_ws3_acceptance.py --mode ws2 --run-dir work\ws2-yeni-olcum
   .\.venv\Scripts\python.exe -u scripts\run_ws2_ws3_acceptance.py --mode ws3_pre
   .\.venv\Scripts\python.exe -u scripts\run_ws2_ws3_acceptance.py --mode ws3_batch --limit 15
   .\.venv\Scripts\python.exe -u scripts\run_ws2_ws3_acceptance.py --mode finalize
@@ -12,6 +13,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -205,6 +207,20 @@ def _load_ws2_ckpt() -> dict[str, dict[str, Any]]:
     return done
 
 
+def _require_clean_retrieval_corpus(conn: sqlite3.Connection) -> None:
+    fixture_digest = hashlib.sha256(EVAL_PATH.read_bytes()).hexdigest()
+    row = conn.execute(
+        """SELECT id FROM documents WHERE is_deleted=0 AND is_indexed=1
+           AND (sha256=? OR lower(file_name)=?) LIMIT 1""",
+        (fixture_digest, EVAL_PATH.name.lower()),
+    ).fetchone()
+    if row:
+        raise RuntimeError(
+            f"{EVAL_PATH.name} arama kataloğuna indekslenmiş. "
+            "Ölçümü bu dosyanın katalog ve vektör indeksine dahil olmadığı bir test kopyasında çalıştırın."
+        )
+
+
 def run_ws2_batch(limit: int = 25) -> int:
     eval_data = _load_eval_items()
     items = eval_data["items"]
@@ -221,6 +237,7 @@ def run_ws2_batch(limit: int = 25) -> int:
         vm = _open_pilot_vm()
         try:
             eng = vm.engine
+            _require_clean_retrieval_corpus(eng.catalog._conn)
             vec_ready = bool(
                 eng.vector_store.enabled
                 and eng.vector_store.collection_exists()
@@ -1245,10 +1262,17 @@ def finalize_ws3() -> dict[str, Any]:
 
 
 def main() -> int:
+    global WS2_CKPT, WS2_OUT
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["ws2", "ws2_batch", "ws2_finalize", "ws3_pre", "ws3_batch", "finalize"], required=True)
     parser.add_argument("--limit", type=int, default=25)
+    parser.add_argument("--run-dir", type=Path, help="WS2 sonuç ve checkpoint dizini")
     args = parser.parse_args()
+    if args.run_dir:
+        if not args.mode.startswith("ws2"):
+            parser.error("--run-dir yalnızca WS2 modlarında kullanılabilir")
+        WS2_CKPT = args.run_dir / "ws2_retrieval_checkpoint.jsonl"
+        WS2_OUT = args.run_dir / "ws2_retrieval_report.json"
 
     if args.mode == "ws2":
         run_ws2()

@@ -1,5 +1,7 @@
 """Version-aware source access; cached evidence obeys current root permissions."""
 import json
+import re
+from itertools import islice
 from pathlib import Path
 from dataclasses import asdict
 
@@ -75,6 +77,49 @@ class SourceViewModel:
         if not any(v['id']==version_id for v in self.catalog.get_document_versions(doc_id)):
             raise LookupError('Belge sürümü bulunamadı')
         return self.catalog.get_version_hierarchy(doc_id,version_id)
+
+    def location(self, doc_id, version_id, *, page=None, sheet=None, cell=None, row=None):
+        self._document(doc_id)
+        if not any(v['id'] == version_id for v in self.catalog.get_document_versions(doc_id)):
+            raise LookupError('Belge sürümü bulunamadı')
+        if sheet and (cell or row is not None):
+            addresses = []
+            limited = False
+            if cell:
+                from openpyxl.utils.cell import get_column_letter, range_boundaries
+
+                cell = cell.replace('$', '').upper()
+                if re.fullmatch(r'[A-Z]{1,3}[1-9]\d{0,6}(?::[A-Z]{1,3}[1-9]\d{0,6})?', cell):
+                    left, top, right, bottom = range_boundaries(cell)
+                    if 1 <= left <= right <= 16384 and 1 <= top <= bottom <= 1048576:
+                        coordinates = (f'{get_column_letter(col)}{r}'
+                                       for r in range(top, bottom + 1) for col in range(left, right + 1))
+                        addresses = list(islice(coordinates, 250))
+                        limited = (right - left + 1) * (bottom - top + 1) > len(addresses)
+                elif re.fullmatch(r'R[1-9]\d{0,6}C[1-9]\d{0,4}', cell):
+                    addresses = [cell]
+                if not addresses:
+                    raise LookupError('Atıftaki hücre adresi çözülemedi.')
+            rows = self.catalog.get_cells_for_claim_verification(
+                doc_id, version_id, sheet_name=sheet, cell_addresses=addresses,
+                raw_row_index=row if not addresses else None, strict_version=True,
+            )
+            matches = set(addresses)
+            if matches:
+                rows = [r for r in rows if str(r['cell_address']).upper() in matches]
+            if rows:
+                return {'kind': 'cells', 'sheet': sheet, 'cell': cell, 'row': row,
+                        'cells': [{'address': r['cell_address'], 'header': r['column_header'],
+                                   'value': r['cached_value'] if r['cached_value'] is not None else r['raw_value']}
+                                  for r in rows[:250]],
+                        'limited': limited or len(rows) > 250}
+            raise LookupError('Atıftaki hücre bu sürümün kayıtlı verilerinde bulunamadı.')
+        if page:
+            text = self.catalog.get_cited_page_text(doc_id, version_id, page)
+            if text:
+                return {'kind': 'page', 'page': page, 'text': text}
+            raise LookupError('Atıftaki sayfanın metni bu sürümde bulunamadı.')
+        raise LookupError('Atıf için sayfa veya hücre konumu verilmedi.')
 
     def current_original(self, doc_id, version_id):
         doc=self._document(doc_id)

@@ -7441,6 +7441,14 @@ class CatalogModel:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_cited_page_text(self, doc_id: int, version_id: int, page_number: int) -> str:
+        rows = self._conn.execute(
+            """SELECT * FROM chunks WHERE doc_id = ? AND version_id = ? AND page_number = ?
+               ORDER BY chunk_index, id""",
+            (doc_id, version_id, page_number),
+        ).fetchall()
+        return self._merge_overlapping_chunks([dict(row) for row in rows])[0]
+
     def get_document_chunks_page(
         self,
         doc_id: int,
@@ -7568,11 +7576,14 @@ class CatalogModel:
         cell_ids: Sequence[int] = (),
         raw_row_index: Optional[int] = None,
         row_num: Optional[int] = None,
+        strict_version: bool = False,
     ) -> list[dict[str, Any]]:
         """Belirli belge sürümü, sayfa adı ve gerçek hücre kimliği/koordinatına ait tek satırın tüm hücrelerini döner."""
         if not sheet_name:
             return []
-        ver_clause = "(version_id = ? OR version_id IS NULL)" if version_id is not None else "1=1"
+        ver_clause = "1=1"
+        if version_id is not None:
+            ver_clause = "version_id = ?" if strict_version else "(version_id = ? OR version_id IS NULL)"
         base_params: list[Any] = [int(doc_id)]
         if version_id is not None:
             base_params.append(int(version_id))

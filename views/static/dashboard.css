@@ -787,6 +787,10 @@ form + form { margin-top: 22px; padding-top: 20px; border-top: 1px solid var(--l
 #source-sections { max-height: 55vh; overflow: auto; display: flex; flex-direction: column; gap: 8px; border-right: 1px solid var(--line); padding-right: 16px; }
 #source-sections button { white-space: normal; padding: 8px 10px; text-align: left; border-radius: 6px; }
 #source-sections button:hover { background: var(--soft); }
+.source-cells { overflow: auto; max-height: 48vh; }
+.source-cells td:first-child { font-weight: 700; white-space: nowrap; }
+#source-text mark { background: var(--th-warn-bg, #fef7e0); color: var(--th-warn-ink, #754700); }
+.answer-status-note { margin: 0; font-size: 13px; }
 #source-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 48vh; overflow: auto; background: #f6f8f4; border: 1px solid #e4e9e0; border-radius: 8px; padding: 20px; font: 13px/1.9 'Segoe UI', sans-serif; }
 #source-info { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
 #source-path { overflow-wrap: anywhere; font-size: 11px; }

@@ -24,6 +24,7 @@ from typing import Any, Optional
 
 from models.catalog_model import CatalogModel, normalize_turkish
 from models.ollama_model import OllamaModel
+from services.retrieval_ranking import document_reference_boosts
 from services.vector_store_service import VectorStoreService
 
 
@@ -643,8 +644,24 @@ class RetrievalService:
 
         self.last_retrieval_status = status_snapshot
 
+        return self._rank_multi_level_candidates(query, candidate_scores, candidate_items, top_k, max_per_document)
+
+    def _rank_multi_level_candidates(
+        self,
+        query: str,
+        candidate_scores: dict[str, float],
+        candidate_items: dict[str, MultiLevelSearchResult],
+        top_k: int,
+        max_per_document: int,
+    ) -> list[MultiLevelSearchResult]:
+        documents: dict[int, tuple[str, list[str]]] = {}
+        for item in candidate_items.values():
+            _, excerpts = documents.setdefault(item.doc_id, (item.file_name, []))
+            if item.level == 3 and item.content:
+                excerpts.append(item.content)
+        boosts = document_reference_boosts(query, documents)
         ranked_candidates = sorted(
-            candidate_scores.items(),
+            ((key, score + boosts.get(candidate_items[key].doc_id, 0.0)) for key, score in candidate_scores.items()),
             key=lambda item: item[1],
             reverse=True,
         )
