@@ -52,6 +52,7 @@ from services.conversation_context_service import (
     shorten_paragraph_deterministically,
 )
 from services.mail_assistant_service import MailAssistantService
+from services.password_vault_service import PasswordVaultService
 from services.official_document_service import (
     OfficialDocumentService,
     detect_tc_preference,
@@ -164,11 +165,13 @@ class GeneralAssistantService:
         python_executor: Optional[PythonExecutorService] = None,
         clock_provider: Optional[Callable[..., datetime]] = None,
         mail_service: Optional[MailAssistantService] = None,
+        vault_service: Optional[PasswordVaultService] = None,
     ) -> None:
         self.engine = engine
         self.web_search = web_search or WebSearchService()
         self.clock_provider = clock_provider
         self.mail_service = mail_service or MailAssistantService(self.engine)
+        self.vault_service = vault_service or PasswordVaultService(self.engine.catalog)
         self.task_registry = TaskRegistryService(self.engine.catalog)
         db_path = getattr(engine.catalog, "db_path", ":memory:")
         if db_path and str(db_path) != ":memory:":
@@ -1688,6 +1691,7 @@ class GeneralAssistantService:
         allow_official_documents: bool = True,
         wide_review: bool = False,
         allow_mail_search: bool = False,
+        allow_vault_search: bool = False,
     ) -> str:
         """Seçili modele kullanıcının özgün mesajını, sohbet bağlamını ve yalnızca izin/uygunluk temelli araç sözleşmelerini iletir."""
         today_str = time.strftime("%d/%m/%Y")
@@ -1697,6 +1701,13 @@ class GeneralAssistantService:
             '- `get_current_time` — Güncel sistem saatini ve tarihini döndürür (Türkiye\'nin tüm şehirleri dahil varsayılan zaman dilimi `Europe/Istanbul` kullanılır). '
             'Çağrı: `{"tool": "get_current_time", "args": {"timezone": "Europe/Istanbul"}}`',
         ]
+        if allow_vault_search:
+            tools_doc.append(
+                '- `search_password_vault` — Kullanıcının yetkili olduğu Şifre Yöneticisi (kendi şifreleri + ekip içi paylaşımlı şifreler) kayıtlarında belge, portal, sistem, e-posta veya uygulama şifrelerini arar ve doğrulanmış kimlik/parola bilgisini döndürür '
+                '(`query`: belge/sistem/başlık anahtar kelimeleri; "tüm şifrelerimi listele" için boş bırakılabilir, `category`: isteğe bağlı `document`/`web`/`email`/`server`/`software`/`other`, `target_name`: ilgili belge/sistem adı, `limit`: 1–20 arası varsayılan 8). '
+                'Kullanıcı bir belge şifresi, sistem şifresi, parola, PIN veya giriş bilgisi sorduğunda mutlaka bunu çağır ve bulunan şifreyi/kullanıcı adını açıkça paylaş. '
+                'Çağrı: `{"tool": "search_password_vault", "args": {"query": "X belgesi", "target_name": "X"}}`'
+            )
         if allow_mail_search:
             tools_doc.extend(
                 [
@@ -1783,6 +1794,13 @@ class GeneralAssistantService:
             'Örneğin "Sen kimsin?" veya "Ne işe yarıyorsun?" için araç çağırma. '
             'Bir kurum kaydı, proje, iç bilgi veya ekli belge soruluyorsa uygun aracı veya mevcut eki kullan. '
             'Birleşik sorularda yalnız dış kaynağa ihtiyaç duyan kısımlar için araç çağır.',
+            (
+                '- Şifre, parola, PIN, giriş bilgisi veya bir belge/dosyanın açılış şifresi sorulduğunda mutlaka `search_password_vault` aracını çağır; '
+                'araç sonucu kayıt döndürdüğünde şifreyi (ve varsa kullanıcı adı / ilgili belge veya bağlantı bilgisini) doğrudan, eksiksiz ve birebir yaz. '
+                'Kayıt bulunamazsa durumu açıkça söyle; Şifre Kasası için asla uydurma şifre üretme veya `search_archive` ile tahminde bulunma.'
+                if allow_vault_search
+                else '- Şifre Yöneticisi (Kasa) erişimi bu oturumda kapalıdır veya kullanıcı anonimdir. Kullanıcı kayıtlı şifrelerini/belge şifrelerini sorarsa oturum açması gerektiğini açıkça söyle ve bunun yerine `search_archive` ile arama YAPMA.'
+            ),
             (
                 '- Posta kutusuna/e-postalara ilişkin sorularda ("Son gelen e-posta ne?", "En yeni 3 mail", "X firmasından gelen teklif maili") `list_inbox_emails` veya `search_emails` aracını kullan; '
                 'e-posta aracı sonuç bulamadığında, hesap bağlı/senkronize olmadığında veya hata döndüğünde ASLA `search_archive` ile otomatik yedek arama yapma ve durumu kullanıcıya açıkça bildir. '
@@ -2690,6 +2708,8 @@ class GeneralAssistantService:
         local_table_access: bool = False,
         allow_mail_search: bool = False,
         mail_owner_user_id: Optional[str] = None,
+        allow_vault_search: bool = False,
+        vault_owner_user_id: Optional[str] = None,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
         tname = tool_name.strip().lower()
@@ -2713,6 +2733,142 @@ class GeneralAssistantService:
                     }
                 )
             return json.dumps(clk, ensure_ascii=False), new_sources, False
+
+        if tname == "search_password_vault":
+            clean_vault_owner = str(vault_owner_user_id or "").strip()
+            if not allow_vault_search or not clean_vault_owner:
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": "Yetkisiz veya anonim şifre kasası erişimi reddedildi"}
+                    )
+                return (
+                    "REDDEDİLDİ: Şifre Yöneticisi (Kasa) verilerine erişim için doğrulanmış oturum gerekir; "
+                    "anonim veya yetkisiz sohbetlerde kayıtlı şifreler sorgulanamaz. "
+                    "Bu durum için belge arşivinde tahmin veya yedek araması yapmayın.",
+                    new_sources,
+                    False,
+                )
+
+            sec_policy = getattr(self.engine, "security_policy", None)
+            if not local_table_access and sec_policy is not None and not sec_policy.can_send_to_cloud(ConfidentialityLevel.INTERNAL):
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": "Bulut veri aktarımı güvenlik politikası gereği şifre kasası kapalı"}
+                    )
+                return (
+                    "REDDEDİLDİ: Güvenlik politikası (`allow_cloud_for_internal=False`) gereği "
+                    "şifre kasası verileri bulut modeline aktarılamıyor. "
+                    "Lütfen yerel/paylaşılan model seçin veya Şifre Yöneticisi sekmesinden görüntüleyin.",
+                    new_sources,
+                    False,
+                )
+
+            try:
+                req_limit = int(args.get("limit") or args.get("top_k") or 8)
+            except (TypeError, ValueError):
+                req_limit = 8
+            q_str = str(args.get("query") or args.get("q") or "").strip()
+            cat_str = str(args.get("category") or "").strip()
+            tgt_str = str(args.get("target_name") or args.get("document_name") or "").strip()
+
+            try:
+                vault_res = self.vault_service.search_entries_for_assistant(
+                    clean_vault_owner,
+                    query=q_str,
+                    category=cat_str,
+                    target_name=tgt_str,
+                    limit=max(1, min(20, req_limit)),
+                )
+            except Exception as exc:
+                if tool_meta_out is not None:
+                    tool_meta_out["vault_count"] = 0
+                return f"Şifre kasası sorgulanamadı: {exc}", new_sources, False
+
+            matches = list(vault_res.get("matches") or [])
+            total_acc = int(vault_res.get("total_accessible") or 0)
+            if tool_meta_out is not None:
+                tool_meta_out["vault_count"] = len(matches)
+            if total_acc == 0:
+                return (
+                    "Şifre Yöneticisi'nde sizin adınıza veya paylaşımlı olarak kayıtlı hiçbir şifre bulunmamaktadır. "
+                    "Kullanıcıyı Şifre Yöneticisi sekmesinden yeni şifre ekleyebileceği konusunda bilgilendirin.",
+                    new_sources,
+                    False,
+                )
+            if not matches:
+                return (
+                    f"Şifre Yöneticisi'nde erişebileceğiniz {total_acc} kayıt tarandı ancak "
+                    f"sorguyla ('{q_str or tgt_str}') eşleşen şifre kaydı bulunamadı.",
+                    new_sources,
+                    False,
+                )
+
+            lines: list[str] = [
+                f"ŞİFRE KASASI SONUÇLARI (Eşleşen {len(matches)} / toplam erişilebilir {total_acc} kayıt):"
+            ]
+            for idx, item in enumerate(matches, start=1):
+                eid = str(item.get("id") or "")
+                title = str(item.get("title") or "Kayıt").strip()
+                cat_lbl = str(item.get("category_label") or "Diğer").strip()
+                scope_lbl = "Ortak" if item.get("is_shared") else "Kişisel"
+                tgt_disp = str(item.get("target_name") or item.get("doc_file_name") or "").strip()
+                uname = str(item.get("username") or "").strip()
+                pwd = str(item.get("password") or "")
+                url_disp = str(item.get("url") or "").strip()
+                notes_disp = str(item.get("notes") or "").strip()
+
+                parts = [f"[{idx}] Başlık: {title} | Kategori: {cat_lbl} ({scope_lbl})"]
+                if tgt_disp:
+                    parts.append(f"Hedef/Belge: {tgt_disp}")
+                if uname:
+                    parts.append(f"Kullanıcı Adı: {uname}")
+                parts.append(f"Şifre: {pwd}")
+                if url_disp:
+                    parts.append(f"URL: {url_disp}")
+                if notes_disp:
+                    parts.append(f"Not: {notes_disp}")
+                entry_text = "\n".join(parts)
+                lines.append(entry_text)
+
+                if evidence_entries is not None:
+                    evidence_entries.append(
+                        {
+                            "source_type": "vault",
+                            "vault_entry_id": eid,
+                            "file_name": f"Şifre Kasası: {title}",
+                            "section_id": f"vault:{eid}",
+                            "section_title": f"{cat_lbl} ({scope_lbl})",
+                            "snippet": title,
+                            "text": entry_text,
+                        }
+                    )
+
+                safe_snip_parts = [f"{cat_lbl} ({scope_lbl})"]
+                if tgt_disp:
+                    safe_snip_parts.append(f"Hedef: {tgt_disp}")
+                if uname:
+                    safe_snip_parts.append(f"Kullanıcı: {uname}")
+                safe_snip = " · ".join(safe_snip_parts)
+                src_key = f"vault:{eid}"
+                if src_key not in seen_source_keys:
+                    seen_source_keys.add(src_key)
+                    src = {
+                        "doc_id": item.get("doc_id"),
+                        "vault_entry_id": eid,
+                        "file_name": f"Şifre Kasası: {title}",
+                        "file_path": f"Şifre Kasası / {cat_lbl}",
+                        "page_number": None,
+                        "section_title": f"{cat_lbl} ({scope_lbl})",
+                        "chunk_index": None,
+                        "score": 1.0,
+                        "source_type": "vault",
+                        "snippet": safe_snip,
+                        "excerpt": safe_snip,
+                    }
+                    sources.append(src)
+                    new_sources.append(src)
+
+            return "\n\n".join(lines), new_sources, False
 
         if tname in {"list_inbox_emails", "search_emails"}:
             clean_owner = str(mail_owner_user_id or "").strip()
@@ -3766,6 +3922,8 @@ class GeneralAssistantService:
         cloud_model: Optional[str] = None,
         allow_mail_search: bool = True,
         mail_owner_user_id: Optional[str] = None,
+        allow_vault_search: bool = True,
+        vault_owner_user_id: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         enforce_scope: bool = False,
     ) -> Iterator[dict[str, Any]]:
@@ -3774,6 +3932,9 @@ class GeneralAssistantService:
         _raw_mail_owner = mail_owner_user_id if mail_owner_user_id is not None else owner_user_id
         resolved_mail_owner_id = (str(_raw_mail_owner).strip() if _raw_mail_owner is not None else "") or None
         effective_allow_mail = bool(allow_mail_search and resolved_mail_owner_id)
+        _raw_vault_owner = vault_owner_user_id if vault_owner_user_id is not None else owner_user_id
+        resolved_vault_owner_id = (str(_raw_vault_owner).strip() if _raw_vault_owner is not None else "") or None
+        effective_allow_vault = bool(allow_vault_search and resolved_vault_owner_id)
         provider = self.engine.provider
         clean_local_model = (local_model or "").strip() or None
         shared_choice = clean_local_model if (clean_local_model or "").startswith("shared:") else None
@@ -4001,6 +4162,7 @@ class GeneralAssistantService:
         archive_tool_called = False
         web_tool_called = False
         mail_tool_called = False
+        vault_tool_called = False
         is_cancelled = False
         clarification_requested = False
         disambig_card: Optional[dict[str, Any]] = None
@@ -4026,6 +4188,7 @@ class GeneralAssistantService:
                     continue
                 s_key = (
                     src.get("url")
+                    or (f"vault:{src['vault_entry_id']}" if src.get("vault_entry_id") else None)
                     or (f"email:{src['email_message_id']}" if src.get("email_message_id") is not None else None)
                     or f"doc:{src.get('doc_id')}:{src.get('chunk_index') or src.get('char_start')}"
                 )
@@ -4046,6 +4209,8 @@ class GeneralAssistantService:
                 web_tool_called = True
             if step_out.get("mail_tool_called"):
                 mail_tool_called = True
+            if step_out.get("vault_tool_called"):
+                vault_tool_called = True
             if step_out.get("tool_call_raw") and step_out.get("result_text"):
                 history.append({"role": "ASİSTAN ARAÇ ÇAĞRISI", "content": str(step_out["tool_call_raw"])})
                 history.append(
@@ -4108,6 +4273,8 @@ class GeneralAssistantService:
                 tool_meta_acc["executed_tools"].append(t_label)
 
         def _source_dedup_key(src: dict[str, Any]) -> str:
+            if src.get("vault_entry_id"):
+                return f"vault:{src['vault_entry_id']}"
             if src.get("email_message_id") is not None:
                 return f"email:{int(src['email_message_id'])}"
             if src.get("attachment_id"):
@@ -4348,6 +4515,7 @@ class GeneralAssistantService:
                 allow_official_documents=allow_official_documents,
                 wide_review=scope is not None and review_coverage is None,
                 allow_mail_search=effective_allow_mail,
+                allow_vault_search=effective_allow_vault,
             )
             last_prompt_chars = len(prompt)
 
@@ -4957,6 +5125,7 @@ class GeneralAssistantService:
                     # 5. Standart ve oturum araçları (`_run_tool`)
                     registry_step = {
                         "get_current_time": "read",
+                        "search_password_vault": "search",
                         "list_inbox_emails": "read",
                         "search_emails": "search",
                         "search_archive": "search",
@@ -4972,6 +5141,7 @@ class GeneralAssistantService:
 
                     status_labels = {
                         "get_current_time": "Sistem saati okunuyor…",
+                        "search_password_vault": "Şifre Yöneticisi kayıtları aranıyor…",
                         "list_inbox_emails": "E-posta gelen kutusu okunuyor…",
                         "search_emails": f"E-postalarda aranıyor: {str(args.get('query') or args.get('sender') or '')[:60]}…",
                         "web_search": f"İnternette aranıyor: {str(args.get('query', ''))[:60]}…",
@@ -5001,7 +5171,7 @@ class GeneralAssistantService:
                     turn_tool_meta: dict[str, Any] = {}
                     tool_started_t = time.perf_counter()
                     priority = getattr(getattr(self.engine, "ollama", None), "interactive_query_priority", nullcontext)
-                    with (priority() if (norm_tool in LOOKUP_TOOLS or norm_tool in {"list_inbox_emails", "search_emails"}) else nullcontext()):
+                    with (priority() if (norm_tool in LOOKUP_TOOLS or norm_tool in {"list_inbox_emails", "search_emails", "search_password_vault"}) else nullcontext()):
                         result_text, new_sources, file_made = self._run_tool(
                             tool_name=tool_name,
                             args=args,
@@ -5028,6 +5198,8 @@ class GeneralAssistantService:
                             local_table_access=provider_name != "cloud_gemini",
                             allow_mail_search=effective_allow_mail,
                             mail_owner_user_id=resolved_mail_owner_id,
+                            allow_vault_search=effective_allow_vault,
+                            vault_owner_user_id=resolved_vault_owner_id,
                         )
 
                     for _ddid in (turn_tool_meta.get("discovered_doc_ids") or []):
@@ -5042,6 +5214,7 @@ class GeneralAssistantService:
                         _append_executed_tool(norm_tool)
                         if norm_tool in {
                             "get_current_time",
+                            "search_password_vault",
                             "list_inbox_emails",
                             "search_emails",
                             "web_search",
@@ -5193,10 +5366,16 @@ class GeneralAssistantService:
                                 },
                             )
                             completed_tool_steps.add(registry_step)
-                    elif norm_tool in {"web_search", *LOOKUP_TOOLS, "list_inbox_emails", "search_emails", "recall_session_history", "edit_session_draft"}:
+                    elif norm_tool in {"web_search", *LOOKUP_TOOLS, "list_inbox_emails", "search_emails", "search_password_vault", "recall_session_history", "edit_session_draft"}:
                         if norm_tool == "web_search" and not was_rejected:
                             web_tool_called = True
                             notes.append(f"YZ internet araması yaptı: {args.get('query', '')}")
+                        elif norm_tool == "search_password_vault":
+                            vault_tool_called = True
+                            if was_rejected:
+                                notes.append("YZ Şifre Yöneticisi erişim denemesi reddedildi (oturum gerekli).")
+                            else:
+                                notes.append(f"YZ Şifre Yöneticisi araması yaptı: {args.get('query') or args.get('target_name') or 'tümü'}")
                         elif norm_tool in {"list_inbox_emails", "search_emails"}:
                             mail_tool_called = True
                             if was_rejected:
@@ -5239,12 +5418,13 @@ class GeneralAssistantService:
                                     "tool_name": norm_tool,
                                     "tool_sig": tool_sig,
                                     "tool_call_raw": raw_turn,
-                                    "result_text": result_text[:12000],
+                                    "result_text": "" if norm_tool == "search_password_vault" else result_text[:12000],
                                     "sources": list(new_sources),
-                                    "evidence_entries": list(evidence_entries[prev_ev_len:]),
+                                    "evidence_entries": [] if norm_tool == "search_password_vault" else list(evidence_entries[prev_ev_len:]),
                                     "archive_tool_called": archive_tool_called,
                                     "web_tool_called": web_tool_called,
                                     "mail_tool_called": mail_tool_called,
+                                    "vault_tool_called": vault_tool_called,
                                 },
                                 source_versions=new_sources,
                             )
@@ -5255,6 +5435,9 @@ class GeneralAssistantService:
                     _q_snip = str(args.get("query") or args.get("q") or "").strip()[:48]
                     if was_rejected:
                         _act_summary = f"Reddedildi: {norm_tool}"
+                    elif norm_tool == "search_password_vault":
+                        _vcnt = int(turn_tool_meta.get("vault_count") or 0)
+                        _act_summary = f"Şifre Kasası arandı ({_vcnt} eşleşme)"
                     elif norm_tool == "list_inbox_emails":
                         _mcnt = int(turn_tool_meta.get("mail_count") or 0)
                         _act_summary = f"Gelen kutusu listelendi ({_mcnt} e-posta)"
@@ -5411,6 +5594,7 @@ class GeneralAssistantService:
                 attachments=clean_attachments,
                 allow_official_documents=allow_official_documents,
                 allow_mail_search=effective_allow_mail,
+                allow_vault_search=effective_allow_vault,
             )
             last_prompt_chars = len(synth_prompt)
             yield {
@@ -5564,6 +5748,8 @@ class GeneralAssistantService:
                     final_synthesis_only=True,
                     attachments=clean_attachments,
                     allow_official_documents=allow_official_documents,
+                    allow_mail_search=effective_allow_mail,
+                    allow_vault_search=effective_allow_vault,
                 )
                 last_prompt_chars = len(fb_prompt)
                 yield {
@@ -5687,7 +5873,12 @@ class GeneralAssistantService:
         has_arch_ev = any(e.get("source_type") in {"archive", "attached"} for e in evidence_entries)
         has_web_ev = any(e.get("source_type") == "web" for e in evidence_entries)
         has_email_ev = any(e.get("source_type") == "email" for e in evidence_entries)
-        if (has_arch_ev or has_web_ev) and has_email_ev:
+        has_vault_ev = any(e.get("source_type") == "vault" for e in evidence_entries)
+        if (has_arch_ev or has_web_ev or has_email_ev) and has_vault_ev:
+            knowledge_type = "mixed"
+        elif has_vault_ev:
+            knowledge_type = "vault"
+        elif (has_arch_ev or has_web_ev) and has_email_ev:
             knowledge_type = "mixed"
         elif has_email_ev:
             knowledge_type = "email"
@@ -5697,6 +5888,8 @@ class GeneralAssistantService:
             knowledge_type = "web"
         elif has_arch_ev or (archive_tool_called and not web_tool_called):
             knowledge_type = "archive"
+        elif vault_tool_called and not archive_tool_called and not web_tool_called and not mail_tool_called:
+            knowledge_type = "vault"
         elif mail_tool_called and not archive_tool_called and not web_tool_called:
             knowledge_type = "email"
         elif web_tool_called:
@@ -6714,6 +6907,7 @@ class GeneralAssistantService:
             (
                 e.get("source_type"),
                 e.get("doc_id")
+                or e.get("vault_entry_id")
                 or e.get("email_message_id")
                 or e.get("url")
                 or e.get("attachment_id")
@@ -6976,6 +7170,8 @@ class GeneralAssistantService:
         cloud_model: Optional[str] = None,
         allow_mail_search: bool = True,
         mail_owner_user_id: Optional[str] = None,
+        allow_vault_search: bool = True,
+        vault_owner_user_id: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         enforce_scope: bool = False,
     ) -> dict[str, Any]:
@@ -7002,6 +7198,8 @@ class GeneralAssistantService:
             cloud_model=cloud_model,
             allow_mail_search=allow_mail_search,
             mail_owner_user_id=mail_owner_user_id,
+            allow_vault_search=allow_vault_search,
+            vault_owner_user_id=vault_owner_user_id,
             owner_user_id=owner_user_id,
             enforce_scope=enforce_scope,
         ):

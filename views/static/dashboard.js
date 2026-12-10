@@ -123,6 +123,7 @@ const titles = {
  jobs:['Derin analiz','Derin analiz','Belgelerin hazırlanmasını başlatın veya ilerlemeyi takip edin.'],
  analytics:['Veri analizi','Veri analizi','Hesaplamaları seçtiğiniz çalışma sayfası ve sütunla sınırlandırın.'],
  mail:['E-posta Asistanı','Otomatik E-posta Asistanı','Gelen mailleri belge arşivi ve yazışma belleğiyle yanıtlayın veya otomatik modda çalıştırın.'],
+ vault:['Şifre Yöneticisi','Şifre Yöneticisi','Kişisel, ortak ve belge şifrelerini şifreli kasada saklayın ve asistandan sorgulayın.'],
  hardware:['Donanım ve birimler','Donanım taraması ve işlem birimleri','Sistem kaynaklarını tarayın ve her işlem için CPU veya GPU birimini ayrı ayrı seçin.'],
  security:['Erişim ve gizlilik','Erişim ve gizlilik','Arşiv sınırları, yerel işleme ve bulut aktarım politikasını inceleyin.'],
  quality:['Kalite ve yedekleme','Kalite ve yedekleme','Doğrulama durumunu takip edin ve katalog yedeği oluşturun.']
@@ -1435,7 +1436,7 @@ async function api(path, body, method, {signal}={}){
  }
  return data;
 }
-const ARCHIVE_GATED_VIEWS=new Set(['overview','archive','archive-ops','jobs','analytics','mail','hardware','security','quality']);
+const ARCHIVE_GATED_VIEWS=new Set(['overview','archive','archive-ops','jobs','analytics','mail','vault','hardware','security','quality']);
 function isAuthenticatedUser(){
  return Boolean(!state.auth?.auth_enforced||state.auth?.authenticated);
 }
@@ -1674,6 +1675,7 @@ async function switchAccountCleanly({forceView='research'}={}){
  state.adminUsers=[];
  state.adminChats=[];
  if(typeof resetMailAssistantState==='function')resetMailAssistantState();
+ if(typeof resetVaultState==='function')resetVaultState();
  setInspectionMode(null);
  renderComposerAttachments();
  startNewChat({focus:false});
@@ -2114,6 +2116,7 @@ async function loadViewData(view,signal){
   case 'jobs': return Promise.all([refreshJobs(signal),refreshJobsModelPreview(undefined,signal)]);
   case 'hardware': return refreshHardwareAndCompute(false,signal);
   case 'mail': return refreshMailAssistant(signal);
+  case 'vault': return refreshVaultEntries(signal);
  }
 }
 function show(view,{load=true}={}){
@@ -2832,7 +2835,7 @@ async function refresh(){
   button.disabled=false;
  }
 }
-function renderSources(sources){$('studio-sources').hidden=!sources.length;$('source-count').textContent=String(sources.length);const sourcesEl=$('sources');sourcesEl.replaceChildren();if(!sources.length){sourcesEl.textContent='Bu yanıt için kaynak bulunamadı.';return;}sources.forEach((s,i)=>{const item=document.createElement('div');item.className='source-item';const title=document.createElement('strong');const kind=s.source_type==='web'?'[Web] ':s.source_type==='email'?'[E-posta] ':'[Arşiv] ';title.textContent=`${i+1}. ${kind}${s.file_name||s.title||'Kaynak'}`;const location=document.createElement('p');location.textContent=[s.page_number?`Sayfa ${s.page_number}`:'',s.section_title||s.title||'',s.cell_address?`Hücre ${s.cell_address}`:'',s.chunk_index!=null?`Parça ${s.chunk_index}`:'',s.version_id!=null?`Sürüm #${s.version_id}`:'',s.sha256?`SHA ${String(s.sha256).slice(0,8)}`:''].filter(Boolean).join(' · ')||'Konum bilgisi verilmedi';const path=document.createElement('p');path.textContent=s.file_path||s.url||'';item.append(title,location,path);if(s.doc_id){const open=document.createElement('button');open.type='button';open.className='text-button';open.textContent='Kaynağı incele ↗';open.addEventListener('click',()=>openSource(s.doc_id,s.version_id!=null?s.version_id:null));item.append(open);}else if(s.url&&/^https?:\/\//i.test(s.url)){const link=document.createElement('a');link.className='text-button';link.href=s.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Web sayfasını aç ↗';item.append(link);}sourcesEl.append(item);});}
+function renderSources(sources){$('studio-sources').hidden=!sources.length;$('source-count').textContent=String(sources.length);const sourcesEl=$('sources');sourcesEl.replaceChildren();if(!sources.length){sourcesEl.textContent='Bu yanıt için kaynak bulunamadı.';return;}sources.forEach((s,i)=>{const item=document.createElement('div');item.className='source-item';const title=document.createElement('strong');const kind=s.source_type==='web'?'[Web] ':s.source_type==='email'?'[E-posta] ':s.source_type==='vault'?'[Şifre Kasası] ':'[Arşiv] ';title.textContent=`${i+1}. ${kind}${s.file_name||s.title||'Kaynak'}`;const location=document.createElement('p');location.textContent=[s.page_number?`Sayfa ${s.page_number}`:'',s.section_title||s.title||'',s.cell_address?`Hücre ${s.cell_address}`:'',s.chunk_index!=null?`Parça ${s.chunk_index}`:'',s.version_id!=null?`Sürüm #${s.version_id}`:'',s.sha256?`SHA ${String(s.sha256).slice(0,8)}`:''].filter(Boolean).join(' · ')||'Konum bilgisi verilmedi';const path=document.createElement('p');path.textContent=s.file_path||s.url||'';item.append(title,location,path);if(s.doc_id){const open=document.createElement('button');open.type='button';open.className='text-button';open.textContent='Kaynağı incele ↗';open.addEventListener('click',()=>openSource(s.doc_id,s.version_id!=null?s.version_id:null));item.append(open);}else if(s.url&&/^https?:\/\//i.test(s.url)){const link=document.createElement('a');link.className='text-button';link.href=s.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Web sayfasını aç ↗';item.append(link);}sourcesEl.append(item);});}
  async function streamNdjson(path,body,onEvent,{signal=null,firstEventTimeoutMs=45000,idleTimeoutMs=240000}={}){
   const internalController=new AbortController();
   let abortReason='';
@@ -4446,7 +4449,7 @@ function startNewChat({focus=true}={}){
   }
   frag.append(head);
   const statusMap={completed:'Doğrulandı',partial:'Kısmi / Eksik',failed:'Başarısız / Hata',cancelled:'İptal Edildi',needs_clarification:'Açıklama Gerekli'};
-  const scopeMap={archive:'Arşiv Kanıtlı',general:'Genel Bilgi',web:'Web Kaynaklı',mixed:'Arşiv + Web'};
+  const scopeMap={archive:'Arşiv Kanıtlı',general:'Genel Bilgi',web:'Web Kaynaklı',vault:'Şifre Kasası',mixed:'Arşiv + Web'};
   const label=document.createElement('div');label.className='meta';
   const left=document.createElement('span');left.textContent='';
   const badges=document.createElement('span');badges.className='contract-badges';
@@ -8838,3 +8841,541 @@ window.addEventListener('pagehide', () => {
  }
 });
 
+/* ============================================================================
+   ŞİFRE YÖNETİCİSİ (KASA)
+   ============================================================================ */
+const vaultState = {
+ entries: [],
+ stats: { total: 0, document_count: 0, shared_count: 0, private_count: 0 },
+ categories: [],
+ docChoices: [],
+ revealed: {},
+ editingId: null,
+ searchTimer: null
+};
+
+function resetVaultState() {
+ vaultState.entries = [];
+ vaultState.stats = { total: 0, document_count: 0, shared_count: 0, private_count: 0 };
+ vaultState.docChoices = [];
+ vaultState.revealed = {};
+ vaultState.editingId = null;
+ if (vaultState.searchTimer) {
+  clearTimeout(vaultState.searchTimer);
+  vaultState.searchTimer = null;
+ }
+ closeVaultForm(true);
+ setInlineFeedback($('vault-global-feedback'), '');
+ setInlineFeedback($('vault-form-feedback'), '');
+}
+
+function updateVaultKpis() {
+ const s = vaultState.stats || {};
+ if ($('vault-kpi-total')) $('vault-kpi-total').textContent = number(s.total || 0);
+ if ($('vault-kpi-docs')) $('vault-kpi-docs').textContent = number(s.document_count || 0);
+ if ($('vault-kpi-shared')) $('vault-kpi-shared').textContent = number(s.shared_count || 0);
+}
+
+function populateVaultDocChoices(choices) {
+ const dl = $('vault-doc-choices');
+ if (!dl) return;
+ dl.replaceChildren();
+ const seen = new Set();
+ (Array.isArray(choices) ? choices : []).forEach(c => {
+  const name = String(c?.file_name || c?.title || '').trim();
+  if (!name || seen.has(name)) return;
+  seen.add(name);
+  const opt = document.createElement('option');
+  opt.value = name;
+  if (c?.relative_path && c.relative_path !== name) {
+   opt.label = c.relative_path;
+  }
+  dl.append(opt);
+ });
+}
+
+function openVaultFormForCreate() {
+ vaultState.editingId = null;
+ if ($('vault-entry-id')) $('vault-entry-id').value = '';
+ if ($('vault-form-heading')) $('vault-form-heading').textContent = 'Yeni Şifre Kaydı';
+ if ($('vault-title-input')) $('vault-title-input').value = '';
+ if ($('vault-category-select')) $('vault-category-select').value = 'document';
+ if ($('vault-target-input')) $('vault-target-input').value = '';
+ if ($('vault-username-input')) $('vault-username-input').value = '';
+ const pwdInput = $('vault-password-input');
+ if (pwdInput) {
+  pwdInput.value = '';
+  pwdInput.type = 'password';
+  pwdInput.required = true;
+  pwdInput.placeholder = 'Şifreyi girin';
+ }
+ if ($('vault-form-pwd-toggle')) $('vault-form-pwd-toggle').textContent = 'Göster';
+ if ($('vault-password-hint')) $('vault-password-hint').textContent = '*';
+ if ($('vault-url-input')) $('vault-url-input').value = '';
+ if ($('vault-notes-input')) $('vault-notes-input').value = '';
+ if ($('vault-shared-check')) $('vault-shared-check').checked = false;
+ if ($('vault-save-btn')) $('vault-save-btn').textContent = 'Şifreyi Kaydet';
+ setInlineFeedback($('vault-form-feedback'), '');
+ const card = $('vault-form-card');
+ if (card) {
+  card.hidden = false;
+  card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+ }
+ $('vault-title-input')?.focus();
+}
+
+function openVaultFormForEdit(entry) {
+ if (!entry || !entry.id) return;
+ vaultState.editingId = entry.id;
+ if ($('vault-entry-id')) $('vault-entry-id').value = entry.id;
+ if ($('vault-form-heading')) $('vault-form-heading').textContent = `Kaydı Düzenle: ${entry.title || 'Şifre'}`;
+ if ($('vault-title-input')) $('vault-title-input').value = entry.title || '';
+ if ($('vault-category-select')) $('vault-category-select').value = entry.category || 'other';
+ if ($('vault-target-input')) $('vault-target-input').value = entry.target_name || entry.doc_file_name || '';
+ if ($('vault-username-input')) $('vault-username-input').value = entry.username || '';
+ const pwdInput = $('vault-password-input');
+ if (pwdInput) {
+  pwdInput.value = '';
+  pwdInput.type = 'password';
+  pwdInput.required = false;
+  pwdInput.placeholder = 'Değiştirmek istemiyorsanız boş bırakın';
+ }
+ if ($('vault-form-pwd-toggle')) $('vault-form-pwd-toggle').textContent = 'Göster';
+ if ($('vault-password-hint')) $('vault-password-hint').textContent = '(Boş bırakılırsa mevcut şifre korunur)';
+ if ($('vault-url-input')) $('vault-url-input').value = entry.url || '';
+ if ($('vault-notes-input')) $('vault-notes-input').value = entry.notes || '';
+ if ($('vault-shared-check')) $('vault-shared-check').checked = Boolean(entry.is_shared);
+ if ($('vault-save-btn')) $('vault-save-btn').textContent = 'Değişiklikleri Kaydet';
+ setInlineFeedback($('vault-form-feedback'), '');
+ const card = $('vault-form-card');
+ if (card) {
+  card.hidden = false;
+  card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+ }
+ $('vault-title-input')?.focus();
+}
+
+function closeVaultForm(silent = false) {
+ vaultState.editingId = null;
+ const card = $('vault-form-card');
+ if (card) card.hidden = true;
+ if ($('vault-entry-id')) $('vault-entry-id').value = '';
+ const pwdInput = $('vault-password-input');
+ if (pwdInput) {
+  pwdInput.value = '';
+  pwdInput.type = 'password';
+ }
+ if (!silent) setInlineFeedback($('vault-form-feedback'), '');
+}
+
+function generateStrongPassword(length = 16) {
+ const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+ const lower = 'abcdefghijkmnopqrstuvwxyz';
+ const digits = '23456789';
+ const symbols = '!@#$%&*-_+=';
+ const all = upper + lower + digits + symbols;
+ const rand = max => {
+  if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+   const arr = new Uint32Array(1);
+   window.crypto.getRandomValues(arr);
+   return arr[0] % max;
+  }
+  return Math.floor(Math.random() * max);
+ };
+ const chars = [
+  upper[rand(upper.length)],
+  lower[rand(lower.length)],
+  digits[rand(digits.length)],
+  symbols[rand(symbols.length)]
+ ];
+ while (chars.length < length) {
+  chars.push(all[rand(all.length)]);
+ }
+ for (let i = chars.length - 1; i > 0; i--) {
+  const j = rand(i + 1);
+  [chars[i], chars[j]] = [chars[j], chars[i]];
+ }
+ return chars.join('');
+}
+
+async function fetchVaultSecret(entryId) {
+ if (!entryId) return '';
+ if (Object.prototype.hasOwnProperty.call(vaultState.revealed, entryId)) {
+  return vaultState.revealed[entryId];
+ }
+ const res = await api(`/api/vault/entries/${encodeURIComponent(entryId)}/secret`);
+ const secret = String(res?.password ?? '');
+ vaultState.revealed[entryId] = secret;
+ return secret;
+}
+
+function renderVaultEmpty(host, title, message, ctaLabel = '', onCta = null) {
+ const empty = document.createElement('div');
+ empty.className = 'mail-empty';
+ const icon = document.querySelector('[data-panel="vault"] .mail-hero-icon')?.cloneNode(true);
+ if (icon) empty.append(icon);
+ const heading = document.createElement('strong');
+ heading.textContent = title;
+ const text = document.createElement('p');
+ text.textContent = message;
+ empty.append(heading, text);
+ if (ctaLabel && typeof onCta === 'function') {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'button mail-primary';
+  button.textContent = ctaLabel;
+  button.addEventListener('click', onCta);
+  empty.append(button);
+ }
+ host.append(empty);
+}
+
+function renderVaultEntries() {
+ const host = $('vault-entries-list');
+ if (!host) return;
+ host.replaceChildren();
+ const entries = Array.isArray(vaultState.entries) ? vaultState.entries : [];
+ if (!entries.length) {
+  const q = String($('vault-search-input')?.value || '').trim();
+  const cat = String($('vault-category-filter')?.value || '').trim();
+  if (q || cat) {
+   renderVaultEmpty(host, 'Eşleşen şifre kaydı bulunamadı', 'Arama kelimesini veya kategori filtresini temizleyerek tekrar deneyin.');
+  } else {
+   renderVaultEmpty(
+    host,
+    'Henüz şifre kaydı yok',
+    'Belge şifrelerinizi, portal giriş bilgilerinizi veya ekip içi ortak şifreleri ekleyerek hem güvenle saklayın hem de asistana sorabilin.',
+    '+ İlk Şifreyi Ekle',
+    openVaultFormForCreate
+   );
+  }
+  return;
+ }
+
+ entries.forEach(entry => {
+  const card = document.createElement('article');
+  card.className = 'vault-entry-card';
+  card.dataset.vaultId = entry.id;
+
+  const head = document.createElement('div');
+  head.className = 'vault-entry-head';
+
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'vault-entry-title-wrap';
+  const titleEl = document.createElement('strong');
+  titleEl.textContent = entry.title || 'İsimsiz Kayıt';
+  const subEl = document.createElement('span');
+  subEl.className = 'admin-row-sub';
+  const ownerTxt = entry.is_owner ? 'Sizin kaydınız' : (entry.owner_name ? `Ekleyen: ${entry.owner_name}` : 'Ortak kayıt');
+  const updatedTxt = entry.updated_at ? formatShortTime(entry.updated_at) : '';
+  subEl.textContent = [ownerTxt, updatedTxt].filter(Boolean).join(' · ');
+  titleWrap.append(titleEl, subEl);
+
+  const badges = document.createElement('div');
+  badges.className = 'mail-badges-row';
+  const catBadge = makeMailBadge(entry.category_label || 'Diğer', entry.category === 'document' ? 'vault-badge-doc' : '');
+  const scopeBadge = makeMailBadge(entry.is_shared ? 'Ortak Paylaşım' : 'Kişisel', entry.is_shared ? 'vault-badge-shared' : '');
+  badges.append(catBadge, scopeBadge);
+
+  head.append(titleWrap, badges);
+  card.append(head);
+
+  const meta = document.createElement('div');
+  meta.className = 'vault-entry-meta';
+  if (entry.target_name || entry.doc_file_name) {
+   const targetWrap = document.createElement('div');
+   const tgtLbl = document.createElement('span');
+   tgtLbl.className = 'muted small';
+   tgtLbl.textContent = 'Hedef / Belge: ';
+   const tgtVal = document.createElement('span');
+   tgtVal.textContent = entry.target_name || entry.doc_file_name;
+   targetWrap.append(tgtLbl, tgtVal);
+   if (entry.doc_id) {
+    targetWrap.append(document.createTextNode(' '));
+    const docBtn = document.createElement('button');
+    docBtn.type = 'button';
+    docBtn.className = 'text-button';
+    docBtn.textContent = 'Belgeyi aç ↗';
+    docBtn.addEventListener('click', () => openSource(entry.doc_id));
+    targetWrap.append(docBtn);
+   }
+   meta.append(targetWrap);
+  }
+  if (entry.username) {
+   const userWrap = document.createElement('div');
+   const uLbl = document.createElement('span');
+   uLbl.className = 'muted small';
+   uLbl.textContent = 'Kullanıcı: ';
+   const uVal = document.createElement('span');
+   uVal.textContent = entry.username;
+   userWrap.append(uLbl, uVal);
+   meta.append(userWrap);
+  }
+  if (entry.url) {
+   const urlWrap = document.createElement('div');
+   const urlLbl = document.createElement('span');
+   urlLbl.className = 'muted small';
+   urlLbl.textContent = 'Adres: ';
+   if (/^https?:\/\//i.test(entry.url)) {
+    const a = document.createElement('a');
+    a.className = 'text-button';
+    a.href = entry.url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = entry.url;
+    urlWrap.append(urlLbl, a);
+   } else {
+    const uSpan = document.createElement('span');
+    uSpan.textContent = entry.url;
+    urlWrap.append(urlLbl, uSpan);
+   }
+   meta.append(urlWrap);
+  }
+  if (meta.childNodes.length) card.append(meta);
+
+  if (entry.notes) {
+   const notesEl = document.createElement('p');
+   notesEl.className = 'vault-entry-notes';
+   notesEl.textContent = entry.notes;
+   card.append(notesEl);
+  }
+
+  const secretBar = document.createElement('div');
+  secretBar.className = 'vault-secret-bar';
+
+  const isRevealed = Object.prototype.hasOwnProperty.call(vaultState.revealed, entry.id);
+  const secretVal = document.createElement('code');
+  secretVal.className = isRevealed ? 'vault-secret-value is-revealed' : 'vault-secret-value';
+  secretVal.textContent = isRevealed ? vaultState.revealed[entry.id] : (entry.masked_secret || '••••••••');
+
+  const actions = document.createElement('div');
+  actions.className = 'vault-entry-actions';
+
+  const revealBtn = document.createElement('button');
+  revealBtn.type = 'button';
+  revealBtn.className = 'button secondary small-cta';
+  revealBtn.textContent = isRevealed ? 'Gizle' : 'Göster';
+  revealBtn.addEventListener('click', async () => {
+   if (Object.prototype.hasOwnProperty.call(vaultState.revealed, entry.id)) {
+    delete vaultState.revealed[entry.id];
+    renderVaultEntries();
+    return;
+   }
+   revealBtn.disabled = true;
+   revealBtn.textContent = 'Açılıyor…';
+   try {
+    await fetchVaultSecret(entry.id);
+    renderVaultEntries();
+   } catch (err) {
+    setInlineFeedback($('vault-global-feedback'), err.message || 'Şifre çözülemedi.', 'error');
+    revealBtn.disabled = false;
+    revealBtn.textContent = 'Göster';
+   }
+  });
+  actions.append(revealBtn);
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'button secondary small-cta';
+  copyBtn.textContent = 'Kopyala';
+  copyBtn.addEventListener('click', async () => {
+   copyBtn.disabled = true;
+   try {
+    const secret = await fetchVaultSecret(entry.id);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+     await navigator.clipboard.writeText(secret);
+    } else {
+     throw new Error('Tarayıcı pano erişimine izin vermedi.');
+    }
+    copyBtn.textContent = 'Kopyalandı ✓';
+    setTimeout(() => {
+     copyBtn.textContent = 'Kopyala';
+     copyBtn.disabled = false;
+    }, 1800);
+   } catch (err) {
+    setInlineFeedback($('vault-global-feedback'), err.message || 'Şifre kopyalanamadı.', 'error');
+    copyBtn.disabled = false;
+    copyBtn.textContent = 'Kopyala';
+   }
+  });
+  actions.append(copyBtn);
+
+  if (entry.can_edit) {
+   const editBtn = document.createElement('button');
+   editBtn.type = 'button';
+   editBtn.className = 'button secondary small-cta';
+   editBtn.textContent = 'Düzenle';
+   editBtn.addEventListener('click', () => openVaultFormForEdit(entry));
+   actions.append(editBtn);
+  }
+
+  if (entry.can_delete) {
+   const delBtn = document.createElement('button');
+   delBtn.type = 'button';
+   delBtn.className = 'button secondary danger-ghost small-cta';
+   delBtn.textContent = 'Sil';
+   delBtn.addEventListener('click', async () => {
+    if (!window.confirm(`"${entry.title || 'Bu kayıt'}" şifre kaydı kalıcı olarak silinsin mi?`)) return;
+    delBtn.disabled = true;
+    try {
+     await api(`/api/vault/entries/${encodeURIComponent(entry.id)}`, undefined, 'DELETE');
+     delete vaultState.revealed[entry.id];
+     if (vaultState.editingId === entry.id) closeVaultForm(true);
+     setInlineFeedback($('vault-global-feedback'), 'Şifre kaydı silindi.', 'ok');
+     await refreshVaultEntries();
+    } catch (err) {
+     setInlineFeedback($('vault-global-feedback'), err.message || 'Şifre kaydı silinemedi.', 'error');
+     delBtn.disabled = false;
+    }
+   });
+   actions.append(delBtn);
+  }
+
+  secretBar.append(secretVal, actions);
+  card.append(secretBar);
+  host.append(card);
+ });
+}
+
+async function refreshVaultEntries(signal) {
+ if (!canAccessArchive()) return;
+ const q = String($('vault-search-input')?.value || '').trim();
+ const category = String($('vault-category-filter')?.value || '').trim();
+ const params = new URLSearchParams();
+ if (q) params.set('q', q);
+ if (category) params.set('category', category);
+ const suffix = params.toString() ? `?${params.toString()}` : '';
+ try {
+  const data = await api(`/api/vault/entries${suffix}`, undefined, 'GET', { signal });
+  vaultState.entries = Array.isArray(data?.entries) ? data.entries : [];
+  vaultState.stats = data?.stats || { total: vaultState.entries.length, document_count: 0, shared_count: 0, private_count: 0 };
+  vaultState.categories = Array.isArray(data?.categories) ? data.categories : [];
+  vaultState.docChoices = Array.isArray(data?.doc_choices) ? data.doc_choices : [];
+  updateVaultKpis();
+  populateVaultDocChoices(vaultState.docChoices);
+  renderVaultEntries();
+ } catch (err) {
+  if (err?.name === 'AbortError') return;
+  setInlineFeedback($('vault-global-feedback'), err.message || 'Şifre kasası yüklenemedi.', 'error');
+ }
+}
+
+$('vault-refresh-btn')?.addEventListener('click', () => {
+ setInlineFeedback($('vault-global-feedback'), '');
+ refreshVaultEntries();
+});
+$('vault-new-toggle-btn')?.addEventListener('click', () => {
+ const card = $('vault-form-card');
+ if (card && !card.hidden && !vaultState.editingId) closeVaultForm();
+ else openVaultFormForCreate();
+});
+$('vault-cancel-btn')?.addEventListener('click', () => closeVaultForm());
+
+$('vault-form-pwd-toggle')?.addEventListener('click', () => {
+ const inp = $('vault-password-input');
+ const btn = $('vault-form-pwd-toggle');
+ if (!inp || !btn) return;
+ if (inp.type === 'password') {
+  inp.type = 'text';
+  btn.textContent = 'Gizle';
+ } else {
+  inp.type = 'password';
+  btn.textContent = 'Göster';
+ }
+});
+
+$('vault-form-pwd-gen')?.addEventListener('click', () => {
+ const inp = $('vault-password-input');
+ const btn = $('vault-form-pwd-toggle');
+ if (!inp) return;
+ inp.value = generateStrongPassword(16);
+ inp.type = 'text';
+ if (btn) btn.textContent = 'Gizle';
+ inp.focus();
+});
+
+$('vault-search-input')?.addEventListener('input', () => {
+ if (vaultState.searchTimer) clearTimeout(vaultState.searchTimer);
+ vaultState.searchTimer = setTimeout(() => {
+  refreshVaultEntries();
+ }, 220);
+});
+
+$('vault-category-filter')?.addEventListener('change', () => {
+ refreshVaultEntries();
+});
+
+$('vault-entry-form')?.addEventListener('submit', async event => {
+ event.preventDefault();
+ setInlineFeedback($('vault-form-feedback'), '');
+ const editId = vaultState.editingId || String($('vault-entry-id')?.value || '').trim();
+ const title = String($('vault-title-input')?.value || '').trim();
+ const category = String($('vault-category-select')?.value || 'other').trim();
+ const target_name = String($('vault-target-input')?.value || '').trim();
+ const username = String($('vault-username-input')?.value || '').trim();
+ const password = String($('vault-password-input')?.value || '');
+ const url = String($('vault-url-input')?.value || '').trim();
+ const notes = String($('vault-notes-input')?.value || '').trim();
+ const is_shared = Boolean($('vault-shared-check')?.checked);
+
+ if (!title) {
+  setInlineFeedback($('vault-form-feedback'), 'Kayıt başlığı zorunludur.', 'error');
+  return;
+ }
+ if (!editId && !password) {
+  setInlineFeedback($('vault-form-feedback'), 'Yeni kayıt için şifre alanı boş bırakılamaz.', 'error');
+  return;
+ }
+
+ const matchedChoice = (vaultState.docChoices || []).find(
+  c => String(c?.file_name || '').trim().toLocaleLowerCase('tr-TR') === target_name.toLocaleLowerCase('tr-TR')
+ );
+ const doc_id = matchedChoice && matchedChoice.id ? Number(matchedChoice.id) : null;
+
+ const saveBtn = $('vault-save-btn');
+ if (saveBtn) {
+  saveBtn.disabled = true;
+  saveBtn.textContent = 'Kaydediliyor…';
+ }
+
+ try {
+  if (editId) {
+   const payload = {
+    title,
+    category,
+    target_name,
+    doc_id,
+    username,
+    url,
+    notes,
+    is_shared
+   };
+   if (password) payload.password = password;
+   await api(`/api/vault/entries/${encodeURIComponent(editId)}`, payload, 'PUT');
+   delete vaultState.revealed[editId];
+   setInlineFeedback($('vault-global-feedback'), 'Şifre kaydı güncellendi.', 'ok');
+  } else {
+   await api('/api/vault/entries', {
+    title,
+    category,
+    target_name,
+    doc_id,
+    username,
+    password,
+    url,
+    notes,
+    is_shared
+   }, 'POST');
+   setInlineFeedback($('vault-global-feedback'), 'Yeni şifre kaydı şifrelenerek kasaya eklendi.', 'ok');
+  }
+  closeVaultForm(true);
+  await refreshVaultEntries();
+ } catch (err) {
+  setInlineFeedback($('vault-form-feedback'), err.message || 'Şifre kaydedilemedi.', 'error');
+ } finally {
+  if (saveBtn) {
+   saveBtn.disabled = false;
+   saveBtn.textContent = vaultState.editingId ? 'Değişiklikleri Kaydet' : 'Şifreyi Kaydet';
+  }
+ }
+});

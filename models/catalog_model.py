@@ -1341,6 +1341,28 @@ class CatalogModel:
             );
             """
         )
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS password_vault_entries (
+                id TEXT PRIMARY KEY,
+                owner_user_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'other',
+                target_name TEXT NOT NULL DEFAULT '',
+                doc_id INTEGER,
+                url TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                encrypted_secret TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                is_shared INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_vault_owner ON password_vault_entries(owner_user_id, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_vault_category ON password_vault_entries(category, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_vault_shared ON password_vault_entries(is_shared, updated_at DESC);
+            """
+        )
         self._conn.commit()
 
     def _resolve_active_catalog(self) -> "CatalogModel":

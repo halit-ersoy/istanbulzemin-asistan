@@ -7616,3 +7616,211 @@ body[data-theme="obsidian"] .studio-controls .composer-mic-btn.is-recording {
   height: 32px;
 }
 
+/* Şifre Yöneticisi */
+body[data-screen="vault"] .page-heading { display: none; }
+
+[data-panel="vault"] {
+  --mail-surface: var(--bg-elevated);
+  --mail-raised: var(--surface);
+  --mail-accent: #7be3bf;
+  --mail-focus: #a8c7fa;
+  --mail-primary: #e3e7f2;
+  --mail-primary-ink: #0e1015;
+  display: grid;
+  gap: 20px;
+  padding-bottom: 24px;
+  color: var(--ink);
+}
+body[data-theme="obsidian"] [data-panel="vault"] {
+  --mail-surface: #111217;
+  --mail-raised: #1b1c24;
+}
+[data-panel="vault"] :is(h1, h2, h3, p) { margin: 0; }
+[data-panel="vault"] :focus-visible {
+  outline: 2px solid var(--mail-focus);
+  outline-offset: 3px;
+}
+[data-panel="vault"] :is(input:not([type="checkbox"]), select, textarea) {
+  min-width: 0;
+  min-height: 40px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--mail-raised);
+  color: var(--ink);
+  padding: 8px 12px;
+  font-family: inherit;
+  font-size: 14px;
+  width: 100%;
+}
+[data-panel="vault"] textarea {
+  min-height: 68px;
+  resize: vertical;
+}
+[data-panel="vault"] label:not(.sr-only):not(.check) {
+  display: block;
+  margin-bottom: 5px;
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 500;
+}
+[data-panel="vault"] .button {
+  min-height: 40px;
+  margin: 0;
+  padding: 8px 14px;
+  border-radius: 10px;
+  white-space: normal;
+  box-shadow: none;
+}
+[data-panel="vault"] .button.mail-primary {
+  border-color: transparent;
+  background: var(--mail-primary);
+  color: var(--mail-primary-ink);
+  box-shadow: none;
+}
+[data-panel="vault"] .button.mail-primary:hover:not(:disabled) { background: #fff; }
+[data-panel="vault"] .button.secondary:not(.danger-ghost) {
+  background: var(--mail-raised);
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+[data-panel="vault"] .button.secondary:not(.danger-ghost):hover:not(:disabled) {
+  background: rgba(123, 227, 191, .14);
+  color: var(--mail-accent);
+  border-color: rgba(123, 227, 191, .35);
+}
+[data-panel="vault"] .button.mail-icon-btn {
+  display: inline-grid;
+  width: 42px;
+  padding: 0;
+  place-items: center;
+}
+[data-panel="vault"] .auth-feedback { margin: 0; overflow-wrap: anywhere; }
+
+.vault-form {
+  display: grid;
+  gap: 14px;
+}
+.vault-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.vault-password-input-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+.vault-password-input-row input {
+  flex: 1 1 auto;
+}
+.vault-password-input-row .button {
+  flex: 0 0 auto;
+}
+.vault-shared-row {
+  display: flex;
+  align-items: center;
+}
+.vault-shared-row .check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+.vault-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.vault-filter-bar input {
+  min-width: 210px;
+  flex: 1 1 220px;
+}
+.vault-filter-bar select {
+  width: auto !important;
+  flex: 0 0 auto;
+}
+.vault-entry-card {
+  display: grid;
+  gap: 12px;
+  padding: 15px 16px;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: var(--mail-raised);
+  overflow-wrap: anywhere;
+}
+.vault-entry-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.vault-entry-title-wrap {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.vault-entry-title-wrap strong {
+  font-size: 15.5px;
+  color: var(--ink);
+}
+.vault-entry-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px 14px;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+.vault-secret-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(0, 0, 0, .24);
+}
+.vault-secret-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 14px;
+  letter-spacing: .04em;
+  color: var(--ink);
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+.vault-secret-value.is-revealed {
+  color: var(--mail-accent);
+  font-weight: 600;
+}
+.vault-entry-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.vault-badge-shared {
+  border-color: rgba(123, 227, 191, .35);
+  background: rgba(123, 227, 191, .12);
+  color: #8bf0cc;
+}
+.vault-badge-doc {
+  border-color: rgba(146, 158, 255, .35);
+  background: rgba(146, 158, 255, .14);
+  color: #cfd8ff;
+}
+.vault-entry-notes {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+@media (max-width: 760px) {
+  .vault-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

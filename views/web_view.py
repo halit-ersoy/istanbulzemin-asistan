@@ -273,6 +273,7 @@ class AssistantRequest(BaseModel):
     allow_web_search: bool = True
     allow_archive_search: bool = True
     allow_mail_search: bool = True
+    allow_vault_search: bool = True
     export_pdf: bool = False
     save_to_desktop: bool = False
     local_model: Optional[str] = Field(default=None, max_length=120)
@@ -280,6 +281,32 @@ class AssistantRequest(BaseModel):
     session_id: Optional[str] = Field(default=None, max_length=80)
     archive_top_k: Optional[int] = Field(default=None, ge=1, le=50)
     attachment_ids: list[str] = Field(default_factory=list, max_length=20)
+
+
+class VaultEntryCreateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    title: str = Field(min_length=1, max_length=160)
+    category: str = Field(default="other", max_length=40)
+    target_name: str = Field(default="", max_length=260)
+    doc_id: Optional[int] = Field(default=None, ge=1)
+    url: str = Field(default="", max_length=500)
+    username: str = Field(default="", max_length=200)
+    password: str = Field(min_length=1, max_length=500)
+    notes: str = Field(default="", max_length=2000)
+    is_shared: bool = False
+
+
+class VaultEntryUpdateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    title: Optional[str] = Field(default=None, min_length=1, max_length=160)
+    category: Optional[str] = Field(default=None, max_length=40)
+    target_name: Optional[str] = Field(default=None, max_length=260)
+    doc_id: Optional[int] = Field(default=None, ge=0)
+    url: Optional[str] = Field(default=None, max_length=500)
+    username: Optional[str] = Field(default=None, max_length=200)
+    password: Optional[str] = Field(default=None, max_length=500)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    is_shared: Optional[bool] = None
 
 
 class JobsModelConfigRequest(BaseModel):
@@ -2243,9 +2270,11 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             cloud_choice = 'gemini'
         eff_allow_archive = False if is_anon else req.allow_archive_search
         eff_allow_mail = False if is_anon else req.allow_mail_search
+        eff_allow_vault = False if is_anon else req.allow_vault_search
         eff_allow_official = False if is_anon else True
         eff_save_desktop = False if is_anon else req.save_to_desktop
         mail_owner_id = scope["owner_user_id"] if auth_enforced else _mail_owner_id(request)
+        vault_owner_id = scope["owner_user_id"] if auth_enforced else _mail_owner_id(request)
         base_kw: dict[str, Any] = {
             "question": req.question,
             "prefer_cloud": req.prefer_cloud,
@@ -2266,6 +2295,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             base_kw["allow_mail_search"] = eff_allow_mail
         if _accepts_kwarg(main_vm.query_vm.ask_assistant, "mail_owner_user_id"):
             base_kw["mail_owner_user_id"] = mail_owner_id
+        if _accepts_kwarg(main_vm.query_vm.ask_assistant, "allow_vault_search"):
+            base_kw["allow_vault_search"] = eff_allow_vault
+        if _accepts_kwarg(main_vm.query_vm.ask_assistant, "vault_owner_user_id"):
+            base_kw["vault_owner_user_id"] = vault_owner_id
         if _accepts_kwarg(main_vm.query_vm.ask_assistant, "attachment_ids"):
             base_kw["attachment_ids"] = req.attachment_ids
         kw = _query_kw_with_scope(main_vm.query_vm.ask_assistant, base_kw, scope)
@@ -2294,9 +2327,11 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             cloud_choice = 'gemini'
         eff_allow_archive = False if is_anon else req.allow_archive_search
         eff_allow_mail = False if is_anon else req.allow_mail_search
+        eff_allow_vault = False if is_anon else req.allow_vault_search
         eff_allow_official = False if is_anon else True
         eff_save_desktop = False if is_anon else req.save_to_desktop
         mail_owner_id = scope["owner_user_id"] if auth_enforced else _mail_owner_id(request)
+        vault_owner_id = scope["owner_user_id"] if auth_enforced else _mail_owner_id(request)
 
         def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
             base_kw: dict[str, Any] = {
@@ -2319,6 +2354,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 base_kw["allow_mail_search"] = eff_allow_mail
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "mail_owner_user_id"):
                 base_kw["mail_owner_user_id"] = mail_owner_id
+            if _accepts_kwarg(main_vm.query_vm.stream_assistant, "allow_vault_search"):
+                base_kw["allow_vault_search"] = eff_allow_vault
+            if _accepts_kwarg(main_vm.query_vm.stream_assistant, "vault_owner_user_id"):
+                base_kw["vault_owner_user_id"] = vault_owner_id
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "attachment_ids"):
                 base_kw["attachment_ids"] = req.attachment_ids
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "cancel_event"):
@@ -3424,6 +3463,121 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             status_code=http_status,
             headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
         )
+
+    # ------------------------------------------------------------------------
+    # Şifre Yöneticisi (Kasa) Uç Noktaları
+    # ------------------------------------------------------------------------
+
+    def _get_vault_service():
+        vs = getattr(main_vm, "vault_service", None)
+        if vs is None:
+            from services.password_vault_service import PasswordVaultService
+
+            vs = PasswordVaultService(main_vm.engine.catalog)
+            main_vm.vault_service = vs
+        return vs
+
+    def _vault_owner_id(request: Request) -> str:
+        user = _require_user(request)
+        from services.mail_assistant_service import resolve_owner_scope
+
+        return resolve_owner_scope(user)
+
+    def _is_vault_admin(request: Request) -> bool:
+        if not auth_enforced:
+            return True
+        user, _, _ = _resolve_auth_context(request)
+        return bool(user and user.get("role") == "admin")
+
+    @app.get("/api/vault/entries")
+    def list_vault_entries(request: Request, q: str = "", category: str = "") -> JSONResponse:
+        owner_id = _vault_owner_id(request)
+        is_adm = _is_vault_admin(request)
+        vs = _get_vault_service()
+        data = vs.list_entries(owner_id, query=q, category=category, is_admin=is_adm)
+        try:
+            data["doc_choices"] = vs.list_archive_document_choices(limit=200)
+        except Exception:
+            data["doc_choices"] = []
+        return JSONResponse(data, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+    @app.get("/api/vault/entries/{entry_id}/secret")
+    def reveal_vault_entry_secret(entry_id: str, request: Request) -> JSONResponse:
+        owner_id = _vault_owner_id(request)
+        vs = _get_vault_service()
+        try:
+            res = vs.reveal_entry_secret(entry_id, owner_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(res, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+    @app.post("/api/vault/entries")
+    def create_vault_entry(req: VaultEntryCreateRequest, request: Request) -> JSONResponse:
+        owner_id = _vault_owner_id(request)
+        is_adm = _is_vault_admin(request)
+        vs = _get_vault_service()
+        try:
+            entry = vs.create_entry(
+                owner_id,
+                title=req.title,
+                password=req.password,
+                category=req.category,
+                target_name=req.target_name,
+                doc_id=req.doc_id,
+                url=req.url,
+                username=req.username,
+                notes=req.notes,
+                is_shared=req.is_shared,
+                is_admin=is_adm,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return JSONResponse({"entry": entry}, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+    @app.put("/api/vault/entries/{entry_id}")
+    def update_vault_entry(entry_id: str, req: VaultEntryUpdateRequest, request: Request) -> JSONResponse:
+        owner_id = _vault_owner_id(request)
+        is_adm = _is_vault_admin(request)
+        vs = _get_vault_service()
+        try:
+            entry = vs.update_entry(
+                entry_id,
+                owner_id,
+                title=req.title,
+                password=req.password,
+                category=req.category,
+                target_name=req.target_name,
+                doc_id=req.doc_id,
+                url=req.url,
+                username=req.username,
+                notes=req.notes,
+                is_shared=req.is_shared,
+                is_admin=is_adm,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return JSONResponse({"entry": entry}, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+    @app.delete("/api/vault/entries/{entry_id}")
+    def delete_vault_entry(entry_id: str, request: Request) -> JSONResponse:
+        owner_id = _vault_owner_id(request)
+        is_adm = _is_vault_admin(request)
+        vs = _get_vault_service()
+        try:
+            deleted = vs.delete_entry(entry_id, owner_id, is_admin=is_adm)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Şifre kaydı bulunamadı.")
+        return JSONResponse({"deleted": True}, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
     return app
 

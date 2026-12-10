@@ -815,6 +815,8 @@ class QueryViewModel:
         allow_official_documents: bool = True,
         allow_mail_search: bool = True,
         mail_owner_user_id: Optional[str] = None,
+        allow_vault_search: bool = True,
+        vault_owner_user_id: Optional[str] = None,
         cloud_model: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
@@ -869,6 +871,10 @@ class QueryViewModel:
                 run_kw["allow_mail_search"] = allow_mail_search
             if self._accepts_kwarg(self.assistant_service.run, "mail_owner_user_id"):
                 run_kw["mail_owner_user_id"] = mail_owner_user_id
+            if self._accepts_kwarg(self.assistant_service.run, "allow_vault_search"):
+                run_kw["allow_vault_search"] = allow_vault_search
+            if self._accepts_kwarg(self.assistant_service.run, "vault_owner_user_id"):
+                run_kw["vault_owner_user_id"] = vault_owner_user_id
             if self._accepts_kwarg(self.assistant_service.run, "owner_user_id"):
                 run_kw["owner_user_id"] = owner_user_id
             if self._accepts_kwarg(self.assistant_service.run, "enforce_scope"):
@@ -905,6 +911,8 @@ class QueryViewModel:
         allow_official_documents: bool = True,
         allow_mail_search: bool = True,
         mail_owner_user_id: Optional[str] = None,
+        allow_vault_search: bool = True,
+        vault_owner_user_id: Optional[str] = None,
         cloud_model: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
@@ -953,6 +961,10 @@ class QueryViewModel:
                 stream_kw["allow_mail_search"] = allow_mail_search
             if self._accepts_kwarg(self.assistant_service.stream_run, "mail_owner_user_id"):
                 stream_kw["mail_owner_user_id"] = mail_owner_user_id
+            if self._accepts_kwarg(self.assistant_service.stream_run, "allow_vault_search"):
+                stream_kw["allow_vault_search"] = allow_vault_search
+            if self._accepts_kwarg(self.assistant_service.stream_run, "vault_owner_user_id"):
+                stream_kw["vault_owner_user_id"] = vault_owner_user_id
             if self._accepts_kwarg(self.assistant_service.stream_run, "owner_user_id"):
                 stream_kw["owner_user_id"] = owner_user_id
             if self._accepts_kwarg(self.assistant_service.stream_run, "enforce_scope"):
@@ -1027,6 +1039,10 @@ class QueryViewModel:
                     stream_kw["allow_mail_search"] = allow_mail_search
                 if self._accepts_kwarg(self.assistant_service.stream_run, "mail_owner_user_id"):
                     stream_kw["mail_owner_user_id"] = mail_owner_user_id
+                if self._accepts_kwarg(self.assistant_service.stream_run, "allow_vault_search"):
+                    stream_kw["allow_vault_search"] = allow_vault_search
+                if self._accepts_kwarg(self.assistant_service.stream_run, "vault_owner_user_id"):
+                    stream_kw["vault_owner_user_id"] = vault_owner_user_id
                 if self._accepts_kwarg(self.assistant_service.stream_run, "owner_user_id"):
                     stream_kw["owner_user_id"] = owner_user_id
                 if self._accepts_kwarg(self.assistant_service.stream_run, "enforce_scope"):

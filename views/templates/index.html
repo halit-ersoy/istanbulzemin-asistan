@@ -22,6 +22,7 @@
   <button type="button" class="nav-item" data-view="archive-ops"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg><span>Arşiv işlemleri</span></button>
   <button type="button" class="nav-item" data-view="analytics"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-4 4 3 5-6"/></svg><span>Tablo hesaplama</span></button>
   <button type="button" class="nav-item" data-view="mail"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/></svg><span>E-posta Asistanı</span></button>
+  <button type="button" class="nav-item" data-view="vault"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/><circle cx="12" cy="16" r="1"/></svg><span>Şifre Yöneticisi</span></button>
 </nav>
 <details class="rail-history" open><summary><span>Tümü</span></summary><div id="chat-filter-wrap" class="chat-filter-wrap"><label class="sr-only" for="chat-filter">Sohbetlerde ara</label><div class="chat-filter-box"><svg class="chat-filter-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg><input id="chat-filter" class="chat-filter-input" type="search" placeholder="Sohbetlerde ara…" autocomplete="off"></div></div><div id="chat-sessions-list" class="chat-sessions-list" aria-label="Kayıtlı sohbetler"><p class="muted small">Sohbetler yükleniyor…</p></div></details>
 <div class="sidebar-footer-bar"><button type="button" id="sidebar-profile-btn" class="sidebar-user-chip" aria-label="Profil ve oturum"><span id="sidebar-avatar-circle" class="sidebar-avatar is-anon" aria-hidden="true"><span id="sidebar-avatar-text" hidden>İZ</span><svg id="sidebar-avatar-icon" class="avatar-default-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 12a4 4 0 1 0-4-4 4 4 0 0 0 4 4Zm0 2c-3.87 0-7 2.02-7 4.5V20h14v-1.5c0-2.48-3.13-4.5-7-4.5Z"/></svg></span><span class="sidebar-user-meta"><strong id="sidebar-user-name">Giriş Yap</strong><small id="sidebar-user-sub">Anonim</small><small id="sidebar-model-badge" class="sr-only">Hazır</small></span></button><button type="button" id="open-settings-sheet-btn" class="icon-btn sidebar-gear-btn" aria-label="Ayarlar ve yönetim" title="Ayarlar ve Yönetim"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button></div>
@@ -665,6 +666,121 @@
           </div>
         </form>
       </details>
+    </div>
+  </section>
+</section>
+<section data-panel="vault" aria-labelledby="vault-title" hidden>
+  <header class="mail-hero">
+    <div class="mail-hero-content">
+      <span class="mail-hero-icon"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/><circle cx="12" cy="16" r="1"/></svg></span>
+      <div>
+        <h1 id="vault-title">Şifre Yöneticisi</h1>
+        <p>Kişisel şifrelerinizi, ekip içi ortak hesap bilgilerini ve belge şifrelerini şifreli kasada saklayın; asistan sorularınızda güvenle sorgulayın.</p>
+      </div>
+    </div>
+    <div class="mail-hero-actions">
+      <button type="button" id="vault-refresh-btn" class="button secondary mail-icon-btn" aria-label="Şifre listesini yenile" title="Yenile"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5m-4-.5a7 7 0 0 1 12-4l3 4m-16 1 3 4a7 7 0 0 0 12-4"/></svg></button>
+      <button type="button" id="vault-new-toggle-btn" class="button mail-primary">+ Yeni Şifre Ekle</button>
+    </div>
+  </header>
+
+  <dl class="mail-kpi-strip" aria-label="Şifre kasası özeti">
+    <div><dt>Toplam kayıt</dt><dd id="vault-kpi-total">0</dd></div>
+    <div><dt>Belge şifresi</dt><dd id="vault-kpi-docs">0</dd></div>
+    <div><dt>Ortak paylaşım</dt><dd id="vault-kpi-shared">0</dd></div>
+  </dl>
+
+  <div id="vault-global-feedback" class="auth-feedback" role="status" aria-live="polite" hidden></div>
+
+  <section id="vault-form-card" class="mail-surface vault-form-card" aria-labelledby="vault-form-heading" hidden>
+    <div class="mail-section-head">
+      <div>
+        <h2 id="vault-form-heading">Yeni Şifre Kaydı</h2>
+        <p>Şifreler sunucuda şifrelenerek saklanır; sohbet sırasında yalnızca yetkili oturumunuzda erişilir.</p>
+      </div>
+      <button type="button" id="vault-cancel-btn" class="button secondary">Vazgeç</button>
+    </div>
+
+    <form id="vault-entry-form" class="vault-form">
+      <input type="hidden" id="vault-entry-id" value="">
+      <div class="form-grid vault-form-grid">
+        <div>
+          <label for="vault-title-input">Kayıt başlığı *</label>
+          <input id="vault-title-input" type="text" maxlength="160" required placeholder="Örn. EKAP Portal, Teklif Dosyası PDF Şifresi">
+        </div>
+        <div>
+          <label for="vault-category-select">Kategori</label>
+          <select id="vault-category-select">
+            <option value="document">Belge / Dosya Şifresi</option>
+            <option value="web">Web / Portal</option>
+            <option value="email">E-posta Hesabı</option>
+            <option value="server">Sunucu / Ağ / VPN</option>
+            <option value="software">Yazılım / Lisans</option>
+            <option value="other">Diğer</option>
+          </select>
+        </div>
+        <div>
+          <label for="vault-target-input">İlgili belge veya sistem adı</label>
+          <input id="vault-target-input" type="text" maxlength="240" list="vault-doc-choices" placeholder="Belge seçin veya sistem adı yazın">
+          <datalist id="vault-doc-choices"></datalist>
+        </div>
+        <div>
+          <label for="vault-username-input">Kullanıcı adı / E-posta</label>
+          <input id="vault-username-input" type="text" maxlength="200" autocomplete="off" placeholder="Örn. yakup@istanbulzemin.com">
+        </div>
+        <div class="vault-password-col">
+          <label for="vault-password-input">Şifre / Parola <span id="vault-password-hint" class="muted small"></span></label>
+          <div class="vault-password-input-row">
+            <input id="vault-password-input" type="password" maxlength="500" autocomplete="new-password" placeholder="Şifreyi girin">
+            <button type="button" id="vault-form-pwd-toggle" class="button secondary" aria-label="Şifreyi göster veya gizle">Göster</button>
+            <button type="button" id="vault-form-pwd-gen" class="button secondary" title="Güçlü rastgele şifre üret">Üret</button>
+          </div>
+        </div>
+        <div>
+          <label for="vault-url-input">Bağlantı / Adres (URL)</label>
+          <input id="vault-url-input" type="text" maxlength="500" placeholder="https://...">
+        </div>
+      </div>
+
+      <div>
+        <label for="vault-notes-input">Açıklama / Notlar</label>
+        <textarea id="vault-notes-input" rows="2" maxlength="2000" placeholder="Belge şifresi kapsamı, kurtarma ipucu veya ek bilgi..."></textarea>
+      </div>
+
+      <div class="vault-shared-row">
+        <label class="check"><input id="vault-shared-check" type="checkbox"> Ekip içi paylaşımlı — oturum açmış diğer ekip üyeleri ve asistan görebilsin</label>
+      </div>
+
+      <div id="vault-form-feedback" class="auth-feedback" role="status" aria-live="polite" hidden></div>
+      <div class="actions">
+        <button type="submit" id="vault-save-btn" class="button mail-primary">Şifreyi Kaydet</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="mail-surface" aria-labelledby="vault-list-heading">
+    <div class="mail-section-head">
+      <div>
+        <h2 id="vault-list-heading">Kayıtlı Şifreler</h2>
+        <p>Göz simgesiyle veya Göster düğmesiyle şifreyi görüntüleyip tek tıkla kopyalayabilirsiniz.</p>
+      </div>
+      <div class="vault-filter-bar">
+        <label class="sr-only" for="vault-search-input">Şifrelerde ara</label>
+        <input id="vault-search-input" type="search" maxlength="200" placeholder="Başlık, belge veya kullanıcı ara…">
+        <label class="sr-only" for="vault-category-filter">Kategori filtresi</label>
+        <select id="vault-category-filter">
+          <option value="">Tüm kategoriler</option>
+          <option value="document">Belge / Dosya Şifresi</option>
+          <option value="web">Web / Portal</option>
+          <option value="email">E-posta Hesabı</option>
+          <option value="server">Sunucu / Ağ / VPN</option>
+          <option value="software">Yazılım / Lisans</option>
+          <option value="other">Diğer</option>
+        </select>
+      </div>
+    </div>
+    <div id="vault-entries-list" class="mail-list" aria-live="polite">
+      <p class="muted small">Şifreler yükleniyor…</p>
     </div>
   </section>
 </section>

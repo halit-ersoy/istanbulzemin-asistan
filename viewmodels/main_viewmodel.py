@@ -78,6 +78,8 @@ class MainViewModel:
         )
         from viewmodels.mail_viewmodel import MailViewModel
         self.mail_vm = MailViewModel(self.engine)
+        from services.password_vault_service import PasswordVaultService
+        self.vault_service = PasswordVaultService(self.engine.catalog)
         from services.compute_service import ComputeService
         self.compute_service = ComputeService(self.engine)
         self.voice_service: VoiceService = VoiceService()
@@ -122,6 +124,7 @@ class MainViewModel:
         from viewmodels.mail_viewmodel import MailViewModel
         from services.auth_service import AuthService
         from services.compute_service import ComputeService
+        from services.password_vault_service import PasswordVaultService
         self.source_vm = SourceViewModel(self.engine)
         self.scan_vm = ScanViewModel(self.engine)
         self.query_vm = QueryViewModel(self.engine)
@@ -139,6 +142,7 @@ class MainViewModel:
             daytime_throttle=self._archive_daytime_throttle,
         )
         self.mail_vm = MailViewModel(self.engine)
+        self.vault_service = PasswordVaultService(self.engine.catalog)
         self.compute_service = ComputeService(self.engine)
         if getattr(self.security_policy, "allowed_roots", None):
             try:
