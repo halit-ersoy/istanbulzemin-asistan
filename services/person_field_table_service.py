@@ -40,6 +40,7 @@ from services.answer_validation import (
     verify_answer_claims,
 )
 from services.response_contract import enrich_citations, finalize_contract_fields
+from services.phase_timings import PhaseTimings
 from services.task_registry_service import TaskRegistryService
 
 STATUS_UNCHECKED = "Kontrol edilmedi"
@@ -5591,8 +5592,10 @@ class PersonFieldTableService:
         cancel_check: Optional[Callable[[], bool]] = None,
         progress_cb: Optional[Callable[[dict[str, Any]], None]] = None,
         checkpoint_cb: Optional[Callable[[dict[str, Any]], None]] = None,
+        timings: Optional[PhaseTimings] = None,
     ) -> dict[str, Any]:
         """Tek bir kişi satırı için atanmış belge + kişi odaklı arama + belge/süre bütçesi + doğrulamayı yürütür."""
+        timings = timings if timings is not None else PhaseTimings()
         person_name = str(row.get("person_name") or "").strip()
         assigned_doc_id = row.get("assigned_doc_id")
         prior_scope = dict(row.get("read_scope") or {})
@@ -5661,7 +5664,7 @@ class PersonFieldTableService:
                     "read_count": read_count,
                 })
 
-            res, cache_hit = self._read_document_cached(int(did), run_doc_cache)
+            res, cache_hit = timings.call("document_read", self._read_document_cached, int(did), run_doc_cache)
             _ = cache_hit
             read_count += 1
             rec = self._build_read_scope_record(res)
@@ -5799,7 +5802,7 @@ class PersonFieldTableService:
                     fc_kwargs["budget_deadline"] = t_start + self.person_budget_seconds
                 if "progress_cb" in fc_params:
                     fc_kwargs["progress_cb"] = progress_cb
-                extra_ids = self._find_candidate_doc_ids_for_person(person_name, **fc_kwargs)
+                extra_ids = timings.call("archive_search", self._find_candidate_doc_ids_for_person, person_name, **fc_kwargs)
                 if cancel_check is not None and cancel_check():
                     interrupted = True
                 elif (time.monotonic() - t_start) >= self.person_budget_seconds and not extra_ids:
@@ -5858,7 +5861,7 @@ class PersonFieldTableService:
                 seen_keys.add(k)
                 dedup_cands.append(c)
 
-        hint_checks = _evaluate_hint_checks(hints, merged_claims) if mode == REQUESTED_FIELD_PROFILE else []
+        hint_checks = timings.call("verification", _evaluate_hint_checks, hints, merged_claims) if mode == REQUESTED_FIELD_PROFILE else []
         scope_out = _build_live_scope()
         if hint_checks:
             scope_out["hint_checks"] = hint_checks
@@ -5874,7 +5877,7 @@ class PersonFieldTableService:
                     profile_identity_conflicts.append((id_fk, c_list))
 
         # Aynı belgede veya farklı belgelerde TCKN çelişkisi / adaşlık varsa -> "çelişkili"
-        if len(distinct_vals) >= 2 or (len(dedup_cands) >= 2 and self._has_homonym_ambiguity(dedup_cands)):
+        if len(distinct_vals) >= 2 or (len(dedup_cands) >= 2 and timings.call("verification", self._has_homonym_ambiguity, dedup_cands)):
             primary_doc = read_docs[0] if read_docs else {}
             return {
                 "status": STATUS_CONFLICT,
@@ -7385,6 +7388,7 @@ class PersonFieldTableService:
                 return
             self._active_task_ids.add(task_id)
 
+        started_t = time.perf_counter()
         try:
             job = self.catalog.get_person_field_job(task_id)
             if job is None:
@@ -7439,9 +7443,13 @@ class PersonFieldTableService:
             notes: list[str] = []
 
             # _evaluate_person_row testlerde 1-arg monkeypatch edilmiş olabilir
+            timings = PhaseTimings()
+            timing_args = {}
             try:
                 sig_params = inspect.signature(self._evaluate_person_row).parameters
                 supports_rich_eval = "mode" in sig_params
+                if "timings" in sig_params:
+                    timing_args["timings"] = timings
             except (TypeError, ValueError):
                 supports_rich_eval = True
 
@@ -7478,6 +7486,7 @@ class PersonFieldTableService:
                     "total_rows": total,
                     "person_name": person,
                     "docs_read": total_docs_read,
+                    "phase_timings_ms": timings.snapshot(),
                     "message": f"Kişi {r_idx + 1}/{total}: {person} — kaynaklar inceleniyor…",
                 }
                 _record_gap()
@@ -7502,6 +7511,7 @@ class PersonFieldTableService:
                             cancel_check=_is_cancelled,
                             progress_cb=_on_progress,
                             checkpoint_cb=_on_doc_checkpoint,
+                            **timing_args,
                         )
                     return self._evaluate_person_row(r)
 
@@ -7533,6 +7543,7 @@ class PersonFieldTableService:
                                 "person_name": person,
                                 "doc_id": pev.get("doc_id"),
                                 "docs_read": total_docs_read,
+                                "phase_timings_ms": timings.snapshot(),
                                 "message": st_msg,
                             }
                             continue
@@ -7555,6 +7566,7 @@ class PersonFieldTableService:
                                     "person_name": person,
                                     "doc_id": pev.get("doc_id"),
                                     "docs_read": total_docs_read,
+                                    "phase_timings_ms": timings.snapshot(),
                                     "message": f"Kişi {r_idx + 1}/{total}: {person} — belge okundu (toplam {total_docs_read} belge).",
                                 }
                             outcome = fut.result()
@@ -7661,6 +7673,7 @@ class PersonFieldTableService:
                     "person_name": person,
                     "docs_read": total_docs_read,
                     "checked_count": stats["checked_count"],
+                    "phase_timings_ms": timings.snapshot(),
                     "message": f"Kişi {r_idx + 1}/{total} tamamlandı ({person}: {outcome['status']}) · {total_docs_read} belge okundu.",
                 }
 
@@ -7728,7 +7741,9 @@ class PersonFieldTableService:
                     self.task_registry.complete_step(task_id, "validate", output_data={"status": "completed", **stats})
                     self.task_registry.complete_step(task_id, "publish", output_data={"status": "completed"})
 
-            payload = self._build_final_payload(
+            yield {"type": "status", "stage": "synthesize", "phase": "answer_generation", "task_id": task_id,
+                   "message": "İncelenen kayıtların özeti hazırlanıyor…", "phase_timings_ms": timings.snapshot()}
+            payload = timings.call("answer_generation", self._build_final_payload,
                 task_id=task_id,
                 user_request=user_request,
                 field_label=field_label,
@@ -7742,6 +7757,8 @@ class PersonFieldTableService:
                 warnings=warnings,
             )
             effective_status = str(payload["status"])
+            payload["coverage"]["elapsed_ms"] = round((time.perf_counter() - started_t) * 1000.0, 2)
+            payload["coverage"]["phase_timings_ms"] = timings.snapshot()
             self.catalog.update_person_field_job(
                 task_id,
                 status=effective_status,

@@ -31,6 +31,7 @@ from models.catalog_model import CatalogModel, normalize_turkish
 from services.atomic_file_delivery import atomic_deliver_file
 from services.bulk_excel_writer import build_verified_bulk_excel, verify_bulk_excel_file
 from services.pdf_export_service import resolve_user_desktop_dir, sanitize_pdf_filename
+from services.phase_timings import PhaseTimings
 from services.response_contract import enrich_citations, finalize_contract_fields
 from services.task_registry_service import TaskRegistryService
 
@@ -1503,8 +1504,10 @@ class BulkResearchService:
         task_id: str,
         plan: dict[str, Any],
         cancel_event: Optional[threading.Event] = None,
+        timings: Optional[PhaseTimings] = None,
     ) -> int:
         """Eksik alan, adaşlık veya dolaylı kanıt durumunda hedefli ikinci arama yapar; kanıt tamamsa atlar."""
+        timings = timings if timings is not None else PhaseTimings()
         candidates = self.catalog.list_bulk_entity_candidates(task_id)
         all_evidence = self.catalog.list_bulk_evidence_records(task_id)
         ev_by_cand: dict[str, list[dict[str, Any]]] = {}
@@ -1554,8 +1557,9 @@ class BulkResearchService:
             tokens = [t for t in cand["display_name"].split() if len(t) >= 2]
             if cand.get("fields", {}).get("serial_no"):
                 tokens.append(str(cand["fields"]["serial_no"]))
-            fts_hits = self.catalog.search_fts5_doc_ids([cand["display_name"]], limit=50)
-            cell_hits = self.catalog.search_cells_doc_ids(tokens, limit=50)
+            with timings.measure("archive_search"):
+                fts_hits = self.catalog.search_fts5_doc_ids([cand["display_name"]], limit=50)
+                cell_hits = self.catalog.search_cells_doc_ids(tokens, limit=50)
             discovered_ids = set(fts_hits.keys()) | set(cell_hits.keys())
 
             existing_q = {int(q["doc_id"]): q for q in self.catalog.list_bulk_queue_items(task_id)}
@@ -1588,7 +1592,7 @@ class BulkResearchService:
                 for nq in new_q_items:
                     if cancel_event and cancel_event.is_set():
                         break
-                    self._process_single_queued_document(
+                    timings.call("document_read", self._process_single_queued_document,
                         task_id=task_id,
                         q_item=nq,
                         plan=plan,
@@ -2353,6 +2357,7 @@ class BulkResearchService:
     ) -> Iterator[dict[str, Any]]:
         """Toplu araştırmayı başlatır; kapsam belirsizse tek soru kartı açar, aksi halde iki geçiş + Excel yürütür."""
         started_t = time.perf_counter()
+        timings = PhaseTimings()
         plan = classify_bulk_research_plan(question, explicit_criterion=explicit_criterion)
         active_task_id = task_id or self.task_registry.create_task(
             "bulk_research",
@@ -2492,10 +2497,11 @@ class BulkResearchService:
             "type": "status",
             "stage": "search",
             "task_id": active_task_id,
+            "phase_timings_ms": timings.snapshot(),
             "message": f"Kapsamdaki belgeler belirleniyor (toplam erişilebilir: {total_accessible} belge)…",
         }
         self.task_registry.start_step(active_task_id, "search")
-        cand_docs = self._discover_candidate_documents(plan=plan)
+        cand_docs = timings.call("archive_search", self._discover_candidate_documents, plan=plan)
         self.catalog.upsert_bulk_document_queue(active_task_id, cand_docs)
         self.catalog.update_bulk_research_plan(
             active_task_id,
@@ -2515,6 +2521,7 @@ class BulkResearchService:
             cancel_event=eff_cancel,
             pause_after_docs=pause_after_docs,
             fail_excel_step=fail_excel_step,
+            timings=timings,
         )
 
     def stream_resume(
@@ -2529,6 +2536,7 @@ class BulkResearchService:
     ) -> Iterator[dict[str, Any]]:
         """Kesilmiş veya Excel aşamasında kalmış toplu araştırmayı tekrarlama yapmadan sürdürür."""
         started_t = time.perf_counter()
+        timings = PhaseTimings()
         plan_row = self.catalog.get_bulk_research_plan(task_id)
         if not plan_row:
             raise LookupError(f"Toplu araştırma görevi bulunamadı: {task_id}")
@@ -2587,7 +2595,9 @@ class BulkResearchService:
             )
             self.catalog.update_bulk_research_plan(task_id, status="running", phase="pass1")
             self.task_registry.start_step(task_id, "search")
-            cand_docs = self._discover_candidate_documents(plan=plan_cfg)
+            yield {"type": "status", "stage": "search", "task_id": task_id, "phase_timings_ms": timings.snapshot(),
+                   "message": "Arşivdeki aday belgeler belirleniyor…"}
+            cand_docs = timings.call("archive_search", self._discover_candidate_documents, plan=plan_cfg)
             self.catalog.upsert_bulk_document_queue(task_id, cand_docs)
             self.catalog.update_bulk_research_plan(task_id, candidate_docs_total=len(cand_docs))
             self.task_registry.complete_step(task_id, "search", output_data={"candidate_docs_total": len(cand_docs)})
@@ -2605,6 +2615,7 @@ class BulkResearchService:
             yield {
                 "type": "status",
                 "stage": "produce",
+                "phase_timings_ms": timings.snapshot(),
                 "task_id": task_id,
                 "message": "Kaynak taraması korundu; kalıcı veri kümesinden Excel yeniden üretiliyor…",
             }
@@ -2615,6 +2626,7 @@ class BulkResearchService:
                 started_t=started_t,
                 save_to_desktop=save_to_desktop,
                 fail_excel_step=fail_excel_step,
+                timings=timings,
             )
             return
 
@@ -2627,6 +2639,7 @@ class BulkResearchService:
             cancel_event=eff_cancel,
             pause_after_docs=pause_after_docs,
             fail_excel_step=fail_excel_step,
+            timings=timings,
         )
 
     def _execute_scan_and_export_loop(
@@ -2639,6 +2652,7 @@ class BulkResearchService:
         cancel_event: threading.Event,
         pause_after_docs: Optional[int],
         fail_excel_step: bool,
+        timings: PhaseTimings,
     ) -> Iterator[dict[str, Any]]:
         plan_row = self.catalog.get_bulk_research_plan(task_id) or {}
         plan_cfg = classify_bulk_research_plan(
@@ -2657,11 +2671,16 @@ class BulkResearchService:
         processed_this_run = 0
         interrupted = False
 
+        if pending_items:
+            yield {"type": "status", "stage": "read", "task_id": task_id, "message": "Aday belgeler okunuyor…",
+                   "progress": {"candidate_docs_total": cand_total, "scanned_docs": done_so_far},
+                   "phase_timings_ms": timings.snapshot()}
+
         for q_it in pending_items:
             if cancel_event.is_set() or self.task_registry.is_cancelled(task_id):
                 interrupted = True
                 break
-            res = self._process_single_queued_document(
+            res = timings.call("document_read", self._process_single_queued_document,
                 task_id=task_id,
                 q_item=q_it,
                 plan=plan_cfg,
@@ -2690,6 +2709,7 @@ class BulkResearchService:
                     "stage": "read",
                     "task_id": task_id,
                     "progress": progress_obj,
+                    "phase_timings_ms": timings.snapshot(),
                     "message": f"{done_so_far}/{cand_total} aday belge okundu; {cand_count_now} aday kayıt inceleniyor…",
                 }
             if pause_after_docs is not None and processed_this_run >= pause_after_docs:
@@ -2759,6 +2779,8 @@ class BulkResearchService:
                     "pdf_export": None,
                 }
             )
+            partial_payload["coverage"]["elapsed_ms"] = round((time.perf_counter() - started_t) * 1000.0, 2)
+            partial_payload["coverage"]["phase_timings_ms"] = timings.snapshot()
             yield {"type": "sources", "sources": []}
             yield {"type": "token", "delta": partial_msg}
             yield {"type": "done", "payload": partial_payload}
@@ -2772,6 +2794,7 @@ class BulkResearchService:
         yield {
             "type": "status",
             "stage": "calculate",
+            "phase_timings_ms": timings.snapshot(),
             "task_id": task_id,
             "message": "Eksik alanlar ve çelişkili kayıtlar için ikinci geçiş doğrulaması yürütülüyor…",
         }
@@ -2779,12 +2802,15 @@ class BulkResearchService:
             task_id=task_id,
             plan=plan_cfg,
             cancel_event=cancel_event,
+            timings=timings,
         )
         self.catalog.update_bulk_research_plan(
             task_id,
             re_search_count=int(plan_row.get("re_search_count") or 0) + re_searches,
         )
-        dataset = self._materialize_dataset(task_id=task_id, plan=plan_cfg)
+        yield {"type": "status", "stage": "validate", "task_id": task_id,
+               "message": "Sonuçlar kaynak kanıtlarıyla karşılaştırılıyor…", "phase_timings_ms": timings.snapshot()}
+        dataset = timings.call("verification", self._materialize_dataset, task_id=task_id, plan=plan_cfg)
         self.catalog.update_bulk_research_plan(
             task_id,
             phase="export",
@@ -2810,6 +2836,7 @@ class BulkResearchService:
             started_t=started_t,
             save_to_desktop=save_to_desktop,
             fail_excel_step=fail_excel_step,
+            timings=timings,
         )
 
     def _export_and_finish(
@@ -2821,10 +2848,12 @@ class BulkResearchService:
         started_t: float,
         save_to_desktop: bool,
         fail_excel_step: bool,
+        timings: PhaseTimings,
     ) -> Iterator[dict[str, Any]]:
         yield {
             "type": "status",
             "stage": "produce",
+            "phase_timings_ms": timings.snapshot(),
             "task_id": task_id,
             "message": "Doğrulanmış satırlardan Excel (.xlsx) oluşturuluyor ve gerçek hücreler denetleniyor…",
         }
@@ -2856,7 +2885,8 @@ class BulkResearchService:
             )
             self.catalog.cleanup_bulk_temporary_queues(task_id)
 
-            ans_txt = self.build_summary_markdown(dataset, export_info=export_info)
+            ans_txt = timings.call("answer_generation", self.build_summary_markdown, dataset, export_info=export_info)
+            elapsed_ms = round((time.perf_counter() - started_t) * 1000.0, 2)
             warnings_list: list[str] = []
             if dataset["summary"]["unreadable_doc_count"] > 0:
                 warnings_list.append(
@@ -2876,10 +2906,11 @@ class BulkResearchService:
                     "task_id": task_id,
                     "bulk_task_id": task_id,
                     "bulk_phase": "done",
+                    "elapsed_ms": elapsed_ms,
+                    "phase_timings_ms": timings.snapshot(),
                     "dataset_summary": dataset["summary"],
                 },
             )
-            elapsed_ms = round((time.perf_counter() - started_t) * 1000.0, 2)
             self.task_registry.finish_task(
                 task_id,
                 status="completed",
@@ -2942,7 +2973,8 @@ class BulkResearchService:
             source_versions=cits,
             model_name="bulk_research_pipeline",
         )
-        ans_txt = self.build_summary_markdown(dataset, export_info=None, export_error=export_error)
+        ans_txt = timings.call("answer_generation", self.build_summary_markdown, dataset, export_info=None, export_error=export_error)
+        elapsed_ms = round((time.perf_counter() - started_t) * 1000.0, 2)
         contract = finalize_contract_fields(
             mode="assistant",
             knowledge_type="archive",
@@ -2958,6 +2990,8 @@ class BulkResearchService:
                 "bulk_task_id": task_id,
                 "resumable_bulk_task_id": task_id,
                 "bulk_phase": "export_failed",
+                "elapsed_ms": elapsed_ms,
+                "phase_timings_ms": timings.snapshot(),
                 "dataset_summary": dataset["summary"],
             },
         )

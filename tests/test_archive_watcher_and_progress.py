@@ -16,7 +16,7 @@ import pytest
 
 from models.catalog_model import CatalogModel
 from models.engine_model import EngineModel
-from models.schemas import SecurityPolicy
+from models.schemas import ExtractionResult, FileHealthStatus, SecurityPolicy
 from models.settings_model import validate_archive_root_isolation
 from services.archive_watcher_service import ArchiveWatcherService, WorkerLockConflictError, is_ignored_archive_path
 from viewmodels.main_viewmodel import MainViewModel
@@ -267,6 +267,39 @@ def test_deney4_file_update_and_duplicate_manual_scan_single_active_version(tmp_
         assert all("ALFAKANARYA11" not in h.snippet for h in engine.search_vector("ALFAKANARYA11"))
         assert len(engine.catalog.search_fts5("ZEYTINORMAN22")) >= 1
         assert any("ZEYTINORMAN22" in h.snippet for h in engine.search_vector("ZEYTINORMAN22"))
+    finally:
+        vm.close()
+
+
+def test_explicit_reextract_bypasses_cache_and_preserves_evidence_on_failure(tmp_path: Path, monkeypatch):
+    path = tmp_path / "not.txt"
+    path.write_text("Korunması gereken özgün kanıt.", encoding="utf-8")
+    engine = EngineModel(security_policy=SecurityPolicy(allowed_roots=[tmp_path]), db_path=tmp_path / "archive.db")
+    _mock_dense_embeddings(engine)
+    vm = MainViewModel(engine=engine)
+    try:
+        ingestion = engine.ingestion_service
+        baseline = ingestion.ingest_file(path)
+        doc_id, version = baseline["doc_id"], baseline["version_id"]
+        extractor, method = (ingestion.structure, "extract_structured") if ingestion.structural else (ingestion.filesystem.extractor, "extract")
+        original_extract = getattr(extractor, method)
+        calls = []
+
+        def failed_extract(path):
+            calls.append(path)
+            return ExtractionResult(str(path), FileHealthStatus.EMPTY, "Okunabilir içerik yok")
+
+        monkeypatch.setattr(extractor, method, failed_extract)
+        with pytest.raises(OSError, match="Okunabilir içerik yok"):
+            ingestion.ingest_file(path, reextract=True)
+        assert calls == [path]
+        assert engine.catalog.get_active_document_version(doc_id)["id"] == version
+        assert "özgün kanıt" in engine.catalog.read_document_range(doc_id, version_id=version)["text"]
+
+        monkeypatch.setattr(extractor, method, original_extract)
+        reprocessed = ingestion.ingest_file(path, reextract=True)
+        assert reprocessed["changed"] and reprocessed["version_id"] != version
+        assert "özgün kanıt" in engine.catalog.read_document_range(doc_id, version_id=version)["text"]
     finally:
         vm.close()
 

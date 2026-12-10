@@ -411,11 +411,14 @@ def test_browser_opens_cited_locations_and_separates_file_status(tmp_path: Path)
             {"doc_id": book, "version_id": book_version, "file_name": "Olcum.xlsx", "cell_address": "'Yeraltı Suyu'!B4:B5"},
             {"doc_id": pdf, "version_id": current_version, "file_name": "Rapor.pdf", "page_number": 2},
         ]
-        response = {"answer": f"[Ölçüm, s. 2](#source:doc={pdf}&ver={old_version})\n\n`Olcum.xlsx`\n\nÖzet.pdf hazır.",
+        answer = (f"[Ölçüm, s. 2](#source:doc={pdf}&ver={old_version})\n\n`Olcum.xlsx`\n\n"
+                  "---\n\n**Dayanak Kaynaklar:**\n- `Rapor.pdf` (doc_id=123)\n\nÖzet.pdf hazır.")
+        response = {"answer": answer,
                     "sources": sources, "status": "partial", "coverage": {"verified": False, "missing_evidence": True},
                     "fileExports": [{"download_url": "/api/export/file/example.pdf", "file_name": "Özet.pdf"}]}
         with _TestServer(create_app(vm)) as srv, _CDPBrowser() as browser:
             browser.navigate(f"{srv.base_url}/#research")
+            assert browser.wait_for("document.body.dataset.screen === 'research' && typeof renderCompletedAnswer === 'function'", timeout=8.0)
             browser.eval_js(f"""(() => {{
                 const turn = document.createElement('div');
                 turn.className = 'chat-turn assistant';
@@ -425,6 +428,9 @@ def test_browser_opens_cited_locations_and_separates_file_status(tmp_path: Path)
             assert browser.eval_js("document.querySelector('.file-status-pill').innerText") == "PDF hazır"
             assert browser.eval_js("document.querySelector('.verification-pill').innerText") == "Kanıt doğrulaması eksik"
             assert browser.eval_js("document.querySelector('.answer-status-note').innerText").endswith("kanıt bulunamadı.")
+            assert browser.eval_js("document.querySelector('.answer-content').innerText.endsWith('Özet.pdf hazır.')")
+            assert not browser.eval_js("document.querySelector('.answer-content').innerText.includes('Dayanak Kaynaklar')")
+            assert browser.eval_js("document.querySelectorAll('.evidence-chip').length") == len(sources)
             browser.eval_js("document.querySelector('.inline-source-link').click()")
             assert browser.wait_for("document.querySelector('#source-text mark')?.textContent === 'Eski su seviyesi 4,2 m.'")
             assert browser.eval_js("document.getElementById('source-text').textContent") == "Eski su seviyesi 4,2 m."
@@ -446,6 +452,114 @@ def test_browser_opens_cited_locations_and_separates_file_status(tmp_path: Path)
             }})""")
             assert browser.eval_js("document.querySelector('.verification-pill').innerText") == "Kanıt doğrulandı"
             assert browser.eval_js("document.querySelector('.file-status-pill').closest('.meta').getBoundingClientRect().height > 1")
+    finally:
+        vm.close()
+
+
+def test_browser_continues_partial_answers_from_original_turn(tmp_path: Path, monkeypatch):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "continuations.db")
+    install_offline_mock_provider(vm)
+    try:
+        doc, old = _seed_doc(vm, archive, file_name="Temel.pdf", modified_at="2026-04-10T09:00:00",
+                             chunks=[(1, "Önceki temel raporu")])
+        _, new = _seed_doc(vm, archive, file_name="Temel.pdf", modified_at="2026-04-11T09:00:00",
+                           version_number=2, chunks=[(2, "Güncel temel raporu")])
+        other, _ = _seed_doc(vm, archive, file_name="Diğer.pdf", modified_at="2026-04-12T09:00:00",
+                             chunks=[(1, "Diğer proje")])
+        catalog = vm.engine.catalog
+        session = catalog.create_chat_session()["id"]
+        original = catalog.append_chat_message(session, "user", "Özgün soru: proje zemin raporunda temel tipi nedir?")
+        cites = [{"doc_id": doc, "version_id": version, "file_name": "Temel.pdf", "page_number": 1}
+                 for version in (old, new)]
+        prior = catalog.append_chat_message(
+            session, "assistant", "Kısmi bulgu", status="partial", citations=cites,
+            coverage={"partial_followup": {"projects": [{"doc_id": doc, "label": "Kuzey Projesi"},
+                                                       {"doc_id": other, "label": "Güney Projesi"}],
+                                           "unreadable_doc_ids": [other]}},
+        )
+        questions, reads, retries = [], [], []
+
+        def fake_stream(question, **kwargs):
+            questions.append(question)
+            reads.append(kwargs["continuation_reads"])
+            yield {"type": "done", "payload": {"answer_text": "Devam yanıtı.", "status": "completed"}}
+
+        def reprocess(path, *, reextract, cancel_check):
+            assert reextract and not cancel_check()
+            retries.append(path.name)
+            return {"version_id": 42}
+
+        monkeypatch.setattr(vm.query_vm.assistant_service, "stream_run", fake_stream)
+        monkeypatch.setattr(vm.engine.ingestion_service, "ingest_file", reprocess)
+        with _TestServer(create_app(vm)) as srv, _CDPBrowser() as browser:
+            browser.navigate(f"{srv.base_url}/#research")
+            browser.eval_js(f"openChatSession({json.dumps(session)})")
+            panel = f"[data-message-id='{prior['id']}'] .partial-actions"
+            assert browser.wait_for(f"document.querySelectorAll({json.dumps(panel + ' > button')}).length === 3")
+            assert browser.eval_js(f"Array.from(document.querySelectorAll({json.dumps(panel + ' > button')}), b=>b.textContent)") == [
+                "Projeyi Seç", "Sürümleri Karşılaştır", "Belgeyi Yeniden İşle"
+            ]
+            browser.eval_js(f"""(() => {{
+                document.getElementById('query').value='Gönderilmemiş taslak';
+                const panel=document.querySelector({json.dumps(panel)});
+                panel.querySelector('button').click();
+                const select=panel.querySelector('select');
+                select.value='1';select.dispatchEvent(new Event('change'));
+                panel.querySelector('.partial-action-options button').click();
+            }})()""")
+            assert browser.wait_for("document.querySelector('#answer').innerText.includes('Devam yanıtı.') && !state.chatBusy")
+            assert browser.eval_js("document.getElementById('query').value") == "Gönderilmemiş taslak"
+            browser.eval_js("Array.from(document.querySelectorAll('#answer button')).find(b=>b.textContent==='Önceki yanıta dön').click()")
+            assert browser.eval_js(f"document.querySelector(\"[data-message-id='{prior['id']}'] .answer-evidence-bar\").open")
+            for index, count in [(1, 2), (2, 3)]:
+                browser.eval_js(f"document.querySelectorAll({json.dumps(panel + ' > button')})[{index}].click()")
+                assert browser.wait_for(f"document.querySelectorAll('.chat-turn.assistant .answer-content p').length >= {count+1} && !state.chatBusy")
+
+        assert all(original["content"] in question for question in questions)
+        assert "Güney Projesi" in questions[0]
+        assert f"{new}, {old}" in questions[1]
+        assert [r["version_id"] for r in reads[1]] == [new, old]
+        assert retries == ["Diğer.pdf"] and "version_id=42" in questions[2]
+        messages = catalog.get_chat_session(session)["messages"]
+        assert messages[1]["citations"] == cites
+        assert messages[-1]["coverage"]["continued_from_message_id"] == prior["id"]
+        assert messages[-1]["coverage"]["original_user_message_id"] == original["id"]
+    finally:
+        vm.close()
+
+
+def test_version_continuation_reads_both_exact_snapshots_before_synthesis(tmp_path: Path):
+    from tests.test_general_research_routing_011 import _ScriptedAssistantProvider
+    from tests.test_multi_person_profile_010 import _build_temp_app
+
+    _, vm, _ = _build_temp_app(tmp_path)
+    try:
+        archive = tmp_path / "archive"
+        doc, old = _seed_doc(vm, archive, file_name="Temel.pdf", modified_at="2026-04-10T09:00:00",
+                             chunks=[(1, "Önceki rapor: radye temel önerildi.")])
+        _, new = _seed_doc(vm, archive, file_name="Temel.pdf", modified_at="2026-04-11T09:00:00",
+                           version_number=2, chunks=[(1, "Güncel rapor: kazıklı temel önerildi.")])
+        prompts = []
+
+        def respond(prompt, call):
+            prompts.append(prompt)
+            return "İlk sürümde radye temel, güncel sürümde kazıklı temel önerilmiştir."
+
+        vm.engine.provider = _ScriptedAssistantProvider(respond)
+        events = list(vm.query_vm.assistant_service.stream_run(
+            "Temel önerisini sürümler arasında karşılaştır.", allow_web_search=False,
+            continuation_reads=[{"doc_id": doc, "version_id": old}, {"doc_id": doc, "version_id": new}],
+        ))
+        assert "Önceki rapor: radye temel önerildi." in prompts[0]
+        assert "Güncel rapor: kazıklı temel önerildi." in prompts[0]
+        assert {source["version_id"] for source in next(e["sources"] for e in events if e["type"] == "sources")} == {old, new}
+        statuses = [e for e in events if e.get("type") == "status"]
+        assert {"document_read", "verification"} <= {s.get("phase") for s in statuses}
+        assert all(isinstance(s.get("phase_timings_ms"), dict) for s in statuses if s.get("phase") == "document_read")
+        done_payload = next(e["payload"] for e in events if e.get("type") == "done")
+        assert {"document_read", "answer_generation", "verification"} <= set(done_payload["coverage"]["phase_timings_ms"])
     finally:
         vm.close()
 

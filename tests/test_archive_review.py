@@ -107,6 +107,10 @@ def test_assistant_enforces_explicit_review_and_publishes_coverage(tmp_path):
     assert any(event.get("stage") == "tool:review_archive_scope" for event in events)
     done = next(event["payload"] for event in events if event["type"] == "done")
     assert done["coverage"]["archive_review"]["complete"]
+    review_phases = [e.get("phase") for e in events if e.get("stage") == "tool:review_archive_scope"]
+    assert review_phases.index("archive_search") < review_phases.index("document_read")
+    assert done["coverage"]["phase_timings_ms"]["archive_search"] > 0
+    assert done["coverage"]["phase_timings_ms"]["document_read"] > 0
     assert "1 aday belgenin 1 tanesi incelendi" in done["answer_text"]
     assert "Erken yanıt" not in done["answer_text"]
     assert any(

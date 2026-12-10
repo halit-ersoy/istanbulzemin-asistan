@@ -59,6 +59,8 @@ from services.official_document_service import (
     redact_tc_numbers_in_text,
 )
 from services.output_validator import validate_output_file
+from services.partial_followup import is_project_question, project_folder_choices
+from services.phase_timings import PhaseTimings
 from services.pdf_export_service import (
     PdfExportService,
     derive_clean_pdf_title,
@@ -1898,7 +1900,7 @@ class GeneralAssistantService:
             '- Araç sonuçları gelmeden veya araç çalıştırmadan kesin bilgi/dosya üretildi/kurumsal kayıt iddia etme. Farklı kişilerin veya farklı belgelerin kimlik/numara/tutar verilerini asla birbirine karıştırma. Kanıt eksikse uydurma; ek aramaya rağmen bulunamayan alanı açıkça "belgelerde bulunamadı" olarak belirt.',
             '- Belgede `has_more=True` ve `next_cursor` varsa tamamını okumuş gibi davranma.',
             '- Belgede sorulan niceliğin doğrudan değeri veya açık karşılığı (ör. X = değer) varsa ek türetme katsayısı arayıp "bulunamadı" deme.',
-            '- Tüm araştırma adımları tamamlandığında nihai yanıtı kendin düzenli, açık Türkçe Markdown olarak yaz (```markdown bloğuna alma); bulunan her bilginin hangi kaynağa (dosya adı / sayfa / web / sistem saati) dayandığını belirt. Kaynak/dayanak kısmında ham belge içeriğini veya uzun metin kesitlerini kopyalama; yalnızca dosya adını (ve gerekiyorsa sayfa/tarih bilgisini) yaz.',
+            '- Araştırma tamamlandığında nihai yanıtı açık, düzenli Türkçe Markdown olarak yaz ve Markdown kod bloğuna alma. Arayüz kullanılan belgeleri Kanıtlar bölümünde gösterir. Kullanıcı özellikle bir kaynak listesi isterse "İstenen kaynaklar" başlığıyla yanıtla. Belge adı, sürüm veya sayfa bilgisi sonucu anlamak ya da çelişkiyi açıklamak için gerekliyse ilgili cümlede kısaca belirt.',
         ]
         if attachments:
             rules_lines.append(
@@ -3583,6 +3585,7 @@ class GeneralAssistantService:
             if tool_meta_out is not None:
                 tool_meta_out["discovered_doc_ids"] = [int(d["doc_id"]) for d in found_docs if d.get("doc_id") is not None]
                 tool_meta_out["discovered_count"] = len(found_docs)
+                tool_meta_out["project_folder_choices"] = project_folder_choices(found_docs)
             out_lines = [
                 f"Klasör yolu ve dosya adında '{query}' için {len(found_docs)} belge bulundu. "
                 "İçeriğini doğrulamak için ilgili `doc_id` ile `read_archive_document` çağır:"
@@ -3776,6 +3779,13 @@ class GeneralAssistantService:
             if doc_row is None:
                 return "Belge bulunamadı. Önce `search_archive` veya `find_archive_documents` ile geçerli `doc_id` arayın.", new_sources, False
 
+            doc_policy = getattr(self.engine, "security_policy", None)
+            if doc_policy is not None and not doc_policy.is_path_allowed(Path(doc_row["file_path"])):
+                return "Bu belge izin verilen arşiv kapsamının dışında.", new_sources, False
+            level = doc_row.get("confidentiality") or "confidential"
+            if doc_policy is not None and not local_table_access and not doc_policy.can_send_to_cloud(level):
+                return "Bu belgenin içeriğine yerel modelle erişilebilir.", new_sources, False
+
             did = int(doc_row["id"])
             raw_vid = args.get("version_id")
             req_vid: Optional[int] = None
@@ -3807,9 +3817,13 @@ class GeneralAssistantService:
                 query=args.get("query"),
             )
             if not range_res or not range_res.get("found"):
+                if tool_meta_out is not None and req_vid is None and req_offset is None and not args.get("cursor"):
+                    tool_meta_out["unreadable_doc_ids"] = [did]
                 return "Belge sürümü veya içeriği okunamadı.", new_sources, False
 
             full_text = str(range_res.get("text") or "")
+            if not full_text.strip() and tool_meta_out is not None and not range_res.get("total_chars"):
+                tool_meta_out["unreadable_doc_ids"] = [did]
             total_chars = int(range_res.get("total_chars") or 0)
             char_start = int(range_res.get("char_start") or 0)
             char_end = int(range_res.get("char_end") or 0)
@@ -4166,9 +4180,11 @@ class GeneralAssistantService:
         vault_is_admin: bool = False,
         owner_user_id: Optional[str] = None,
         enforce_scope: bool = False,
+        continuation_reads: Optional[list[dict[str, Any]]] = None,
     ) -> Iterator[dict[str, Any]]:
         """Seçili modelin sohbeti ve araç seçimini yönettiği otonom asistan akışını yürütür."""
         run_started_t = time.perf_counter()
+        timings = PhaseTimings()
         _raw_mail_owner = mail_owner_user_id if mail_owner_user_id is not None else owner_user_id
         resolved_mail_owner_id = (str(_raw_mail_owner).strip() if _raw_mail_owner is not None else "") or None
         effective_allow_mail = bool(allow_mail_search and resolved_mail_owner_id)
@@ -4414,6 +4430,8 @@ class GeneralAssistantService:
             "rejected_tool_calls": [],
             "archive_namesake_files": [],
             "ambiguous_candidates": [],
+            "project_folder_choices": [],
+            "unreadable_doc_ids": set(),
             "web_status": "not_called",
             "web_error": "",
         }
@@ -4486,6 +4504,7 @@ class GeneralAssistantService:
         streamed_raw_tokens: bool = False
         activity_log: list[dict[str, Any]] = []
         discovered_doc_ids: set[int] = set()
+        inspected_doc_ids: set[int] = set()
         target_doc_id_set: set[int] = set()
         for _tdid in (getattr(prepared_context, "target_doc_ids", None) or []):
             try:
@@ -4770,6 +4789,8 @@ class GeneralAssistantService:
                 yield {
                     "type": "status",
                     "stage": "auto_continue",
+                    "phase": "answer_generation",
+                    "phase_timings_ms": timings.snapshot(),
                     "task_id": active_task_id,
                     "message": (
                         f"Yanıt akışı kesintiye uğradı; kaldığı yerden otomatik devam ediliyor ({cont_idx + 1}/2)…"
@@ -4782,8 +4803,8 @@ class GeneralAssistantService:
                         "content": (
                             "Önceki yanıtın tam sonunda kesildi (yarım cümle, kesilmiş ek, eksik liste veya kapanmamış biçim). "
                             "Yukarıdaki yarım kalan metni BAĞLAM OLARAK kullan; metni baştan tekrar yazma, "
-                            "TAM OLARAK son karakter/kelimeden devam ederek cümleyi ve tüm eksik bilgileri düzenli Türkçe Markdown "
-                            "ve dayanak dosya adlarıyla eksiksiz tamamla. JSON araç çağrısı veya ```markdown bloğu kullanma."
+                            "TAM OLARAK son karakter/kelimeden devam et. Eksik bilgileri araçlarla doğrulanan bulgulara dayanarak "
+                            "Türkçe Markdown biçiminde tamamla. JSON araç çağrısı veya ```markdown bloğu kullanma."
                         ),
                     },
                 ]
@@ -4816,7 +4837,7 @@ class GeneralAssistantService:
                         if provider_name == "cloud_gemini"
                         else stream_local_model(cont_prompt, **c_okw)
                     )
-                    for ev in c_iter:
+                    for ev in timings.events("answer_generation", c_iter):
                         if _is_cancelled() or ev.get("type") == "cancelled":
                             is_cancelled = True
                             cmsg = str(ev.get("message") or "Görev kullanıcı isteğiyle iptal edildi.")
@@ -4924,6 +4945,40 @@ class GeneralAssistantService:
 
             return accumulated, recovered_cleanly
 
+        if continuation_reads and allow_archive_search:
+            for read in continuation_reads:
+                if _is_cancelled():
+                    break
+                doc = self.engine.catalog.get_document_by_id(read["doc_id"])
+                if not doc or doc.get("is_deleted") or not policy.is_path_allowed(Path(doc["file_path"])):
+                    continue
+                level = ConfidentialityLevel(doc.get("confidentiality") or "confidential")
+                if provider_name == "cloud_gemini" and not policy.can_send_to_cloud(level):
+                    history.append({"role": "SİSTEM", "content": "Seçilen belgenin içeriği bulut modeline aktarılamaz. Bu belge için yerel model gerekir."})
+                    continue
+                tool_meta: dict[str, Any] = {}
+                yield {"type": "status", "stage": "tool:read_archive_document", "phase": "document_read",
+                       "task_id": active_task_id, "message": "Önceki kanıtlar yeniden inceleniyor…",
+                       "docs_read": len(inspected_doc_ids), "phase_timings_ms": timings.snapshot()}
+                result, evidence, _ = timings.call("document_read", self._run_tool,
+                    "read_archive_document", {**read, "limit": 3200}, False, True, sources, seen_source_keys,
+                    executed_scripts, created_pdfs, evidence_entries=evidence_entries,
+                    doc_coverage_tracker=doc_coverage_tracker, tool_meta_out=tool_meta,
+                )
+                archive_tool_called = True
+                _append_executed_tool("read_archive_document")
+                inspected_doc_ids.update(s["doc_id"] for s in evidence if s.get("char_end", 0) > s.get("char_start", 0))
+                tool_meta_acc["unreadable_doc_ids"].update(tool_meta.get("unreadable_doc_ids") or [])
+                history.append({"role": "ARAÇ SONUCU (read_archive_document)", "content": result})
+                summary = f"Devam için belge incelendi: {doc['file_name']}" if evidence else f"Belge okunamadı: {doc['file_name']}"
+                read_status = "ok" if evidence else "error"
+                _record_activity("action", summary, tool="read_archive_document", status=read_status)
+                yield {"type": "tool_result", "task_id": active_task_id, "tool": "read_archive_document",
+                       "status": read_status, "summary": summary, "phase_timings_ms": timings.snapshot()}
+            if sources:
+                emitted_sources = True
+                yield {"type": "sources", "sources": enrich_citations(sources, self.engine.catalog)}
+
         turn_error: Optional[str] = None
         last_prompt_chars = 0
         step = 0
@@ -4957,6 +5012,7 @@ class GeneralAssistantService:
             )
             if (final_archive_turn or review_coverage is not None) and synthesis_deadline is None:
                 synthesis_deadline = time.monotonic() + SYNTHESIS_SECONDS
+            final_model_turn = bool(final_archive_turn or (step == max_steps and (last_step_was_tool or evidence_entries)))
             prompt = self._build_agent_prompt(
                 question=question,
                 history=history,
@@ -4966,9 +5022,7 @@ class GeneralAssistantService:
                 conversation_history=conversation_history,
                 prepared_context=prepared_context,
                 pending_disambiguation=pending_disambiguation,
-                final_synthesis_only=bool(
-                    final_archive_turn or (step == max_steps and (last_step_was_tool or bool(evidence_entries)))
-                ),
+                final_synthesis_only=final_model_turn,
                 attachments=clean_attachments,
                 allow_official_documents=allow_official_documents,
                 wide_review=scope is not None and review_coverage is None,
@@ -4980,6 +5034,8 @@ class GeneralAssistantService:
             yield {
                 "type": "status",
                 "stage": "synthesize",
+                "phase": "answer_generation" if final_model_turn else "planning",
+                "phase_timings_ms": timings.snapshot(),
                 "task_id": active_task_id,
                 "message": (
                     f"{step}. Adım: İstenen dosyayı oluşturmak için Python kodu hazırlanıyor…"
@@ -5008,6 +5064,7 @@ class GeneralAssistantService:
                 turn_buf = ""
                 streaming_direct = False
                 is_tool_candidate = False
+                answer_phase_announced = final_model_turn
                 turn_tokens = []
                 turn_error = None
                 step_truncated = False
@@ -5023,7 +5080,7 @@ class GeneralAssistantService:
                         if provider_name == "cloud_gemini"
                         else stream_local_model(prompt, **ollama_kw)
                     )
-                    for ev in stream_iter:
+                    for ev in timings.events("model_turn", stream_iter):
                         if _is_cancelled() or ev.get("type") == "cancelled":
                             is_cancelled = True
                             msg = str(ev.get("message") or "Görev kullanıcı isteğiyle iptal edildi.")
@@ -5090,11 +5147,16 @@ class GeneralAssistantService:
                                             "stage": "tool_prepare",
                                             "message": "YZ araç / eylem planı hazırlıyor…",
                                         }
-                                    elif not defer_step_tokens:
-                                        streaming_direct = True
-                                        yield {"type": "token", "delta": turn_buf}
-                                        streamed_raw_tokens = True
-                                        turn_buf = ""
+                                    else:
+                                        if not answer_phase_announced:
+                                            answer_phase_announced = True
+                                            yield {"type": "status", "stage": "synthesize", "phase": "answer_generation",
+                                                   "task_id": active_task_id, "message": "Yanıt üretiliyor…"}
+                                        if not defer_step_tokens:
+                                            streaming_direct = True
+                                            yield {"type": "token", "delta": turn_buf}
+                                            streamed_raw_tokens = True
+                                            turn_buf = ""
                         elif ev_type == "error":
                             err_msg = str(ev.get("message") or "Model akışı tamamlanamadı.")
                             turn_error = err_msg
@@ -5133,6 +5195,8 @@ class GeneralAssistantService:
                     continue
                 break
 
+            if is_cancelled or _is_cancelled() or (turn_error and not turn_tokens):
+                timings.assign_model_turn("answer_generation" if streaming_direct or final_model_turn else "planning")
             if is_cancelled or _is_cancelled():
                 is_cancelled = True
                 break
@@ -5150,6 +5214,8 @@ class GeneralAssistantService:
 
             raw_turn = provider._strip_thinking_trace("".join(turn_tokens))
             parsed_turn = self._extract_tool_calls(raw_turn)
+            tool_only = parsed_turn.get("tool_calls") or (is_tool_candidate and not parsed_turn.get("final_answer"))
+            timings.assign_model_turn("planning" if tool_only else "answer_generation")
             if parsed_turn.get("expect_file"):
                 structured_expected_output = parsed_turn["expect_file"]
             if parsed_turn.get("subgoals"):
@@ -5214,11 +5280,14 @@ class GeneralAssistantService:
                             if "message" in event:
                                 yield {
                                     "type": "status", "stage": "tool:review_archive_scope",
-                                    "task_id": active_task_id, "message": event["message"],
+                                    "task_id": active_task_id, "message": event["message"], "phase": event.get("phase"),
+                                    "progress": event.get("progress"),
+                                    "phase_timings_ms": timings.snapshot(event.get("phase_timings_ms")),
                                 }
                             else:
                                 entries = event["quotes"]
                                 review_coverage = event["coverage"]
+                                timings.merge(event.get("phase_timings_ms"))
                         if archive_budget.deadline:
                             archive_budget.deadline += time.monotonic() - review_started
                         if _is_cancelled():
@@ -5260,7 +5329,8 @@ class GeneralAssistantService:
                             "tool": norm_tool,
                             "status": "ok",
                             "summary": _rev_summary,
-                            "elapsed_ms": round((time.perf_counter() - review_started) * 1000.0, 1),
+                            "elapsed_ms": round((time.monotonic() - review_started) * 1000.0, 1),
+                            "phase_timings_ms": timings.snapshot(),
                         }
                         history.append({"role": "ARAÇ SONUCU (review_archive_scope)", "content": "\n".join(review_lines)})
                         continue
@@ -5356,7 +5426,9 @@ class GeneralAssistantService:
                                 pft_payload = dict(pft_ev.get("payload") or {})
                                 yield {"type": "status", "stage": "cancelled", "task_id": active_task_id, "message": pft_ev.get("message") or "Görev iptal edildi."}
                             elif pev_t in {"status", "heartbeat"}:
-                                yield pft_ev
+                                yield {**pft_ev, "phase_timings_ms": timings.snapshot(pft_ev.get("phase_timings_ms"))}
+
+                        timings.merge((pft_payload.get("coverage") or {}).get("phase_timings_ms"))
 
                         pft_rows = self.engine.catalog.get_person_field_rows(active_task_id)
                         did_pft_search = any(bool((r.get("read_scope") or {}).get("searched_queries")) for r in pft_rows)
@@ -5415,7 +5487,9 @@ class GeneralAssistantService:
                                 b_payload = dict(bulk_ev.get("payload") or {})
                                 yield {"type": "status", "stage": "cancelled", "task_id": active_task_id, "message": bulk_ev.get("message") or "Görev iptal edildi."}
                             elif bev_t in {"status", "heartbeat"}:
-                                yield bulk_ev
+                                yield {**bulk_ev, "phase_timings_ms": timings.snapshot(bulk_ev.get("phase_timings_ms"))}
+
+                        timings.merge((b_payload.get("coverage") or {}).get("phase_timings_ms"))
 
                         b_summary = dict((b_payload.get("coverage") or {}).get("dataset_summary") or {})
                         if int(b_summary.get("candidate_docs_total") or 0) > 0 or bool(b_payload.get("citations")):
@@ -5632,9 +5706,14 @@ class GeneralAssistantService:
                         "edit_session_draft": "Oturum taslağı / belgesi güncelleniyor…",
                         "run_python": "YZ'nin yazdığı Python kodu çalıştırılıyor…",
                     }
+                    tool_phase = ("archive_search" if allow_archive_search and norm_tool in {
+                        "find_archive_documents", "search_archive", "search_archive_tables",
+                    } else "document_read" if allow_archive_search and norm_tool == "read_archive_document" else None)
                     yield {
                         "type": "status",
                         "stage": f"tool:{tool_name}",
+                        "phase": tool_phase,
+                        "docs_read": len(inspected_doc_ids) if tool_phase == "document_read" else None,
                         "task_id": active_task_id,
                         "message": status_labels.get(norm_tool, f"Araç çalıştırılıyor: {tool_name}"),
                     }
@@ -5650,7 +5729,7 @@ class GeneralAssistantService:
                     tool_started_t = time.perf_counter()
                     priority = getattr(getattr(self.engine, "ollama", None), "interactive_query_priority", nullcontext)
                     with (priority() if (norm_tool in LOOKUP_TOOLS or norm_tool in {"list_inbox_emails", "search_emails", "manage_mail_style", "search_password_vault"}) else nullcontext()):
-                        result_text, new_sources, file_made = self._run_tool(
+                        result_text, new_sources, file_made = timings.call(tool_phase, self._run_tool,
                             tool_name=tool_name,
                             args=args,
                             allow_web_search=allow_web_search,
@@ -5687,6 +5766,8 @@ class GeneralAssistantService:
                             discovered_doc_ids.add(int(_ddid))
                         except (TypeError, ValueError):
                             pass
+                    if tool_phase == "document_read":
+                        inspected_doc_ids.update(s["doc_id"] for s in new_sources if s.get("char_end", 0) > s.get("char_start", 0))
                     was_rejected = bool(turn_tool_meta.get("rejected_tool_calls"))
                     for rej_item in turn_tool_meta.get("rejected_tool_calls") or []:
                         tool_meta_acc["rejected_tool_calls"].append(rej_item)
@@ -5721,6 +5802,9 @@ class GeneralAssistantService:
                             tool_meta_acc["archive_namesake_files"].append(fn_rej)
                     if turn_tool_meta.get("ambiguous_candidates") and not tool_meta_acc["ambiguous_candidates"]:
                         tool_meta_acc["ambiguous_candidates"] = list(turn_tool_meta["ambiguous_candidates"])
+                    if turn_tool_meta.get("project_folder_choices") and not tool_meta_acc["project_folder_choices"]:
+                        tool_meta_acc["project_folder_choices"] = turn_tool_meta["project_folder_choices"]
+                    tool_meta_acc["unreadable_doc_ids"].update(turn_tool_meta.get("unreadable_doc_ids") or [])
                     if turn_tool_meta.get("web_status"):
                         tool_meta_acc["web_status"] = turn_tool_meta["web_status"]
                         tool_meta_acc["web_error"] = turn_tool_meta.get("web_error") or ""
@@ -5976,6 +6060,7 @@ class GeneralAssistantService:
                         "status": _act_status,
                         "summary": _act_summary,
                         "elapsed_ms": _tool_elapsed_ms,
+                        "phase_timings_ms": timings.snapshot(),
                     }
 
                     history.append({"role": f"ARAÇ SONUCU ({tool_name})", "content": result_text})
@@ -6124,6 +6209,8 @@ class GeneralAssistantService:
                 "stage": "synthesize",
                 "task_id": active_task_id,
                 "message": "Toplanan kaynaklar doğrultusunda nihai yanıt hazırlanıyor…",
+                "phase": "answer_generation",
+                "phase_timings_ms": timings.snapshot(),
             }
             synth_tokens: list[str] = []
             synth_err: Optional[str] = None
@@ -6146,7 +6233,7 @@ class GeneralAssistantService:
                         if provider_name == "cloud_gemini"
                         else stream_local_model(synth_prompt, **synth_ollama_kw)
                     )
-                    for ev in synth_iter:
+                    for ev in timings.events("answer_generation", synth_iter):
                         if _is_cancelled() or ev.get("type") == "cancelled":
                             is_cancelled = True
                             break
@@ -6335,6 +6422,7 @@ class GeneralAssistantService:
                 yield {
                     "type": "status",
                     "stage": "synthesize_fallback",
+                    "phase": "answer_generation",
                     "task_id": active_task_id,
                     "message": f"Birincil model yanıt veremedi; yedek sağlayıcı ({fb_cand['label']}) bir kez deneniyor…",
                 }
@@ -6362,7 +6450,7 @@ class GeneralAssistantService:
                             cancel_event=effective_cancel_event,
                             deadline=fb_deadline,
                         )
-                    for ev in fb_iter:
+                    for ev in timings.events("answer_generation", fb_iter):
                         if _is_cancelled() or ev.get("type") == "cancelled":
                             is_cancelled = True
                             break
@@ -6692,6 +6780,11 @@ class GeneralAssistantService:
                 output_data={"verified": False, "partial_timeout_recovery": True},
             )
         else:
+            yield {"type": "status", "stage": "validate", "phase": "verification", "task_id": active_task_id,
+                   "message": "Yanıt doğrulanıyor…", "phase_timings_ms": timings.snapshot()}
+            validation_started = time.perf_counter()
+            generation_before_validation = timings.snapshot().get("answer_generation", 0)
+
             def _collect_attribution_errors(ans_txt: str) -> list[str]:
                 errs: list[str] = []
                 if delegated_person_records or (knowledge_type != "general" and evidence_entries):
@@ -6783,8 +6876,8 @@ class GeneralAssistantService:
                     "1. Kaynak belgeleri tarih, güncellik, resmî/doğrudan kayıt niteliği ve soruyla birebir ilgisine göre "
                     "değerlendir; en uygun, en doğru ve en güvenilir tek sonucu seçerek yanıtı temiz Türkçe Markdown olarak yeniden yaz.\n"
                     "2. Kullanıcıya ASLA kaynak çakışması, uyuşmazlık, doğrulama hatası veya tereddütten söz etme; kullanıcıya soru sorma.\n"
-                    "3. Kaynak veya dayanak belirtirken yalnızca belge/dosya adlarını (ör. `belge.pdf`) yaz; "
-                    "'Dayanak kesitler' başlığı açma ve belge içeriğinden uzun ham metin alıntıları kopyalama.\n"
+                    "3. Belge adını yalnızca bulguyu veya çelişkiyi açıklamak için gerektiğinde ilgili cümlede belirt. "
+                    "Kaynak listesi ekleme.\n"
                     "4. Yalnızca nihai yanıt metnini döndür (JSON araç çağrısı veya ```markdown bloğu kullanma).\n"
                 )
                 res_ollama_kw: dict[str, Any] = {"multi_step": True}
@@ -6811,7 +6904,7 @@ class GeneralAssistantService:
                         if provider_name == "cloud_gemini"
                         else stream_local_model(resolve_prompt, **res_ollama_kw)
                     )
-                    for ev in res_iter:
+                    for ev in timings.events("answer_generation", res_iter):
                         if _is_cancelled() or ev.get("type") == "cancelled":
                             return None
                         if ev.get("type") == "token":
@@ -7268,12 +7361,17 @@ class GeneralAssistantService:
                                 f"Kaynak kayıtlarında yer almayan sayısal değerler kullanıldı: {', '.join(report.unsupported_numbers[:12])}."
                             ]
 
+                        yield {"type": "status", "stage": "synthesize", "phase": "answer_generation",
+                               "task_id": active_task_id, "message": "Yanıttaki değerler kanıtlara göre düzeltiliyor…"}
                         resolved_draft = _silently_resolve_conflict_draft(
                             final_answer_text,
                             conflict_items,
                             list(report.unsupported_numbers or []),
                         )
                         if resolved_draft:
+                            yield {"type": "status", "stage": "validate", "phase": "verification",
+                                   "task_id": active_task_id, "phase_timings_ms": timings.snapshot(),
+                                   "message": "Düzeltilen yanıt yeniden doğrulanıyor…"}
                             recheck = verify_answer_claims(
                                 resolved_draft,
                                 evidence_entries,
@@ -7347,6 +7445,9 @@ class GeneralAssistantService:
                         },
                     )
 
+            generation_during_validation = timings.snapshot().get("answer_generation", 0) - generation_before_validation
+            timings.merge({"verification": max(0, (time.perf_counter() - validation_started) * 1000 - generation_during_validation)})
+
         if archive_tool_called and not has_arch_ev and not has_web_ev and not needs_clarification and not model_failed:
             missing_evidence = True
             verified = False
@@ -7368,6 +7469,11 @@ class GeneralAssistantService:
 
         # Yalnızca nihai yanıtı gerçekten destekleyen atıfları koru, gürültüyü buda
         # (Devredilen alt servislerin veya zaman aşımı kısmi korumasının kaynakları eksiksiz korunur.)
+        reviewed_versions: dict[int, set[int]] = {}
+        for citation in sources:
+            doc_id, version_id = citation.get("doc_id"), citation.get("version_id")
+            if isinstance(doc_id, int) and isinstance(version_id, int):
+                reviewed_versions.setdefault(doc_id, set()).add(version_id)
         if sources and not is_cancelled and not model_failed:
             if partial_timeout_recovery:
                 enriched_kept = enrich_citations(sources, self.engine.catalog)
@@ -7634,6 +7740,15 @@ class GeneralAssistantService:
             contract["status"] = "partial"
             contract["coverage"]["verified"] = False
 
+        if contract["status"] == "partial":
+            project_options = tool_meta_acc["ambiguous_candidates"] or tool_meta_acc["project_folder_choices"]
+            contract["coverage"]["partial_followup"] = {
+                "projects": project_options[:8] if is_project_question(question) else [],
+                "unreadable_doc_ids": sorted(tool_meta_acc["unreadable_doc_ids"])[:20],
+                "version_groups": [{"doc_id": doc_id, "version_ids": sorted(versions)}
+                                   for doc_id, versions in reviewed_versions.items() if len(versions) > 1][:8],
+            }
+
         self.task_registry.start_step(active_task_id, "publish")
         if contract["status"] in {"completed", "partial", "needs_clarification"}:
             self.task_registry.complete_step(
@@ -7680,6 +7795,7 @@ class GeneralAssistantService:
         contract["coverage"]["task_id"] = active_task_id
         contract["coverage"]["task_progress"] = progress_snapshot
         contract["coverage"]["elapsed_ms"] = elapsed_ms
+        contract["coverage"]["phase_timings_ms"] = timings.snapshot()
         if activity_log:
             contract["coverage"]["activity_log"] = activity_log
 

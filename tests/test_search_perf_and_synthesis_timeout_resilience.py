@@ -147,6 +147,9 @@ def test_chitchat_never_triggers_archive_or_catalog_scan(tmp_path: Path, monkeyp
     done1 = next(e["payload"] for e in ev1 if e["type"] == "done")
     assert done1["status"] == "completed"
     assert done1["coverage"]["execution_plan"]["executed_tools"] == []
+    timings = done1["coverage"]["phase_timings_ms"]
+    assert "archive_search" not in timings and "document_read" not in timings
+    assert timings["answer_generation"] >= 0
 
     history_turn = [
         {"role": "user", "content": "Sen kimsin?"},

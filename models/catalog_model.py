@@ -464,6 +464,23 @@ class CatalogModel:
             );
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
 
+            CREATE TABLE IF NOT EXISTS answer_issue_reports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id INTEGER NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+                user_message_id INTEGER NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+                category TEXT NOT NULL CHECK(category IN ('wrong_document', 'wrong_value', 'incomplete_answer')),
+                note TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
+                created_at TEXT NOT NULL,
+                reviewed_at TEXT,
+                reviewer_user_id TEXT,
+                evaluation_question TEXT,
+                expected_doc_id INTEGER,
+                expected_answer TEXT,
+                UNIQUE(message_id, category)
+            );
+            CREATE INDEX IF NOT EXISTS idx_answer_issue_reports_queue ON answer_issue_reports(status, id);
+
             CREATE TABLE IF NOT EXISTS chat_attachments (
                 id TEXT PRIMARY KEY,
                 session_id TEXT,

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from itertools import zip_longest
 
 from models.catalog_model import normalize_turkish
+from services.phase_timings import PhaseTimings
 
 
 LOOKUP_TOOLS = {"search_archive", "search_archive_tables", "read_archive_document", "calculate_archive_table", "find_archive_documents"}
@@ -190,17 +191,22 @@ def format_quote(entry):
 
 
 def stream_review(catalog, question, scope, extract, cancelled):
+    timings = PhaseTimings()
     deadline = time.monotonic() + REVIEW_SECONDS
 
     def stopped():
         return cancelled() or time.monotonic() >= deadline
 
-    yield {"message": "Arşivde tarama kapsamına giren belgeler belirleniyor…"}
-    candidates, discovery_complete = _candidates(catalog, scope, stopped)
-    versions = catalog.get_searchable_document_version_map([doc["doc_id"] for doc in candidates])
+    yield {"message": "Arşivde tarama kapsamına giren belgeler belirleniyor…", "phase": "archive_search"}
+    with timings.measure("archive_search"):
+        candidates, discovery_complete = _candidates(catalog, scope, stopped)
+        versions = catalog.get_searchable_document_version_map([doc["doc_id"] for doc in candidates])
+    if candidates and not stopped():
+        yield {"message": f"{len(candidates)} aday belge inceleniyor…", "phase": "document_read",
+               "progress": {"scanned_docs": 0, "candidate_docs_total": len(candidates)}, "phase_timings_ms": timings.snapshot()}
     quotes_by_document = {}
     seen_quotes = set()
-    unreadable = 0
+    unreadable_doc_ids = []
     group = 0
     batch = []
     batch_size = 0
@@ -226,8 +232,10 @@ def stream_review(catalog, question, scope, extract, cancelled):
     def flush():
         nonlocal group, batch_size
         group += 1
-        yield {"message": f"{len(candidates)} aday belge bulundu. {group}. grup inceleniyor ({len(batch)} kesit)…"}
-        quotes = analyze()
+        yield {"message": f"{group}. belge grubu inceleniyor ({len(batch)} kesit)…", "phase": "document_read",
+               "progress": {"scanned_docs": len(finished_documents) + len(unreadable_doc_ids), "candidate_docs_total": len(candidates)},
+               "phase_timings_ms": timings.snapshot()}
+        quotes = timings.call("document_read", analyze)
         if quotes is None:
             failed_documents.update(fragment["doc_id"] for fragment in batch)
         else:
@@ -244,7 +252,7 @@ def stream_review(catalog, question, scope, extract, cancelled):
             break
         doc_id = int(doc["doc_id"])
         has_text = False
-        for fragment in _document_fragments(catalog, doc, versions.get(doc_id), stopped):
+        for fragment in timings.events("document_read", _document_fragments(catalog, doc, versions.get(doc_id), stopped)):
             has_text = True
             fragment_size = (
                 byte_count(json.dumps(fragment["text"], ensure_ascii=False))
@@ -260,7 +268,7 @@ def stream_review(catalog, question, scope, extract, cancelled):
             if has_text:
                 finished_documents.add(doc_id)
             else:
-                unreadable += 1
+                unreadable_doc_ids.append(doc_id)
     if batch and not stopped():
         yield from flush()
     elif batch:
@@ -278,11 +286,13 @@ def stream_review(catalog, question, scope, extract, cancelled):
     omitted_findings = len(retained) < len(seen_quotes)
     yield {
         "quotes": retained,
+        "phase_timings_ms": timings.snapshot(),
         "coverage": {
             "scope": scope,
             "candidates": len(candidates),
             "reviewed": reviewed,
-            "unreadable": unreadable,
+            "unreadable": len(unreadable_doc_ids),
+            "unreadable_doc_ids": unreadable_doc_ids[:20],
             "failed_documents": len(failed_documents),
             "batches": group,
             "discovery_complete": discovery_complete,

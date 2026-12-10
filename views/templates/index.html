@@ -1138,6 +1138,25 @@
     </div>
   </div>
 </dialog>
+<dialog id="answer-feedback-dialog" class="management-dialog answer-feedback-dialog" aria-labelledby="answer-feedback-title">
+  <header class="management-head">
+    <h2 id="answer-feedback-title">Sorun Bildir</h2>
+    <button id="answer-feedback-close" type="button" class="button secondary">Kapat</button>
+  </header>
+  <form id="answer-feedback-form" class="management-content feedback-form">
+    <label for="answer-feedback-category">Sorun türü</label>
+    <select id="answer-feedback-category" required>
+      <option value="">Seçin</option>
+      <option value="wrong_document">Yanlış belge</option>
+      <option value="wrong_value">Yanlış değer</option>
+      <option value="incomplete_answer">Eksik cevap</option>
+    </select>
+    <label for="answer-feedback-note">Açıklama (isteğe bağlı)</label>
+    <textarea id="answer-feedback-note" rows="3" maxlength="1500" placeholder="Neyin düzeltilmesi gerektiğini yazın"></textarea>
+    <p id="answer-feedback-result" class="auth-feedback" role="status" hidden></p>
+    <button class="button" type="submit">Bildirimi gönder</button>
+  </form>
+</dialog>
 <dialog id="admin-dialog" class="admin-dialog management-dialog" aria-labelledby="admin-dialog-title">
   <header class="management-head">
     <h2 id="admin-dialog-title">Yönetici Paneli</h2>
@@ -1146,6 +1165,7 @@
   <div class="admin-tabs" role="tablist" aria-label="Yönetici sekmeleri">
     <button type="button" id="admin-tab-users-btn" class="admin-tab-btn is-active" role="tab" aria-selected="true" aria-controls="admin-panel-users">Kullanıcılar</button>
     <button type="button" id="admin-tab-chats-btn" class="admin-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-panel-chats">Tüm Sohbetler</button>
+    <button type="button" id="admin-tab-feedback-btn" class="admin-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-panel-feedback">Yanıt bildirimleri</button>
     <button type="button" id="admin-tab-oauth-btn" class="admin-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-panel-oauth">Google e-posta</button>
   </div>
   <div class="management-content">
@@ -1201,6 +1221,16 @@
       <div id="admin-chats-list" class="admin-chats-list" aria-live="polite">
         <p class="muted small">Sohbetler yükleniyor…</p>
       </div>
+    </section>
+    <section id="admin-panel-feedback" class="admin-tab-panel" role="tabpanel" aria-labelledby="admin-tab-feedback-btn" hidden>
+      <div class="admin-chats-filters">
+        <label for="admin-feedback-filter">İnceleme durumu</label>
+        <select id="admin-feedback-filter"><option value="pending">Bekleyen</option><option value="approved">Onaylanan</option><option value="rejected">Reddedilen</option></select>
+        <button id="admin-feedback-refresh" class="button secondary" type="button">Yenile</button>
+      </div>
+      <p id="admin-feedback-result" class="auth-feedback" role="status" hidden></p>
+      <div id="admin-feedback-list" class="admin-feedback-list" aria-live="polite"></div>
+      <button id="admin-feedback-more" class="button secondary" type="button" hidden>Daha fazla göster</button>
     </section>
     <section id="admin-panel-oauth" class="admin-tab-panel" role="tabpanel" aria-labelledby="admin-tab-oauth-btn" hidden>
       <article class="admin-card">

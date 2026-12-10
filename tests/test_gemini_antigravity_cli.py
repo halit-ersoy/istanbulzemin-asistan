@@ -127,6 +127,8 @@ def test_cloud_numeric_guard_blocks_gemini_hallucination(cloud_engine: EngineMod
     )
     ok_payload = cloud_engine.provider.synthesize_answer("Taşıma gücü nedir?", hits, {}, min_score_threshold=0, prefer_cloud=True)
     assert ok_payload.provider_used == "cloud_gemini"
+    assert "Dayanak Kaynaklar" not in ok_payload.answer_text
+    assert ok_payload.citations[0]["doc_id"] == doc_id
 
     # Unsupported number must still be rejected
     cloud_engine.provider.call_gemini_api = MagicMock(return_value="Taşıma gücü %18 artışla 999 kPa oldu.")

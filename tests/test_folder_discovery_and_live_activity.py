@@ -10,7 +10,7 @@ from models.schemas import (
     FileHealthStatus,
     FileInventoryRecord,
 )
-from services.answer_validation import detect_entity_amount_mismatches
+from services.answer_validation import detect_entity_amount_mismatches, verify_question_grounding
 from services.archive_review_service import LookupBudget
 from tests.test_general_research_routing_011 import _ScriptedAssistantProvider
 from tests.test_multi_person_profile_010 import _build_temp_app
@@ -142,6 +142,11 @@ def test_assistant_expands_scope_with_find_archive_documents_and_emits_live_acti
     assert "radye temel" in done["answer_text"].lower()
     cov = done["coverage"]
     assert float(cov.get("elapsed_ms") or 0) > 0
+    phases = [e.get("phase") for e in events if e["type"] == "status"]
+    assert phases.index("archive_search") < phases.index("document_read") < phases.index("verification")
+    timings = cov["phase_timings_ms"]
+    assert all(timings[key] > 0 for key in ("archive_search", "document_read", "answer_generation", "verification", "planning"))
+    assert sum(timings.values()) <= cov["elapsed_ms"] + 1
     act_log = cov.get("activity_log") or []
     assert [x["kind"] for x in act_log] == ["note", "action", "note", "action"]
     assert any(int(c.get("doc_id") or 0) == target_id for c in done["citations"])
@@ -226,7 +231,7 @@ def test_detect_entity_amount_mismatches_ignores_filenames_and_negative_clauses(
     assert mismatches == []
 
 
-def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
+def test_browser_live_activity_stream_and_persistence(tmp_path: Path, monkeypatch):
     from tests.test_browser_question_cards_e2e import _CDPBrowser, _TestServer
     from views.web_view import create_app
 
@@ -263,6 +268,15 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
         return "ZEMİN ETÜDÜ.pdf raporuna göre temel tipi radye temeldir."
 
     vm.engine.provider = _ScriptedAssistantProvider(respond)
+    def delayed(function):
+        def call(*args, **kwargs):
+            time.sleep(0.45)
+            return function(*args, **kwargs)
+        return call
+
+    monkeypatch.setattr(catalog, "find_documents_by_query", delayed(catalog.find_documents_by_query))
+    monkeypatch.setattr(catalog, "read_document_range", delayed(catalog.read_document_range))
+    monkeypatch.setattr("services.general_assistant_service.verify_question_grounding", delayed(verify_question_grounding))
     app = create_app(vm)
     try:
         with _TestServer(app) as srv:
@@ -278,6 +292,9 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
                         document.getElementById('query-form').requestSubmit();
                     }})()"""
                 )
+
+                assert browser.wait_for("document.querySelector('.activity-status-text')?.textContent === 'Arşiv aranıyor…'", timeout=8.0)
+                assert browser.wait_for("document.querySelector('.activity-status-text')?.textContent.startsWith('Belgeler inceleniyor')", timeout=8.0)
 
                 assert browser.wait_for(
                     "Boolean(document.querySelector('.assistant-activity.is-live .activity-note')) && "
@@ -302,6 +319,7 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
                 assert live_check["hasStatusBar"] is True
                 assert any("Beykoz 1459-50" in n for n in live_check["notes"])
                 assert live_check["icons"]
+                assert browser.wait_for("document.querySelector('.activity-status-text')?.textContent === 'Yanıt doğrulanıyor…'", timeout=8.0)
 
                 assert browser.wait_for(
                     "Boolean(document.querySelector('.assistant-activity.is-done')) && !document.querySelector('.stream-status')",
@@ -318,6 +336,8 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
                             chips: Array.from(det.querySelectorAll('.activity-action-chip .activity-action-text')).map(x => x.textContent.trim()),
                             icons: Array.from(det.querySelectorAll('svg.activity-action-icon path'), path => path.getAttribute('d')),
                             answer: document.querySelector('.chat-turn.assistant .answer-content')?.innerText || '',
+                            timings: Array.from(det.querySelectorAll('.activity-phase-timings dt'), el => el.textContent),
+                            timing_values: Array.from(det.querySelectorAll('.activity-phase-timings dd'), el => el.textContent),
                         };
                     })()"""
                 )
@@ -329,6 +349,7 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
                 assert len(set(done_check["icons"])) == 2
                 assert done_check["icons"][:len(live_check["icons"])] == live_check["icons"]
                 assert "radye temel" in done_check["answer"].lower()
+                assert {"Arşiv araması", "Belge okuma", "Yanıt üretme", "Doğrulama"} <= set(done_check["timings"])
 
                 activity_layout = browser.eval_js(
                     """(() => {
@@ -354,6 +375,12 @@ def test_browser_live_activity_stream_and_persistence(tmp_path: Path):
                     "Array.from(document.querySelectorAll('.assistant-activity.is-done svg.activity-action-icon path'), "
                     "path => path.getAttribute('d'))"
                 ) == done_check["icons"]
+                assert browser.eval_js(
+                    "Array.from(document.querySelectorAll('.assistant-activity.is-done .activity-phase-timings dt'), el => el.textContent)"
+                ) == done_check["timings"]
+                assert browser.eval_js(
+                    "Array.from(document.querySelectorAll('.assistant-activity.is-done .activity-phase-timings dd'), el => el.textContent)"
+                ) == done_check["timing_values"]
                 assert browser.exceptions == []
     finally:
         vm.close()

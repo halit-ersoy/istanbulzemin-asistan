@@ -41,6 +41,6 @@ class EvaluationViewModel:
             "item_results": [asdict(item) for item in report.item_results],
         }
 
-    def evaluate_suite(self,dataset):
+    def evaluate_suite(self, dataset, *, include_approved_feedback=False):
         from services.evaluation_suite_service import EvaluationSuiteService
-        return EvaluationSuiteService(self.engine).run(dataset)
+        return EvaluationSuiteService(self.engine).run(dataset, include_approved_feedback=include_approved_feedback)

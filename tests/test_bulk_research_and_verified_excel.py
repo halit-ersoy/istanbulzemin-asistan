@@ -504,11 +504,16 @@ def test_bulk_interrupt_restart_and_idempotent_resume(tmp_path: Path) -> None:
             pause_after_docs=15,
         )
     )
+    part_statuses = [e for e in evs_part if e.get("type") == "status"]
+    assert any(e.get("stage") == "search" for e in part_statuses)
+    assert any(e.get("stage") == "read" and isinstance(e.get("phase_timings_ms"), dict) for e in part_statuses)
     part_done = [e["payload"] for e in evs_part if e.get("type") == "done"][-1]
     assert part_done["status"] == "partial"
     task_id = part_done["task_id"]
     assert part_done["coverage"]["resumable_bulk_task_id"] == task_id
     assert part_done["coverage"]["scanned_docs"] == 15
+    assert part_done["coverage"]["elapsed_ms"] > 0
+    assert {"archive_search", "document_read"} <= set(part_done["coverage"]["phase_timings_ms"])
     assert part_done["file_exports"] == []
     catalog1.close()
 
@@ -516,10 +521,16 @@ def test_bulk_interrupt_restart_and_idempotent_resume(tmp_path: Path) -> None:
     client2, main_vm2, catalog2 = _build_temp_app(tmp_path, db_name="resume_restart.db")
     res_resume = client2.post(f"/api/bulk-research/{task_id}/resume", json={"save_to_desktop": False})
     assert res_resume.status_code == 200
+    resume_events = [json.loads(line) for line in res_resume.text.splitlines() if line.strip()]
+    resume_statuses = [e for e in resume_events if e.get("type") == "status"]
+    assert {"read", "calculate", "validate", "produce"} <= {e.get("stage") for e in resume_statuses}
+    assert all(isinstance(e.get("phase_timings_ms"), dict) for e in resume_statuses)
     done2 = _extract_done_payload(res_resume.text)
     assert done2["status"] == "completed"
     assert done2["coverage"]["dataset_summary"]["scanned_docs"] == 35
     assert done2["coverage"]["dataset_summary"]["verified_entity_count"] == 35
+    assert done2["coverage"]["elapsed_ms"] > 0
+    assert {"document_read", "verification", "answer_generation"} <= set(done2["coverage"]["phase_timings_ms"])
     assert len(done2["file_exports"]) == 1
 
     # İdempotent çift-devam: kanıt satırı veya dosya çoğalması olmamalı
@@ -574,6 +585,7 @@ def test_bulk_excel_failure_recovery_without_rescanning(tmp_path: Path) -> None:
     assert done_fail["status"] == "partial"
     assert done_fail["file_exports"] == []
     assert any("Araştırma hazır, Excel üretilemedi" in w for w in done_fail["warnings"])
+    assert {"archive_search", "document_read", "verification", "answer_generation"} <= set(done_fail["coverage"]["phase_timings_ms"])
     assert list((tmp_path / "exports").glob("*.xlsx")) == []
 
     task_id = done_fail["task_id"]
@@ -589,6 +601,7 @@ def test_bulk_excel_failure_recovery_without_rescanning(tmp_path: Path) -> None:
     assert res_retry.status_code == 200
     done_ok = _extract_done_payload(res_retry.text)
     assert done_ok["status"] == "completed"
+    assert "answer_generation" in done_ok["coverage"]["phase_timings_ms"]
     assert len(done_ok["file_exports"]) == 1
 
     # Ayrıca sohbetten "Excel İndir" (/api/export/excel) doğrudan kalıcı veri kümesini kullanmalı

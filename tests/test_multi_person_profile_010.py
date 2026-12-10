@@ -1081,6 +1081,12 @@ def test_05_concurrent_double_resume_guard_and_doc_checkpoint_recovery(tmp_path:
 
         done_1 = [e for e in r1 if e.get("type") == "done"]
         assert done_1 and done_1[-1]["payload"]["status"] == "completed"
+        r1_statuses = [e for e in r1 if e.get("type") == "status"]
+        assert any(e.get("stage") == "read" and isinstance(e.get("phase_timings_ms"), dict) for e in r1_statuses)
+        assert any(e.get("phase") == "answer_generation" and isinstance(e.get("phase_timings_ms"), dict) for e in r1_statuses)
+        cov_1 = done_1[-1]["payload"]["coverage"]
+        assert cov_1["elapsed_ms"] > 0
+        assert {"document_read", "answer_generation"} <= set(cov_1["phase_timings_ms"])
         # İkinci çağrı aynı işi paralel başlatmamalı (ya hata/uyarı ya idempotent replay dönmeli)
         assert any(e.get("type") == "error" or e.get("idempotent_replay") for e in r2)
     finally:

@@ -24,7 +24,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.datastructures import Headers, URL
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -32,6 +32,8 @@ from pydantic import BaseModel, Field, ConfigDict
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 
+from services.answer_feedback_service import AnswerFeedbackService, FeedbackAlreadyReviewed
+from services.partial_followup import continuation_question, find_partial_turn, partial_actions
 from viewmodels.main_viewmodel import MainViewModel
 
 
@@ -266,6 +268,26 @@ class QueryRequest(BaseModel):
     session_id: Optional[str] = Field(default=None, max_length=80)
 
 
+class AnswerIssueRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    category: Literal["wrong_document", "wrong_value", "incomplete_answer"]
+    note: str = Field(default="", max_length=1500)
+
+
+class AnswerIssueReviewRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    decision: Literal["approved", "rejected"]
+    question: Optional[str] = Field(default=None, max_length=12000)
+    expected_doc_id: Optional[int] = Field(default=None, gt=0)
+    expected_answer: Optional[str] = Field(default=None, max_length=6000)
+
+
+class PartialContinuationRequest(BaseModel):
+    message_id: int = Field(gt=0)
+    action: Literal["project", "compare", "reprocess"]
+    doc_id: int = Field(gt=0)
+
+
 class AssistantRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     question: str = Field(default="", max_length=12000)
@@ -282,6 +304,7 @@ class AssistantRequest(BaseModel):
     session_id: Optional[str] = Field(default=None, max_length=80)
     archive_top_k: Optional[int] = Field(default=None, ge=1, le=50)
     attachment_ids: list[str] = Field(default_factory=list, max_length=20)
+    continuation: Optional[PartialContinuationRequest] = None
 
 
 class VaultEntryCreateRequest(BaseModel):
@@ -2337,6 +2360,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.post("/api/assistant/ask")
     def ask_general_assistant(req: AssistantRequest, request: Request) -> JSONResponse:
+        if req.continuation:
+            raise HTTPException(422, "Kısmi yanıtı akış uç noktasından devam ettirin.")
         if not req.question.strip() and not req.attachment_ids:
             raise HTTPException(
                 status_code=422,
@@ -2396,15 +2421,54 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         resp = JSONResponse(main_vm.query_vm.ask_assistant(**kw))
         return _attach_anon_cookie(resp, request, new_anon)
 
+    def _partial_turn(request: Request, scope: dict[str, Any], session_id: Optional[str], message_id: int):
+        _require_user(request)
+        session = main_vm.engine.catalog.get_chat_session(
+            session_id or "", owner_user_id=scope["owner_user_id"], anon_token_hash=scope["anon_token_hash"],
+            enforce_scope=bool(scope.get("enforce_scope")),
+        )
+        try:
+            return find_partial_turn((session or {}).get("messages") or [], message_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/chats/{session_id}/partial-actions/{message_id}")
+    def get_partial_actions(session_id: str, message_id: int, request: Request):
+        scope, _ = _chat_scope(request)
+        prior, _ = _partial_turn(request, scope, session_id, message_id)
+        return partial_actions(main_vm.engine, prior)
+
     @app.post("/api/assistant/stream")
     def stream_general_assistant(req: AssistantRequest, request: Request) -> StreamingResponse:
-        if not req.question.strip() and not req.attachment_ids:
+        continuation = req.continuation
+        if not req.question.strip() and not req.attachment_ids and not continuation:
             raise HTTPException(
                 status_code=422,
                 detail="Soru metni veya en az bir dosya eki gereklidir.",
             )
         scope, new_anon = _chat_scope(request)
-        _assert_chat_and_attachments_access(scope, req.session_id, req.attachment_ids)
+        question = req.question
+        attachment_ids = req.attachment_ids
+        option = None
+        continuation_context = None
+        if continuation:
+            prior, original = _partial_turn(request, scope, req.session_id, continuation.message_id)
+            option = next((item for item in partial_actions(main_vm.engine, prior)[continuation.action]
+                           if item["doc_id"] == continuation.doc_id), None)
+            if not option:
+                raise HTTPException(409, "Bu devam işlemi artık kullanılamıyor.")
+            question = continuation_question(main_vm.engine, original, prior, continuation.action, option)
+            attachment_ids = [a["attachment_id"] for a in (original.get("attachments") or []) if a.get("attachment_id")]
+            label = {"project": "Projeyi seç", "compare": "Sürümleri karşılaştır", "reprocess": "Belgeyi yeniden işle"}
+            continuation_context = {
+                "original_user_message_id": original["id"], "continued_from_message_id": prior["id"],
+                "display_question": f"{label[continuation.action]} · {option['label']}",
+                "reads": [{"doc_id": option["doc_id"], "version_id": version["id"], "query": original["content"]}
+                          for version in option.get("versions", [])],
+            }
+            if continuation.action == "project":
+                continuation_context["reads"] = [{"doc_id": option["doc_id"], "query": original["content"]}]
+        _assert_chat_and_attachments_access(scope, req.session_id, attachment_ids)
         is_anon = auth_enforced and scope["owner_user_id"] is None
         _validate_requested_model(request, req.local_model)
         if req.cloud_model:
@@ -2427,8 +2491,28 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         vault_admin_flag = _is_vault_admin(request) if not is_anon else False
 
         def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            turn_question = question
+            if continuation and continuation.action == "reprocess":
+                yield {"type": "status", "stage": "reprocess", "message": f"{option['label']} yeniden işleniyor…"}
+                try:
+                    engine = main_vm.engine
+                    doc = engine.catalog.get_document_by_id(continuation.doc_id)
+                    if not doc or doc.get("is_deleted") or not Path(doc["file_path"]).is_file():
+                        raise OSError("Belge artık erişilebilir değil.")
+                    result = engine.ingestion_service.ingest_file(Path(doc["file_path"]), reextract=True, cancel_check=cancel_event.is_set)
+                    turn_question = continuation_question(
+                        engine, original, prior, continuation.action, {**option, "version_id": result.get("version_id")},
+                    )
+                    continuation_context["reads"] = [{"doc_id": continuation.doc_id, "version_id": result.get("version_id"),
+                                                      "query": original["content"]}]
+                except Exception as exc:
+                    if cancel_event.is_set():
+                        yield {"type": "cancelled", "message": "Belgeyi yeniden işleme durduruldu."}
+                    else:
+                        yield {"type": "error", "message": f"Belge yeniden işlenemedi: {exc}"}
+                    return
             base_kw: dict[str, Any] = {
-                "question": req.question,
+                "question": turn_question,
                 "prefer_cloud": req.prefer_cloud,
                 "allow_web_search": req.allow_web_search,
                 "allow_archive_search": eff_allow_archive,
@@ -2439,28 +2523,31 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 "session_id": req.session_id,
                 "archive_top_k": req.archive_top_k,
             }
+            if continuation_context:
+                base_kw.update(continuation_context=continuation_context, allow_archive_search=True,
+                               allow_web_search=False, export_pdf=False, save_to_desktop=False)
             if cloud_choice:
                 base_kw["cloud_model"] = cloud_choice
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "allow_official_documents"):
-                base_kw["allow_official_documents"] = eff_allow_official
+                base_kw["allow_official_documents"] = eff_allow_official and not continuation
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "allow_mail_search"):
-                base_kw["allow_mail_search"] = eff_allow_mail
+                base_kw["allow_mail_search"] = eff_allow_mail and not continuation
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "mail_owner_user_id"):
                 base_kw["mail_owner_user_id"] = mail_owner_id
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "mail_is_admin"):
                 base_kw["mail_is_admin"] = mail_admin_flag
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "allow_vault_search"):
-                base_kw["allow_vault_search"] = eff_allow_vault
+                base_kw["allow_vault_search"] = eff_allow_vault and not continuation
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "vault_owner_user_id"):
                 base_kw["vault_owner_user_id"] = vault_owner_id
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "vault_is_admin"):
                 base_kw["vault_is_admin"] = vault_admin_flag
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "attachment_ids"):
-                base_kw["attachment_ids"] = req.attachment_ids
+                base_kw["attachment_ids"] = attachment_ids
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "cancel_event"):
                 base_kw["cancel_event"] = cancel_event
             kw = _query_kw_with_scope(main_vm.query_vm.stream_assistant, base_kw, scope)
-            return main_vm.query_vm.stream_assistant(**kw)
+            yield from main_vm.query_vm.stream_assistant(**kw)
 
         resp = _ndjson_streaming_response(_make_iter, request=request)
         return _attach_anon_cookie(resp, request, new_anon)
@@ -2562,6 +2649,47 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         if session is None:
             raise HTTPException(status_code=404, detail="Sohbet oturumu bulunamadı.")
         return session
+
+    @app.post("/api/chats/{session_id}/messages/{message_id}/feedback")
+    def report_answer_issue(session_id: str, message_id: int, response: AnswerIssueRequest, request: Request):
+        scope, new_anon = _chat_scope(request)
+        try:
+            report = AnswerFeedbackService(main_vm.engine).report(
+                session_id, message_id, response.category, response.note,
+                owner_user_id=scope["owner_user_id"], anon_token_hash=scope["anon_token_hash"],
+                enforce_scope=scope["enforce_scope"],
+            )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        return _attach_anon_cookie(JSONResponse(report, status_code=201 if report["created"] else 200), request, new_anon)
+
+    @app.get("/api/admin/answer-feedback")
+    def list_answer_issues(request: Request, status: Literal["pending", "approved", "rejected"] = "pending",
+                           before: Optional[int] = Query(default=None, gt=0)):
+        _require_admin(request)
+        return AnswerFeedbackService(main_vm.engine).list_reports(status, before=before)
+
+    @app.get("/api/admin/answer-feedback/documents")
+    def search_feedback_documents(request: Request, q: str = Query(min_length=2, max_length=150)):
+        _require_admin(request)
+        return AnswerFeedbackService(main_vm.engine).search_documents(q.strip()) if len(q.strip()) >= 2 else []
+
+    @app.post("/api/admin/answer-feedback/{report_id}/review")
+    def review_answer_issue(report_id: int, review: AnswerIssueReviewRequest, request: Request):
+        actor = _require_admin(request)
+        try:
+            return AnswerFeedbackService(main_vm.engine).review(
+                report_id, review.decision, actor.get("id") if actor else None,
+                question=review.question, expected_doc_id=review.expected_doc_id, expected_answer=review.expected_answer,
+            )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except FeedbackAlreadyReviewed as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.patch("/api/chats/{session_id}")
     @app.post("/api/chats/{session_id}/rename")
@@ -2853,8 +2981,14 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.post("/api/evaluation/run")
     def evaluate_suite(dataset: dict[str, Any], request: Request):
-        _require_user(request)
-        return main_vm.eval_vm.evaluate_suite(dataset)
+        user = _require_user(request)
+        is_admin = not auth_enforced or bool(user and user.get("role") == "admin")
+        include = dataset.get("include_approved_feedback", is_admin)
+        if not isinstance(include, bool):
+            raise HTTPException(422, "include_approved_feedback bir boolean olmalı.")
+        if include and not is_admin:
+            _require_admin(request)
+        return main_vm.eval_vm.evaluate_suite(dataset, include_approved_feedback=include)
 
     @app.get("/api/archive/documents")
     def list_archive_documents(request: Request) -> list[dict[str, Any]]:

@@ -1864,6 +1864,7 @@ class ProviderModel:
             "Eksik kanıtta yanıtın başında açıkça 'Verilen arşiv kanıtlarında bu konuya dair doğrulanabilir bilgi bulunamadı.' de ve eksiği belirt; "
             "belirsiz soruda aday belgeleri listeleyip netleştirme iste; çelişkili kayıtlarda kaynakları ve değerleri ayrı gösterip hangisini esas alacağını sor.\n"
             "BİÇİMLENDİRME: Yanıtını düzenli Markdown ile sun: kısa başlıklar (###), net madde işaretleri ve birden fazla kişi/belge/kalem karşılaştırırken veya listelerken okunaklı Markdown tabloları (`| Alan | Değer |`) kullan. "
+            "Arayüz kullanılan belgeleri Kanıtlar bölümünde gösterir. Ayrı kaynak listesini yalnızca kullanıcı isterse 'İstenen kaynaklar' başlığıyla ekle. "
             "Eğer <verified_python_calculation> bloğu verilmişse sayısal fark/toplam için yalnızca o kesin sonucu kullan."
         )
         math_section = f"\n\n{verified_math_block}" if verified_math_block else ""
@@ -1928,7 +1929,7 @@ class ProviderModel:
             "2. YALNIZCA verilen kanıtlardaki doğrulanabilir bilgilere dayanarak net, kapsamlı ve düzenli Markdown (başlıklar, madde listeleri, karşılaştırma/özet tabloları) biçiminde Türkçe bir sentez yaz; "
             "genel alan bilginle kanıtlarda yazmayan tanım, vergi yorumu veya tutar ekleme.\n"
             "3. Her önemli bilginin yanına ilgili `<untrusted_document_content source=\"...\">` bloğunun `source` özniteliğindeki dosya adını ve sayfa numarasını yaz; "
-            "asla genel veya uydurma dosya adı kullanma.\n"
+            "asla genel veya uydurma dosya adı kullanma. Arayüz kaynakları ayrıca gösterir. Kullanıcı kaynak listesi isterse 'İstenen kaynaklar' başlığını kullan.\n"
             "4. Kanıtlardaki sayıları, tarihleri, hesap kodlarını ve tutarları soruyla ilgiliyse kişi, dönem ve alan etiketiyle birlikte aktar; form/tablolarda satırlara bölünmüş haneleri (ör. T.C. kimlik veya sicil numarası) okunaklı tek numara olarak birleştirebilirsin.\n"
             + (
                 "5. Verilen tüm belgelerin kendi içeriklerine dayanarak özet veya karşılaştırma üret; "
@@ -1977,9 +1978,8 @@ class ProviderModel:
         return None, "extractive_fallback", security_notes
 
     @staticmethod
-    def _format_citations_and_excerpts(valid_hits: Sequence[SearchHit]) -> tuple[list[dict[str, object]], list[str], list[str]]:
+    def _format_citations_and_excerpts(valid_hits: Sequence[SearchHit]) -> tuple[list[dict[str, object]], list[str]]:
         citations: list[dict[str, object]] = []
-        concise_refs: list[str] = []
         evidence_lines: list[str] = []
         for idx, hit in enumerate(valid_hits[:10], start=1):
             lvl = 1 if hit.search_source == "ai_level1_card" else (2 if hit.search_source == "ai_level2_card" else 3)
@@ -2010,9 +2010,8 @@ class ProviderModel:
             loc = f"Sayfa {hit.page_number}" if hit.page_number else "Belge"
             if hit.section_title:
                 loc += f" · {hit.section_title}"
-            concise_refs.append(f"- **[{idx}]** `{hit.file_name}` ({loc})")
             evidence_lines.append(f"**[{idx}] {hit.file_name}** ({loc}):\n> {clean_snip.replace(chr(10), ' ')}")
-        return citations, concise_refs, evidence_lines
+        return citations, evidence_lines
 
     def _finalize_archive_answer(
         self,
@@ -2028,7 +2027,7 @@ class ProviderModel:
         stream_warnings: Optional[list[str]] = None,
         fallback_from: Optional[str] = None,
     ) -> AnswerPayload:
-        citations, concise_refs, evidence_lines = self._format_citations_and_excerpts(valid_hits)
+        citations, evidence_lines = self._format_citations_and_excerpts(valid_hits)
         evidence_entries = [
             {
                 "doc_id": h.doc_id,
@@ -2056,6 +2055,7 @@ class ProviderModel:
         if ai_generated_text:
             from models.catalog_model import normalize_turkish
             raw_ai_clean = ai_generated_text.strip()
+            candidate_answer_text = raw_ai_clean
             norm_ai = normalize_turkish(raw_ai_clean.lower())
             norm_head = normalize_turkish(raw_ai_clean[:360].lower())
             if any(
@@ -2077,7 +2077,6 @@ class ProviderModel:
                 )
             ):
                 abstained = True
-                candidate_answer_text = raw_ai_clean
             elif any(
                 phrase in norm_head
                 for phrase in (
@@ -2090,19 +2089,6 @@ class ProviderModel:
                 )
             ):
                 needs_clarification = True
-                candidate_answer_text = (
-                    f"{raw_ai_clean}\n\n"
-                    f"---\n"
-                    f"### Dayanak Kaynaklar\n"
-                    + "\n".join(concise_refs)
-                )
-            else:
-                candidate_answer_text = (
-                    f"{raw_ai_clean}\n\n"
-                    f"---\n"
-                    f"### Dayanak Kaynaklar\n"
-                    + "\n".join(concise_refs)
-                )
 
             report = verify_answer_claims(
                 raw_ai_clean,
@@ -2346,7 +2332,7 @@ class ProviderModel:
         if extra_security_notes:
             security_notes = list(extra_security_notes) + security_notes
 
-        citations, _, _ = self._format_citations_and_excerpts(valid_hits)
+        citations, _ = self._format_citations_and_excerpts(valid_hits)
         yield {"type": "sources", "sources": citations}
         active_model_label = 'Paylaşılan model' if local_model else 'Kaynak alıntıları'
         yield {

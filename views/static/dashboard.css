@@ -791,6 +791,15 @@ form + form { margin-top: 22px; padding-top: 20px; border-top: 1px solid var(--l
 .source-cells td:first-child { font-weight: 700; white-space: nowrap; }
 #source-text mark { background: var(--th-warn-bg, #fef7e0); color: var(--th-warn-ink, #754700); }
 .answer-status-note { margin: 0; font-size: 13px; }
+dialog.management-dialog.answer-feedback-dialog { width: min(460px, 94vw); }
+.feedback-form, .admin-feedback-list { display: grid; gap: 10px; }
+.feedback-form > .button { justify-self: start; }
+.feedback-form textarea { width: 100%; resize: vertical; }
+.admin-feedback-detail { white-space: pre-wrap; overflow-wrap: anywhere; margin-block: 8px; }
+.admin-feedback-search, .admin-feedback-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.admin-feedback-search input { flex: 1 1 180px; }
+.partial-actions, .partial-action-options { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.partial-action-options select { width: auto; max-width: 100%; }
 #source-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 48vh; overflow: auto; background: #f6f8f4; border: 1px solid #e4e9e0; border-radius: 8px; padding: 20px; font: 13px/1.9 'Segoe UI', sans-serif; }
 #source-info { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
 #source-path { overflow-wrap: anywhere; font-size: 11px; }
@@ -7404,6 +7413,9 @@ body[data-theme="obsidian"] .studio-controls .composer-mic-btn.is-recording {
 .activity-timeline[hidden] {
   display: none;
 }
+.activity-phase-timings { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 6px 0; font-size: 12px; }
+.activity-phase-timings > div { display: flex; gap: 6px; }
+.activity-phase-timings dd { margin: 0; font-variant-numeric: tabular-nums; }
 .activity-note {
   margin: 0;
   color: #e4e7ee;

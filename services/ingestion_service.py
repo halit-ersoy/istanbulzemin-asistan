@@ -704,6 +704,7 @@ class IngestionService:
         require_vector_sync: bool = False,
         enqueue_deep_jobs: Optional[bool] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        reextract: bool = False,
     ):
         path = Path(path).resolve()
         if not self.policy.is_path_allowed(path):
@@ -736,7 +737,7 @@ class IngestionService:
             signature = PIPELINE_VERSION + (":structured" if self.structural else ":legacy")
             signature += f":{self.structure.pdf_backend}:{self.structure.max_chunk_chars}:{self.structure.chunk_overlap_chars}:profiles={self.build_profiles}"
             cached_extraction = None
-            if old and record.sha256 and old['sha256'] == record.sha256:
+            if not reextract and old and record.sha256 and old['sha256'] == record.sha256:
                 version = self.catalog.get_active_document_version(old['id'])
                 extracted = self.catalog.get_extraction(version['id']) if version else None
                 if (extracted and extracted['pipeline_version'] == signature
@@ -833,7 +834,8 @@ class IngestionService:
                 raise OSError(record.status_detail or "Kaynağa erişilemiyor")
             terminal = {FileHealthStatus.ACCESS_DENIED, FileHealthStatus.EMPTY, FileHealthStatus.UNSUPPORTED}
             if (
-                old
+                not reextract
+                and old
                 and not old['is_deleted']
                 and record.health_status in terminal
                 and record.health_status != FileHealthStatus.ACCESS_DENIED
@@ -856,6 +858,8 @@ class IngestionService:
                     raise OSError(f"Dosya işleme sırasında değişti; yeniden denenmeli: {path.name}")
             if old and extraction.health_status in {FileHealthStatus.ACCESS_DENIED, FileHealthStatus.CORRUPTED, FileHealthStatus.ENCRYPTED}:
                 raise OSError(extraction.status_detail or "Kaynak okunamadı")
+            if reextract and not (extraction.chunks or extraction.cells):
+                raise OSError(extraction.status_detail or "Yeniden işleme sonucunda okunabilir içerik bulunamadı.")
             record.health_status = extraction.health_status
             record.status_detail = extraction.status_detail
             record.page_or_sheet_count = extraction.page_or_sheet_count

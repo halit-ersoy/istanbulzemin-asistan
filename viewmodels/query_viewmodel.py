@@ -321,6 +321,7 @@ class QueryViewModel:
         model_name: Optional[str] = None,
         attachments: Optional[list[dict[str, Any]]] = None,
         *,
+        display_question: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
         is_admin: bool = False,
@@ -364,7 +365,7 @@ class QueryViewModel:
         msg_res = self.engine.catalog.append_chat_message(
             session_id=sid,
             role="user",
-            content=question,
+            content=display_question or question,
             mode=mode,
             model_name=model_name,
             attachments=clean_att_meta,
@@ -944,6 +945,7 @@ class QueryViewModel:
         cancel_event: Optional[threading.Event] = None,
         attachment_ids: Optional[Sequence[str]] = None,
         *,
+        continuation_context: Optional[dict[str, Any]] = None,
         allow_official_documents: bool = True,
         allow_mail_search: bool = True,
         mail_owner_user_id: Optional[str] = None,
@@ -1050,6 +1052,7 @@ class QueryViewModel:
                     mode=mode,
                     model_name=used_model,
                     attachments=att_meta,
+                    display_question=(continuation_context or {}).get("display_question"),
                     owner_user_id=owner_user_id,
                     anon_token_hash=anon_token_hash,
                     is_admin=is_admin,
@@ -1098,6 +1101,8 @@ class QueryViewModel:
                     stream_kw["owner_user_id"] = owner_user_id
                 if self._accepts_kwarg(self.assistant_service.stream_run, "enforce_scope"):
                     stream_kw["enforce_scope"] = enforce_scope
+                if continuation_context and self._accepts_kwarg(self.assistant_service.stream_run, "continuation_reads"):
+                    stream_kw["continuation_reads"] = continuation_context["reads"]
                 raw_iter = self.assistant_service.stream_run(**stream_kw)
                 sess = self.engine.catalog.get_chat_session(sid) if sid else None
                 if sess:
@@ -1120,6 +1125,12 @@ class QueryViewModel:
                             meta_ctx = int(ev["num_ctx"])
                     elif ev.get("type") == "done":
                         payload = dict(ev.get("payload") or {})
+                        if continuation_context:
+                            payload["coverage"] = {
+                                **(payload.get("coverage") or {}),
+                                "original_user_message_id": continuation_context["original_user_message_id"],
+                                "continued_from_message_id": continuation_context["continued_from_message_id"],
+                            }
                         meta_str = self._format_stream_meta(mode, payload, meta_model or used_model, meta_think, meta_ctx)
                         self._finalize_chat_turn(
                             sid,
