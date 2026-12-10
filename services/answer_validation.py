@@ -5293,7 +5293,7 @@ def verify_question_grounding(
         is_mail_mode = (
             knowledge_type == "email"
             or (
-                bool(exec_tool_set & {"list_inbox_emails", "search_emails"})
+                bool(exec_tool_set & {"list_inbox_emails", "search_emails", "manage_mail_style"})
                 and not bool(exec_tool_set & {"search_archive", "read_archive_document", "search_archive_tables"})
             )
         )

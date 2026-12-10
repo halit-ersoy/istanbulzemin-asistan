@@ -1291,7 +1291,7 @@ class GeneralAssistantService:
             return True
         if (s.lstrip().startswith("{") or s.lstrip().startswith("[")) and re.search(
             r'"(?:tool|name)"\s*:\s*"(?:run_python|search_archive|read_archive_document|web_search|get_current_time|'
-            r'list_inbox_emails|search_emails|'
+            r'list_inbox_emails|search_emails|manage_mail_style|'
             r'research_person_profiles|run_bulk_archive_research|prepare_official_document|'
             r'recall_session_history|edit_session_draft|ask_clarification|final_answer)"',
             s,
@@ -1718,6 +1718,10 @@ class GeneralAssistantService:
                     '(`query`: konu/içerik anahtar kelimeleri, `sender`: gönderen adı/e-posta/firma, `date_from`/`date_to`: `YYYY-MM-DD`, `account_id`, `folder_role`: `"inbox"` veya `"sent"`, `top_k`: 1–20 arası varsayılan 8). '
                     '"Geçen ay X firmasından gelen teklif mailini bul" gibi sorularda gerekirse `get_current_time` ile tarihi doğrulayıp açık filtrelerle çağır; gönderen, konu, tarih ve kısa eşleşme özetini yaz. '
                     'Çağrı: `{"tool": "search_emails", "args": {"query": "teklif", "sender": "X"}}`',
+                    '- `manage_mail_style` — Bağlı e-posta hesaplarının yazım karakteri profilini, öğrenilen kurallarını ve altın örneklerini görüntüler, ekler, düzenler veya siler '
+                    '(`action`: `"inspect"` | `"instruct"`, `instruction`: doğal dildeki değişiklik/silme/ekleme talimatı, `account`: isteğe bağlı e-posta adresi veya hesap ID). '
+                    'Kullanıcı "mail örneklerimi/kurallarımı göster", "mail örneğini sil", "bundan sonra maillerde KDV hariç belirt", "yazım tarzımı daha resmi yap" dediğinde mutlaka bu aracı çağır. '
+                    'Çağrı: `{"tool": "manage_mail_style", "args": {"action": "instruct", "instruction": "1. örneği sil"}}`',
                 ]
             )
         if allow_archive_search:
@@ -1805,7 +1809,8 @@ class GeneralAssistantService:
                 '- Posta kutusuna/e-postalara ilişkin sorularda ("Son gelen e-posta ne?", "En yeni 3 mail", "X firmasından gelen teklif maili") `list_inbox_emails` veya `search_emails` aracını kullan; '
                 'e-posta aracı sonuç bulamadığında, hesap bağlı/senkronize olmadığında veya hata döndüğünde ASLA `search_archive` ile otomatik yedek arama yapma ve durumu kullanıcıya açıkça bildir. '
                 'Sözleşme/şartname/rapor içi e-posta maddeleri soruluyorsa (ör. "Sözleşmede e-posta bildirimiyle ilgili madde nedir?") e-posta aracını değil arşiv araçlarını (`search_archive`, `read_archive_document`) kullan. '
-                'E-posta araçları salt-okunurdur; bu sohbette e-posta gönderme, silme veya taslak oluşturma yapma.'
+                'Kullanıcı kendi e-posta yazım tarzını, öğrenilen kurallarını veya altın örneklerini görmek, silmek ya da düzenlemek istediğinde `manage_mail_style` aracını kullan; '
+                'bunun dışında bu sohbette doğrudan dışarıya e-posta gönderme veya gelen kutusundan ileti silme yapma.'
                 if allow_mail_search
                 else '- E-posta Asistanı erişimi bu oturumda kapalıdır veya kullanıcı anonimdir. Kullanıcı kendi gelen kutusunu/e-postalarını sorarsa oturum açması gerektiğini açıkça söyle ve bunun yerine `search_archive` ile arama YAPMA.'
             ),
@@ -2708,6 +2713,7 @@ class GeneralAssistantService:
         local_table_access: bool = False,
         allow_mail_search: bool = False,
         mail_owner_user_id: Optional[str] = None,
+        mail_is_admin: bool = False,
         allow_vault_search: bool = False,
         vault_owner_user_id: Optional[str] = None,
     ) -> tuple[str, list[dict[str, Any]], bool]:
@@ -3068,6 +3074,120 @@ class GeneralAssistantService:
             if tool_meta_out is not None:
                 tool_meta_out["mail_count"] = len(items)
             return "\n\n".join(lines), new_sources, False
+
+        if tname == "manage_mail_style":
+            clean_owner = str(mail_owner_user_id or "").strip()
+            if not allow_mail_search or not clean_owner:
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": "Yetkisiz veya anonim e-posta stil erişimi reddedildi"}
+                    )
+                return (
+                    "REDDEDİLDİ: E-posta yazım profili ve örneklerini yönetmek için oturum açmanız gerekir.",
+                    new_sources,
+                    False,
+                )
+            eff_is_admin = bool(mail_is_admin)
+            if not eff_is_admin and clean_owner != "__legacy__":
+                auth_svc = getattr(self.engine, "auth_service", None)
+                if auth_svc is not None:
+                    try:
+                        u_row = auth_svc.get_user_by_id(clean_owner)
+                        eff_is_admin = bool(u_row and u_row.get("role") == "admin")
+                    except Exception:
+                        pass
+            elif clean_owner == "__legacy__":
+                eff_is_admin = True
+
+            req_action = str(args.get("action") or "").strip().lower()
+            req_instruction = str(args.get("instruction") or "").strip()
+            req_account = str(args.get("account_id") or args.get("account") or args.get("email") or "").strip() or None
+            if not req_action:
+                req_action = "instruct" if req_instruction else "inspect"
+
+            try:
+                if req_action == "inspect" or not req_instruction:
+                    accounts = self.mail_service.list_accounts(clean_owner)
+                    if not accounts:
+                        return "Durum: no_account\nBağlı bir e-posta hesabı bulunamadı.", new_sources, False
+                    target_accounts = accounts
+                    if req_account:
+                        norm_q_acc = normalize_turkish(req_account.lower())
+                        filtered = [
+                            a for a in accounts
+                            if norm_q_acc in normalize_turkish(str(a.get("email_address") or "").lower())
+                            or norm_q_acc in normalize_turkish(str(a.get("display_name") or "").lower())
+                            or str(a.get("id")) == req_account
+                        ]
+                        if filtered:
+                            target_accounts = filtered
+                    blocks: list[str] = []
+                    for acc_item in target_accounts:
+                        sp = self.mail_service.get_account_style_profile(str(acc_item["id"]), clean_owner)
+                        rules_lines = [
+                            f"  {i}. [{r['id']}] ({r.get('source', '')}) {r['rule']}"
+                            for i, r in enumerate(sp.get("learned_rules") or [], start=1)
+                        ]
+                        ex_lines = [
+                            f"  {i}. [{ex['id']}] ({ex.get('source', '')}{' · ' + ex['label'] if ex.get('label') else ''})\n     {ex['text'][:300]}"
+                            for i, ex in enumerate(sp.get("pinned_example_items") or [], start=1)
+                        ]
+                        blk = (
+                            f"Hesap: {acc_item.get('display_name') or ''} <{acc_item.get('email_address')}> (id={acc_item['id']})\n"
+                            f"- Hitap: {sp.get('greeting_style') or '-'} | Resmiyet: {sp.get('formality_level') or '-'} | Uzunluk: {sp.get('length_preference') or '-'}\n"
+                            f"- Kapanış: {sp.get('closing_style') or '-'} | Özel Kurallar: {sp.get('custom_rules') or '-'}\n"
+                            f"- Öğrenilen Kurallar ({len(rules_lines)}):\n" + ("\n".join(rules_lines) if rules_lines else "  (Yok)") + "\n"
+                            f"- Altın Örnekler ({len(ex_lines)}):\n" + ("\n".join(ex_lines) if ex_lines else "  (Yok)")
+                        )
+                        blocks.append(blk)
+                    out_txt = "\n\n".join(blocks)
+                else:
+                    acc_id_arg = req_account if (req_account and "@" not in req_account and " " not in req_account) else None
+                    acc_query_arg = None if acc_id_arg else (req_account or req_instruction)
+                    res = self.mail_service.instruct_account_style_profile(
+                        acc_id_arg,
+                        clean_owner,
+                        req_instruction,
+                        account_query=acc_query_arg,
+                        is_admin=eff_is_admin,
+                    )
+                    sp = res["profile"]
+                    out_txt = (
+                        f"Hesap yazım profili güncellendi: {res.get('email_address')}\n"
+                        f"Özet: {res.get('summary')}\n"
+                        f"Değişiklikler: {', '.join(res.get('changes') or []) or 'Yok'}\n"
+                        f"Güncel Öğrenilen Kural Sayısı: {len(sp.get('learned_rules') or [])} | "
+                        f"Güncel Altın Örnek Sayısı: {len(sp.get('pinned_example_items') or [])}"
+                    )
+                    if sp.get("learned_rules"):
+                        out_txt += "\nKurallar:\n" + "\n".join(
+                            f"  {i}. {r['rule']}" for i, r in enumerate(sp["learned_rules"], start=1)
+                        )
+                    if sp.get("pinned_example_items"):
+                        out_txt += "\nAltın Örnekler:\n" + "\n".join(
+                            f"  {i}. {(ex.get('label') or 'Örnek')}: {ex['text'][:180]}"
+                            for i, ex in enumerate(sp["pinned_example_items"], start=1)
+                        )
+            except PermissionError as exc:
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": str(exc)}
+                    )
+                return f"REDDEDİLDİ: {exc}", new_sources, False
+            except (LookupError, ValueError) as exc:
+                return f"Durum: info\n{exc}", new_sources, False
+
+            if evidence_entries is not None:
+                evidence_entries.append(
+                    {
+                        "source_type": "email",
+                        "file_name": "E-posta Yazım Karakteri & Örnek Profili",
+                        "section_title": "E-posta Yazım Profili",
+                        "snippet": out_txt[:300],
+                        "text": out_txt,
+                    }
+                )
+            return out_txt, new_sources, False
 
         if tname == "web_search":
             query = str(args.get("query") or args.get("q") or "").strip()
@@ -3922,6 +4042,7 @@ class GeneralAssistantService:
         cloud_model: Optional[str] = None,
         allow_mail_search: bool = True,
         mail_owner_user_id: Optional[str] = None,
+        mail_is_admin: bool = False,
         allow_vault_search: bool = True,
         vault_owner_user_id: Optional[str] = None,
         owner_user_id: Optional[str] = None,
@@ -5128,6 +5249,7 @@ class GeneralAssistantService:
                         "search_password_vault": "search",
                         "list_inbox_emails": "read",
                         "search_emails": "search",
+                        "manage_mail_style": "read" if str(args.get("action") or "").lower() == "inspect" else "produce",
                         "search_archive": "search",
                         "find_archive_documents": "search",
                         "search_archive_tables": "search",
@@ -5144,6 +5266,7 @@ class GeneralAssistantService:
                         "search_password_vault": "Şifre Yöneticisi kayıtları aranıyor…",
                         "list_inbox_emails": "E-posta gelen kutusu okunuyor…",
                         "search_emails": f"E-postalarda aranıyor: {str(args.get('query') or args.get('sender') or '')[:60]}…",
+                        "manage_mail_style": "E-posta yazım karakteri ve örnekleri işleniyor…",
                         "web_search": f"İnternette aranıyor: {str(args.get('query', ''))[:60]}…",
                         "search_archive": f"Arşivde aranıyor: {str(args.get('query', ''))[:60]}…",
                         "find_archive_documents": f"Klasör ve belge adları taranıyor: {str(args.get('query', ''))[:60]}…",
@@ -5171,7 +5294,7 @@ class GeneralAssistantService:
                     turn_tool_meta: dict[str, Any] = {}
                     tool_started_t = time.perf_counter()
                     priority = getattr(getattr(self.engine, "ollama", None), "interactive_query_priority", nullcontext)
-                    with (priority() if (norm_tool in LOOKUP_TOOLS or norm_tool in {"list_inbox_emails", "search_emails", "search_password_vault"}) else nullcontext()):
+                    with (priority() if (norm_tool in LOOKUP_TOOLS or norm_tool in {"list_inbox_emails", "search_emails", "manage_mail_style", "search_password_vault"}) else nullcontext()):
                         result_text, new_sources, file_made = self._run_tool(
                             tool_name=tool_name,
                             args=args,
@@ -5198,6 +5321,7 @@ class GeneralAssistantService:
                             local_table_access=provider_name != "cloud_gemini",
                             allow_mail_search=effective_allow_mail,
                             mail_owner_user_id=resolved_mail_owner_id,
+                            mail_is_admin=mail_is_admin,
                             allow_vault_search=effective_allow_vault,
                             vault_owner_user_id=resolved_vault_owner_id,
                         )
@@ -5217,6 +5341,7 @@ class GeneralAssistantService:
                             "search_password_vault",
                             "list_inbox_emails",
                             "search_emails",
+                            "manage_mail_style",
                             "web_search",
                             "search_archive",
                             "find_archive_documents",
@@ -5366,7 +5491,7 @@ class GeneralAssistantService:
                                 },
                             )
                             completed_tool_steps.add(registry_step)
-                    elif norm_tool in {"web_search", *LOOKUP_TOOLS, "list_inbox_emails", "search_emails", "search_password_vault", "recall_session_history", "edit_session_draft"}:
+                    elif norm_tool in {"web_search", *LOOKUP_TOOLS, "list_inbox_emails", "search_emails", "manage_mail_style", "search_password_vault", "recall_session_history", "edit_session_draft"}:
                         if norm_tool == "web_search" and not was_rejected:
                             web_tool_called = True
                             notes.append(f"YZ internet araması yaptı: {args.get('query', '')}")
@@ -5376,12 +5501,14 @@ class GeneralAssistantService:
                                 notes.append("YZ Şifre Yöneticisi erişim denemesi reddedildi (oturum gerekli).")
                             else:
                                 notes.append(f"YZ Şifre Yöneticisi araması yaptı: {args.get('query') or args.get('target_name') or 'tümü'}")
-                        elif norm_tool in {"list_inbox_emails", "search_emails"}:
+                        elif norm_tool in {"list_inbox_emails", "search_emails", "manage_mail_style"}:
                             mail_tool_called = True
                             if was_rejected:
                                 notes.append(f"YZ e-posta erişim denemesi reddedildi ({norm_tool}).")
                             elif norm_tool == "list_inbox_emails":
                                 notes.append("YZ E-posta Asistanı gelen kutusunu listeledi.")
+                            elif norm_tool == "manage_mail_style":
+                                notes.append("YZ E-posta yazım karakteri ve örnek profilini işledi.")
                             else:
                                 notes.append(
                                     f"YZ E-posta Asistanı araması yaptı: {args.get('query') or args.get('sender') or ''}"
@@ -5441,6 +5568,8 @@ class GeneralAssistantService:
                     elif norm_tool == "list_inbox_emails":
                         _mcnt = int(turn_tool_meta.get("mail_count") or 0)
                         _act_summary = f"Gelen kutusu listelendi ({_mcnt} e-posta)"
+                    elif norm_tool == "manage_mail_style":
+                        _act_summary = "E-posta yazım karakteri ve örnek profili işlendi"
                     elif norm_tool == "search_emails":
                         _mcnt = int(turn_tool_meta.get("mail_count") or 0)
                         _mq = str(args.get("query") or args.get("q") or args.get("sender") or "").strip()[:48]
@@ -7170,6 +7299,7 @@ class GeneralAssistantService:
         cloud_model: Optional[str] = None,
         allow_mail_search: bool = True,
         mail_owner_user_id: Optional[str] = None,
+        mail_is_admin: bool = False,
         allow_vault_search: bool = True,
         vault_owner_user_id: Optional[str] = None,
         owner_user_id: Optional[str] = None,
@@ -7198,6 +7328,7 @@ class GeneralAssistantService:
             cloud_model=cloud_model,
             allow_mail_search=allow_mail_search,
             mail_owner_user_id=mail_owner_user_id,
+            mail_is_admin=mail_is_admin,
             allow_vault_search=allow_vault_search,
             vault_owner_user_id=vault_owner_user_id,
             owner_user_id=owner_user_id,

@@ -386,6 +386,7 @@
       </div>
     </div>
     <div class="mail-hero-actions">
+      <span id="mail-auto-sync-pill" class="mail-auto-sync-pill" hidden></span>
       <button type="button" id="mail-refresh-btn" class="button secondary mail-icon-btn" aria-label="E-posta verilerini yenile" title="Yenile"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5m-4-.5a7 7 0 0 1 12-4l3 4m-16 1 3 4a7 7 0 0 0 12-4"/></svg></button>
       <button type="button" id="mail-setup-btn" class="button mail-primary" hidden>Hesap bağla</button>
       <button type="button" id="mail-sync-all-btn" class="button mail-primary" hidden>Tüm hesapları tara</button>
@@ -394,13 +395,16 @@
 
   <dl class="mail-kpi-strip" aria-label="E-posta özeti">
     <div><dt>Onay bekleyen taslak</dt><dd id="mail-kpi-pending">—</dd></div>
+    <div><dt>Bekleyen ihale</dt><dd id="mail-kpi-tenders">—</dd></div>
     <div><dt>Taranan ileti</dt><dd id="mail-kpi-messages">—</dd></div>
     <div><dt>Bağlı hesap</dt><dd id="mail-kpi-accounts">—</dd></div>
   </dl>
 
   <div id="mail-global-feedback" class="auth-feedback" role="status" aria-live="polite" hidden></div>
+  <div id="mail-tender-urgent-banner" class="mail-urgent-banner" role="region" aria-label="Yaklaşan ihale uyarıları" hidden></div>
   <div class="mail-tabs" role="tablist" aria-label="E-posta asistanı bölümleri">
     <button type="button" id="mail-tab-drafts-btn" class="mail-tab-btn is-active" role="tab" aria-selected="true" aria-controls="mail-panel-drafts" data-mail-tab="drafts"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v3M11 16l-1 4 4-1 7-7-3-3Z"/></svg><span>Taslaklar</span><span id="mail-tab-pending-pill" class="mail-tab-pill" hidden>0</span></button>
+    <button type="button" id="mail-tab-tenders-btn" class="mail-tab-btn" role="tab" aria-selected="false" aria-controls="mail-panel-tenders" data-mail-tab="tenders" tabindex="-1"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2"/></svg><span>İhale Radarı</span><span id="mail-tab-tenders-pill" class="mail-tab-pill" hidden>0</span></button>
     <button type="button" id="mail-tab-history-btn" class="mail-tab-btn" role="tab" aria-selected="false" aria-controls="mail-panel-history" data-mail-tab="history" tabindex="-1"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4-1v5l3 2"/></svg><span>E-posta geçmişi</span></button>
     <button type="button" id="mail-tab-accounts-btn" class="mail-tab-btn" role="tab" aria-selected="false" aria-controls="mail-panel-accounts" data-mail-tab="accounts" tabindex="-1"><svg class="mail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3"/><path d="M5 20v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2"/></svg><span>Hesaplar</span></button>
   </div>
@@ -426,6 +430,32 @@
     </div>
     <div id="mail-drafts-list" class="mail-list" aria-live="polite">
       <p class="muted small">Taslaklar yükleniyor…</p>
+    </div>
+  </section>
+
+  <section id="mail-panel-tenders" class="mail-tab-panel mail-surface" role="tabpanel" aria-labelledby="mail-tab-tenders-btn" tabindex="0" hidden>
+    <div class="mail-section-head">
+      <div>
+        <h2>Bekleyen İhaleler &amp; Son Tarihler</h2>
+        <p>Gelen kutusundaki teklif talepleri otomatik taranır; 48 saat ve altı acil işler üstte sabitlenir.</p>
+      </div>
+      <div class="mail-filter-bar">
+        <label class="sr-only" for="mail-tenders-status-filter">İhale durumu</label>
+        <select id="mail-tenders-status-filter">
+          <option value="active">Aktif bekleyenler</option>
+          <option value="urgent">Acil (≤ 48 saat / geciken)</option>
+          <option value="submitted">Teklif gönderilenler</option>
+          <option value="dismissed">Takip dışı bırakılanlar</option>
+          <option value="all">Tümü</option>
+        </select>
+        <label class="sr-only" for="mail-tenders-account-filter">Hesaba göre filtrele</label>
+        <select id="mail-tenders-account-filter"><option value="">Tüm hesaplar</option></select>
+        <button type="button" id="mail-tenders-rescan-btn" class="button secondary small-cta">İhaleleri yeniden tara</button>
+      </div>
+    </div>
+    <div id="mail-tenders-summary" class="mail-tender-summary-strip" hidden></div>
+    <div id="mail-tenders-list" class="mail-list" aria-live="polite">
+      <p class="muted small">İhale taraması yükleniyor…</p>
     </div>
   </section>
 

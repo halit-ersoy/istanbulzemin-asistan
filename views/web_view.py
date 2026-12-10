@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import threading
 import zipfile
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
@@ -633,6 +634,56 @@ class MailSearchMemoryRequest(BaseModel):
     top_k: int = Field(default=10, ge=1, le=40)
 
 
+class MailTenderScanRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    account_id: Optional[str] = Field(default=None, max_length=80)
+    force: bool = True
+    limit: int = Field(default=400, ge=1, le=2000)
+
+
+class MailTenderUpdateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    manual_status: Optional[Literal["", "submitted", "dismissed"]] = None
+    deadline_at: Optional[str] = Field(default=None, max_length=64)
+    clear_deadline: bool = False
+    project_name: Optional[str] = Field(default=None, max_length=160)
+    company_name: Optional[str] = Field(default=None, max_length=120)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+
+
+class MailStyleProfileUpdateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    greeting_style: Optional[str] = Field(default=None, max_length=160)
+    closing_style: Optional[str] = Field(default=None, max_length=160)
+    signature_block: Optional[str] = Field(default=None, max_length=600)
+    formality_level: Optional[str] = Field(default=None, max_length=32)
+    length_preference: Optional[str] = Field(default=None, max_length=32)
+    tone_notes: Optional[str] = Field(default=None, max_length=1000)
+    custom_rules: Optional[str] = Field(default=None, max_length=2000)
+    pinned_examples: Optional[Any] = None
+
+
+class MailStyleAnalyzeRequest(BaseModel):
+    use_llm: bool = True
+    limit: int = Field(default=80, ge=10, le=200)
+
+
+class MailStyleInstructRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    instruction: str = Field(min_length=2, max_length=2000)
+
+
+class MailStyleExampleItemRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    text: str = Field(min_length=3, max_length=2000)
+    label: Optional[str] = Field(default=None, max_length=160)
+
+
+class MailStyleRuleItemRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    rule: str = Field(min_length=3, max_length=600)
+
+
 class GoogleOAuthAppConfigRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     client_id: str = Field(min_length=5, max_length=512)
@@ -944,9 +995,27 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 pass
             main_vm.auth_service = auth_service
 
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        if not os.getenv("PYTEST_CURRENT_TEST") and not getattr(main_vm, "_closed", False):
+            try:
+                _get_mail_vm().start_worker()
+            except Exception:
+                pass
+        try:
+            yield
+        finally:
+            mvm = getattr(main_vm, "mail_vm", None)
+            if mvm is not None:
+                try:
+                    mvm.stop_worker()
+                except Exception:
+                    pass
+
     app = FastAPI(
         title="İstanbulzemin AI — Kurumsal Araştırma Asistanı ve Yönetim Paneli",
         version="0.9.0-faz9",
+        lifespan=_lifespan,
     )
     app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
     app.add_middleware(_LocalAccessSecurityMiddleware)
@@ -1360,6 +1429,12 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         if jobs_vm is not None:
             try:
                 jobs_vm.stop_worker()
+            except Exception:
+                pass
+        mail_vm = getattr(main_vm, "mail_vm", None)
+        if mail_vm is not None:
+            try:
+                mail_vm.stop_worker()
             except Exception:
                 pass
         hook = getattr(app.state, "shutdown_hook", None)
@@ -2295,6 +2370,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             base_kw["allow_mail_search"] = eff_allow_mail
         if _accepts_kwarg(main_vm.query_vm.ask_assistant, "mail_owner_user_id"):
             base_kw["mail_owner_user_id"] = mail_owner_id
+        if _accepts_kwarg(main_vm.query_vm.ask_assistant, "mail_is_admin"):
+            base_kw["mail_is_admin"] = _is_mail_admin(request) if not is_anon else False
         if _accepts_kwarg(main_vm.query_vm.ask_assistant, "allow_vault_search"):
             base_kw["allow_vault_search"] = eff_allow_vault
         if _accepts_kwarg(main_vm.query_vm.ask_assistant, "vault_owner_user_id"):
@@ -2332,6 +2409,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         eff_save_desktop = False if is_anon else req.save_to_desktop
         mail_owner_id = scope["owner_user_id"] if auth_enforced else _mail_owner_id(request)
         vault_owner_id = scope["owner_user_id"] if auth_enforced else _mail_owner_id(request)
+        mail_admin_flag = _is_mail_admin(request) if not is_anon else False
 
         def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
             base_kw: dict[str, Any] = {
@@ -2354,6 +2432,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 base_kw["allow_mail_search"] = eff_allow_mail
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "mail_owner_user_id"):
                 base_kw["mail_owner_user_id"] = mail_owner_id
+            if _accepts_kwarg(main_vm.query_vm.stream_assistant, "mail_is_admin"):
+                base_kw["mail_is_admin"] = mail_admin_flag
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "allow_vault_search"):
                 base_kw["allow_vault_search"] = eff_allow_vault
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "vault_owner_user_id"):
@@ -3198,6 +3278,223 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.get("/api/mail/accounts/{account_id}/style-profile")
+    def get_mail_account_style_profile(account_id: str, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().get_style_profile(account_id, owner_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.put("/api/mail/accounts/{account_id}/style-profile")
+    def update_mail_account_style_profile(
+        account_id: str,
+        req: MailStyleProfileUpdateRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().update_style_profile(
+                account_id,
+                owner_id,
+                req.model_dump(exclude_none=True),
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mail/accounts/{account_id}/style-profile/analyze")
+    def analyze_mail_account_style_profile(
+        account_id: str,
+        request: Request,
+        req: Optional[MailStyleAnalyzeRequest] = Body(default=None),
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        body = req or MailStyleAnalyzeRequest()
+        try:
+            return _get_mail_vm().analyze_style_profile(
+                account_id,
+                owner_id,
+                use_llm=body.use_llm,
+                limit=body.limit,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/mail/accounts/{account_id}/style-profile/instruct")
+    def instruct_mail_account_style_profile(
+        account_id: str,
+        req: MailStyleInstructRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().instruct_style_profile(
+                account_id,
+                owner_id,
+                req.instruction,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mail/accounts/{account_id}/style-profile/examples")
+    def add_mail_style_example(
+        account_id: str,
+        req: MailStyleExampleItemRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().manage_style_example(
+                account_id,
+                owner_id,
+                action="add",
+                text=req.text,
+                label=req.label,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/mail/accounts/{account_id}/style-profile/examples/{example_id}")
+    def update_mail_style_example(
+        account_id: str,
+        example_id: str,
+        req: MailStyleExampleItemRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().manage_style_example(
+                account_id,
+                owner_id,
+                action="update",
+                example_id=example_id,
+                text=req.text,
+                label=req.label,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/mail/accounts/{account_id}/style-profile/examples/{example_id}")
+    def delete_mail_style_example(
+        account_id: str,
+        example_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().manage_style_example(
+                account_id,
+                owner_id,
+                action="delete",
+                example_id=example_id,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/mail/accounts/{account_id}/style-profile/rules")
+    def add_mail_style_rule(
+        account_id: str,
+        req: MailStyleRuleItemRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().manage_style_learned_rule(
+                account_id,
+                owner_id,
+                action="add",
+                rule=req.rule,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/mail/accounts/{account_id}/style-profile/rules/{rule_id}")
+    def update_mail_style_rule(
+        account_id: str,
+        rule_id: str,
+        req: MailStyleRuleItemRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().manage_style_learned_rule(
+                account_id,
+                owner_id,
+                action="update",
+                rule_id=rule_id,
+                rule=req.rule,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/mail/accounts/{account_id}/style-profile/rules/{rule_id}")
+    def delete_mail_style_rule(
+        account_id: str,
+        rule_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().manage_style_learned_rule(
+                account_id,
+                owner_id,
+                action="delete",
+                rule_id=rule_id,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/mail/accounts/{account_id}/style-profile/feedback")
+    def list_mail_style_feedback(
+        account_id: str,
+        request: Request,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().list_draft_feedback(account_id, owner_id, limit=limit)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/api/mail/messages")
     def list_mail_messages(
         request: Request,
@@ -3309,6 +3606,69 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             return _get_mail_vm().reject_draft(draft_id, owner_id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/mail/tenders")
+    def list_mail_tenders(
+        request: Request,
+        status: str = "active",
+        account_id: Optional[str] = None,
+        rescan: bool = False,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        return _get_mail_vm().list_tenders(
+            owner_id,
+            status=status,
+            account_id=account_id,
+            rescan=rescan,
+            limit=limit,
+        )
+
+    @app.post("/api/mail/tenders/scan")
+    def scan_mail_tenders(
+        request: Request,
+        req: Optional[MailTenderScanRequest] = Body(default=None),
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        body = req or MailTenderScanRequest()
+        mvm = _get_mail_vm()
+        scan_res = mvm.scan_tenders(
+            owner_id,
+            account_id=body.account_id,
+            force=body.force,
+            limit=body.limit,
+        )
+        radar = mvm.list_tenders(
+            owner_id,
+            status="active",
+            account_id=body.account_id,
+            auto_scan=False,
+            limit=100,
+        )
+        return {**scan_res, **radar}
+
+    @app.patch("/api/mail/tenders/{tender_id}")
+    def update_mail_tender(
+        tender_id: int,
+        req: MailTenderUpdateRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().update_tender(
+                tender_id,
+                owner_id,
+                manual_status=req.manual_status,
+                deadline_at=req.deadline_at,
+                clear_deadline=req.clear_deadline,
+                project_name=req.project_name,
+                company_name=req.company_name,
+                notes=req.notes,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/mail/google/oauth/config")
     def get_mail_google_oauth_config(request: Request) -> dict[str, Any]:

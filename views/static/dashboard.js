@@ -57,12 +57,26 @@ const voiceState = {
  playback: null,
  dictation: null
 };
+const UI_THEMES={
+ obsidian:{id:'obsidian',label:'Saf Siyah',themeColor:'#060709'},
+ cosmic:{id:'cosmic',label:'Kozmik Mavi',themeColor:'#090911'},
+ emerald:{id:'emerald',label:'Zümrüt Saha',themeColor:'#060e0c'},
+ amber:{id:'amber',label:'Altın Toprak',themeColor:'#0d0a08'},
+ crimson:{id:'crimson',label:'Yakut Kuvars',themeColor:'#0f070a'},
+ daylight:{id:'daylight',label:'Aydınlık',themeColor:'#f2f5f9'}
+};
+const THEME_ORDER=['obsidian','cosmic','emerald','amber','crimson','daylight'];
 function applyUiTheme(themeName){
- const theme=themeName==='cosmic'?'cosmic':'obsidian';
+ const key=String(themeName||'').trim().toLowerCase();
+ const theme=Object.prototype.hasOwnProperty.call(UI_THEMES,key)?key:'obsidian';
+ const meta=UI_THEMES[theme];
  state.uiTheme=theme;
  document.body.dataset.theme=theme;
+ document.documentElement.dataset.theme=theme;
+ const themeMeta=document.querySelector('meta[name="theme-color"]');
+ if(themeMeta)themeMeta.setAttribute('content',meta.themeColor);
  const lbl=$('theme-current-label');
- if(lbl)lbl.textContent=theme==='obsidian'?'Saf Siyah':'Kozmik Mavi';
+ if(lbl)lbl.textContent=meta.label;
  try{localStorage.setItem('iz_ui_theme',theme);}catch{}
 }
 applyUiTheme(state.uiTheme);
@@ -5162,9 +5176,10 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  if(adminChatsFilter)adminChatsFilter.addEventListener('change',()=>{loadAdminChats().catch(()=>{});});
  if(adminChatsRefresh)adminChatsRefresh.addEventListener('click',()=>{loadAdminChats().catch(err=>notice(err.message,true));});
  if(themeToggleBtn)themeToggleBtn.addEventListener('click',()=>{
-  const next=state.uiTheme==='obsidian'?'cosmic':'obsidian';
+  const currentIdx=THEME_ORDER.indexOf(state.uiTheme);
+  const next=THEME_ORDER[(currentIdx+1)%THEME_ORDER.length];
   applyUiTheme(next);
-  notice(next==='obsidian'?'Tema: Saf Siyah':'Tema: Kozmik Mavi');
+  notice('Tema: '+UI_THEMES[next].label);
  });
  const syncComposerBox=()=>{
   queryInput.style.height='auto';
@@ -6490,11 +6505,14 @@ const mailState = {
  overview: null,
  accounts: [],
  drafts: [],
+ tenders: [],
+ tenderSummary: null,
  messages: [],
  searchResults: null,
  googleOAuth: null,
  defaultDraftModel: '',
  activeOAuthFlow: null,
+ autoRefreshTimer: null,
  busy: false
 };
 
@@ -6673,23 +6691,37 @@ function renderGoogleOAuthConfig(cfg) {
  }
 }
 
+function stopMailAutoRefresh() {
+ if (mailState.autoRefreshTimer) {
+  clearInterval(mailState.autoRefreshTimer);
+  mailState.autoRefreshTimer = null;
+ }
+}
+
 function resetMailAssistantState() {
  stopActiveGoogleOAuthFlow();
+ stopMailAutoRefresh();
  mailState.activeTab = 'drafts';
  mailState.overview = null;
  mailState.accounts = [];
  mailState.drafts = [];
+ mailState.tenders = [];
+ mailState.tenderSummary = null;
  mailState.messages = [];
  mailState.searchResults = null;
  mailState.googleOAuth = null;
  mailState.defaultDraftModel = '';
  mailState.busy = false;
- renderMailOverview({ account_count: 0, total_messages: 0, vectorized_messages: 0, pending_drafts: 0, auto_sent_count: 0 });
+ renderMailOverview({ account_count: 0, total_messages: 0, vectorized_messages: 0, pending_drafts: 0, auto_sent_count: 0, tender_active_count: 0, tender_urgent_count: 0 });
  populateMailAccountSelectFilters([]);
  if ($('mail-draft-model-select')) $('mail-draft-model-select').value = '';
  setMailModelSettingsFeedback('');
  syncMailModelSelectors();
  if ($('mail-drafts-list')) $('mail-drafts-list').replaceChildren();
+ if ($('mail-tenders-list')) $('mail-tenders-list').replaceChildren();
+ if ($('mail-tenders-summary')) { $('mail-tenders-summary').replaceChildren(); $('mail-tenders-summary').hidden = true; }
+ if ($('mail-tender-urgent-banner')) { $('mail-tender-urgent-banner').replaceChildren(); $('mail-tender-urgent-banner').hidden = true; }
+ if ($('mail-auto-sync-pill')) { $('mail-auto-sync-pill').textContent = ''; $('mail-auto-sync-pill').hidden = true; }
  if ($('mail-messages-list')) $('mail-messages-list').replaceChildren();
  if ($('mail-accounts-list')) $('mail-accounts-list').replaceChildren();
  if ($('mail-memory-query')) $('mail-memory-query').value = '';
@@ -6697,6 +6729,7 @@ function resetMailAssistantState() {
  $('mail-history-folder-filter').hidden = false;
  $('mail-history-folder-filter').selectedIndex = 0;
  $('mail-drafts-status-filter').selectedIndex = 0;
+ if ($('mail-tenders-status-filter')) $('mail-tenders-status-filter').selectedIndex = 0;
  if ($('mail-google-login-hint')) $('mail-google-login-hint').value = '';
  $('mail-google-mode').selectedIndex = 0;
  $('mail-google-options').open = false;
@@ -6770,10 +6803,11 @@ function updateMailSharedForwardControl() {
 }
 
 function switchMailTab(tabName) {
- const valid = ['drafts', 'history', 'accounts'].includes(tabName) ? tabName : 'drafts';
+ const valid = ['drafts', 'tenders', 'history', 'accounts'].includes(tabName) ? tabName : 'drafts';
  mailState.activeTab = valid;
  const map = {
   drafts: { btn: $('mail-tab-drafts-btn'), panel: $('mail-panel-drafts') },
+  tenders: { btn: $('mail-tab-tenders-btn'), panel: $('mail-panel-tenders') },
   history: { btn: $('mail-tab-history-btn'), panel: $('mail-panel-history') },
   accounts: { btn: $('mail-tab-accounts-btn'), panel: $('mail-panel-accounts') }
  };
@@ -6842,7 +6876,7 @@ function resetMailAccountForm() {
 }
 
 function populateMailAccountSelectFilters(accounts) {
- const selectors = [$('mail-drafts-account-filter'), $('mail-history-account-filter')];
+ const selectors = [$('mail-drafts-account-filter'), $('mail-tenders-account-filter'), $('mail-history-account-filter')];
  selectors.forEach(sel => {
   if (!sel) return;
   const curVal = sel.value;
@@ -6867,6 +6901,7 @@ function renderMailOverview(ov) {
  setTxt('mail-kpi-accounts', ov.account_count);
  setTxt('mail-kpi-messages', ov.total_messages);
  setTxt('mail-kpi-pending', ov.pending_drafts);
+ setTxt('mail-kpi-tenders', ov.tender_active_count);
  const hasAccounts = Number(ov.account_count) > 0;
  $('mail-setup-btn').hidden = hasAccounts;
  $('mail-sync-all-btn').hidden = !hasAccounts;
@@ -6875,6 +6910,34 @@ function renderMailOverview(ov) {
   const pend = Number(ov.pending_drafts || 0);
   pill.textContent = number(pend);
   pill.hidden = pend <= 0;
+ }
+ const tPill = $('mail-tab-tenders-pill');
+ if (tPill) {
+  const actTenders = Number(ov.tender_active_count || 0);
+  const urgTenders = Number(ov.tender_urgent_count || 0);
+  tPill.textContent = number(actTenders);
+  tPill.hidden = actTenders <= 0;
+  tPill.classList.toggle('is-urgent', urgTenders > 0);
+ }
+ const syncPill = $('mail-auto-sync-pill');
+ if (syncPill) {
+  const activeAcc = Number(ov.active_accounts || 0);
+  if (activeAcc <= 0) {
+   syncPill.hidden = true;
+   syncPill.textContent = '';
+   syncPill.className = 'mail-auto-sync-pill';
+  } else if (ov.worker_running) {
+   const sec = Math.max(30, Math.round(Number(ov.min_poll_interval_sec || 120)));
+   syncPill.hidden = false;
+   syncPill.className = 'mail-auto-sync-pill is-running';
+   syncPill.textContent = `Otomatik tarama aktif · ${sec} sn`;
+   syncPill.title = ov.latest_sync_at ? `Son tarama: ${formatShortTime(ov.latest_sync_at)}` : 'Arka plan e-posta taraması etkin';
+  } else {
+   syncPill.hidden = false;
+   syncPill.className = 'mail-auto-sync-pill is-idle';
+   syncPill.textContent = 'Otomatik tarama beklemede';
+   syncPill.title = 'Arka plan izleme işçisi şu anda beklemede';
+  }
  }
 }
 
@@ -7223,7 +7286,7 @@ function renderMailDrafts(drafts) {
     approveBtn.textContent = 'Gönderiliyor…';
     try {
      const targetRecip = toInput.value.trim() || d.recipient_email || '';
-     await api(`/api/mail/drafts/${encodeURIComponent(d.id)}/approve`, {
+     const sendRes = await api(`/api/mail/drafts/${encodeURIComponent(d.id)}/approve`, {
       recipient_email: toInput.value.trim(),
       cc_emails: parseCc(),
       subject: subjInput.value.trim(),
@@ -7231,7 +7294,11 @@ function renderMailDrafts(drafts) {
      });
      notice('');
      const globalFb = $('mail-global-feedback');
-     setInlineFeedback(globalFb, `Yanıt onaylandı ve ${targetRecip} adresine başarıyla gönderildi.`, 'ok');
+     const learnedRuleTxt = sendRes?.learned_feedback?.learned_rule || '';
+     const okMsg = learnedRuleTxt
+      ? `Yanıt onaylandı ve ${targetRecip} adresine gönderildi. Düzeltmenizden öğrenildi: "${learnedRuleTxt}"`
+      : `Yanıt onaylandı ve ${targetRecip} adresine başarıyla gönderildi.`;
+     setInlineFeedback(globalFb, okMsg, 'ok');
      globalFb?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
      await refreshMailAssistant();
     } catch (err) {
@@ -7388,9 +7455,501 @@ function renderMailMessages(messages, isSearchMode = false) {
  });
 }
 
+const mailStyleLengthLabels = {
+ 'kısa_net': 'Kısa ve net',
+ 'orta': 'Orta uzunlukta',
+ 'detaylı': 'Detaylı'
+};
+
+const mailStyleSourceLabels = {
+ 'manual': 'Manuel',
+ 'draft_edit': 'Taslak Düzeltmesi',
+ 'ai_instruct': 'Yapay Zeka'
+};
+
+function buildMailAccountStylePanel(acc, canManage, expandedStyleAccIds) {
+ const sp = acc.style_profile || {};
+ const formLbl = sp.formality_level || (acc.is_shared ? 'resmi' : 'yarı-resmi');
+ const learnedRules = Array.isArray(sp.learned_rules) ? sp.learned_rules : [];
+ const exampleItems = Array.isArray(sp.pinned_example_items) ? sp.pinned_example_items : [];
+ const summaryTitle = sp.has_profile
+  ? `Yazım Karakteri & Hitap Profili · ${formLbl}`
+  : 'Yazım Karakteri & Hitap Profili';
+ const disc = makeMailDisclosure(summaryTitle, 'mail-options mail-style-panel');
+ disc.dataset.styleAcc = String(acc.id);
+ disc.open = expandedStyleAccIds.has(String(acc.id));
+
+ const sumBox = document.createElement('div');
+ sumBox.className = 'mail-style-summary-box';
+ const sumText = document.createElement('p');
+ sumText.className = 'mail-style-summary-text';
+ sumText.textContent = sp.analysis_summary
+  || 'Henüz gönderilmiş mailler üzerinden karakter analizi yapılmadı. "Gönderilenlerden Analiz Et" ile hesabın hitap ve yazım tarzını otomatik çıkarabilirsiniz.';
+ sumBox.append(sumText);
+
+ const chipRow = document.createElement('div');
+ chipRow.className = 'mail-badges-row';
+ if (sp.greeting_style) chipRow.append(makeMailBadge(`Hitap: ${sp.greeting_style}`, 'is-auto'));
+ chipRow.append(makeMailBadge(`Resmiyet: ${formLbl}`));
+ chipRow.append(makeMailBadge(`Uzunluk: ${mailStyleLengthLabels[sp.length_preference] || sp.length_preference || 'Orta'}`));
+ if (sp.closing_style) chipRow.append(makeMailBadge(`Kapanış: ${sp.closing_style}`));
+ if (Number(sp.analyzed_sent_count || 0) > 0) {
+  chipRow.append(makeMailBadge(`${number(sp.analyzed_sent_count)} gönderilen incelendi`, 'is-sent'));
+ }
+ if (sp.custom_rules) chipRow.append(makeMailBadge('Özel kural tanımlı', 'is-pending'));
+ if (learnedRules.length) chipRow.append(makeMailBadge(`${number(learnedRules.length)} öğrenilen kural`, 'is-auto'));
+ if (exampleItems.length) chipRow.append(makeMailBadge(`${number(exampleItems.length)} altın örnek`, 'is-sent'));
+ sumBox.append(chipRow);
+ disc.append(sumBox);
+
+ const recips = Array.isArray(sp.recipient_styles) ? sp.recipient_styles : [];
+ if (recips.length) {
+  const recWrap = document.createElement('div');
+  recWrap.className = 'mail-style-recips';
+  const recLbl = document.createElement('span');
+  recLbl.className = 'mail-tender-col-label';
+  recLbl.textContent = 'Alıcı bazlı son hitap hafızası';
+  const recRow = document.createElement('div');
+  recRow.className = 'mail-tender-work-row';
+  recips.forEach(r => {
+   const chip = document.createElement('span');
+   chip.className = 'mail-work-chip';
+   const who = r.recipient_name || r.recipient_email;
+   chip.textContent = `${who} → "${r.last_greeting}" (${number(r.sent_count || 1)})`;
+   recRow.append(chip);
+  });
+  recWrap.append(recLbl, recRow);
+  disc.append(recWrap);
+ }
+
+ if (canManage) {
+  const aiBox = document.createElement('div');
+  aiBox.className = 'mail-style-ai-box';
+  const aiLbl = document.createElement('label');
+  const aiInId = `mail-style-${acc.id}-ai-instruct`;
+  aiLbl.htmlFor = aiInId;
+  aiLbl.className = 'mail-tender-col-label';
+  aiLbl.textContent = 'Yapay Zekaya Talimat Ver (Kuralları veya Örnekleri Doğal Dille Düzenle / Sil)';
+  const aiRow = document.createElement('div');
+  aiRow.className = 'mail-style-ai-row';
+  const aiIn = document.createElement('input');
+  aiIn.type = 'text';
+  aiIn.id = aiInId;
+  aiIn.className = 'mail-style-ai-input';
+  aiIn.placeholder = "Örn. '1. örneği sil', 'Tekliflerde KDV hariç belirt kuralı ekle' veya 'Daha resmi yaz'";
+  const aiBtn = document.createElement('button');
+  aiBtn.type = 'button';
+  aiBtn.className = 'button secondary small-cta mail-style-ai-instruct-btn';
+  aiBtn.textContent = 'Yapay Zeka ile Uygula';
+  const runAiInstruct = async () => {
+   const inst = aiIn.value.trim();
+   if (inst.length < 2) {
+    setInlineFeedback($('mail-global-feedback'), 'Lütfen yapay zekaya en az birkaç kelimelik bir talimat yazın.', 'error');
+    return;
+   }
+   aiBtn.disabled = true;
+   aiBtn.textContent = 'Uygulanıyor…';
+   try {
+    const res = await api(`/api/mail/accounts/${encodeURIComponent(acc.id)}/style-profile/instruct`, {
+     instruction: inst
+    });
+    aiIn.value = '';
+    setInlineFeedback($('mail-global-feedback'), `${acc.email_address}: ${res.summary || 'Talimat uygulandı.'}`, 'ok');
+    await refreshMailAssistant();
+   } catch (err) {
+    setInlineFeedback($('mail-global-feedback'), err.message || 'Talimat uygulanamadı.', 'error');
+   } finally {
+    aiBtn.disabled = false;
+    aiBtn.textContent = 'Yapay Zeka ile Uygula';
+   }
+  };
+  aiBtn.addEventListener('click', runAiInstruct);
+  aiIn.addEventListener('keydown', ev => {
+   if (ev.key === 'Enter') {
+    ev.preventDefault();
+    runAiInstruct();
+   }
+  });
+  aiRow.append(aiIn, aiBtn);
+  aiBox.append(aiLbl, aiRow);
+  disc.append(aiBox);
+ }
+
+ // Taslak Düzeltmelerinden Öğrenilen Kurallar (Tek Tek Düzenle / Sil / Ekle)
+ const rulesListSection = document.createElement('div');
+ rulesListSection.className = 'mail-style-items-section mail-style-learned-rules-section';
+ const rulesHdr = document.createElement('div');
+ rulesHdr.className = 'mail-style-items-hdr';
+ const rulesTitle = document.createElement('span');
+ rulesTitle.className = 'mail-tender-col-label';
+ rulesTitle.textContent = `Öğrenilen Kurallar (${number(learnedRules.length)})`;
+ rulesHdr.append(rulesTitle);
+ rulesListSection.append(rulesHdr);
+
+ if (learnedRules.length) {
+  const rulesStack = document.createElement('div');
+  rulesStack.className = 'mail-style-items-stack';
+  learnedRules.forEach((lr, idx) => {
+   const rowCard = document.createElement('div');
+   rowCard.className = 'mail-style-item-card';
+   rowCard.dataset.ruleId = String(lr.id);
+
+   const topMeta = document.createElement('div');
+   topMeta.className = 'mail-style-item-meta';
+   topMeta.append(makeMailBadge(`#${idx + 1} · ${mailStyleSourceLabels[lr.source] || lr.source || 'Öğrenildi'}`, lr.source === 'draft_edit' ? 'is-auto' : 'is-pending'));
+   if (lr.reason) {
+    const rsn = document.createElement('span');
+    rsn.className = 'mail-style-item-reason';
+    rsn.textContent = lr.reason;
+    topMeta.append(rsn);
+   }
+
+   const rInput = document.createElement('input');
+   rInput.type = 'text';
+   rInput.className = 'mail-style-rule-input';
+   rInput.value = lr.rule || '';
+   if (!canManage) rInput.disabled = true;
+
+   rowCard.append(topMeta, rInput);
+   if (canManage) {
+    const rActs = document.createElement('div');
+    rActs.className = 'mail-style-item-actions';
+    const saveRuleBtn = document.createElement('button');
+    saveRuleBtn.type = 'button';
+    saveRuleBtn.className = 'button secondary small-cta mail-style-rule-save-btn';
+    saveRuleBtn.textContent = 'Güncelle';
+    saveRuleBtn.addEventListener('click', async () => {
+     saveRuleBtn.disabled = true;
+     try {
+      await api(
+       `/api/mail/accounts/${encodeURIComponent(acc.id)}/style-profile/rules/${encodeURIComponent(lr.id)}`,
+       { rule: rInput.value.trim() },
+       'PUT'
+      );
+      setInlineFeedback($('mail-global-feedback'), 'Öğrenilen kural güncellendi.', 'ok');
+      await refreshMailAssistant();
+     } catch (err) {
+      setInlineFeedback($('mail-global-feedback'), err.message || 'Kural güncellenemedi.', 'error');
+     } finally {
+      saveRuleBtn.disabled = false;
+     }
+    });
+
+    const delRuleBtn = document.createElement('button');
+    delRuleBtn.type = 'button';
+    delRuleBtn.className = 'button danger small-cta mail-style-rule-del-btn';
+    delRuleBtn.textContent = 'Sil';
+    delRuleBtn.addEventListener('click', async () => {
+     delRuleBtn.disabled = true;
+     try {
+      await api(
+       `/api/mail/accounts/${encodeURIComponent(acc.id)}/style-profile/rules/${encodeURIComponent(lr.id)}`,
+       null,
+       'DELETE'
+      );
+      setInlineFeedback($('mail-global-feedback'), 'Öğrenilen kural silindi.', 'ok');
+      await refreshMailAssistant();
+     } catch (err) {
+      setInlineFeedback($('mail-global-feedback'), err.message || 'Kural silinemedi.', 'error');
+     } finally {
+      delRuleBtn.disabled = false;
+     }
+    });
+    rActs.append(saveRuleBtn, delRuleBtn);
+    rowCard.append(rActs);
+   }
+   rulesStack.append(rowCard);
+  });
+  rulesListSection.append(rulesStack);
+ } else {
+  const emptyRuleNote = document.createElement('p');
+  emptyRuleNote.className = 'mail-style-empty-note';
+  emptyRuleNote.textContent = 'Bir e-posta taslağını düzenleyip gönderdiğinizde yaptığınız değişikliklerden burada otomatik kurallar oluşur.';
+  rulesListSection.append(emptyRuleNote);
+ }
+
+ if (canManage) {
+  const addRuleRow = document.createElement('div');
+  addRuleRow.className = 'mail-style-ai-row';
+  const addRuleIn = document.createElement('input');
+  addRuleIn.type = 'text';
+  addRuleIn.className = 'mail-style-add-rule-input';
+  addRuleIn.placeholder = 'Yeni kural ekle (ör. Tekliflerde 15 gün opsiyon belirt)…';
+  const addRuleBtn = document.createElement('button');
+  addRuleBtn.type = 'button';
+  addRuleBtn.className = 'button secondary small-cta mail-style-add-rule-btn';
+  addRuleBtn.textContent = 'Kural Ekle';
+  addRuleBtn.addEventListener('click', async () => {
+   if (!addRuleIn.value.trim()) return;
+   addRuleBtn.disabled = true;
+   try {
+    await api(`/api/mail/accounts/${encodeURIComponent(acc.id)}/style-profile/rules`, {
+     rule: addRuleIn.value.trim()
+    });
+    addRuleIn.value = '';
+    setInlineFeedback($('mail-global-feedback'), 'Yeni kural eklendi.', 'ok');
+    await refreshMailAssistant();
+   } catch (err) {
+    setInlineFeedback($('mail-global-feedback'), err.message || 'Kural eklenemedi.', 'error');
+   } finally {
+    addRuleBtn.disabled = false;
+   }
+  });
+  addRuleRow.append(addRuleIn, addRuleBtn);
+  rulesListSection.append(addRuleRow);
+ }
+ disc.append(rulesListSection);
+
+ // Altın Örnekler (Tek Tek Düzenle / Sil)
+ const exListSection = document.createElement('div');
+ exListSection.className = 'mail-style-items-section mail-style-examples-cards-section';
+ const exHdr = document.createElement('div');
+ exHdr.className = 'mail-style-items-hdr';
+ const exTitle = document.createElement('span');
+ exTitle.className = 'mail-tender-col-label';
+ exTitle.textContent = `Kayıtlı Altın Örnekler (${number(exampleItems.length)})`;
+ exHdr.append(exTitle);
+ exListSection.append(exHdr);
+
+ if (exampleItems.length) {
+  const exStack = document.createElement('div');
+  exStack.className = 'mail-style-items-stack';
+  exampleItems.forEach((ex, idx) => {
+   const exCard = document.createElement('div');
+   exCard.className = 'mail-style-item-card';
+   exCard.dataset.exampleId = String(ex.id);
+
+   const exMeta = document.createElement('div');
+   exMeta.className = 'mail-style-item-meta';
+   exMeta.append(makeMailBadge(`Örnek #${idx + 1} · ${mailStyleSourceLabels[ex.source] || ex.source || 'Manuel'}`, ex.source === 'draft_edit' ? 'is-auto' : 'is-sent'));
+
+   const exLblIn = document.createElement('input');
+   exLblIn.type = 'text';
+   exLblIn.className = 'mail-style-example-label-input';
+   exLblIn.placeholder = 'Başlık / Konu (isteğe bağlı)';
+   exLblIn.value = ex.label || '';
+   if (!canManage) exLblIn.disabled = true;
+
+   const exTextIn = document.createElement('textarea');
+   exTextIn.rows = 3;
+   exTextIn.className = 'mail-style-example-text-input';
+   exTextIn.value = ex.text || '';
+   if (!canManage) exTextIn.disabled = true;
+
+   exCard.append(exMeta, exLblIn, exTextIn);
+   if (canManage) {
+    const exActs = document.createElement('div');
+    exActs.className = 'mail-style-item-actions';
+    const saveExBtn = document.createElement('button');
+    saveExBtn.type = 'button';
+    saveExBtn.className = 'button secondary small-cta mail-style-ex-save-btn';
+    saveExBtn.textContent = 'Örneği Güncelle';
+    saveExBtn.addEventListener('click', async () => {
+     saveExBtn.disabled = true;
+     try {
+      await api(
+       `/api/mail/accounts/${encodeURIComponent(acc.id)}/style-profile/examples/${encodeURIComponent(ex.id)}`,
+       { text: exTextIn.value.trim(), label: exLblIn.value.trim() },
+       'PUT'
+      );
+      setInlineFeedback($('mail-global-feedback'), `Altın örnek #${idx + 1} güncellendi.`, 'ok');
+      await refreshMailAssistant();
+     } catch (err) {
+      setInlineFeedback($('mail-global-feedback'), err.message || 'Örnek güncellenemedi.', 'error');
+     } finally {
+      saveExBtn.disabled = false;
+     }
+    });
+
+    const delExBtn = document.createElement('button');
+    delExBtn.type = 'button';
+    delExBtn.className = 'button danger small-cta mail-style-ex-del-btn';
+    delExBtn.textContent = 'Örneği Sil';
+    delExBtn.addEventListener('click', async () => {
+     delExBtn.disabled = true;
+     try {
+      await api(
+       `/api/mail/accounts/${encodeURIComponent(acc.id)}/style-profile/examples/${encodeURIComponent(ex.id)}`,
+       null,
+       'DELETE'
+      );
+      setInlineFeedback($('mail-global-feedback'), `Altın örnek #${idx + 1} silindi.`, 'ok');
+      await refreshMailAssistant();
+     } catch (err) {
+      setInlineFeedback($('mail-global-feedback'), err.message || 'Örnek silinemedi.', 'error');
+     } finally {
+      delExBtn.disabled = false;
+     }
+    });
+    exActs.append(saveExBtn, delExBtn);
+    exCard.append(exActs);
+   }
+   exStack.append(exCard);
+  });
+  exListSection.append(exStack);
+ } else {
+  const emptyExNote = document.createElement('p');
+  emptyExNote.className = 'mail-style-empty-note';
+  emptyExNote.textContent = 'Henüz kayıtlı altın örnek yok. Aşağıdaki kutuya yazabilir veya taslağı düzenleyip göndererek otomatik ekleyebilirsiniz.';
+  exListSection.append(emptyExNote);
+ }
+ disc.append(exListSection);
+
+ const formGrid = document.createElement('div');
+ formGrid.className = 'mail-style-form-grid';
+
+ const makeField = (idSuffix, labelText, el) => {
+  const wrap = document.createElement('div');
+  wrap.className = 'mail-style-field';
+  const lbl = document.createElement('label');
+  el.id = `mail-style-${acc.id}-${idSuffix}`;
+  lbl.htmlFor = el.id;
+  lbl.textContent = labelText;
+  if (!canManage) el.disabled = true;
+  wrap.append(lbl, el);
+  return wrap;
+ };
+
+ const greetIn = document.createElement('input');
+ greetIn.type = 'text';
+ greetIn.placeholder = 'Örn. Merhaba [Ad] Bey/Hanım';
+ greetIn.value = sp.greeting_style || '';
+
+ const formSel = document.createElement('select');
+ [
+  { val: 'resmi', txt: 'Resmi (Sayın Yetkili / Bey)' },
+  { val: 'yarı-resmi', txt: 'Yarı-resmi (Merhaba [Ad] Bey)' },
+  { val: 'samimi', txt: 'Samimi (Selam / İçten)' }
+ ].forEach(opt => {
+  const o = document.createElement('option');
+  o.value = opt.val;
+  o.textContent = opt.txt;
+  formSel.append(o);
+ });
+ formSel.value = formLbl;
+
+ const lenSel = document.createElement('select');
+ [
+  { val: 'kısa_net', txt: 'Kısa ve net' },
+  { val: 'orta', txt: 'Orta uzunlukta' },
+  { val: 'detaylı', txt: 'Detaylı ve açıklayıcı' }
+ ].forEach(opt => {
+  const o = document.createElement('option');
+  o.value = opt.val;
+  o.textContent = opt.txt;
+  lenSel.append(o);
+ });
+ lenSel.value = sp.length_preference || 'orta';
+
+ const closeIn = document.createElement('input');
+ closeIn.type = 'text';
+ closeIn.placeholder = 'Örn. İyi çalışmalar dileriz';
+ closeIn.value = sp.closing_style || '';
+
+ const sigIn = document.createElement('textarea');
+ sigIn.rows = 2;
+ sigIn.placeholder = 'Örn. Yakup Alkan / İstanbulzemin';
+ sigIn.value = sp.signature_block || '';
+
+ const toneIn = document.createElement('input');
+ toneIn.type = 'text';
+ toneIn.placeholder = 'Örn. Maddeli, net ve sayılara odaklanan yanıtlar';
+ toneIn.value = sp.tone_notes || '';
+
+ const rulesIn = document.createElement('textarea');
+ rulesIn.rows = 2;
+ rulesIn.placeholder = 'Örn. Tekliflerde KDV hariç belirt; metraj net değilse önce teyit iste.';
+ rulesIn.value = sp.custom_rules || '';
+
+ const examplesIn = document.createElement('textarea');
+ examplesIn.rows = 3;
+ examplesIn.placeholder = "Asistanın örnek almasını istediğiniz 1-2 ideal e-posta yanıtını buraya yazın (birden fazla örnek için '---' kullanın).";
+ examplesIn.value = Array.isArray(sp.pinned_examples) ? sp.pinned_examples.join('\n---\n') : '';
+
+ const sigWrap = makeField('sig', 'İmza bloğu', sigIn);
+ const toneWrap = makeField('tone', 'Üslup notları', toneIn);
+ const rulesWrap = makeField('rules', 'Özel yazım kuralları (asistana kalıcı talimat)', rulesIn);
+ rulesWrap.classList.add('is-wide');
+ const exWrap = makeField('examples', "Toplu örnek metin alanı ('---' ile ayırarak hızlıca ekleyin/düzenleyin)", examplesIn);
+ exWrap.classList.add('is-wide');
+
+ formGrid.append(
+  makeField('greeting', 'Tercih edilen hitap biçimi', greetIn),
+  makeField('formality', 'Resmiyet düzeyi', formSel),
+  makeField('length', 'Yanıt uzunluğu', lenSel),
+  makeField('closing', 'Kapanış kalıbı', closeIn),
+  sigWrap,
+  toneWrap,
+  rulesWrap,
+  exWrap
+ );
+ disc.append(formGrid);
+
+ if (canManage) {
+  const acts = document.createElement('div');
+  acts.className = 'mail-account-actions';
+
+  const analyzeBtn = document.createElement('button');
+  analyzeBtn.type = 'button';
+  analyzeBtn.className = 'button secondary small-cta mail-style-analyze-btn';
+  analyzeBtn.textContent = 'Gönderilenlerden Analiz Et';
+  analyzeBtn.addEventListener('click', async () => {
+   analyzeBtn.disabled = true;
+   analyzeBtn.textContent = 'Analiz ediliyor…';
+   try {
+    await api(`/api/mail/accounts/${encodeURIComponent(acc.id)}/style-profile/analyze`, { use_llm: true });
+    setInlineFeedback($('mail-global-feedback'), `${acc.email_address} için yazım karakteri ve hitap analizi güncellendi.`, 'ok');
+    await refreshMailAssistant();
+   } catch (err) {
+    setInlineFeedback($('mail-global-feedback'), err.message || 'Karakter analizi yapılamadı.', 'error');
+   } finally {
+    analyzeBtn.disabled = false;
+    analyzeBtn.textContent = 'Gönderilenlerden Analiz Et';
+   }
+  });
+
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'button mail-primary small-cta mail-style-save-btn';
+  saveBtn.textContent = 'Karakter Profilini Kaydet';
+  saveBtn.addEventListener('click', async () => {
+   saveBtn.disabled = true;
+   saveBtn.textContent = 'Kaydediliyor…';
+   try {
+    await api(
+     `/api/mail/accounts/${encodeURIComponent(acc.id)}/style-profile`,
+     {
+      greeting_style: greetIn.value.trim(),
+      formality_level: formSel.value,
+      length_preference: lenSel.value,
+      closing_style: closeIn.value.trim(),
+      signature_block: sigIn.value.trim(),
+      tone_notes: toneIn.value.trim(),
+      custom_rules: rulesIn.value.trim(),
+      pinned_examples: examplesIn.value.trim()
+     },
+     'PUT'
+    );
+    setInlineFeedback($('mail-global-feedback'), `${acc.email_address} için yazım karakteri profili kaydedildi.`, 'ok');
+    await refreshMailAssistant();
+   } catch (err) {
+    setInlineFeedback($('mail-global-feedback'), err.message || 'Karakter profili kaydedilemedi.', 'error');
+   } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = 'Karakter Profilini Kaydet';
+   }
+  });
+
+  acts.append(analyzeBtn, saveBtn);
+  disc.append(acts);
+ }
+ return disc;
+}
+
 function renderMailAccounts(accounts) {
  const host = $('mail-accounts-list');
  if (!host) return;
+ const expandedStyleAccIds = new Set(Array.from(host.querySelectorAll('details[open][data-style-acc]'), el => el.dataset.styleAcc));
  host.replaceChildren();
  if (!Array.isArray(accounts) || !accounts.length) {
   renderMailEmpty(host, 'Henüz bağlı hesap yok', 'Başlamak için Google hesabınızla giriş yapın veya hesabınızı elle bağlayın.');
@@ -7400,6 +7959,7 @@ function renderMailAccounts(accounts) {
  accounts.forEach(acc => {
   const card = document.createElement('article');
   card.className = 'mail-item mail-account-card';
+  card.dataset.accountId = String(acc.id);
 
   const head = document.createElement('div');
   head.className = 'mail-card-head';
@@ -7617,28 +8177,459 @@ function renderMailAccounts(accounts) {
   archiveStats.className = 'mail-account-stats';
   archiveStats.textContent = 'Aramaya hazırlanan ileti: ' + number(st.vectorized_messages || 0);
   more.append(secondary, archiveStats);
-  card.append(acts, more);
+  const styleDisc = buildMailAccountStylePanel(acc, canManage, expandedStyleAccIds);
+  card.append(acts, styleDisc, more);
   host.append(card);
  });
 }
 
-async function refreshMailAssistant(signal) {
+function formatTenderDeadline(isoStr) {
+ if (!isoStr) return 'Belirtilmemiş';
+ try {
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return String(isoStr);
+  return dt.toLocaleString('tr-TR', {
+   day: '2-digit',
+   month: '2-digit',
+   year: 'numeric',
+   hour: '2-digit',
+   minute: '2-digit'
+  });
+ } catch {
+  return String(isoStr);
+ }
+}
+
+function formatTenderDeadlineInput(isoStr) {
+ if (!isoStr) return '';
+ try {
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return String(isoStr);
+  const pad = n => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+ } catch {
+  return '';
+ }
+}
+
+const mailTenderReplyLabels = {
+ no_draft: 'Taslak yok',
+ draft_ready: 'Taslak hazır',
+ draft_failed: 'Gönderim hatası',
+ sent: 'Gönderildi'
+};
+
+async function openOrCreateTenderDraft(item, triggerBtn = null) {
+ if (!item) return;
+ if (item.draft_id && item.reply_status === 'draft_ready') {
+  if ($('mail-drafts-status-filter')) $('mail-drafts-status-filter').value = 'pending_approval';
+  if ($('mail-drafts-account-filter')) $('mail-drafts-account-filter').value = '';
+  goToMailTab('drafts');
+  await refreshMailAssistant().catch(() => {});
+  const card = document.querySelector(`#mail-drafts-list details[data-draft="${CSS.escape(String(item.draft_id))}"]`);
+  if (card) {
+   card.open = true;
+   card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+  return;
+ }
+ if (!item.source_message_id) return;
+ const prevTxt = triggerBtn ? triggerBtn.textContent : '';
+ if (triggerBtn) {
+  triggerBtn.disabled = true;
+  triggerBtn.textContent = 'Hazırlanıyor…';
+ }
+ try {
+  const selectedModel = mailState.defaultDraftModel || $('mail-draft-model-select')?.value || '';
+  const res = await api(`/api/mail/messages/${encodeURIComponent(item.source_message_id)}/draft`, { draft_model: selectedModel });
+  if (['draft_created', 'existing_draft', 'auto_sent'].includes(res.action)) {
+   const sent = res.action === 'auto_sent';
+   if ($('mail-drafts-status-filter')) $('mail-drafts-status-filter').value = sent ? 'auto_sent' : 'pending_approval';
+   if ($('mail-drafts-account-filter')) $('mail-drafts-account-filter').value = '';
+   setInlineFeedback($('mail-global-feedback'), sent ? 'Teklif yanıtı otomatik gönderildi.' : 'Teklif yanıt taslağı incelemeye hazır.', 'ok');
+   goToMailTab('drafts');
+   await refreshMailAssistant();
+   const createdId = res.draft?.id || item.draft_id;
+   if (createdId) {
+    const card = document.querySelector(`#mail-drafts-list details[data-draft="${CSS.escape(String(createdId))}"]`);
+    if (card) {
+     card.open = true;
+     card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+   }
+  } else {
+   setInlineFeedback($('mail-global-feedback'), res.reason || 'Bu ileti için taslak oluşturulamadı.', 'error');
+   await refreshMailAssistant();
+  }
+ } catch (err) {
+  setInlineFeedback($('mail-global-feedback'), err.message || 'Taslak üretilemedi.', 'error');
+ } finally {
+  if (triggerBtn) {
+   triggerBtn.disabled = false;
+   triggerBtn.textContent = prevTxt || 'Taslak Oluştur';
+  }
+ }
+}
+
+function renderMailUrgentBanner(summary) {
+ const host = $('mail-tender-urgent-banner');
+ if (!host) return;
+ const urgentList = Array.isArray(summary?.urgent_items) ? summary.urgent_items : [];
+ if (!urgentList.length) {
+  host.replaceChildren();
+  host.hidden = true;
+  return;
+ }
+ host.hidden = false;
+ host.replaceChildren();
+
+ const head = document.createElement('div');
+ head.className = 'mail-urgent-banner-head';
+
+ const titleWrap = document.createElement('div');
+ titleWrap.className = 'mail-urgent-banner-title';
+ const badge = document.createElement('span');
+ badge.className = 'mail-badge is-danger';
+ badge.textContent = `Acil İhale Uyarısı · ${number(summary.urgent_count || urgentList.length)}`;
+ const desc = document.createElement('strong');
+ desc.textContent = 'Son teklif tarihine 48 saatten az kalan veya geciken yanıtlanmamış ihaleler var';
+ titleWrap.append(badge, desc);
+
+ const openRadarBtn = document.createElement('button');
+ openRadarBtn.type = 'button';
+ openRadarBtn.className = 'button secondary small-cta';
+ openRadarBtn.textContent = 'İhale Radarına Git';
+ openRadarBtn.addEventListener('click', () => {
+  if ($('mail-tenders-status-filter')) $('mail-tenders-status-filter').value = 'urgent';
+  goToMailTab('tenders');
+  refreshMailAssistant().catch(() => {});
+ });
+
+ head.append(titleWrap, openRadarBtn);
+ host.append(head);
+
+ const list = document.createElement('div');
+ list.className = 'mail-urgent-banner-list';
+ urgentList.slice(0, 3).forEach(u => {
+  const row = document.createElement('div');
+  row.className = 'mail-urgent-banner-item';
+
+  const info = document.createElement('div');
+  info.className = 'mail-urgent-banner-info';
+  const proj = document.createElement('strong');
+  proj.textContent = u.project_name || '(Proje)';
+  const meta = document.createElement('span');
+  meta.className = 'muted small';
+  const metaParts = [u.company_name, u.countdown_label, mailTenderReplyLabels[u.reply_status] || u.reply_status].filter(Boolean);
+  meta.textContent = metaParts.join(' · ');
+  info.append(proj, meta);
+
+  const act = document.createElement('button');
+  act.type = 'button';
+  act.className = 'button mail-primary small-cta';
+  act.textContent = (u.draft_id && u.reply_status === 'draft_ready') ? 'Taslağı İncele' : 'Taslak Oluştur';
+  act.addEventListener('click', () => openOrCreateTenderDraft(u, act));
+
+  row.append(info, act);
+  list.append(row);
+ });
+ host.append(list);
+}
+
+function renderMailTenders(tenders, summary) {
+ const sumHost = $('mail-tenders-summary');
+ const host = $('mail-tenders-list');
+ if (!host) return;
+
+ if (sumHost) {
+  if (summary && (Number(summary.total_active || 0) > 0 || Number(summary.submitted_count || 0) > 0 || Number(summary.dismissed_count || 0) > 0)) {
+   sumHost.hidden = false;
+   sumHost.replaceChildren();
+   const chips = [
+    { label: `Aktif: ${number(summary.total_active || 0)}`, cls: '' },
+    { label: `Acil (≤48 sa): ${number(summary.urgent_count || 0)}`, cls: Number(summary.urgent_count || 0) > 0 ? 'is-danger' : '' },
+    { label: `Taslak yok: ${number(summary.no_draft_count || 0)}`, cls: Number(summary.no_draft_count || 0) > 0 ? 'is-pending' : '' },
+    { label: `Taslak hazır: ${number(summary.draft_ready_count || 0)}`, cls: Number(summary.draft_ready_count || 0) > 0 ? 'is-auto' : '' },
+    { label: `Gönderildi: ${number(summary.submitted_count || 0)}`, cls: 'is-sent' }
+   ];
+   chips.forEach(c => sumHost.append(makeMailBadge(c.label, c.cls)));
+  } else {
+   sumHost.replaceChildren();
+   sumHost.hidden = true;
+  }
+ }
+
+ const expanded = new Set(Array.from(host.querySelectorAll('details[open][data-tender-edit]'), el => el.dataset.tenderEdit));
+ host.replaceChildren();
+ if (!Array.isArray(tenders) || !tenders.length) {
+  if (!mailState.accounts.length) {
+   renderMailEmpty(host, 'Henüz bağlı hesap yok', 'Hesap bağlandığında gelen ihale ve teklif talepleri burada takip edilir.', true);
+  } else {
+   renderMailEmpty(host, 'Bu görünümde ihale kaydı yok', 'Filtreyi değiştirebilir veya gelen kutusunu yeniden tarayabilirsiniz.');
+  }
+  return;
+ }
+
+ tenders.forEach(t => {
+  const card = document.createElement('article');
+  card.className = 'mail-item mail-tender-card' + (t.is_urgent_alert ? ' is-urgent' : '');
+  card.dataset.tenderId = String(t.id);
+
+  const topGrid = document.createElement('div');
+  topGrid.className = 'mail-tender-grid';
+
+  // 1) Proje / Firma
+  const colProj = document.createElement('div');
+  colProj.className = 'mail-tender-col mail-tender-col-project';
+  const projTitle = document.createElement('strong');
+  projTitle.className = 'mail-tender-project';
+  projTitle.textContent = t.project_name || t.subject || '(Proje adı yok)';
+  const compMeta = document.createElement('span');
+  compMeta.className = 'mail-tender-company';
+  const senderStr = t.sender_name && t.sender_email ? `${t.sender_name} (${t.sender_email})` : (t.sender_email || t.sender_name || '');
+  compMeta.textContent = [t.company_name, senderStr].filter(Boolean).join(' · ');
+  const accLine = document.createElement('span');
+  accLine.className = 'admin-row-sub';
+  const recLbl = t.received_at ? `Geliş: ${formatShortTime(t.received_at)}` : '';
+  accLine.textContent = [t.account_email, recLbl].filter(Boolean).join(' · ');
+  colProj.append(projTitle, compMeta, accLine);
+
+  // 2) İş Kalemleri
+  const colWork = document.createElement('div');
+  colWork.className = 'mail-tender-col mail-tender-col-work';
+  const workLbl = document.createElement('span');
+  workLbl.className = 'mail-tender-col-label';
+  workLbl.textContent = 'İş kalemleri';
+  const workRow = document.createElement('div');
+  workRow.className = 'mail-tender-work-row';
+  const wItems = Array.isArray(t.work_items) && t.work_items.length ? t.work_items : ['Genel Teklif'];
+  wItems.forEach(w => {
+   const chip = document.createElement('span');
+   chip.className = 'mail-work-chip';
+   chip.textContent = w;
+   workRow.append(chip);
+  });
+  colWork.append(workLbl, workRow);
+
+  // 3) Son Teklif Tarihi (geri sayım)
+  const colDeadline = document.createElement('div');
+  colDeadline.className = 'mail-tender-col mail-tender-col-deadline';
+  const dlLbl = document.createElement('span');
+  dlLbl.className = 'mail-tender-col-label';
+  dlLbl.textContent = 'Son teklif tarihi';
+  const dlDate = document.createElement('strong');
+  dlDate.className = 'mail-tender-deadline-date';
+  dlDate.textContent = formatTenderDeadline(t.deadline_at);
+  const dlBadge = document.createElement('span');
+  const dlStateCls = t.deadline_state === 'overdue'
+   ? 'is-overdue'
+   : (t.deadline_state === 'urgent' ? 'is-urgent' : (t.deadline_state === 'upcoming' ? 'is-upcoming' : 'is-none'));
+  dlBadge.className = 'mail-deadline-badge ' + dlStateCls;
+  dlBadge.textContent = t.countdown_label || 'Son tarih belirtilmemiş';
+  colDeadline.append(dlLbl, dlDate, dlBadge);
+
+  // 4) Durum
+  const colStatus = document.createElement('div');
+  colStatus.className = 'mail-tender-col mail-tender-col-status';
+  const stLbl = document.createElement('span');
+  stLbl.className = 'mail-tender-col-label';
+  stLbl.textContent = 'Durum';
+  const stBadges = document.createElement('div');
+  stBadges.className = 'mail-badges-row';
+  const rClass = t.reply_status === 'sent'
+   ? 'is-sent'
+   : (t.reply_status === 'draft_ready' ? 'is-auto' : (t.reply_status === 'draft_failed' ? 'is-danger' : 'is-pending'));
+  stBadges.append(makeMailBadge(mailTenderReplyLabels[t.reply_status] || t.reply_status, rClass));
+  if (t.is_urgent_alert) stBadges.append(makeMailBadge('Acil', 'is-danger'));
+  if (t.effective_bucket === 'dismissed') stBadges.append(makeMailBadge('Takip Dışı', ''));
+  if (t.account_is_shared) stBadges.append(makeMailBadge('Ortak Hesap', 'is-auto'));
+  colStatus.append(stLbl, stBadges);
+
+  topGrid.append(colProj, colWork, colDeadline, colStatus);
+  card.append(topGrid);
+
+  if (t.notes) {
+   const noteLine = document.createElement('p');
+   noteLine.className = 'mail-tender-note muted small';
+   noteLine.textContent = `Not: ${t.notes}`;
+   card.append(noteLine);
+  }
+
+  // Aksiyonlar
+  const acts = document.createElement('div');
+  acts.className = 'mail-account-actions';
+
+  if (t.effective_bucket === 'active') {
+   const primaryBtn = document.createElement('button');
+   primaryBtn.type = 'button';
+   primaryBtn.className = 'button mail-primary small-cta';
+   primaryBtn.textContent = (t.reply_status === 'draft_ready' && t.draft_id) ? 'Taslağı İncele' : 'Taslak Oluştur';
+   primaryBtn.addEventListener('click', () => openOrCreateTenderDraft(t, primaryBtn));
+   acts.append(primaryBtn);
+
+   const sentBtn = document.createElement('button');
+   sentBtn.type = 'button';
+   sentBtn.className = 'button secondary small-cta';
+   sentBtn.textContent = 'Gönderildi İşaretle';
+   sentBtn.addEventListener('click', async () => {
+    sentBtn.disabled = true;
+    try {
+     await api(`/api/mail/tenders/${encodeURIComponent(t.id)}`, { manual_status: 'submitted' }, 'PATCH');
+     setInlineFeedback($('mail-global-feedback'), `${t.project_name} için teklif gönderildi olarak işaretlendi.`, 'ok');
+     await refreshMailAssistant();
+    } catch (err) {
+     setInlineFeedback($('mail-global-feedback'), err.message || 'Durum güncellenemedi.', 'error');
+     sentBtn.disabled = false;
+    }
+   });
+   acts.append(sentBtn);
+
+   const dismissBtn = document.createElement('button');
+   dismissBtn.type = 'button';
+   dismissBtn.className = 'button secondary small-cta';
+   dismissBtn.textContent = 'Takip Dışı';
+   dismissBtn.addEventListener('click', async () => {
+    dismissBtn.disabled = true;
+    try {
+     await api(`/api/mail/tenders/${encodeURIComponent(t.id)}`, { manual_status: 'dismissed' }, 'PATCH');
+     setInlineFeedback($('mail-global-feedback'), `${t.project_name} takip dışı bırakıldı.`, 'ok');
+     await refreshMailAssistant();
+    } catch (err) {
+     setInlineFeedback($('mail-global-feedback'), err.message || 'Durum güncellenemedi.', 'error');
+     dismissBtn.disabled = false;
+    }
+   });
+   acts.append(dismissBtn);
+  } else {
+   const reopenBtn = document.createElement('button');
+   reopenBtn.type = 'button';
+   reopenBtn.className = 'button secondary small-cta';
+   reopenBtn.textContent = 'Tekrar Aktifleştir';
+   reopenBtn.addEventListener('click', async () => {
+    reopenBtn.disabled = true;
+    try {
+     await api(`/api/mail/tenders/${encodeURIComponent(t.id)}`, { manual_status: '' }, 'PATCH');
+     setInlineFeedback($('mail-global-feedback'), `${t.project_name} tekrar aktif ihale takibine alındı.`, 'ok');
+     await refreshMailAssistant();
+    } catch (err) {
+     setInlineFeedback($('mail-global-feedback'), err.message || 'Durum güncellenemedi.', 'error');
+     reopenBtn.disabled = false;
+    }
+   });
+   acts.append(reopenBtn);
+  }
+  card.append(acts);
+
+  // Tarih / Not Düzenle & E-posta özeti
+  const editDisc = makeMailDisclosure('Tarih / Not Düzenle & E-posta Özeti', 'mail-options mail-tender-edit');
+  editDisc.dataset.tenderEdit = String(t.id);
+  editDisc.open = expanded.has(String(t.id));
+
+  if (t.snippet || t.subject) {
+   const snipBox = document.createElement('div');
+   snipBox.className = 'mail-orig-box';
+   const sMeta = document.createElement('div');
+   sMeta.className = 'mail-orig-meta';
+   sMeta.textContent = `Konu: ${t.subject || ''}`;
+   const sBody = document.createElement('div');
+   sBody.className = 'mail-orig-body';
+   sBody.textContent = t.snippet || '';
+   snipBox.append(sMeta, sBody);
+   editDisc.append(snipBox);
+  }
+
+  const editForm = document.createElement('div');
+  editForm.className = 'mail-tender-edit-grid';
+
+  const dlWrap = document.createElement('div');
+  const dlInLbl = document.createElement('label');
+  const dlInput = document.createElement('input');
+  dlInput.id = `mail-tender-${t.id}-deadline`;
+  dlInLbl.htmlFor = dlInput.id;
+  dlInLbl.textContent = 'Son teklif tarihi (GG.AA.YYYY SS:DD veya YYYY-AA-GG SS:DD)';
+  dlInput.type = 'text';
+  dlInput.placeholder = '16.12.2026 18:00';
+  dlInput.value = formatTenderDeadlineInput(t.deadline_at);
+  dlWrap.append(dlInLbl, dlInput);
+
+  const noteWrap = document.createElement('div');
+  const noteLbl = document.createElement('label');
+  const noteInput = document.createElement('input');
+  noteInput.id = `mail-tender-${t.id}-notes`;
+  noteLbl.htmlFor = noteInput.id;
+  noteLbl.textContent = 'Takip notu';
+  noteInput.type = 'text';
+  noteInput.placeholder = 'Örn. Keşif metrajları kontrol edilecek';
+  noteInput.value = t.notes || '';
+  noteWrap.append(noteLbl, noteInput);
+
+  editForm.append(dlWrap, noteWrap);
+
+  const editActs = document.createElement('div');
+  editActs.className = 'mail-account-actions';
+  const saveEditBtn = document.createElement('button');
+  saveEditBtn.type = 'button';
+  saveEditBtn.className = 'button secondary small-cta';
+  saveEditBtn.textContent = 'Bilgileri Kaydet';
+  saveEditBtn.addEventListener('click', async () => {
+   saveEditBtn.disabled = true;
+   try {
+    const payload = { notes: noteInput.value.trim() };
+    const dlVal = dlInput.value.trim();
+    if (dlVal) payload.deadline_at = dlVal;
+    else if (t.deadline_at) payload.clear_deadline = true;
+    await api(`/api/mail/tenders/${encodeURIComponent(t.id)}`, payload, 'PATCH');
+    setInlineFeedback($('mail-global-feedback'), 'İhale bilgileri güncellendi.', 'ok');
+    await refreshMailAssistant();
+   } catch (err) {
+    setInlineFeedback($('mail-global-feedback'), err.message || 'İhale bilgileri kaydedilemedi.', 'error');
+   } finally {
+    saveEditBtn.disabled = false;
+   }
+  });
+  editActs.append(saveEditBtn);
+
+  editDisc.append(editForm, editActs);
+  card.append(editDisc);
+  host.append(card);
+ });
+}
+
+function ensureMailAutoRefresh() {
+ if (mailState.autoRefreshTimer) return;
+ mailState.autoRefreshTimer = setInterval(() => {
+  if (!canAccessArchive()) {
+   stopMailAutoRefresh();
+   return;
+  }
+  if (document.body.dataset.screen !== 'mail' || document.hidden) return;
+  refreshMailAssistant(undefined, { background: true }).catch(() => {});
+ }, 30000);
+}
+
+async function refreshMailAssistant(signal, { background = false } = {}) {
  if (!canAccessArchive()) return;
+ ensureMailAutoRefresh();
  const stFilter = $('mail-drafts-status-filter')?.value || 'pending_approval';
  const drAcc = $('mail-drafts-account-filter')?.value || '';
+ const tnStatus = $('mail-tenders-status-filter')?.value || 'active';
+ const tnAcc = $('mail-tenders-account-filter')?.value || '';
  const hiAcc = $('mail-history-account-filter')?.value || '';
  const hiFolder = $('mail-history-folder-filter')?.value || 'all';
 
  const draftQs = new URLSearchParams({ status: stFilter });
  if (drAcc) draftQs.set('account_id', drAcc);
+ const tenderQs = new URLSearchParams({ status: tnStatus });
+ if (tnAcc) tenderQs.set('account_id', tnAcc);
  const msgQs = new URLSearchParams({ folder_role: hiFolder, limit: '80' });
  if (hiAcc) msgQs.set('account_id', hiAcc);
 
  const get = path => api(path,undefined,undefined,{signal});
- const [overview, accounts, drafts, messages, googleCfg] = await Promise.all([
+ const [overview, accounts, drafts, tenderRadar, messages, googleCfg] = await Promise.all([
   get('/api/mail/overview'),
   get('/api/mail/accounts'),
   get('/api/mail/drafts?' + draftQs.toString()),
+  get('/api/mail/tenders?' + tenderQs.toString()).catch(() => ({ items: [], summary: null })),
   mailState.searchResults ? Promise.resolve(mailState.searchResults) : get('/api/mail/messages?' + msgQs.toString()),
   get('/api/mail/google/oauth/config').catch(() => null)
  ]);
@@ -7647,15 +8638,23 @@ async function refreshMailAssistant(signal) {
  mailState.defaultDraftModel = String(overview?.default_draft_model || '');
  mailState.accounts = Array.isArray(accounts) ? accounts : [];
  mailState.drafts = Array.isArray(drafts) ? drafts : [];
+ mailState.tenders = Array.isArray(tenderRadar?.items) ? tenderRadar.items : [];
+ mailState.tenderSummary = tenderRadar?.summary || null;
  if (!mailState.searchResults) mailState.messages = Array.isArray(messages) ? messages : [];
  if (googleCfg) mailState.googleOAuth = googleCfg;
 
  renderMailOverview(mailState.overview);
+ renderMailUrgentBanner(mailState.tenderSummary);
  syncMailModelSelectors();
  renderGoogleOAuthConfig(mailState.googleOAuth);
  populateMailAccountSelectFilters(mailState.accounts);
  renderMailAccounts(mailState.accounts);
- renderMailDrafts(mailState.drafts);
+
+ const activeEl = document.activeElement;
+ const editingDrafts = background && $('mail-drafts-list')?.contains(activeEl);
+ const editingTenders = background && $('mail-tenders-list')?.contains(activeEl);
+ if (!editingDrafts) renderMailDrafts(mailState.drafts);
+ if (!editingTenders) renderMailTenders(mailState.tenders, mailState.tenderSummary);
  renderMailMessages(mailState.searchResults || mailState.messages, Boolean(mailState.searchResults));
 }
 
@@ -7745,6 +8744,26 @@ $('mail-draft-model-select')?.addEventListener('change', async event => {
 });
 $('mail-drafts-status-filter')?.addEventListener('change', refreshMailFromControls);
 $('mail-drafts-account-filter')?.addEventListener('change', refreshMailFromControls);
+$('mail-tenders-status-filter')?.addEventListener('change', refreshMailFromControls);
+$('mail-tenders-account-filter')?.addEventListener('change', refreshMailFromControls);
+$('mail-tenders-rescan-btn')?.addEventListener('click', async () => {
+ const btn = $('mail-tenders-rescan-btn');
+ const acc = $('mail-tenders-account-filter')?.value || null;
+ if (btn) { btn.disabled = true; btn.textContent = 'Taranıyor…'; }
+ try {
+  const res = await api('/api/mail/tenders/scan', { account_id: acc, force: true });
+  setInlineFeedback(
+   $('mail-global-feedback'),
+   `İhale radarı tarandı: ${number(res.scanned_count || 0)} gelen ileti incelendi, ${number(res.detected_count || 0)} teklif talebi eşleşti.`,
+   'ok'
+  );
+  await refreshMailAssistant();
+ } catch (err) {
+  setInlineFeedback($('mail-global-feedback'), err.message || 'İhale taraması başarısız.', 'error');
+ } finally {
+  if (btn) { btn.disabled = false; btn.textContent = 'İhaleleri yeniden tara'; }
+ }
+});
 $('mail-history-account-filter')?.addEventListener('change', () => {
  if (mailState.searchResults) $('mail-memory-search-form').requestSubmit();
  else refreshMailFromControls();

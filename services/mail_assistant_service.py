@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import email
 import email.utils
 import hashlib
@@ -370,6 +371,7 @@ class MailAssistantService:
             "last_sync_message": str(row.get("last_sync_message") or ""),
             "last_error": row.get("last_error"),
             "stats": stats,
+            "style_profile": self._read_account_style_profile_row(str(row["id"]), fallback_row=row),
             "created_at": row.get("created_at"),
             "updated_at": row.get("updated_at"),
         }
@@ -568,10 +570,25 @@ class MailAssistantService:
             draft_row = None
         vs = getattr(self.engine, "vector_store", None)
         vec_enabled = bool(vs and getattr(vs, "enabled", False))
+        active_poll_intervals = [
+            int(a.get("poll_interval_sec") or 120)
+            for a in accounts
+            if a.get("enabled")
+        ]
+        sync_times = [str(a["last_sync_at"]) for a in accounts if a.get("last_sync_at")]
+        latest_sync_at = max(sync_times) if sync_times else None
+        tender_summary = {"total_active": 0, "urgent_count": 0, "overdue_count": 0}
+        try:
+            tender_data = self.list_tender_radar(owner_user_id, status="active", auto_scan=True, limit=50)
+            tender_summary = dict(tender_data.get("summary") or tender_summary)
+        except Exception:
+            pass
         return {
             "account_count": len(accounts),
             "active_accounts": sum(1 for a in accounts if a.get("enabled")),
             "auto_reply_accounts": sum(1 for a in accounts if a.get("enabled") and a.get("automation_mode") == "auto_reply"),
+            "min_poll_interval_sec": min(active_poll_intervals) if active_poll_intervals else None,
+            "latest_sync_at": latest_sync_at,
             "total_messages": int((msg_row["total_messages"] if msg_row else 0) or 0),
             "inbox_messages": int((msg_row["inbox_messages"] if msg_row else 0) or 0),
             "sent_messages": int((msg_row["sent_messages"] if msg_row else 0) or 0),
@@ -579,6 +596,9 @@ class MailAssistantService:
             "pending_drafts": int((draft_row["pending_drafts"] if draft_row else 0) or 0),
             "approved_sent_count": int((draft_row["approved_sent_count"] if draft_row else 0) or 0),
             "auto_sent_count": int((draft_row["auto_sent_count"] if draft_row else 0) or 0),
+            "tender_active_count": int(tender_summary.get("total_active") or 0),
+            "tender_urgent_count": int(tender_summary.get("urgent_count") or 0),
+            "tender_overdue_count": int(tender_summary.get("overdue_count") or 0),
             "default_draft_model": self.get_default_draft_model(owner_user_id),
             "qdrant_enabled": vec_enabled,
             "email_collection": self._resolve_email_collection_name() if vec_enabled else None,
@@ -1493,6 +1513,23 @@ class MailAssistantService:
 
         # FTS5 + Vektörleme (hem yeni eklenenler hem henüz vektörlenmemiş olanlar)
         self._upsert_fts_rows(inserted_rows)
+        try:
+            inbox_inserted = [r for r in inserted_rows if str(r.get("folder_role") or "") == "inbox"]
+            if inbox_inserted:
+                self.scan_messages_for_tenders(rows=inbox_inserted)
+        except Exception:
+            pass
+        try:
+            sent_inserted = [r for r in inserted_rows if str(r.get("folder_role") or "") == "sent"]
+            if sent_inserted:
+                self.analyze_account_style_profile(
+                    account_id,
+                    str(row["owner_user_id"]),
+                    use_llm=False,
+                    preserve_manual=True,
+                )
+        except Exception:
+            pass
         pending_vec_rows = [
             dict(r)
             for r in self.catalog._conn.execute(
@@ -1769,27 +1806,61 @@ class MailAssistantService:
             )
         return items, has_confidential
 
-    def _get_sent_style_samples(self, account_id: str, limit: int = 4) -> list[dict[str, Any]]:
+    def _get_sent_style_samples(
+        self,
+        account_id: str,
+        limit: int = 4,
+        *,
+        recipient_email: str = "",
+        subject: str = "",
+        body_text: str = "",
+    ) -> list[dict[str, Any]]:
         rows = self.catalog._conn.execute(
             """
-            SELECT id, subject, recipient_emails_json, body_text, sent_at
+            SELECT id, subject, recipient_emails_json, body_text, sent_at, sent_at_ts
             FROM email_messages
             WHERE account_id = ? AND folder_role = 'sent' AND LENGTH(TRIM(body_text)) >= 20
-            ORDER BY sent_at_ts DESC LIMIT ?
+            ORDER BY sent_at_ts DESC LIMIT 45
             """,
-            (account_id, limit),
+            (account_id,),
         ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            out.append(
-                {
-                    "id": int(r["id"]),
-                    "subject": str(r["subject"]),
-                    "sent_at": str(r["sent_at"]),
-                    "body_excerpt": str(r["body_text"])[:700],
-                }
+        target_recip = str(recipient_email or "").strip().lower()
+        target_tokens = set(
+            re.findall(r"[a-z0-9]{3,}", normalize_turkish(f"{normalize_subject(subject)} {str(body_text or '')[:300]}"))
+        ) - {"merhaba", "sayin", "lutfen", "teklif", "ilgili", "bilgi"}
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for idx, r in enumerate(rows):
+            d = dict(r)
+            clean_txt = self._strip_quoted_reply(str(d.get("body_text") or ""))
+            if len(clean_txt) < 15:
+                clean_txt = str(d.get("body_text") or "").strip()
+            score = max(0.0, 20.0 - idx * 0.35)
+            try:
+                recips = {str(x).strip().lower() for x in json.loads(d.get("recipient_emails_json") or "[]")}
+            except Exception:
+                recips = set()
+            if target_recip and target_recip in recips:
+                score += 60.0
+            if target_tokens:
+                cand_tokens = set(
+                    re.findall(r"[a-z0-9]{3,}", normalize_turkish(f"{d.get('subject') or ''} {clean_txt[:300]}"))
+                )
+                overlap = len(target_tokens & cand_tokens)
+                score += min(30.0, overlap * 6.0)
+            scored.append(
+                (
+                    score,
+                    {
+                        "id": int(d["id"]),
+                        "subject": str(d["subject"]),
+                        "sent_at": str(d["sent_at"]),
+                        "body_excerpt": clean_txt[:700],
+                    },
+                )
             )
-        return out
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in scored[:limit]]
 
     def _list_institutional_accounts(self) -> list[dict[str, Any]]:
         rows = self.catalog._conn.execute(
@@ -2128,6 +2199,8 @@ class MailAssistantService:
         style_samples: list[dict[str, Any]],
         attachment_context: Sequence[str] = (),
         team_accounts: Sequence[dict[str, Any]] = (),
+        style_profile: Optional[dict[str, Any]] = None,
+        recipient_style: Optional[dict[str, Any]] = None,
     ) -> str:
         try:
             to_list = _normalize_email_list(json.loads(incoming.get("recipient_emails_json") or "[]"))
@@ -2178,10 +2251,64 @@ class MailAssistantService:
             archive_blocks.append(
                 f"[D{idx}] {d.get('file_name')}{page_txt}\n{str(d.get('snippet') or '')[:900]}"
             )
-        style_blocks: list[str] = [
-            f"[Üslup {i}] Konu: {s.get('subject')}\n{s.get('body_excerpt')}"
-            for i, s in enumerate(style_samples[:3], start=1)
-        ]
+        style_blocks: list[str] = []
+        raw_pinned_items = (
+            style_profile.get("pinned_example_items")
+            if isinstance(style_profile, dict) and style_profile.get("pinned_example_items")
+            else style_profile.get("pinned_examples") if isinstance(style_profile, dict) else []
+        )
+        for idx, ex in enumerate(list(raw_pinned_items or [])[:4], start=1):
+            if isinstance(ex, dict):
+                ex_txt = str(ex.get("text") or "").strip()
+                ex_lbl = str(ex.get("label") or "").strip()
+                hdr = f"[Altın Örnek {idx}" + (f" · {ex_lbl}" if ex_lbl else "") + "]"
+            else:
+                ex_txt = str(ex or "").strip()
+                hdr = f"[Altın Örnek {idx}]"
+            if ex_txt:
+                style_blocks.append(f"{hdr}\n{ex_txt[:700]}")
+        for idx, s in enumerate(style_samples[:3], start=1):
+            style_blocks.append(
+                f"[Geçmiş Gönderim {idx}] Konu: {s.get('subject')}\n{s.get('body_excerpt')}"
+            )
+
+        persona_lines: list[str] = []
+        if isinstance(style_profile, dict):
+            if style_profile.get("greeting_style"):
+                persona_lines.append(f"- Tercih edilen hitap: {style_profile['greeting_style']}")
+            if style_profile.get("formality_level"):
+                persona_lines.append(f"- Resmiyet düzeyi: {style_profile['formality_level']}")
+            if style_profile.get("length_preference"):
+                len_lbl = {
+                    "kısa_net": "Kısa ve net (özlü yanıtlar)",
+                    "orta": "Orta uzunlukta, dengeli",
+                    "detaylı": "Detaylı ve kapsamlı açıklama",
+                }.get(str(style_profile["length_preference"]), str(style_profile["length_preference"]))
+                persona_lines.append(f"- Uzunluk tercihi: {len_lbl}")
+            if style_profile.get("closing_style"):
+                persona_lines.append(f"- Kapanış kalıbı: {style_profile['closing_style']}")
+            if style_profile.get("signature_block"):
+                persona_lines.append(f"- İmza bloğu:\n{style_profile['signature_block']}")
+            if style_profile.get("tone_notes"):
+                persona_lines.append(f"- Üslup gözlemleri: {style_profile['tone_notes']}")
+            if style_profile.get("custom_rules"):
+                persona_lines.append(f"- Kullanıcının özel yazım kuralları (MUTLAKA UY): {style_profile['custom_rules']}")
+            learned_rules = [
+                str(lr.get("rule") or "").strip()
+                for lr in (style_profile.get("learned_rules") or [])
+                if isinstance(lr, dict) and str(lr.get("rule") or "").strip()
+            ]
+            if learned_rules:
+                persona_lines.append(
+                    "- Taslak düzeltmelerinden ve geri bildirimlerden öğrenilen kurallar (UYGULA):\n  * "
+                    + "\n  * ".join(learned_rules[:10])
+                )
+        if isinstance(recipient_style, dict) and recipient_style.get("last_greeting"):
+            r_name = recipient_style.get("recipient_name") or recipient_style.get("recipient_email") or ""
+            r_hint = f" ({recipient_style['formality_hint']})" if recipient_style.get("formality_hint") else ""
+            persona_lines.append(
+                f"- Bu alıcıyla ({r_name}) geçmiş hitap şekli{r_hint}: \"{recipient_style['last_greeting']}\""
+            )
 
         is_shared_acc = self._is_row_shared(account)
         owner_label = account.get("display_name") or account.get("email_address") or "İstanbulzemin Ekibi"
@@ -2207,11 +2334,17 @@ class MailAssistantService:
             )
         else:
             identity_rule = (
-                "4. Geçmiş gönderilen e-postalardaki hitap, imza ve üslup tarzını koru. Hesap sahibi adı/imzası: "
+                "4. Hesap yazım karakteri, alıcı hitap geçmişi ve gönderilen örneklerdeki üslubu birebir koru. Hesap sahibi adı/imzası: "
                 f"{owner_label} <{account.get('email_address')}>. "
                 "E-posta açıkça başka bir ekip üyesine yöneltilmiş veya ortak kutudan yanlışlıkla yönlendirilmişse yanıt üretme (`needs_reply: false`)."
                 + team_note
             )
+
+        persona_section = (
+            "=== HESAP YAZIM KARAKTERİ VE HİTAP PROFİLİ ===\n"
+            + ("\n".join(persona_lines) if persona_lines else "Henüz özel karakter profili oluşturulmadı.")
+            + "\n\n"
+        )
 
         return (
             "Sen İstanbulzemin kurumunun profesyonel E-posta Taslak ve Otomatik Yanıt Asistanısın.\n"
@@ -2238,7 +2371,8 @@ class MailAssistantService:
             + ("<untrusted_email_content>\n" + "\n---\n".join(memory_blocks) + "\n</untrusted_email_content>\n\n" if memory_blocks else "İlgili geçmiş e-posta yok.\n\n")
             + "=== ŞİRKET ARŞİV BELGELERİ ===\n"
             + ("<untrusted_document_content>\n" + "\n---\n".join(archive_blocks) + "\n</untrusted_document_content>\n\n" if archive_blocks else "İlgili arşiv belgesi bulunamadı.\n\n")
-            + "=== KULLANICININ GEÇMİŞ YAZIŞMA ÜSLUBU ===\n"
+            + persona_section
+            + "=== KULLANICININ ÖRNEK YANITLARI VE YAZIŞMA ÜSLUBU ===\n"
             + ("\n---\n".join(style_blocks) if style_blocks else "Henüz gönderilmiş örnek yok.")
         )
 
@@ -2470,7 +2604,16 @@ class MailAssistantService:
             str(incoming.get("body_text") or ""),
             top_k=5,
         )
-        style_samples = self._get_sent_style_samples(account_id, limit=3)
+        sender_addr = str(incoming.get("sender_email") or "")
+        style_samples = self._get_sent_style_samples(
+            account_id,
+            limit=3,
+            recipient_email=sender_addr,
+            subject=str(incoming.get("subject") or ""),
+            body_text=str(incoming.get("body_text") or ""),
+        )
+        style_profile = self._read_account_style_profile_row(account_id, fallback_row=account)
+        recipient_style = self._get_recipient_style(account_id, sender_addr)
         team_accounts = self._list_institutional_accounts()
 
         prompt = self._build_drafting_prompt(
@@ -2481,6 +2624,8 @@ class MailAssistantService:
             style_samples=style_samples,
             attachment_context=attachments,
             team_accounts=team_accounts,
+            style_profile=style_profile,
+            recipient_style=recipient_style,
         )
         raw_out, model_used, provider_used = self._invoke_model_for_draft(
             prompt,
@@ -2604,7 +2749,8 @@ class MailAssistantService:
                     self.catalog._conn.execute(
                         """
                         UPDATE email_drafts
-                        SET recipient_email = ?, subject = ?, body_text = ?, reasoning = ?,
+                        SET recipient_email = ?, subject = ?, body_text = ?,
+                            initial_subject = ?, initial_body_text = ?, reasoning = ?,
                             confidence = ?, urgency = ?, sources_json = ?, model_used = ?,
                             provider_used = ?, status = 'pending_approval', error_message = NULL,
                             updated_at = ?
@@ -2612,6 +2758,8 @@ class MailAssistantService:
                         """,
                         (
                             target_recipient,
+                            decision["subject"],
+                            decision["reply_body"],
                             decision["subject"],
                             decision["reply_body"],
                             decision["reason"],
@@ -2629,9 +2777,10 @@ class MailAssistantService:
                         """
                         INSERT INTO email_drafts (
                             id, account_id, owner_user_id, source_message_id, recipient_email,
-                            cc_emails_json, subject, body_text, reasoning, confidence, urgency,
-                            sources_json, model_used, provider_used, status, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?)
+                            cc_emails_json, subject, body_text, initial_subject, initial_body_text,
+                            reasoning, confidence, urgency, sources_json, model_used, provider_used,
+                            status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?)
                         """,
                         (
                             draft_id,
@@ -2639,6 +2788,8 @@ class MailAssistantService:
                             str(account["owner_user_id"]),
                             int(message_id),
                             target_recipient,
+                            decision["subject"],
+                            decision["reply_body"],
                             decision["subject"],
                             decision["reply_body"],
                             decision["reason"],
@@ -2796,6 +2947,8 @@ class MailAssistantService:
             "cc_emails": cc_list if isinstance(cc_list, list) else [],
             "subject": str(row["subject"]),
             "body_text": str(row["body_text"]),
+            "initial_subject": str(row.get("initial_subject") or row["subject"]),
+            "initial_body_text": str(row.get("initial_body_text") or row["body_text"]),
             "reasoning": str(row.get("reasoning") or ""),
             "confidence": round(float(row.get("confidence") or 0.0), 2),
             "urgency": str(row.get("urgency") or "normal"),
@@ -2915,6 +3068,10 @@ class MailAssistantService:
         auto_mode: bool = False,
         connector: Optional[Any] = None,
     ) -> dict[str, Any]:
+        pre_draft = self.get_draft(draft_id, owner_user_id)
+        orig_subject = str(pre_draft.get("initial_subject") or pre_draft.get("subject") or "")
+        orig_body = str(pre_draft.get("initial_body_text") or pre_draft.get("body_text") or "")
+
         if any(v is not None for v in (recipient_email, cc_emails, subject, body_text)):
             draft = self.update_draft(
                 draft_id,
@@ -2925,7 +3082,7 @@ class MailAssistantService:
                 body_text=body_text,
             )
         else:
-            draft = self.get_draft(draft_id, owner_user_id)
+            draft = pre_draft
 
         if draft["status"] not in {"pending_approval", "failed"}:
             raise ValueError("Bu taslak zaten gönderilmiş.")
@@ -3047,8 +3204,33 @@ class MailAssistantService:
                 self._vectorize_messages([inserted_sent_row])
             except Exception:
                 pass
+            try:
+                self.analyze_account_style_profile(
+                    str(account["id"]),
+                    str(account["owner_user_id"]),
+                    use_llm=False,
+                    preserve_manual=True,
+                )
+            except Exception:
+                pass
 
-        return self.get_draft(draft_id, owner_user_id)
+        learned_fb: Optional[dict[str, Any]] = None
+        if not auto_mode:
+            try:
+                learned_fb = self._learn_from_draft_edit(
+                    account=account,
+                    draft=draft,
+                    original_subject=orig_subject,
+                    original_body=orig_body,
+                    source_message=src_msg,
+                )
+            except Exception:
+                learned_fb = None
+
+        result_draft = self.get_draft(draft_id, owner_user_id)
+        if learned_fb:
+            result_draft["learned_feedback"] = learned_fb
+        return result_draft
 
     def reject_and_delete_draft(self, draft_id: str, owner_user_id: str) -> dict[str, Any]:
         draft = self.get_draft(draft_id, owner_user_id)
@@ -3518,3 +3700,2391 @@ class MailAssistantService:
             "total_matched": len(scored),
             "ordering": "relevance_and_date" if eff_q_toks else "synced_message_date",
         }
+
+    # ------------------------------------------------------------------
+    # İhale & Teklif Radar Paneli (Otomatik Tespit, Son Tarih ve Takip)
+    # ------------------------------------------------------------------
+
+    _TENDER_WORK_ITEM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+        ("Fore Kazık", re.compile(r"\b(?:fore\s*kazik\w*|bored\s*pile\w*)")),
+        ("Jet Grout", re.compile(r"\b(?:jet[\s\-]*grout\w*)")),
+        ("Zemin İyileştirme", re.compile(r"\b(?:zemin\s*iyilestirm\w*|sivilasma\s*onlem\w*)")),
+        ("İksa", re.compile(r"\b(?:iksa\w*|soren\s*kazik\w*|iksalama\w*|destek\s*kazig\w*)")),
+        ("Ankraj", re.compile(r"\b(?:ankraj\w*|ongerilmeli\s*ankraj\w*|gergi\s*ankraj\w*)")),
+        ("Mini Kazık", re.compile(r"\b(?:mini\s*kazik\w*|mikro\s*kazik\w*|mikrokazik\w*)")),
+        ("Diyafram Duvar", re.compile(r"\b(?:diyafram\s*duvar\w*|slurry\s*wall\w*)")),
+        ("Zemin Çivisi", re.compile(r"\b(?:zemin\s*civi\w*|shotcrete\w*)")),
+        ("Enjeksiyon", re.compile(r"\b(?:enjeksiyon\w*)")),
+        ("Zemin Etüdü", re.compile(r"\b(?:zemin\s*etud\w*|jeoteknik\s*(?:rapor|etut)\w*|geoteknik\s*(?:rapor|etut)\w*)")),
+        ("Taş Kolon", re.compile(r"\b(?:tas\s*kolon\w*|stone\s*column\w*)")),
+        ("Palplanş", re.compile(r"\b(?:palplans\w*|sheet\s*pile\w*)")),
+        ("Kuyu Temel", re.compile(r"\b(?:kuyu\s*temel\w*)")),
+        ("Derin Kazı", re.compile(r"\b(?:derin\s*kazi\w*)")),
+    )
+
+    _TENDER_SUBJECT_RFQ_RE = re.compile(
+        r"\b(?:ihale\w*|teklif\s*taleb\w*|teklif\s*isten\w*|teklif\s*davet\w*|fiyat\s*teklif\w*|birim\s*fiyat\w*|tur\s*teklif\w*|rfq|tender\w*|kesif\s*(?:list\w*|ozet\w*)?)\b"
+    )
+    _TENDER_BODY_RFQ_RE = re.compile(
+        r"\b(?:teklif\s*alma\s*surec\w*|teklif\w*\s*taleb\w*|teklif\w*\s*isten\w*|teklifiniz\w*|teklif\w*\s*beklen\w*|birim\s*fiyat\s*teklif\w*|sabit\s*birim\s*fiyat\w*|kesif\s*list\w*|ihale\s*dosya\w*|teknik\s*sartnam\w*|taseron\s*firma\w*|imza\s*ve\s*kaseli|teklif\s*mektub\w*)\b"
+    )
+    _TENDER_NOISE_RE = re.compile(
+        r"\b(?:konferans\w*|webinar\w*|canli\s*yayin\w*|bulten\w*|newsletter\w*|abonelik\w*|dogrulama\s*kod\w*|sifre\s*sifirla\w*|parola\s*sifirla\w*|etkinlik\s*davet\w*|kampanya\w*|indirim\w*)\b"
+    )
+    _TENDER_DEADLINE_CUE_RE = re.compile(
+        r"(?:en\s*gec|son\s*teklif|son\s*basvuru|son\s*teslim|son\s*tarih|tarihine\s*kadar|kadar\s*(?:tarafimiza\s*)?(?:iletmenizi|beklen|gonder)|deadline)"
+    )
+    _TR_MONTHS: dict[str, int] = {
+        "ocak": 1, "subat": 2, "mart": 3, "nisan": 4, "mayis": 5, "haziran": 6,
+        "temmuz": 7, "agustos": 8, "eylul": 9, "ekim": 10, "kasim": 11, "aralik": 12,
+    }
+    _GENERIC_EMAIL_DOMAINS: set[str] = {
+        "gmail.com", "googlemail.com", "hotmail.com", "outlook.com", "live.com",
+        "yahoo.com", "yandex.com", "yandex.com.tr", "icloud.com", "me.com", "proton.me",
+    }
+
+    @classmethod
+    def _extract_work_items(cls, text: str) -> list[str]:
+        norm = normalize_turkish(str(text or ""))
+        found: list[str] = []
+        for label, pat in cls._TENDER_WORK_ITEM_PATTERNS:
+            if pat.search(norm) and label not in found:
+                found.append(label)
+        return found
+
+    @classmethod
+    def _parse_deadline_input(cls, raw: str) -> tuple[Optional[str], Optional[float]]:
+        clean = str(raw or "").strip()
+        if not clean:
+            return None, None
+        _, tz = resolve_timezone(DEFAULT_TIMEZONE)
+        # ISO date or datetime
+        try:
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", clean):
+                dt = datetime.strptime(clean, "%Y-%m-%d").replace(hour=18, minute=0, tzinfo=tz)
+                return dt.isoformat(), dt.timestamp()
+            dt = datetime.fromisoformat(clean)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=tz)
+            else:
+                dt = dt.astimezone(tz)
+            return dt.isoformat(), dt.timestamp()
+        except Exception:
+            pass
+        # DD.MM.YYYY [HH:MM]
+        m = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?:[T\s]+(\d{1,2}):(\d{2}))?", clean)
+        if m:
+            day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            hour = int(m.group(4)) if m.group(4) is not None else 18
+            minute = int(m.group(5)) if m.group(5) is not None else 0
+            try:
+                dt = datetime(year, month, day, hour, minute, tzinfo=tz)
+                return dt.isoformat(), dt.timestamp()
+            except ValueError:
+                return None, None
+        return None, None
+
+    @classmethod
+    def _extract_tender_deadline(cls, subject: str, body_text: str) -> tuple[Optional[str], Optional[float], str]:
+        _, tz = resolve_timezone(DEFAULT_TIMEZONE)
+        raw_lines = [ln.strip() for ln in f"{subject}\n{body_text}".splitlines() if ln.strip()]
+        candidates: list[tuple[int, float, str]] = []
+
+        date_num_re = re.compile(
+            r"\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b(?:\s*(?:saat\s*)?(\d{1,2})[:.](\d{2}))?"
+        )
+        date_iso_re = re.compile(
+            r"\b(20\d{2})-(\d{2})-(\d{2})\b(?:\s*(?:saat\s*)?(\d{1,2})[:.](\d{2}))?"
+        )
+        date_word_re = re.compile(
+            r"\b(\d{1,2})\s+(ocak|subat|mart|nisan|mayis|haziran|temmuz|agustos|eylul|ekim|kasim|aralik)\s+(20\d{2})\b(?:\s*(?:saat\s*)?(\d{1,2})[:.](\d{2}))?"
+        )
+
+        for line in raw_lines:
+            low_raw = normalize_turkish(line)
+            # E-posta ustbilgi satirlarini atla (Tarih: / Date: / Sent:)
+            if re.match(r"^(?:tarih|date|sent|gonderim\s*tarihi)\s*:", low_raw) and not cls._TENDER_DEADLINE_CUE_RE.search(low_raw):
+                continue
+
+            # Noktalama isaretlerini kaybetmeden Turkce normallestirme
+            def _record(year: int, month: int, day: int, hour: Optional[str], minute: Optional[str], start: int, end: int) -> None:
+                try:
+                    hh = int(hour) if hour is not None else 18
+                    mm = int(minute) if minute is not None else 0
+                    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                        hh, mm = 18, 0
+                    dt = datetime(year, month, day, hh, mm, tzinfo=tz)
+                except ValueError:
+                    return
+                window_left = low_raw[max(0, start - 90):end + 45]
+                has_cue = bool(cls._TENDER_DEADLINE_CUE_RE.search(window_left))
+                if not has_cue:
+                    return
+                priority = 2 if re.search(r"(?:en\s*gec|son\s*teklif|tarihine\s*kadar|son\s*tarih)", window_left) else 1
+                candidates.append((priority, dt.timestamp(), dt.isoformat()))
+
+            for m in date_num_re.finditer(low_raw):
+                _record(int(m.group(3)), int(m.group(2)), int(m.group(1)), m.group(4), m.group(5), m.start(), m.end())
+            for m in date_iso_re.finditer(low_raw):
+                _record(int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4), m.group(5), m.start(), m.end())
+            for m in date_word_re.finditer(low_raw):
+                mon = cls._TR_MONTHS.get(m.group(2))
+                if mon:
+                    _record(int(m.group(3)), mon, int(m.group(1)), m.group(4), m.group(5), m.start(), m.end())
+
+        if not candidates:
+            return None, None, ""
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        _, ts, iso = candidates[0]
+        return iso, ts, "extracted"
+
+    @classmethod
+    def _extract_project_and_company(
+        cls,
+        *,
+        subject: str,
+        body_text: str,
+        sender_name: str,
+        sender_email: str,
+    ) -> tuple[str, str]:
+        clean_subj = re.sub(r"^(?:\s*(?:re|fwd|fw|ynt|ilt)\s*:\s*)+", "", str(subject or "").strip(), flags=re.IGNORECASE)
+        if "//" in clean_subj:
+            proj = clean_subj.split("//", 1)[0].strip(" -/|:")
+        else:
+            proj = re.sub(
+                r"\b(?:2\.?\s*tur\s*)?(?:teklif\s*talebi|teklif\s*istenmesi|ihalesi|ihale\s*daveti|hk\.?)\b",
+                "",
+                clean_subj,
+                flags=re.IGNORECASE,
+            )
+            proj = re.sub(r"\s{2,}", " ", proj).strip(" -/|:,.")
+        if len(proj) < 4:
+            proj = clean_subj or "(Konusuz Proje)"
+
+        company = ""
+        clean_sender = str(sender_name or "").strip()
+        if "/" in clean_sender:
+            right = clean_sender.split("/", 1)[1].strip()
+            if right:
+                company = right
+        if not company and body_text:
+            m_intro = re.search(
+                r"(?:[Şş]irketimiz|[Ff]irmam[ıi]z)\s+([A-ZÇĞİÖŞÜ0-9][^\n,.]{2,60}?(?:A\.?[ŞS]\.?|Ltd\.?\s*[ŞS]ti\.?|[İI]n[şs]aat|Yap[ıi]|Grup|M[üu]hendislik))",
+                body_text,
+            )
+            if m_intro:
+                company = m_intro.group(1).strip()
+        if not company and body_text:
+            tail_lines = [ln.strip() for ln in body_text.splitlines() if ln.strip()][-8:]
+            for ln in reversed(tail_lines):
+                if len(ln) <= 72 and re.search(r"\b(?:A\.?[ŞS]\.?|Ltd\.?|Şti\.?|İnşaat|Yapı|Grup|Mühendislik|Holding|San\.|Tic\.)\b", ln, flags=re.IGNORECASE):
+                    company = ln
+                    break
+        if not company and sender_email and "@" in sender_email:
+            dom = sender_email.split("@", 1)[1].strip().lower()
+            if dom and dom not in cls._GENERIC_EMAIL_DOMAINS:
+                stem = dom.split(".", 1)[0]
+                if stem and len(stem) >= 2:
+                    company = stem.replace("-", " ").replace("_", " ").title()
+        if not company:
+            company = clean_sender or sender_email or "Bilinmeyen Firma"
+        return proj[:160], company[:120]
+
+    @classmethod
+    def extract_tender_candidate(cls, row: dict[str, Any]) -> Optional[dict[str, Any]]:
+        if str(row.get("folder_role") or "inbox").strip().lower() != "inbox":
+            return None
+
+        subj = str(row.get("subject") or "").strip()
+        body = str(row.get("body_text") or row.get("snippet") or "").strip()
+        if not subj and not body:
+            return None
+
+        headers_raw = str(row.get("headers_json") or "{}")
+        has_list_unsub = False
+        try:
+            hdrs = json.loads(headers_raw)
+            if isinstance(hdrs, dict):
+                low_keys = {str(k).lower(): str(v).strip().lower() for k, v in hdrs.items()}
+                has_list_unsub = bool(low_keys.get("list-unsubscribe")) or low_keys.get("precedence") in {"bulk", "list"}
+        except Exception:
+            pass
+
+        norm_subj = normalize_turkish(subj)
+        norm_body = normalize_turkish(body[:8000])
+        combined_norm = f"{norm_subj}\n{norm_body}"
+
+        subj_rfq = bool(cls._TENDER_SUBJECT_RFQ_RE.search(norm_subj))
+        body_rfq_hits = len(cls._TENDER_BODY_RFQ_RE.findall(norm_body))
+        work_items = cls._extract_work_items(f"{subj}\n{body[:8000]}")
+        is_noise = bool(cls._TENDER_NOISE_RE.search(combined_norm)) or has_list_unsub
+        if is_noise and not (subj_rfq and work_items):
+            return None
+
+        if bool(row.get("is_noreply")) and not (subj_rfq or body_rfq_hits >= 1):
+            return None
+
+        deadline_at, deadline_ts, deadline_source = cls._extract_tender_deadline(subj, body[:8000])
+
+        score = 0.0
+        if subj_rfq:
+            score += 0.45
+        if body_rfq_hits:
+            score += min(0.35, 0.22 + 0.08 * (body_rfq_hits - 1))
+        if work_items:
+            score += min(0.35, 0.25 + 0.05 * (len(work_items) - 1))
+        if deadline_at:
+            score += 0.15
+
+        if score < 0.45:
+            return None
+        if not (subj_rfq or body_rfq_hits >= 1):
+            return None
+        if not (work_items or subj_rfq or body_rfq_hits >= 2):
+            return None
+
+        project_name, company_name = cls._extract_project_and_company(
+            subject=subj,
+            body_text=body[:8000],
+            sender_name=str(row.get("sender_name") or ""),
+            sender_email=str(row.get("sender_email") or ""),
+        )
+        return {
+            "project_name": project_name,
+            "company_name": company_name,
+            "sender_name": str(row.get("sender_name") or "").strip(),
+            "sender_email": str(row.get("sender_email") or "").strip(),
+            "work_items": work_items,
+            "deadline_at": deadline_at,
+            "deadline_ts": deadline_ts,
+            "deadline_source": deadline_source,
+            "confidence": round(min(0.99, score), 2),
+        }
+
+    def scan_messages_for_tenders(
+        self,
+        *,
+        rows: Optional[Sequence[dict[str, Any]]] = None,
+        owner_user_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        force: bool = False,
+        limit: int = 400,
+    ) -> dict[str, Any]:
+        if rows is not None:
+            target_rows = [dict(r) for r in rows]
+        else:
+            params: list[Any] = []
+            clauses = ["m.folder_role = 'inbox'"]
+            if owner_user_id is not None:
+                acc_ids = self._accessible_account_ids(owner_user_id)
+                if account_id:
+                    if str(account_id) not in acc_ids:
+                        return {"scanned_count": 0, "detected_count": 0}
+                    clauses.append("m.account_id = ?")
+                    params.append(str(account_id))
+                elif acc_ids:
+                    ph = ",".join("?" for _ in acc_ids)
+                    clauses.append(f"m.account_id IN ({ph})")
+                    params.extend(acc_ids)
+                else:
+                    return {"scanned_count": 0, "detected_count": 0}
+            elif account_id:
+                clauses.append("m.account_id = ?")
+                params.append(str(account_id))
+
+            if not force:
+                clauses.append("m.tender_scanned = 0")
+
+            sql = f"""
+                SELECT m.*
+                FROM email_messages m
+                WHERE {' AND '.join(clauses)}
+                ORDER BY m.sent_at_ts DESC, m.id DESC
+                LIMIT ?
+            """
+            params.append(max(1, min(int(limit), 2000)))
+            target_rows = [dict(r) for r in self.catalog._conn.execute(sql, tuple(params)).fetchall()]
+
+        if not target_rows:
+            return {"scanned_count": 0, "detected_count": 0}
+
+        now = _now_iso()
+        scanned = 0
+        detected = 0
+        scanned_ids: list[int] = []
+        with self.catalog.atomic("mail_tender_scan"):
+            for r in target_rows:
+                mid = int(r.get("id") or 0)
+                if not mid:
+                    continue
+                scanned_ids.append(mid)
+                scanned += 1
+                cand = self.extract_tender_candidate(r)
+                if not cand:
+                    continue
+                detected += 1
+                existing = self.catalog._conn.execute(
+                    "SELECT id, deadline_at, deadline_ts, deadline_source, project_name, company_name, manual_status, notes "
+                    "FROM email_tender_entries WHERE source_message_id = ?",
+                    (mid,),
+                ).fetchone()
+                work_json = json.dumps(cand["work_items"], ensure_ascii=False)
+                if existing:
+                    ex = dict(existing)
+                    keep_manual_deadline = str(ex.get("deadline_source") or "") == "manual"
+                    eff_deadline_at = ex.get("deadline_at") if keep_manual_deadline else cand["deadline_at"]
+                    eff_deadline_ts = ex.get("deadline_ts") if keep_manual_deadline else cand["deadline_ts"]
+                    eff_deadline_src = ex.get("deadline_source") if keep_manual_deadline else cand["deadline_source"]
+                    eff_project = ex.get("project_name") if str(ex.get("manual_status") or "") else cand["project_name"]
+                    eff_company = ex.get("company_name") if str(ex.get("manual_status") or "") else cand["company_name"]
+                    self.catalog._conn.execute(
+                        """
+                        UPDATE email_tender_entries
+                        SET project_name = ?, company_name = ?, sender_name = ?, sender_email = ?,
+                            work_items_json = ?, deadline_at = ?, deadline_ts = ?, deadline_source = ?,
+                            confidence = ?, updated_at = ?
+                        WHERE source_message_id = ?
+                        """,
+                        (
+                            eff_project or cand["project_name"],
+                            eff_company or cand["company_name"],
+                            cand["sender_name"],
+                            cand["sender_email"],
+                            work_json,
+                            eff_deadline_at,
+                            eff_deadline_ts,
+                            eff_deadline_src,
+                            float(cand["confidence"]),
+                            now,
+                            mid,
+                        ),
+                    )
+                else:
+                    self.catalog._conn.execute(
+                        """
+                        INSERT INTO email_tender_entries (
+                            account_id, owner_user_id, source_message_id, thread_key,
+                            project_name, company_name, sender_name, sender_email,
+                            work_items_json, deadline_at, deadline_ts, deadline_source,
+                            confidence, manual_status, notes, detected_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?)
+                        """,
+                        (
+                            str(r["account_id"]),
+                            str(r["owner_user_id"]),
+                            mid,
+                            str(r.get("thread_key") or ""),
+                            cand["project_name"],
+                            cand["company_name"],
+                            cand["sender_name"],
+                            cand["sender_email"],
+                            work_json,
+                            cand["deadline_at"],
+                            cand["deadline_ts"],
+                            cand["deadline_source"],
+                            float(cand["confidence"]),
+                            now,
+                            now,
+                        ),
+                    )
+            if scanned_ids:
+                ph = ",".join("?" for _ in scanned_ids)
+                self.catalog._conn.execute(
+                    f"UPDATE email_messages SET tender_scanned = 1 WHERE id IN ({ph})",
+                    tuple(scanned_ids),
+                )
+        return {"scanned_count": scanned, "detected_count": detected}
+
+    @staticmethod
+    def _format_tender_countdown(deadline_ts: Optional[float], now_ts: float) -> tuple[str, Optional[float], str]:
+        if deadline_ts is None:
+            return "no_deadline", None, "Son tarih belirtilmemiş"
+        diff_sec = float(deadline_ts) - float(now_ts)
+        hours_rem = round(diff_sec / 3600.0, 1)
+        if diff_sec < 0:
+            abs_h = abs(diff_sec) / 3600.0
+            if abs_h < 24:
+                lbl = f"{max(1, int(round(abs_h)))} saat gecikti"
+            else:
+                lbl = f"{max(1, int(abs_h // 24))} gün gecikti"
+            return "overdue", hours_rem, lbl
+        total_h = int(diff_sec // 3600)
+        days = total_h // 24
+        rem_h = total_h % 24
+        if diff_sec <= 48 * 3600:
+            if days >= 1:
+                lbl = f"{days} gün {rem_h} sa kaldı" if rem_h else f"{days} gün kaldı"
+            elif total_h >= 1:
+                lbl = f"{total_h} saat kaldı"
+            else:
+                lbl = f"{max(1, int(diff_sec // 60))} dk kaldı"
+            return "urgent", hours_rem, lbl
+        if diff_sec <= 7 * 86400:
+            lbl = f"{days} gün {rem_h} sa kaldı" if rem_h else f"{days} gün kaldı"
+            return "upcoming", hours_rem, lbl
+        return "scheduled", hours_rem, f"{max(1, int(round(diff_sec / 86400)))} gün kaldı"
+
+    def list_tender_radar(
+        self,
+        owner_user_id: str,
+        *,
+        status: str = "active",
+        account_id: Optional[str] = None,
+        rescan: bool = False,
+        auto_scan: bool = True,
+        limit: int = 100,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        acc_ids = self._accessible_account_ids(owner_user_id)
+        if account_id:
+            if str(account_id) not in acc_ids:
+                acc_ids = []
+            else:
+                acc_ids = [str(account_id)]
+
+        if not acc_ids:
+            return {
+                "items": [],
+                "summary": {
+                    "total_active": 0,
+                    "urgent_count": 0,
+                    "overdue_count": 0,
+                    "no_draft_count": 0,
+                    "draft_ready_count": 0,
+                    "submitted_count": 0,
+                    "dismissed_count": 0,
+                    "urgent_items": [],
+                },
+            }
+
+        if rescan:
+            self.scan_messages_for_tenders(
+                owner_user_id=owner_user_id,
+                account_id=account_id,
+                force=True,
+            )
+        elif auto_scan:
+            ph_chk = ",".join("?" for _ in acc_ids)
+            unscanned = self.catalog._conn.execute(
+                f"SELECT 1 FROM email_messages WHERE account_id IN ({ph_chk}) AND folder_role = 'inbox' AND tender_scanned = 0 LIMIT 1",
+                tuple(acc_ids),
+            ).fetchone()
+            if unscanned:
+                self.scan_messages_for_tenders(
+                    owner_user_id=owner_user_id,
+                    account_id=account_id,
+                    force=False,
+                )
+
+        ph = ",".join("?" for _ in acc_ids)
+        rows = self.catalog._conn.execute(
+            f"""
+            SELECT
+                t.*,
+                m.subject AS msg_subject,
+                m.snippet AS msg_snippet,
+                m.sent_at AS msg_sent_at,
+                m.sent_at_ts AS msg_sent_at_ts,
+                m.is_replied AS msg_is_replied,
+                m.triage_status AS msg_triage_status,
+                m.thread_key AS msg_thread_key,
+                a.email_address AS account_email,
+                a.is_shared AS account_is_shared
+            FROM email_tender_entries t
+            JOIN email_messages m ON m.id = t.source_message_id
+            JOIN email_accounts a ON a.id = t.account_id
+            WHERE t.account_id IN ({ph})
+            ORDER BY t.updated_at DESC
+            """,
+            tuple(acc_ids),
+        ).fetchall()
+
+        eff_now = float(now_ts) if now_ts is not None else time.time()
+        all_items: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            mid = int(d["source_message_id"])
+            acc_id = str(d["account_id"])
+            t_key = str(d.get("msg_thread_key") or d.get("thread_key") or "")
+            sent_ts = float(d.get("msg_sent_at_ts") or 0.0)
+
+            draft_row = self.catalog._conn.execute(
+                """
+                SELECT id, status, updated_at
+                FROM email_drafts
+                WHERE source_message_id = ?
+                ORDER BY CASE status
+                    WHEN 'approved_sent' THEN 0
+                    WHEN 'auto_sent' THEN 1
+                    WHEN 'pending_approval' THEN 2
+                    WHEN 'failed' THEN 3
+                    ELSE 4 END, updated_at DESC
+                LIMIT 1
+                """,
+                (mid,),
+            ).fetchone()
+            draft_id = str(draft_row["id"]) if draft_row else None
+            draft_status = str(draft_row["status"]) if draft_row else ""
+
+            thread_replied = False
+            if t_key:
+                sent_reply = self.catalog._conn.execute(
+                    """
+                    SELECT 1 FROM email_messages
+                    WHERE account_id = ? AND folder_role = 'sent'
+                      AND thread_key = ? AND sent_at_ts > ?
+                    LIMIT 1
+                    """,
+                    (acc_id, t_key, sent_ts),
+                ).fetchone()
+                thread_replied = bool(sent_reply)
+
+            manual_status = str(d.get("manual_status") or "").strip().lower()
+            is_sent = (
+                manual_status == "submitted"
+                or bool(d.get("msg_is_replied"))
+                or str(d.get("msg_triage_status") or "") in {"replied", "auto_replied"}
+                or draft_status in {"approved_sent", "auto_sent"}
+                or thread_replied
+            )
+
+            if is_sent:
+                reply_status = "sent"
+            elif draft_status == "pending_approval":
+                reply_status = "draft_ready"
+            elif draft_status == "failed":
+                reply_status = "draft_failed"
+            else:
+                reply_status = "no_draft"
+
+            deadline_ts = float(d["deadline_ts"]) if d.get("deadline_ts") is not None else None
+            deadline_state, hours_remaining, countdown_label = self._format_tender_countdown(deadline_ts, eff_now)
+
+            if manual_status == "dismissed":
+                effective_bucket = "dismissed"
+            elif reply_status == "sent":
+                effective_bucket = "submitted"
+            else:
+                effective_bucket = "active"
+
+            is_urgent_alert = (
+                effective_bucket == "active"
+                and deadline_state in {"overdue", "urgent"}
+            )
+
+            try:
+                work_items = json.loads(d.get("work_items_json") or "[]")
+                if not isinstance(work_items, list):
+                    work_items = []
+            except Exception:
+                work_items = []
+
+            all_items.append({
+                "id": int(d["id"]),
+                "account_id": acc_id,
+                "account_email": str(d.get("account_email") or ""),
+                "account_is_shared": bool(d.get("account_is_shared")),
+                "source_message_id": mid,
+                "subject": str(d.get("msg_subject") or ""),
+                "snippet": str(d.get("msg_snippet") or ""),
+                "received_at": str(d.get("msg_sent_at") or ""),
+                "received_ts": sent_ts,
+                "project_name": str(d.get("project_name") or d.get("msg_subject") or ""),
+                "company_name": str(d.get("company_name") or ""),
+                "sender_name": str(d.get("sender_name") or ""),
+                "sender_email": str(d.get("sender_email") or ""),
+                "work_items": [str(x) for x in work_items if str(x).strip()],
+                "deadline_at": d.get("deadline_at"),
+                "deadline_ts": deadline_ts,
+                "deadline_source": str(d.get("deadline_source") or ""),
+                "deadline_state": deadline_state,
+                "hours_remaining": hours_remaining,
+                "countdown_label": countdown_label,
+                "reply_status": reply_status,
+                "draft_id": draft_id,
+                "draft_status": draft_status or None,
+                "manual_status": manual_status,
+                "effective_bucket": effective_bucket,
+                "is_urgent_alert": is_urgent_alert,
+                "notes": str(d.get("notes") or ""),
+                "confidence": float(d.get("confidence") or 0.0),
+                "detected_at": str(d.get("detected_at") or ""),
+                "updated_at": str(d.get("updated_at") or ""),
+            })
+
+        active_items = [x for x in all_items if x["effective_bucket"] == "active"]
+        urgent_items = [x for x in active_items if x["is_urgent_alert"]]
+        urgent_items.sort(key=lambda x: (x["deadline_ts"] if x["deadline_ts"] is not None else float("inf"), -x["received_ts"]))
+
+        summary = {
+            "total_active": len(active_items),
+            "urgent_count": len(urgent_items),
+            "overdue_count": sum(1 for x in active_items if x["deadline_state"] == "overdue"),
+            "no_draft_count": sum(1 for x in active_items if x["reply_status"] in {"no_draft", "draft_failed"}),
+            "draft_ready_count": sum(1 for x in active_items if x["reply_status"] == "draft_ready"),
+            "submitted_count": sum(1 for x in all_items if x["effective_bucket"] == "submitted"),
+            "dismissed_count": sum(1 for x in all_items if x["effective_bucket"] == "dismissed"),
+            "urgent_items": [
+                {
+                    "id": x["id"],
+                    "project_name": x["project_name"],
+                    "company_name": x["company_name"],
+                    "deadline_at": x["deadline_at"],
+                    "deadline_state": x["deadline_state"],
+                    "countdown_label": x["countdown_label"],
+                    "reply_status": x["reply_status"],
+                    "source_message_id": x["source_message_id"],
+                    "draft_id": x["draft_id"],
+                    "work_items": x["work_items"],
+                }
+                for x in urgent_items[:5]
+            ],
+        }
+
+        norm_status = str(status or "active").strip().lower()
+        if norm_status == "urgent":
+            filtered = [x for x in all_items if x["is_urgent_alert"]]
+        elif norm_status == "submitted":
+            filtered = [x for x in all_items if x["effective_bucket"] == "submitted"]
+        elif norm_status == "dismissed":
+            filtered = [x for x in all_items if x["effective_bucket"] == "dismissed"]
+        elif norm_status == "all":
+            filtered = list(all_items)
+        else:
+            filtered = active_items
+
+        if norm_status in {"submitted", "dismissed"}:
+            filtered.sort(key=lambda x: (x["updated_at"], x["received_ts"]), reverse=True)
+        else:
+            filtered.sort(
+                key=lambda x: (
+                    0 if x["effective_bucket"] == "active" else 1,
+                    0 if x["is_urgent_alert"] else 1,
+                    x["deadline_ts"] if x["deadline_ts"] is not None else float("inf"),
+                    -x["received_ts"],
+                )
+            )
+
+        return {
+            "items": filtered[: max(1, min(int(limit), 500))],
+            "summary": summary,
+        }
+
+    def update_tender_entry(
+        self,
+        tender_id: int,
+        owner_user_id: str,
+        *,
+        manual_status: Optional[str] = None,
+        deadline_at: Optional[str] = None,
+        clear_deadline: bool = False,
+        project_name: Optional[str] = None,
+        company_name: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> dict[str, Any]:
+        row = self.catalog._conn.execute(
+            "SELECT * FROM email_tender_entries WHERE id = ?",
+            (int(tender_id),),
+        ).fetchone()
+        if not row:
+            raise LookupError("İhale kaydı bulunamadı.")
+        d = dict(row)
+        acc_ids = self._accessible_account_ids(owner_user_id)
+        if str(d["account_id"]) not in acc_ids:
+            raise LookupError("İhale kaydı bulunamadı veya erişim yetkiniz yok.")
+
+        updates: dict[str, Any] = {"updated_at": _now_iso()}
+        if manual_status is not None:
+            norm_ms = str(manual_status).strip().lower()
+            if norm_ms not in {"", "submitted", "dismissed"}:
+                raise ValueError("Geçersiz ihale durumu. İzin verilenler: '', 'submitted', 'dismissed'.")
+            updates["manual_status"] = norm_ms
+        if clear_deadline:
+            updates["deadline_at"] = None
+            updates["deadline_ts"] = None
+            updates["deadline_source"] = "manual"
+        elif deadline_at is not None:
+            iso, ts = self._parse_deadline_input(deadline_at)
+            if iso is None or ts is None:
+                raise ValueError("Geçersiz tarih biçimi. Örnek: 2026-12-16 18:00 veya 16.12.2026")
+            updates["deadline_at"] = iso
+            updates["deadline_ts"] = ts
+            updates["deadline_source"] = "manual"
+        if project_name is not None:
+            clean_p = str(project_name).strip()
+            if not clean_p:
+                raise ValueError("Proje adı boş olamaz.")
+            updates["project_name"] = clean_p[:160]
+        if company_name is not None:
+            updates["company_name"] = str(company_name).strip()[:120]
+        if notes is not None:
+            updates["notes"] = str(notes).strip()[:2000]
+
+        set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+        params = list(updates.values()) + [int(tender_id)]
+        with self.catalog.atomic("mail_tender_update"):
+            self.catalog._conn.execute(
+                f"UPDATE email_tender_entries SET {set_clause} WHERE id = ?",
+                tuple(params),
+            )
+        radar = self.list_tender_radar(owner_user_id, status="all", auto_scan=False, limit=500)
+        for item in radar["items"]:
+            if int(item["id"]) == int(tender_id):
+                return {"item": item, "summary": radar["summary"]}
+        raise LookupError("İhale kaydı güncellenemedi.")
+
+    # ------------------------------------------------------------------
+    # Hesap Yazım Karakteri, Hitap Profili ve Alıcı Üslup Belleği
+    # ------------------------------------------------------------------
+
+    _VALID_FORMALITY_LEVELS = {"resmi", "yarı-resmi", "samimi"}
+    _VALID_LENGTH_PREFS = {"kısa_net", "orta", "detaylı"}
+
+    @staticmethod
+    def _normalize_formality_level(value: Any) -> str:
+        raw = normalize_turkish(str(value or "").strip().lower()).replace("_", "-")
+        if raw in {"resmi", "formal"}:
+            return "resmi"
+        if raw in {"samimi", "casual", "icten", "arkadasca"}:
+            return "samimi"
+        return "yarı-resmi"
+
+    @staticmethod
+    def _normalize_length_pref(value: Any) -> str:
+        raw = normalize_turkish(str(value or "").strip().lower()).replace("-", "_").replace(" ", "_")
+        if raw in {"kisa_net", "kisa", "short", "ozet"}:
+            return "kısa_net"
+        if raw in {"detayli", "uzun", "long", "detailed"}:
+            return "detaylı"
+        return "orta"
+
+    @staticmethod
+    def _strip_quoted_reply(body_text: str) -> str:
+        raw = str(body_text or "").replace("\r\n", "\n")
+        if not raw.strip():
+            return ""
+        # Alıntılanan geçmiş e-posta bloklarını ayır
+        split_pats = (
+            r"\n\s*-{2,}\s*(?:Original Message|Orijinal İleti|İletilen İleti|Forwarded message)\s*-{2,}",
+            r"\n\s*(?:Kimden|From|Gönderen)\s*:\s*[^\n]+",
+            r"\n\s*On\s+.{6,80}\s+wrote\s*:",
+            r"\n\s*\d{1,2}[./-]\d{1,2}[./-]\d{2,4}.*\s+tarihinde\s+.{2,60}\s+(?:şunu\s+yazdı|yazdı)\s*:",
+        )
+        cut = raw
+        for pat in split_pats:
+            m = re.search(pat, cut, flags=re.IGNORECASE)
+            if m and m.start() > 0:
+                cut = cut[: m.start()]
+        lines = [ln for ln in cut.splitlines() if not ln.lstrip().startswith(">")]
+        return "\n".join(lines).strip()
+
+    @staticmethod
+    def _extract_greeting_from_sent(clean_body: str) -> tuple[str, str]:
+        lines = [ln.strip() for ln in str(clean_body or "").splitlines() if ln.strip()]
+        if not lines:
+            return "", ""
+        for ln in lines[:2]:
+            if len(ln) > 90:
+                continue
+            norm = normalize_turkish(ln.lower())
+            if re.match(r"^(?:sayin|sn\.?|degerli)\b", norm):
+                return ln.rstrip(",:; "), "resmi"
+            if re.match(r"^(?:merhaba|merhabalar|iyi\s+gunler|gunaydin|iyi\s+aksamlar|hello|hi|dear)\b", norm):
+                if re.search(r"\b(?:bey|hanim|hnm|yetkili|ilgili)\b", norm):
+                    return ln.rstrip(",:; "), "yarı-resmi"
+                return ln.rstrip(",:; "), ("resmi" if norm.startswith("dear") else "samimi")
+            if re.match(r"^(?:selam|selamlar|slm)\b", norm):
+                return ln.rstrip(",:; "), "samimi"
+            if re.match(r"^[a-zçğıöşü]{2,20}(?:\s+[a-zçğıöşü]{2,20})?\s+(?:bey|hanım|hnm)\s*[,:]?$", ln, flags=re.IGNORECASE):
+                return ln.rstrip(",:; "), "yarı-resmi"
+        return "", ""
+
+    @staticmethod
+    def _extract_closing_and_signature(clean_body: str) -> tuple[str, str]:
+        lines = [ln.strip() for ln in str(clean_body or "").splitlines() if ln.strip()]
+        if not lines:
+            return "", ""
+        closing_re = re.compile(
+            r"^(?:iyi\s+calismalar(?:\s+dilerim|\s+dileriz)?|"
+            r"saygilarimla|saygilarimizla|en\s+derin\s+saygilarimla|"
+            r"bilgilerinize(?:\s+sunarim|\s+sunariz)?|"
+            r"tesekkurler|cok\s+tesekkurler|kolay\s+gelsin|"
+            r"selamlar|sevgiler|gorusmek\s+uzere|"
+            r"best\s+regards|kind\s+regards|regards|sincerely)[.,!]?$"
+        )
+        tail_start = max(0, len(lines) - 7)
+        for idx in range(tail_start, len(lines)):
+            norm = normalize_turkish(lines[idx].lower())
+            if closing_re.match(norm):
+                closing = lines[idx].rstrip(", ")
+                sig_lines = lines[idx + 1 : idx + 5]
+                return closing, "\n".join(sig_lines).strip()
+        return "", ""
+
+    @staticmethod
+    def _classify_greeting_pattern(greetings: Sequence[str], *, is_shared: bool) -> str:
+        if not greetings:
+            return "Sayın İlgililer" if is_shared else "Merhaba [Ad] Bey/Hanım"
+        counts: dict[str, int] = {}
+        for g in greetings:
+            ng = normalize_turkish(g.lower())
+            if re.search(r"^sayin\s+(?:yetkili|ilgili|ilgililer|firma)", ng):
+                pat = "Sayın İlgililer / Yetkili"
+            elif re.search(r"^(?:sayin|sn\.?)\s+.+\b(?:bey|hanim|hnm)\b", ng):
+                pat = "Sayın [Ad] Bey/Hanım"
+            elif re.search(r"^(?:sayin|degerli)\b", ng):
+                pat = "Sayın [Ad/Ünvan]"
+            elif re.search(r"^(?:merhaba|merhabalar)\s+.+\b(?:bey|hanim|hnm)\b", ng):
+                pat = "Merhaba [Ad] Bey/Hanım"
+            elif re.search(r"^(?:merhaba|merhabalar|selam|selamlar)", ng):
+                pat = "Merhaba / Selam [Ad]"
+            elif re.search(r"^(?:iyi\s+gunler|gunaydin)", ng):
+                pat = "İyi günler / Günaydın"
+            else:
+                pat = g
+            counts[pat] = counts.get(pat, 0) + 1
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+
+    def _get_recipient_style(self, account_id: str, recipient_email: str) -> Optional[dict[str, Any]]:
+        clean = str(recipient_email or "").strip().lower()
+        if not clean:
+            return None
+        row = self.catalog._conn.execute(
+            """
+            SELECT recipient_email, recipient_name, last_greeting, formality_hint, sent_count, last_sent_at
+            FROM email_recipient_styles
+            WHERE account_id = ? AND recipient_email = ?
+            LIMIT 1
+            """,
+            (str(account_id), clean),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def _list_top_recipient_styles(self, account_id: str, limit: int = 8) -> list[dict[str, Any]]:
+        rows = self.catalog._conn.execute(
+            """
+            SELECT recipient_email, recipient_name, last_greeting, formality_hint, sent_count, last_sent_at
+            FROM email_recipient_styles
+            WHERE account_id = ? AND last_greeting != ''
+            ORDER BY sent_count DESC, last_sent_at DESC
+            LIMIT ?
+            """,
+            (str(account_id), max(1, min(int(limit), 30))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    def _normalize_example_items(
+        raw_ex: Any,
+        existing_items: Sequence[dict[str, Any]] = (),
+        *,
+        default_source: str = "manual",
+    ) -> list[dict[str, Any]]:
+        now = _now_iso()
+        existing_by_text: dict[str, dict[str, Any]] = {}
+        for item in existing_items:
+            if isinstance(item, dict):
+                t = str(item.get("text") or "").strip()
+                if t:
+                    existing_by_text[t] = dict(item)
+
+        if isinstance(raw_ex, str):
+            raw_list: list[Any] = [
+                blk.strip()
+                for blk in re.split(r"\n\s*---+\s*\n", raw_ex)
+                if blk.strip()
+            ]
+        elif isinstance(raw_ex, (list, tuple)):
+            raw_list = list(raw_ex)
+        else:
+            raw_list = []
+
+        out: list[dict[str, Any]] = []
+        seen_texts: set[str] = set()
+        for entry in raw_list:
+            if isinstance(entry, dict):
+                txt = str(entry.get("text") or entry.get("body") or "").strip()[:1200]
+                if not txt or txt in seen_texts:
+                    continue
+                seen_texts.add(txt)
+                prev = existing_by_text.get(txt, {})
+                eid = str(entry.get("id") or prev.get("id") or "").strip()
+                if not eid:
+                    eid = f"ex_{hashlib.sha1(txt.encode('utf-8')).hexdigest()[:10]}"
+                src = str(entry.get("source") or prev.get("source") or default_source).strip() or default_source
+                lbl = str(entry.get("label") if entry.get("label") is not None else prev.get("label") or "").strip()[:160]
+                did = str(entry.get("draft_id") or prev.get("draft_id") or "").strip()
+                cat = str(entry.get("created_at") or prev.get("created_at") or now).strip()
+                out.append(
+                    {
+                        "id": eid,
+                        "label": lbl,
+                        "text": txt,
+                        "source": src,
+                        "draft_id": did,
+                        "created_at": cat,
+                    }
+                )
+            else:
+                txt = str(entry or "").strip()[:1200]
+                if not txt or txt in seen_texts:
+                    continue
+                seen_texts.add(txt)
+                prev = existing_by_text.get(txt, {})
+                eid = str(prev.get("id") or f"ex_{hashlib.sha1(txt.encode('utf-8')).hexdigest()[:10]}")
+                out.append(
+                    {
+                        "id": eid,
+                        "label": str(prev.get("label") or "").strip()[:160],
+                        "text": txt,
+                        "source": str(prev.get("source") or default_source),
+                        "draft_id": str(prev.get("draft_id") or ""),
+                        "created_at": str(prev.get("created_at") or now),
+                    }
+                )
+            if len(out) >= 8:
+                break
+        return out
+
+    @staticmethod
+    def _normalize_learned_rules(raw_rules: Any, *, default_source: str = "draft_edit") -> list[dict[str, Any]]:
+        now = _now_iso()
+        if isinstance(raw_rules, str):
+            raw_list: list[Any] = [ln.strip() for ln in raw_rules.splitlines() if ln.strip()]
+        elif isinstance(raw_rules, (list, tuple)):
+            raw_list = list(raw_rules)
+        else:
+            raw_list = []
+
+        out: list[dict[str, Any]] = []
+        seen_norms: set[str] = set()
+        for entry in raw_list:
+            if isinstance(entry, dict):
+                rule_txt = " ".join(str(entry.get("rule") or entry.get("text") or "").split()).strip()[:500]
+                if not rule_txt:
+                    continue
+                norm = normalize_turkish(rule_txt.lower())
+                if norm in seen_norms:
+                    continue
+                seen_norms.add(norm)
+                rid = str(entry.get("id") or "").strip() or f"rule_{hashlib.sha1(norm.encode('utf-8')).hexdigest()[:10]}"
+                out.append(
+                    {
+                        "id": rid,
+                        "rule": rule_txt,
+                        "source": str(entry.get("source") or default_source).strip() or default_source,
+                        "reason": str(entry.get("reason") or "").strip()[:400],
+                        "draft_id": str(entry.get("draft_id") or "").strip(),
+                        "created_at": str(entry.get("created_at") or now).strip(),
+                    }
+                )
+            else:
+                rule_txt = " ".join(str(entry or "").split()).strip()[:500]
+                if not rule_txt:
+                    continue
+                norm = normalize_turkish(rule_txt.lower())
+                if norm in seen_norms:
+                    continue
+                seen_norms.add(norm)
+                out.append(
+                    {
+                        "id": f"rule_{hashlib.sha1(norm.encode('utf-8')).hexdigest()[:10]}",
+                        "rule": rule_txt,
+                        "source": default_source,
+                        "reason": "",
+                        "draft_id": "",
+                        "created_at": now,
+                    }
+                )
+            if len(out) >= 15:
+                break
+        return out
+
+    def _read_account_style_profile_row(
+        self,
+        account_id: str,
+        *,
+        fallback_row: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        row = self.catalog._conn.execute(
+            "SELECT * FROM email_account_profiles WHERE account_id = ?",
+            (str(account_id),),
+        ).fetchone()
+        recips = self._list_top_recipient_styles(str(account_id), limit=6)
+        fb_cnt_row = self.catalog._conn.execute(
+            "SELECT COUNT(*) FROM email_draft_feedback WHERE account_id = ?",
+            (str(account_id),),
+        ).fetchone()
+        feedback_count = int(fb_cnt_row[0]) if fb_cnt_row else 0
+        if not row:
+            acc = fallback_row or self.catalog._conn.execute(
+                "SELECT id, owner_user_id, display_name, email_address, is_shared FROM email_accounts WHERE id = ?",
+                (str(account_id),),
+            ).fetchone()
+            acc_d = dict(acc) if acc else {}
+            is_shared = self._is_row_shared(acc_d)
+            owner_sig = (
+                "İstanbulzemin Ekibi"
+                if is_shared
+                else str(acc_d.get("display_name") or acc_d.get("email_address") or "")
+            )
+            return {
+                "account_id": str(account_id),
+                "has_profile": False,
+                "greeting_style": "",
+                "closing_style": "",
+                "signature_block": owner_sig,
+                "formality_level": "resmi" if is_shared else "yarı-resmi",
+                "length_preference": "orta",
+                "tone_notes": "",
+                "characteristic_phrases": [],
+                "custom_rules": "",
+                "learned_rules": [],
+                "pinned_examples": [],
+                "pinned_example_items": [],
+                "feedback_count": feedback_count,
+                "analysis_summary": "",
+                "analyzed_sent_count": 0,
+                "auto_analyzed_at": None,
+                "manual_override": False,
+                "recipient_styles": recips,
+                "updated_at": None,
+            }
+        d = dict(row)
+        try:
+            phrases = json.loads(d.get("characteristic_phrases_json") or "[]")
+            if not isinstance(phrases, list):
+                phrases = []
+        except Exception:
+            phrases = []
+        try:
+            raw_examples = json.loads(d.get("pinned_examples_json") or "[]")
+            if not isinstance(raw_examples, list):
+                raw_examples = []
+        except Exception:
+            raw_examples = []
+        example_items = self._normalize_example_items(raw_examples)
+        try:
+            raw_learned = json.loads(d.get("learned_rules_json") or "[]")
+            if not isinstance(raw_learned, list):
+                raw_learned = []
+        except Exception:
+            raw_learned = []
+        learned_rules = self._normalize_learned_rules(raw_learned)
+        return {
+            "account_id": str(d["account_id"]),
+            "has_profile": True,
+            "greeting_style": str(d.get("greeting_style") or ""),
+            "closing_style": str(d.get("closing_style") or ""),
+            "signature_block": str(d.get("signature_block") or ""),
+            "formality_level": self._normalize_formality_level(d.get("formality_level")),
+            "length_preference": self._normalize_length_pref(d.get("length_preference")),
+            "tone_notes": str(d.get("tone_notes") or ""),
+            "characteristic_phrases": [str(x) for x in phrases if str(x).strip()],
+            "custom_rules": str(d.get("custom_rules") or ""),
+            "learned_rules": learned_rules,
+            "pinned_examples": [it["text"] for it in example_items],
+            "pinned_example_items": example_items,
+            "feedback_count": feedback_count,
+            "analysis_summary": str(d.get("analysis_summary") or ""),
+            "analyzed_sent_count": int(d.get("analyzed_sent_count") or 0),
+            "auto_analyzed_at": d.get("auto_analyzed_at"),
+            "manual_override": bool(d.get("manual_override")),
+            "recipient_styles": recips,
+            "updated_at": d.get("updated_at"),
+        }
+
+    def get_account_style_profile(self, account_id: str, owner_user_id: str) -> dict[str, Any]:
+        acc = self._get_account_row(account_id, owner_user_id)
+        return self._read_account_style_profile_row(account_id, fallback_row=acc)
+
+    def _persist_style_profile_state(
+        self,
+        *,
+        acc: dict[str, Any],
+        current: dict[str, Any],
+        greeting: str,
+        closing: str,
+        signature: str,
+        formality: str,
+        length_pref: str,
+        tone_notes: str,
+        custom_rules: str,
+        learned_rules: list[dict[str, Any]],
+        example_items: list[dict[str, Any]],
+        manual_override: bool,
+        tx_name: str = "mail_style_profile_save",
+    ) -> dict[str, Any]:
+        now = _now_iso()
+        with self.catalog.atomic(tx_name):
+            self.catalog._conn.execute(
+                """
+                INSERT INTO email_account_profiles (
+                    account_id, owner_user_id, greeting_style, closing_style, signature_block,
+                    formality_level, length_preference, tone_notes, characteristic_phrases_json,
+                    custom_rules, learned_rules_json, pinned_examples_json, analysis_summary,
+                    analyzed_sent_count, auto_analyzed_at, manual_override, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    greeting_style = excluded.greeting_style,
+                    closing_style = excluded.closing_style,
+                    signature_block = excluded.signature_block,
+                    formality_level = excluded.formality_level,
+                    length_preference = excluded.length_preference,
+                    tone_notes = excluded.tone_notes,
+                    custom_rules = excluded.custom_rules,
+                    learned_rules_json = excluded.learned_rules_json,
+                    pinned_examples_json = excluded.pinned_examples_json,
+                    manual_override = CASE WHEN excluded.manual_override = 1 THEN 1 ELSE email_account_profiles.manual_override END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(acc["id"]),
+                    str(acc["owner_user_id"]),
+                    greeting,
+                    closing,
+                    signature,
+                    formality,
+                    length_pref,
+                    tone_notes,
+                    json.dumps(current["characteristic_phrases"], ensure_ascii=False),
+                    custom_rules,
+                    json.dumps(learned_rules, ensure_ascii=False),
+                    json.dumps(example_items, ensure_ascii=False),
+                    current["analysis_summary"],
+                    int(current["analyzed_sent_count"]),
+                    current["auto_analyzed_at"],
+                    1 if manual_override else 0,
+                    now,
+                ),
+            )
+        return self._read_account_style_profile_row(str(acc["id"]), fallback_row=acc)
+
+    def update_account_style_profile(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        payload: dict[str, Any],
+        *,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        acc = self._get_account_row(account_id, owner_user_id, require_manage=True, is_admin=is_admin)
+        current = self._read_account_style_profile_row(account_id, fallback_row=acc)
+
+        greeting = (
+            str(payload["greeting_style"]).strip()[:160]
+            if payload.get("greeting_style") is not None
+            else current["greeting_style"]
+        )
+        closing = (
+            str(payload["closing_style"]).strip()[:160]
+            if payload.get("closing_style") is not None
+            else current["closing_style"]
+        )
+        signature = (
+            str(payload["signature_block"]).strip()[:600]
+            if payload.get("signature_block") is not None
+            else current["signature_block"]
+        )
+        formality = (
+            self._normalize_formality_level(payload["formality_level"])
+            if payload.get("formality_level") is not None
+            else current["formality_level"]
+        )
+        length_pref = (
+            self._normalize_length_pref(payload["length_preference"])
+            if payload.get("length_preference") is not None
+            else current["length_preference"]
+        )
+        tone_notes = (
+            str(payload["tone_notes"]).strip()[:1000]
+            if payload.get("tone_notes") is not None
+            else current["tone_notes"]
+        )
+        custom_rules = (
+            str(payload["custom_rules"]).strip()[:2000]
+            if payload.get("custom_rules") is not None
+            else current["custom_rules"]
+        )
+        if payload.get("pinned_example_items") is not None:
+            example_items = self._normalize_example_items(
+                payload["pinned_example_items"],
+                current["pinned_example_items"],
+            )
+        elif payload.get("pinned_examples") is not None:
+            example_items = self._normalize_example_items(
+                payload["pinned_examples"],
+                current["pinned_example_items"],
+            )
+        else:
+            example_items = list(current["pinned_example_items"])
+
+        if payload.get("learned_rules") is not None:
+            learned_rules = self._normalize_learned_rules(payload["learned_rules"])
+        else:
+            learned_rules = list(current["learned_rules"])
+
+        return self._persist_style_profile_state(
+            acc=acc,
+            current=current,
+            greeting=greeting,
+            closing=closing,
+            signature=signature,
+            formality=formality,
+            length_pref=length_pref,
+            tone_notes=tone_notes,
+            custom_rules=custom_rules,
+            learned_rules=learned_rules,
+            example_items=example_items,
+            manual_override=True,
+            tx_name="mail_style_profile_save",
+        )
+
+    def manage_style_example(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        action: str,
+        example_id: Optional[str] = None,
+        text: Optional[str] = None,
+        label: Optional[str] = None,
+        source: str = "manual",
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        acc = self._get_account_row(account_id, owner_user_id, require_manage=True, is_admin=is_admin)
+        current = self._read_account_style_profile_row(account_id, fallback_row=acc)
+        items = [dict(x) for x in current["pinned_example_items"]]
+        act = str(action or "").strip().lower()
+        now = _now_iso()
+
+        if act == "add":
+            clean_txt = str(text or "").strip()[:1200]
+            if len(clean_txt) < 3:
+                raise ValueError("Örnek metni en az 3 karakter olmalıdır.")
+            clean_lbl = str(label or "").strip()[:160]
+            items = [it for it in items if it["text"] != clean_txt]
+            items.insert(
+                0,
+                {
+                    "id": f"ex_{uuid.uuid4().hex[:10]}",
+                    "label": clean_lbl,
+                    "text": clean_txt,
+                    "source": source or "manual",
+                    "draft_id": "",
+                    "created_at": now,
+                },
+            )
+            items = items[:8]
+        elif act == "update":
+            eid = str(example_id or "").strip()
+            idx = next((i for i, it in enumerate(items) if it["id"] == eid), -1)
+            if idx < 0:
+                raise LookupError("Düzenlenecek altın örnek bulunamadı.")
+            clean_txt = str(text if text is not None else items[idx]["text"]).strip()[:1200]
+            if len(clean_txt) < 3:
+                raise ValueError("Örnek metni en az 3 karakter olmalıdır.")
+            items[idx]["text"] = clean_txt
+            if label is not None:
+                items[idx]["label"] = str(label).strip()[:160]
+        elif act == "delete":
+            eid = str(example_id or "").strip()
+            before = len(items)
+            items = [it for it in items if it["id"] != eid]
+            if len(items) == before:
+                raise LookupError("Silinecek altın örnek bulunamadı.")
+        else:
+            raise ValueError("Geçersiz altın örnek işlemi.")
+
+        return self._persist_style_profile_state(
+            acc=acc,
+            current=current,
+            greeting=current["greeting_style"],
+            closing=current["closing_style"],
+            signature=current["signature_block"],
+            formality=current["formality_level"],
+            length_pref=current["length_preference"],
+            tone_notes=current["tone_notes"],
+            custom_rules=current["custom_rules"],
+            learned_rules=current["learned_rules"],
+            example_items=items,
+            manual_override=True,
+            tx_name=f"mail_style_example_{act}",
+        )
+
+    def manage_style_learned_rule(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        action: str,
+        rule_id: Optional[str] = None,
+        rule: Optional[str] = None,
+        reason: Optional[str] = None,
+        source: str = "manual",
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        acc = self._get_account_row(account_id, owner_user_id, require_manage=True, is_admin=is_admin)
+        current = self._read_account_style_profile_row(account_id, fallback_row=acc)
+        rules = [dict(x) for x in current["learned_rules"]]
+        act = str(action or "").strip().lower()
+        now = _now_iso()
+
+        if act == "add":
+            clean_rule = " ".join(str(rule or "").split()).strip()[:500]
+            if len(clean_rule) < 3:
+                raise ValueError("Kural metni en az 3 karakter olmalıdır.")
+            norm = normalize_turkish(clean_rule.lower())
+            rules = [r for r in rules if normalize_turkish(r["rule"].lower()) != norm]
+            rules.insert(
+                0,
+                {
+                    "id": f"rule_{uuid.uuid4().hex[:10]}",
+                    "rule": clean_rule,
+                    "source": source or "manual",
+                    "reason": str(reason or "Kullanıcı tarafından eklendi.").strip()[:400],
+                    "draft_id": "",
+                    "created_at": now,
+                },
+            )
+            rules = rules[:15]
+        elif act == "update":
+            rid = str(rule_id or "").strip()
+            idx = next((i for i, r in enumerate(rules) if r["id"] == rid), -1)
+            if idx < 0:
+                raise LookupError("Düzenlenecek öğrenilen kural bulunamadı.")
+            clean_rule = " ".join(str(rule if rule is not None else rules[idx]["rule"]).split()).strip()[:500]
+            if len(clean_rule) < 3:
+                raise ValueError("Kural metni en az 3 karakter olmalıdır.")
+            rules[idx]["rule"] = clean_rule
+            if reason is not None:
+                rules[idx]["reason"] = str(reason).strip()[:400]
+        elif act == "delete":
+            rid = str(rule_id or "").strip()
+            before = len(rules)
+            rules = [r for r in rules if r["id"] != rid]
+            if len(rules) == before:
+                raise LookupError("Silinecek öğrenilen kural bulunamadı.")
+        else:
+            raise ValueError("Geçersiz kural işlemi.")
+
+        return self._persist_style_profile_state(
+            acc=acc,
+            current=current,
+            greeting=current["greeting_style"],
+            closing=current["closing_style"],
+            signature=current["signature_block"],
+            formality=current["formality_level"],
+            length_pref=current["length_preference"],
+            tone_notes=current["tone_notes"],
+            custom_rules=current["custom_rules"],
+            learned_rules=rules,
+            example_items=current["pinned_example_items"],
+            manual_override=True,
+            tx_name=f"mail_style_rule_{act}",
+        )
+
+    def list_draft_feedback(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        self._get_account_row(account_id, owner_user_id)
+        rows = self.catalog._conn.execute(
+            """
+            SELECT id, account_id, draft_id, source_message_id, original_subject, edited_subject,
+                   diff_summary, learned_rule, example_id, rule_id, created_at
+            FROM email_draft_feedback
+            WHERE account_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (str(account_id), max(1, min(int(limit), 100))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    def _analyze_draft_edit_deterministic(
+        *,
+        original_subject: str,
+        original_body: str,
+        final_subject: str,
+        final_body: str,
+    ) -> tuple[str, str]:
+        orig_clean = MailAssistantService._strip_quoted_reply(original_body)
+        final_clean = MailAssistantService._strip_quoted_reply(final_body)
+        diffs: list[str] = []
+        rules: list[str] = []
+
+        g_orig, f_orig = MailAssistantService._extract_greeting_from_sent(orig_clean)
+        g_fin, f_fin = MailAssistantService._extract_greeting_from_sent(final_clean)
+        if g_fin and g_orig and normalize_turkish(g_fin.lower()) != normalize_turkish(g_orig.lower()):
+            diffs.append(f"Hitap '{g_orig}' yerine '{g_fin}' olarak değiştirildi")
+            if f_fin and f_fin != f_orig:
+                rules.append(f"Benzer yazışmalarda '{g_orig}' yerine '{g_fin}' ({f_fin}) hitap tonunu kullan.")
+            else:
+                rules.append(f"Alıcıya hitapta '{g_orig}' yerine '{g_fin}' biçimini tercih et.")
+        elif g_fin and not g_orig:
+            diffs.append(f"Başlangıca '{g_fin}' hitabı eklendi")
+            rules.append(f"Yanıtlara '{g_fin}' hitabıyla başla.")
+
+        c_orig, _ = MailAssistantService._extract_closing_and_signature(orig_clean)
+        c_fin, _ = MailAssistantService._extract_closing_and_signature(final_clean)
+        if c_fin and c_orig and normalize_turkish(c_fin.lower()) != normalize_turkish(c_orig.lower()):
+            diffs.append(f"Kapanış '{c_orig}' yerine '{c_fin}' yapıldı")
+            rules.append(f"Kapanışta '{c_fin}' kalıbını kullan.")
+
+        orig_words = re.findall(r"\S+", orig_clean)
+        final_words = re.findall(r"\S+", final_clean)
+        if len(orig_words) >= 12 and len(final_words) <= int(len(orig_words) * 0.72):
+            diffs.append(f"Metin {len(orig_words)} kelimeden {len(final_words)} kelimeye kısaltıldı")
+            rules.append("Yanıtları daha kısa, doğrudan ve gereksiz giriş cümleleri olmadan yaz.")
+        elif len(final_words) >= max(len(orig_words) + 12, int(len(orig_words) * 1.45)):
+            diffs.append(f"Metin {len(orig_words)} kelimeden {len(final_words)} kelimeye genişletildi")
+            rules.append("Yanıtlarda teknik ve ticari ayrıntıları daha açıklayıcı ver.")
+
+        orig_norm = normalize_turkish(orig_clean.lower())
+        final_norm = normalize_turkish(final_clean.lower())
+        added_cues: list[str] = []
+        cue_rules = [
+            ("kdv haric", "Fiyat ve teklif metinlerinde KDV hariç bilgisini açıkça belirt."),
+            ("kdv dahil", "Fiyat ve teklif metinlerinde KDV dahil bilgisini açıkça belirt."),
+            ("gecerlilik", "Tekliflerde geçerlilik süresini belirt."),
+            ("nakliye", "Tekliflerde nakliye/mobilizasyon kapsamını açıkça yaz."),
+            ("mobilizasyon", "Tekliflerde mobilizasyon/demobilizasyon durumunu belirt."),
+            ("kesif", "Gerekli durumlarda saha keşfi/ön inceleme teklifini ekle."),
+            ("teslim", "Termin/teslim süresi bilgisini netleştir."),
+            ("is gunu", "Süreleri iş günü olarak netleştir."),
+        ]
+        for cue, rule_txt in cue_rules:
+            if cue in final_norm and cue not in orig_norm:
+                added_cues.append(cue)
+                if rule_txt not in rules:
+                    rules.append(rule_txt)
+        if added_cues:
+            diffs.append("Eksik ticari/teknik detaylar eklendi (" + ", ".join(added_cues[:3]) + ")")
+
+        if normalize_turkish(original_subject.strip().lower()) != normalize_turkish(final_subject.strip().lower()):
+            diffs.append("Konu satırı kullanıcı tarafından güncellendi")
+
+        if not diffs:
+            diffs.append("Taslak metni kullanıcı üslubuna göre yeniden düzenlendi")
+        if not rules:
+            rules.append("Kullanıcının düzelttiği son örnekteki cümle yapısını ve doğrudan anlatımı örnek al.")
+
+        return "; ".join(diffs)[:400] + ".", " ".join(rules[:2])[:480]
+
+    def _extract_edit_lesson_with_llm(
+        self,
+        *,
+        account: dict[str, Any],
+        original_subject: str,
+        original_body: str,
+        final_subject: str,
+        final_body: str,
+    ) -> Optional[dict[str, str]]:
+        provider = getattr(self.engine, "provider", None)
+        if not provider:
+            return None
+        try:
+            cloud_ready = bool((provider.cloud_readiness() or {}).get("ready"))
+        except Exception:
+            cloud_ready = False
+        if not cloud_ready:
+            return None
+        acct_label = f"{account.get('display_name') or ''} <{account.get('email_address') or ''}>".strip()
+        prompt = (
+            "Kullanıcı yapay zekanın ürettiği e-posta taslağını gönderilmeden önce düzeltti.\n"
+            "İki metni karşılaştır ve gelecekte aynı düzeltmeye gerek kalmaması için tek bir uygulanabilir kural çıkar.\n"
+            "SADECE geçerli tek bir JSON nesnesi döndür:\n"
+            '{"diff_summary": "Kullanıcının neyi değiştirdiğinin 1 cümle Türkçe özeti", '
+            '"learned_rule": "Asistanın sonraki taslaklarda uyacağı kısa, net 1 kural (Türkçe)", '
+            '"example_label": "Bu örnek için 2-5 kelimelik kısa etiket"}\n\n'
+            f"Hesap: {acct_label}\n"
+            f"=== ASİSTAN TASLAĞI ===\nKonu: {original_subject}\n{original_body[:1500]}\n\n"
+            f"=== KULLANICININ GÖNDERDİĞİ NİHAİ METİN ===\nKonu: {final_subject}\n{final_body[:1500]}"
+        )
+        try:
+            raw = provider.call_gemini_api(prompt)
+        except Exception:
+            return None
+        parsed = ProviderModel._extract_json_object(raw) if raw else None
+        if not isinstance(parsed, dict):
+            return None
+        rule_txt = " ".join(str(parsed.get("learned_rule") or "").split()).strip()[:480]
+        diff_txt = " ".join(str(parsed.get("diff_summary") or "").split()).strip()[:400]
+        lbl_txt = " ".join(str(parsed.get("example_label") or "").split()).strip()[:120]
+        if not rule_txt:
+            return None
+        return {
+            "learned_rule": rule_txt,
+            "diff_summary": diff_txt,
+            "example_label": lbl_txt,
+        }
+
+    def _learn_from_draft_edit(
+        self,
+        *,
+        account: dict[str, Any],
+        draft: dict[str, Any],
+        original_subject: str,
+        original_body: str,
+        source_message: dict[str, Any],
+    ) -> Optional[dict[str, Any]]:
+        orig_clean = self._strip_quoted_reply(original_body).strip()
+        final_clean = self._strip_quoted_reply(str(draft.get("body_text") or "")).strip()
+        if not final_clean:
+            return None
+        orig_norm = " ".join(orig_clean.split())
+        final_norm = " ".join(final_clean.split())
+        orig_subj_norm = " ".join(original_subject.split())
+        final_subj_norm = " ".join(str(draft.get("subject") or "").split())
+
+        if orig_norm == final_norm and orig_subj_norm == final_subj_norm:
+            return None
+
+        ratio = difflib.SequenceMatcher(None, orig_norm, final_norm).ratio()
+        if ratio >= 0.996 and abs(len(final_norm) - len(orig_norm)) <= 4 and orig_subj_norm == final_subj_norm:
+            return None
+
+        det_summary, det_rule = self._analyze_draft_edit_deterministic(
+            original_subject=original_subject,
+            original_body=orig_clean,
+            final_subject=str(draft.get("subject") or ""),
+            final_body=final_clean,
+        )
+        llm_lesson = self._extract_edit_lesson_with_llm(
+            account=account,
+            original_subject=original_subject,
+            original_body=orig_clean,
+            final_subject=str(draft.get("subject") or ""),
+            final_body=final_clean,
+        )
+        learned_rule_txt = (llm_lesson or {}).get("learned_rule") or det_rule
+        diff_summary_txt = (llm_lesson or {}).get("diff_summary") or det_summary
+        ex_label = (llm_lesson or {}).get("example_label") or str(draft.get("subject") or source_message.get("subject") or "Düzenlenen Yanıt")[:120]
+
+        current = self._read_account_style_profile_row(str(account["id"]), fallback_row=account)
+        now = _now_iso()
+
+        # 1) Öğrenilen kurallara ekle / tekilleştir
+        rules = [dict(r) for r in current["learned_rules"]]
+        rule_norm = normalize_turkish(learned_rule_txt.lower())
+        existing_rule = next(
+            (r for r in rules if normalize_turkish(r["rule"].lower()) == rule_norm),
+            None,
+        )
+        if existing_rule:
+            rule_id = existing_rule["id"]
+        else:
+            rule_id = f"rule_{uuid.uuid4().hex[:10]}"
+            rules.insert(
+                0,
+                {
+                    "id": rule_id,
+                    "rule": learned_rule_txt,
+                    "source": "draft_edit",
+                    "reason": diff_summary_txt,
+                    "draft_id": str(draft.get("id") or ""),
+                    "created_at": now,
+                },
+            )
+            rules = rules[:15]
+
+        # 2) Düzeltilen yanıtı altın örneklere ekle (manuel örnekleri koruyarak kota aşımında en eski otomatik öğrenileni düşür)
+        items = [dict(it) for it in current["pinned_example_items"]]
+        ex_txt = final_clean[:1200]
+        dup_ex = next((it for it in items if it["text"] == ex_txt), None)
+        if dup_ex:
+            example_id = dup_ex["id"]
+        else:
+            example_id = f"ex_{uuid.uuid4().hex[:10]}"
+            items.insert(
+                0,
+                {
+                    "id": example_id,
+                    "label": ex_label,
+                    "text": ex_txt,
+                    "source": "draft_edit",
+                    "draft_id": str(draft.get("id") or ""),
+                    "created_at": now,
+                },
+            )
+            while len(items) > 8:
+                drop_idx = next(
+                    (i for i in range(len(items) - 1, -1, -1) if items[i].get("source") == "draft_edit"),
+                    len(items) - 1,
+                )
+                items.pop(drop_idx)
+
+        self._persist_style_profile_state(
+            acc=account,
+            current=current,
+            greeting=current["greeting_style"],
+            closing=current["closing_style"],
+            signature=current["signature_block"],
+            formality=current["formality_level"],
+            length_pref=current["length_preference"],
+            tone_notes=current["tone_notes"],
+            custom_rules=current["custom_rules"],
+            learned_rules=rules,
+            example_items=items,
+            manual_override=bool(current["manual_override"]),
+            tx_name="mail_style_learn_feedback",
+        )
+
+        with self.catalog.atomic("mail_draft_feedback_log"):
+            cur = self.catalog._conn.execute(
+                """
+                INSERT INTO email_draft_feedback (
+                    account_id, draft_id, source_message_id, original_subject, edited_subject,
+                    original_body, edited_body, diff_summary, learned_rule, example_id, rule_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(account["id"]),
+                    str(draft.get("id") or ""),
+                    int(draft["source_message_id"]) if draft.get("source_message_id") is not None else None,
+                    original_subject[:300],
+                    str(draft.get("subject") or "")[:300],
+                    orig_clean[:3000],
+                    final_clean[:3000],
+                    diff_summary_txt,
+                    learned_rule_txt,
+                    example_id,
+                    rule_id,
+                    now,
+                ),
+            )
+            fb_id = int(cur.lastrowid or 0)
+
+        return {
+            "feedback_id": fb_id,
+            "diff_summary": diff_summary_txt,
+            "learned_rule": learned_rule_txt,
+            "rule_id": rule_id,
+            "example_id": example_id,
+            "example_label": ex_label,
+        }
+
+    def _resolve_style_account_row(
+        self,
+        owner_user_id: str,
+        *,
+        account_id: Optional[str] = None,
+        account_query: Optional[str] = None,
+        require_manage: bool = True,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        if account_id:
+            return self._get_account_row(str(account_id), owner_user_id, require_manage=require_manage, is_admin=is_admin)
+        accounts = self.list_accounts(owner_user_id)
+        if not accounts:
+            raise LookupError("Bağlı bir e-posta hesabı bulunamadı.")
+        q_clean = normalize_turkish(str(account_query or "").strip().lower())
+        if q_clean:
+            for acc in accounts:
+                addr = normalize_turkish(str(acc.get("email_address") or "").lower())
+                disp = normalize_turkish(str(acc.get("display_name") or "").lower())
+                if (
+                    q_clean == addr
+                    or q_clean in addr
+                    or (addr and addr in q_clean)
+                    or (disp and (q_clean in disp or (len(disp) >= 4 and disp in q_clean)))
+                ):
+                    return self._get_account_row(str(acc["id"]), owner_user_id, require_manage=require_manage, is_admin=is_admin)
+        if len(accounts) == 1:
+            return self._get_account_row(str(accounts[0]["id"]), owner_user_id, require_manage=require_manage, is_admin=is_admin)
+        available = ", ".join(str(a.get("email_address") or a["id"]) for a in accounts)
+        raise ValueError(f"Birden fazla e-posta hesabı bulundu ({available}). Lütfen hangi hesap için işlem yapılacağını belirtin.")
+
+    @staticmethod
+    def _parse_style_instruction_deterministic(
+        instruction: str,
+        current: dict[str, Any],
+    ) -> dict[str, Any]:
+        raw = str(instruction or "").strip()
+        norm = normalize_turkish(raw.lower())
+        profile_updates: dict[str, Any] = {}
+        rules_ops: list[dict[str, Any]] = []
+        examples_ops: list[dict[str, Any]] = []
+        notes: list[str] = []
+
+        # 1. Örnek silme / temizleme komutları
+        if any(k in norm for k in ("ornek", "orneg", "example")):
+            if any(k in norm for k in ("hepsini sil", "tumunu sil", "temizle", "tum ornekleri sil", "butun ornekleri sil")) and any(k in norm for k in ("sil", "temizle", "kaldir")):
+                examples_ops.append({"op": "clear_all"})
+                notes.append("Tüm altın örnekler temizlendi.")
+            elif any(k in norm for k in ("sil", "kaldir", "cikar")):
+                m_idx = re.search(r"(?:^|\b)(\d+)\s*\.?\s*(?:inci|uncu|nci|ncu)?\s*orne[kg]|\bornek\s*(\d+)\b", norm)
+                if m_idx:
+                    idx_num = int(m_idx.group(1) or m_idx.group(2))
+                    examples_ops.append({"op": "delete", "index": idx_num})
+                    notes.append(f"{idx_num}. altın örnek silindi.")
+                elif "son" in norm and current.get("pinned_example_items"):
+                    examples_ops.append({"op": "delete", "index": 1})
+                    notes.append("En son eklenen altın örnek silindi.")
+                else:
+                    # Anahtar kelime eşleşmesi dene
+                    quoted = re.findall(r"['\"]([^'\"]{3,80})['\"]", raw)
+                    matched_ids: list[str] = []
+                    for it in current.get("pinned_example_items") or []:
+                        hay = normalize_turkish((str(it.get("label") or "") + " " + str(it.get("text") or "")).lower())
+                        if quoted and any(normalize_turkish(q.lower()) in hay for q in quoted):
+                            matched_ids.append(str(it["id"]))
+                    if matched_ids:
+                        for mid in matched_ids:
+                            examples_ops.append({"op": "delete", "id": mid})
+                        notes.append(f"Eşleşen {len(matched_ids)} altın örnek silindi.")
+                    elif len(current.get("pinned_example_items") or []) == 1:
+                        examples_ops.append({"op": "delete", "index": 1})
+                        notes.append("Mevcut altın örnek silindi.")
+            elif any(k in norm for k in ("degistir", "guncelle", "duzenle", "kisalt", "yap")):
+                m_rep = re.search(r"(\d+)\s*\.?\s*(?:inci|uncu|nci|ncu)?\s*(?:örne[ğg]i|ornegi|örnek|ornek)\s+(.+?)\s+(?:olarak\s+)?(?:de[ğg]i[şs]tir|g[üu]ncelle|yap)$", raw, flags=re.IGNORECASE | re.DOTALL)
+                if m_rep:
+                    idx_num = int(m_rep.group(1))
+                    new_txt = m_rep.group(2).strip().strip("'\"")
+                    examples_ops.append({"op": "update", "index": idx_num, "text": new_txt})
+                    notes.append(f"{idx_num}. altın örnek güncellendi.")
+            elif ":" in raw and any(k in norm for k in ("ornek ekle", "yeni ornek")):
+                _, body_part = raw.split(":", 1)
+                if body_part.strip():
+                    examples_ops.append({"op": "add", "text": body_part.strip()})
+                    notes.append("Yeni altın örnek eklendi.")
+
+        # 2. Öğrenilen kural silme / ekleme / güncelleme
+        if any(k in norm for k in ("kural", "tercih", "ogrenilen")):
+            if any(k in norm for k in ("hepsini sil", "tumunu sil", "tum kurallari sil", "temizle")) and any(k in norm for k in ("sil", "temizle", "kaldir")):
+                rules_ops.append({"op": "clear_all"})
+                notes.append("Tüm öğrenilen kurallar silindi.")
+            elif any(k in norm for k in ("sil", "kaldir", "cikar")):
+                m_ridx = re.search(r"(?:^|\b)(\d+)\s*\.?\s*(?:inci|uncu)?\s*kural|\bkural\s*(\d+)\b", norm)
+                if m_ridx:
+                    idx_num = int(m_ridx.group(1) or m_ridx.group(2))
+                    rules_ops.append({"op": "delete", "index": idx_num})
+                    notes.append(f"{idx_num}. öğrenilen kural silindi.")
+                elif "son" in norm and current.get("learned_rules"):
+                    rules_ops.append({"op": "delete", "index": 1})
+                    notes.append("En son öğrenilen kural silindi.")
+                else:
+                    quoted = re.findall(r"['\"]([^'\"]{2,80})['\"]", raw)
+                    matched_rids = [
+                        str(r["id"])
+                        for r in (current.get("learned_rules") or [])
+                        if quoted and any(normalize_turkish(q.lower()) in normalize_turkish(r["rule"].lower()) for q in quoted)
+                    ]
+                    if matched_rids:
+                        for rid in matched_rids:
+                            rules_ops.append({"op": "delete", "id": rid})
+                        notes.append(f"{len(matched_rids)} öğrenilen kural silindi.")
+            elif ":" in raw and any(k in norm for k in ("kural ekle", "kural olarak ekle", "yeni kural")):
+                _, rule_part = raw.split(":", 1)
+                if rule_part.strip():
+                    rules_ops.append({"op": "add", "rule": rule_part.strip()})
+                    notes.append("Yeni kural eklendi.")
+
+        # 3. Resmiyet, uzunluk, hitap, kapanış ve genel direktifler
+        if "yari resmi" in norm or "yari-resmi" in norm:
+            profile_updates["formality_level"] = "yarı-resmi"
+            notes.append("Resmiyet düzeyi yarı-resmi yapıldı.")
+        elif "samimi" in norm:
+            profile_updates["formality_level"] = "samimi"
+            notes.append("Resmiyet düzeyi samimi yapıldı.")
+        elif "resmi" in norm and ("yap" in norm or "olsun" in norm or "daha resmi" in norm):
+            profile_updates["formality_level"] = "resmi"
+            notes.append("Resmiyet düzeyi resmi yapıldı.")
+
+        if any(k in norm for k in ("daha kisa", "kisa ve net", "ozlu yaz", "kisa yaz")):
+            profile_updates["length_preference"] = "kısa_net"
+            notes.append("Yanıt uzunluğu kısa ve net olarak ayarlandı.")
+        elif any(k in norm for k in ("detayli yaz", "ayrintili yaz", "kapsamli yaz")):
+            profile_updates["length_preference"] = "detaylı"
+            notes.append("Yanıt uzunluğu detaylı olarak ayarlandı.")
+
+        m_greet = re.search(r"hitab[ıi](?:n[ıi])?\s+['\"]?([^'\"]+?)\s+(?:yap|olsun|olarak\s+ayarla)", raw, flags=re.IGNORECASE)
+        if m_greet:
+            profile_updates["greeting_style"] = m_greet.group(1).strip()[:160]
+            notes.append(f"Hitap şablonu '{profile_updates['greeting_style']}' olarak güncellendi.")
+
+        m_close = re.search(r"kapan[ıi][şs][ıi](?:n[ıi])?\s+['\"]?([^'\"]+?)\s+(?:yap|olsun|olarak\s+ayarla)", raw, flags=re.IGNORECASE)
+        if m_close:
+            profile_updates["closing_style"] = m_close.group(1).strip()[:160]
+            notes.append(f"Kapanış kalıbı '{profile_updates['closing_style']}' olarak güncellendi.")
+
+        if (
+            not profile_updates
+            and not rules_ops
+            and not examples_ops
+            and any(k in norm for k in ("bundan sonra", "mutlaka", "ekle", "belirt", "unutma", "kullanma", "yaz"))
+        ):
+            rules_ops.append({"op": "add", "rule": raw[:480]})
+            notes.append("Talimat öğrenilen kurallara eklendi.")
+
+        return {
+            "summary": " ".join(notes) if notes else "Yazım karakteri profili güncellendi.",
+            "profile_updates": profile_updates,
+            "rules_ops": rules_ops,
+            "examples_ops": examples_ops,
+        }
+
+    def _apply_style_operations(
+        self,
+        *,
+        acc: dict[str, Any],
+        current: dict[str, Any],
+        plan: dict[str, Any],
+    ) -> tuple[dict[str, Any], list[str]]:
+        prof_upd = plan.get("profile_updates") if isinstance(plan.get("profile_updates"), dict) else {}
+        greeting = str(prof_upd["greeting_style"]).strip()[:160] if prof_upd.get("greeting_style") is not None else current["greeting_style"]
+        closing = str(prof_upd["closing_style"]).strip()[:160] if prof_upd.get("closing_style") is not None else current["closing_style"]
+        signature = str(prof_upd["signature_block"]).strip()[:600] if prof_upd.get("signature_block") is not None else current["signature_block"]
+        formality = self._normalize_formality_level(prof_upd["formality_level"]) if prof_upd.get("formality_level") is not None else current["formality_level"]
+        length_pref = self._normalize_length_pref(prof_upd["length_preference"]) if prof_upd.get("length_preference") is not None else current["length_preference"]
+        tone_notes = str(prof_upd["tone_notes"]).strip()[:1000] if prof_upd.get("tone_notes") is not None else current["tone_notes"]
+        custom_rules = str(prof_upd["custom_rules"]).strip()[:2000] if prof_upd.get("custom_rules") is not None else current["custom_rules"]
+
+        rules = [dict(r) for r in current["learned_rules"]]
+        items = [dict(it) for it in current["pinned_example_items"]]
+        changes: list[str] = []
+        now = _now_iso()
+
+        for k in ("greeting_style", "closing_style", "signature_block", "formality_level", "length_preference", "tone_notes", "custom_rules"):
+            if prof_upd.get(k) is not None:
+                changes.append(f"{k} güncellendi")
+
+        for rop in (plan.get("rules_ops") or []):
+            if not isinstance(rop, dict):
+                continue
+            op = str(rop.get("op") or "").strip().lower()
+            if op == "clear_all":
+                rules = []
+                changes.append("tüm öğrenilen kurallar silindi")
+            elif op == "delete":
+                rid = str(rop.get("id") or "").strip()
+                idx_val = rop.get("index")
+                if rid:
+                    before = len(rules)
+                    rules = [r for r in rules if r["id"] != rid]
+                    if len(rules) < before:
+                        changes.append(f"kural silindi ({rid})")
+                elif isinstance(idx_val, int) and 1 <= idx_val <= len(rules):
+                    removed = rules.pop(idx_val - 1)
+                    changes.append(f"{idx_val}. kural silindi ({removed['id']})")
+            elif op == "update":
+                rid = str(rop.get("id") or "").strip()
+                idx_val = rop.get("index")
+                new_rule = " ".join(str(rop.get("rule") or rop.get("text") or "").split()).strip()[:500]
+                if not new_rule:
+                    continue
+                target_idx = next((i for i, r in enumerate(rules) if r["id"] == rid), -1) if rid else (
+                    idx_val - 1 if isinstance(idx_val, int) and 1 <= idx_val <= len(rules) else -1
+                )
+                if target_idx >= 0:
+                    rules[target_idx]["rule"] = new_rule
+                    rules[target_idx]["source"] = "ai_instruct"
+                    changes.append(f"kural güncellendi ({rules[target_idx]['id']})")
+            elif op == "add":
+                new_rule = " ".join(str(rop.get("rule") or rop.get("text") or "").split()).strip()[:500]
+                if len(new_rule) >= 3:
+                    norm = normalize_turkish(new_rule.lower())
+                    rules = [r for r in rules if normalize_turkish(r["rule"].lower()) != norm]
+                    rules.insert(
+                        0,
+                        {
+                            "id": f"rule_{uuid.uuid4().hex[:10]}",
+                            "rule": new_rule,
+                            "source": "ai_instruct",
+                            "reason": "Yapay zeka talimatıyla eklendi.",
+                            "draft_id": "",
+                            "created_at": now,
+                        },
+                    )
+                    rules = rules[:15]
+                    changes.append("yeni kural eklendi")
+
+        for eop in (plan.get("examples_ops") or []):
+            if not isinstance(eop, dict):
+                continue
+            op = str(eop.get("op") or "").strip().lower()
+            if op == "clear_all":
+                items = []
+                changes.append("tüm altın örnekler temizlendi")
+            elif op == "delete":
+                eid = str(eop.get("id") or "").strip()
+                idx_val = eop.get("index")
+                if eid:
+                    before = len(items)
+                    items = [it for it in items if it["id"] != eid]
+                    if len(items) < before:
+                        changes.append(f"altın örnek silindi ({eid})")
+                elif isinstance(idx_val, int) and 1 <= idx_val <= len(items):
+                    removed = items.pop(idx_val - 1)
+                    changes.append(f"{idx_val}. altın örnek silindi ({removed['id']})")
+            elif op == "update":
+                eid = str(eop.get("id") or "").strip()
+                idx_val = eop.get("index")
+                new_txt = str(eop.get("text") or "").strip()[:1200]
+                new_lbl = str(eop.get("label") or "").strip()[:160] if eop.get("label") is not None else None
+                target_idx = next((i for i, it in enumerate(items) if it["id"] == eid), -1) if eid else (
+                    idx_val - 1 if isinstance(idx_val, int) and 1 <= idx_val <= len(items) else -1
+                )
+                if target_idx >= 0:
+                    if new_txt:
+                        items[target_idx]["text"] = new_txt
+                    if new_lbl is not None:
+                        items[target_idx]["label"] = new_lbl
+                    items[target_idx]["source"] = "ai_instruct"
+                    changes.append(f"altın örnek güncellendi ({items[target_idx]['id']})")
+            elif op == "add":
+                new_txt = str(eop.get("text") or "").strip()[:1200]
+                if len(new_txt) >= 3:
+                    new_lbl = str(eop.get("label") or "").strip()[:160]
+                    items = [it for it in items if it["text"] != new_txt]
+                    items.insert(
+                        0,
+                        {
+                            "id": f"ex_{uuid.uuid4().hex[:10]}",
+                            "label": new_lbl,
+                            "text": new_txt,
+                            "source": "ai_instruct",
+                            "draft_id": "",
+                            "created_at": now,
+                        },
+                    )
+                    items = items[:8]
+                    changes.append("yeni altın örnek eklendi")
+
+        updated_profile = self._persist_style_profile_state(
+            acc=acc,
+            current=current,
+            greeting=greeting,
+            closing=closing,
+            signature=signature,
+            formality=formality,
+            length_pref=length_pref,
+            tone_notes=tone_notes,
+            custom_rules=custom_rules,
+            learned_rules=rules,
+            example_items=items,
+            manual_override=True,
+            tx_name="mail_style_instruct",
+        )
+        return updated_profile, changes
+
+    def instruct_account_style_profile(
+        self,
+        account_id: Optional[str],
+        owner_user_id: str,
+        instruction: str,
+        *,
+        account_query: Optional[str] = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        clean_inst = str(instruction or "").strip()
+        if len(clean_inst) < 2:
+            raise ValueError("Yapay zekaya verilecek talimat boş olamaz.")
+
+        acc = self._resolve_style_account_row(
+            owner_user_id,
+            account_id=account_id,
+            account_query=account_query,
+            require_manage=True,
+            is_admin=is_admin,
+        )
+        current = self._read_account_style_profile_row(str(acc["id"]), fallback_row=acc)
+
+        plan: Optional[dict[str, Any]] = None
+        provider = getattr(self.engine, "provider", None)
+        cloud_ready = False
+        if provider:
+            try:
+                cloud_ready = bool((provider.cloud_readiness() or {}).get("ready"))
+            except Exception:
+                cloud_ready = False
+
+        if cloud_ready and provider is not None:
+            numbered_rules = [
+                f"[Kural #{i} | id={r['id']} | kaynak={r.get('source', '')}] {r['rule']}"
+                for i, r in enumerate(current["learned_rules"], start=1)
+            ]
+            numbered_examples = [
+                f"[Örnek #{i} | id={ex['id']} | etiket={ex.get('label', '') or '-'} | kaynak={ex.get('source', '')}]\n{ex['text'][:600]}"
+                for i, ex in enumerate(current["pinned_example_items"], start=1)
+            ]
+            prompt = (
+                "Sen e-posta yazım karakteri, öğrenilen kurallar ve altın örnekler yöneticisisin.\n"
+                "Kullanıcının doğal dildeki talimatına göre hesabın profilinde, kurallarında veya altın örneklerinde gereken değişiklikleri planla.\n"
+                "Mevcut alanlara dokunmak gerekmiyorsa `profile_updates` içinde sadece değişecek alanları ver.\n"
+                "SADECE geçerli tek bir JSON nesnesi döndür:\n"
+                "{\n"
+                '  "summary": "Yapılan işlemlerin kısa Türkçe özeti",\n'
+                '  "profile_updates": {"greeting_style": "...", "closing_style": "...", "signature_block": "...", "formality_level": "resmi|yarı-resmi|samimi", "length_preference": "kısa_net|orta|detaylı", "tone_notes": "...", "custom_rules": "..."},\n'
+                '  "rules_ops": [{"op": "add|update|delete|clear_all", "id": "opsiyonel", "index": 1, "rule": "yeni kural metni"}],\n'
+                '  "examples_ops": [{"op": "add|update|delete|clear_all", "id": "opsiyonel", "index": 1, "label": "kısa başlık", "text": "tam örnek metni"}]\n'
+                "}\n\n"
+                f"Hesap: {acc.get('display_name') or ''} <{acc.get('email_address')}>\n"
+                f"Mevcut Profil: greeting={current['greeting_style']!r}, closing={current['closing_style']!r}, "
+                f"formality={current['formality_level']!r}, length={current['length_preference']!r}, "
+                f"tone_notes={current['tone_notes']!r}, custom_rules={current['custom_rules']!r}\n\n"
+                "=== ÖĞRENİLEN KURALLAR ===\n"
+                + ("\n".join(numbered_rules) if numbered_rules else "(Kayıtlı öğrenilen kural yok)")
+                + "\n\n=== ALTIN ÖRNEKLER ===\n"
+                + ("\n---\n".join(numbered_examples) if numbered_examples else "(Kayıtlı altın örnek yok)")
+                + f"\n\n=== KULLANICI TALİMATI ===\n{clean_inst}"
+            )
+            try:
+                raw = provider.call_gemini_api(prompt)
+                parsed = ProviderModel._extract_json_object(raw) if raw else None
+                if isinstance(parsed, dict):
+                    plan = parsed
+            except Exception:
+                plan = None
+
+        if plan is None:
+            plan = self._parse_style_instruction_deterministic(clean_inst, current)
+
+        updated_profile, changes = self._apply_style_operations(acc=acc, current=current, plan=plan)
+        summary = str(plan.get("summary") or "").strip() or (
+            ", ".join(changes) if changes else "Yazım karakteri profili gözden geçirildi."
+        )
+        return {
+            "account_id": str(acc["id"]),
+            "email_address": str(acc.get("email_address") or ""),
+            "summary": summary,
+            "changes": changes,
+            "profile": updated_profile,
+        }
+
+    def _synthesize_style_with_llm(
+        self,
+        *,
+        account: dict[str, Any],
+        sent_digests: list[str],
+        deterministic: dict[str, Any],
+    ) -> Optional[dict[str, Any]]:
+        if not sent_digests:
+            return None
+        provider = getattr(self.engine, "provider", None)
+        if not provider:
+            return None
+        try:
+            cloud_ready = bool((provider.cloud_readiness() or {}).get("ready"))
+        except Exception:
+            cloud_ready = False
+        if not cloud_ready:
+            return None
+
+        acct_label = f"{account.get('display_name') or ''} <{account.get('email_address') or ''}>".strip()
+        prompt = (
+            "Sen kurumsal e-posta üslup analistisin. Aşağıda aynı hesabın geçmişte gönderdiği örnek e-postalar verilmiştir.\n"
+            "Hesap sahibinin yazım karakterini analiz edip SADECE tek bir geçerli JSON nesnesi döndür:\n"
+            '{"greeting_style": "Tipik hitap şablonu (ör. Merhaba [Ad] Bey/Hanım)", '
+            '"closing_style": "Tipik kapanış (ör. İyi çalışmalar dileriz)", '
+            '"formality_level": "resmi|yarı-resmi|samimi", '
+            '"length_preference": "kısa_net|orta|detaylı", '
+            '"tone_notes": "Maddeleme, üslup, netlik ve sektörel yazım alışkanlıkları (1-2 cümle Türkçe)", '
+            '"analysis_summary": "Hesap karakterinin kısa Türkçe özeti (2 cümle)"}\n\n'
+            f"Hesap: {acct_label}\n"
+            f"İstatistik ön özeti: {deterministic['analysis_summary']}\n\n"
+            "=== GÖNDERİLMİŞ E-POSTA ÖRNEKLERİ ===\n"
+            + "\n---\n".join(sent_digests[:8])
+        )
+        try:
+            raw = provider.call_gemini_api(prompt)
+        except Exception:
+            return None
+        parsed = ProviderModel._extract_json_object(raw) if raw else None
+        if not isinstance(parsed, dict):
+            return None
+        return {
+            "greeting_style": str(parsed.get("greeting_style") or "").strip()[:160],
+            "closing_style": str(parsed.get("closing_style") or "").strip()[:160],
+            "formality_level": self._normalize_formality_level(parsed.get("formality_level") or deterministic["formality_level"]),
+            "length_preference": self._normalize_length_pref(parsed.get("length_preference") or deterministic["length_preference"]),
+            "tone_notes": str(parsed.get("tone_notes") or "").strip()[:1000],
+            "analysis_summary": str(parsed.get("analysis_summary") or "").strip()[:1000],
+        }
+
+    def analyze_account_style_profile(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        use_llm: bool = True,
+        preserve_manual: bool = False,
+        limit: int = 80,
+        require_manage: bool = False,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        acc = self._get_account_row(
+            account_id,
+            owner_user_id,
+            require_manage=require_manage,
+            is_admin=is_admin,
+        )
+        is_shared = self._is_row_shared(acc)
+        existing = self._read_account_style_profile_row(account_id, fallback_row=acc)
+
+        sent_rows = self.catalog._conn.execute(
+            """
+            SELECT id, subject, recipient_emails_json, body_text, sent_at, sent_at_ts
+            FROM email_messages
+            WHERE account_id = ? AND folder_role = 'sent' AND LENGTH(TRIM(body_text)) >= 10
+            ORDER BY sent_at_ts DESC
+            LIMIT ?
+            """,
+            (str(account_id), max(10, min(int(limit), 200))),
+        ).fetchall()
+
+        now = _now_iso()
+        if not sent_rows:
+            if not existing["has_profile"]:
+                with self.catalog.atomic("mail_style_empty_init"):
+                    self.catalog._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO email_account_profiles (
+                            account_id, owner_user_id, greeting_style, closing_style, signature_block,
+                            formality_level, length_preference, tone_notes, characteristic_phrases_json,
+                            custom_rules, learned_rules_json, pinned_examples_json, analysis_summary,
+                            analyzed_sent_count, auto_analyzed_at, manual_override, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'orta', '', '[]', ?, '[]', '[]', ?, 0, ?, 0, ?)
+                        """,
+                        (
+                            str(account_id),
+                            str(acc["owner_user_id"]),
+                            "Sayın İlgililer" if is_shared else "Merhaba [Ad] Bey/Hanım",
+                            "İyi çalışmalar dileriz" if is_shared else "İyi çalışmalar dilerim",
+                            existing["signature_block"],
+                            "resmi" if is_shared else "yarı-resmi",
+                            existing["custom_rules"],
+                            "Henüz gönderilmiş e-posta bulunamadığı için varsayılan kurumsal üslup ayarlandı.",
+                            now,
+                            now,
+                        ),
+                    )
+            return self._read_account_style_profile_row(account_id, fallback_row=acc)
+
+        greetings: list[str] = []
+        closings: list[str] = []
+        signatures: list[str] = []
+        word_counts: list[int] = []
+        formality_counts = {"resmi": 0, "yarı-resmi": 0, "samimi": 0}
+        bullet_hits = 0
+        recip_updates: dict[str, dict[str, Any]] = {}
+        digests: list[str] = []
+
+        # Alıcı başına en güncel hitap için kronolojik sırada veya tersine işlem
+        for r in sent_rows:
+            d = dict(r)
+            clean_body = self._strip_quoted_reply(str(d.get("body_text") or ""))
+            if not clean_body:
+                continue
+            words = re.findall(r"\S+", clean_body)
+            word_counts.append(len(words))
+            if re.search(r"(?:^|\n)\s*(?:[-*•]|\d+[.)])\s+", clean_body):
+                bullet_hits += 1
+
+            g_line, g_form = self._extract_greeting_from_sent(clean_body)
+            if g_line:
+                greetings.append(g_line)
+                if g_form in formality_counts:
+                    formality_counts[g_form] += 1
+            c_line, sig_txt = self._extract_closing_and_signature(clean_body)
+            if c_line:
+                closings.append(c_line)
+                if re.search(r"sayg[ıi]lar[ıi]m|bilgilerinize\s+sunar", normalize_turkish(c_line.lower())):
+                    formality_counts["resmi"] += 1
+                elif re.search(r"kolay\s+gelsin|selamlar|sevgiler", normalize_turkish(c_line.lower())):
+                    formality_counts["samimi"] += 1
+                else:
+                    formality_counts["yarı-resmi"] += 1
+            if sig_txt:
+                signatures.append(sig_txt)
+
+            try:
+                recips = _normalize_email_list(json.loads(d.get("recipient_emails_json") or "[]"))
+            except Exception:
+                recips = []
+            for rec in recips:
+                entry = recip_updates.get(rec)
+                if entry is None:
+                    recip_updates[rec] = {
+                        "last_greeting": g_line,
+                        "formality_hint": g_form or ("resmi" if is_shared else "yarı-resmi"),
+                        "sent_count": 1,
+                        "last_sent_at": str(d.get("sent_at") or now),
+                    }
+                else:
+                    entry["sent_count"] += 1
+                    if not entry["last_greeting"] and g_line:
+                        entry["last_greeting"] = g_line
+                        if g_form:
+                            entry["formality_hint"] = g_form
+
+            if len(digests) < 8:
+                digests.append(f"Konu: {d.get('subject')}\n{clean_body[:420]}")
+
+        greeting_pat = self._classify_greeting_pattern(greetings, is_shared=is_shared)
+        closing_counts: dict[str, int] = {}
+        for c in closings:
+            closing_counts[c] = closing_counts.get(c, 0) + 1
+        top_closing = max(closing_counts.items(), key=lambda kv: kv[1])[0] if closing_counts else (
+            "İyi çalışmalar dileriz" if is_shared else "İyi çalışmalar dilerim"
+        )
+        sig_counts: dict[str, int] = {}
+        for s in signatures:
+            sig_counts[s] = sig_counts.get(s, 0) + 1
+        top_sig = max(sig_counts.items(), key=lambda kv: kv[1])[0] if sig_counts else existing["signature_block"]
+
+        avg_words = int(round(sum(word_counts) / max(1, len(word_counts))))
+        if avg_words <= 55:
+            length_pref = "kısa_net"
+            len_desc = "kısa ve net"
+        elif avg_words <= 135:
+            length_pref = "orta"
+            len_desc = "orta uzunlukta ve dengeli"
+        else:
+            length_pref = "detaylı"
+            len_desc = "detaylı ve açıklayıcı"
+
+        if sum(formality_counts.values()) == 0:
+            formality = "resmi" if is_shared else "yarı-resmi"
+        else:
+            formality = max(formality_counts.items(), key=lambda kv: kv[1])[0]
+
+        phrases: list[str] = []
+        for c_item, _ in sorted(closing_counts.items(), key=lambda kv: kv[1], reverse=True)[:3]:
+            if c_item not in phrases:
+                phrases.append(c_item)
+        g_counts: dict[str, int] = {}
+        for g in greetings:
+            g_counts[g] = g_counts.get(g, 0) + 1
+        for g_item, _ in sorted(g_counts.items(), key=lambda kv: kv[1], reverse=True)[:3]:
+            if g_item not in phrases:
+                phrases.append(g_item)
+
+        bullet_ratio = bullet_hits / max(1, len(sent_rows))
+        tone_parts: list[str] = []
+        if bullet_ratio >= 0.3:
+            tone_parts.append("Önemli noktaları sıkça maddeler halinde düzenler")
+        else:
+            tone_parts.append("Doğrudan akıcı paragraflarla yanıt verir")
+        if avg_words <= 55:
+            tone_parts.append("gereksiz uzatma yapmadan sonuca odaklanır")
+        elif avg_words > 135:
+            tone_parts.append("kapsamlı teknik/operasyonel açıklama sunar")
+        tone_notes = "; ".join(tone_parts) + "."
+
+        summary_txt = (
+            f"{len(sent_rows)} gönderilmiş e-posta incelendi: Ortalama {avg_words} kelime ile {len_desc} bir üslup ({formality}), "
+            f"çoğunlukla '{greeting_pat}' hitabı ve '{top_closing}' kapanışı kullanılıyor."
+        )
+
+        det_data = {
+            "greeting_style": greeting_pat,
+            "closing_style": top_closing,
+            "signature_block": top_sig,
+            "formality_level": formality,
+            "length_preference": length_pref,
+            "tone_notes": tone_notes,
+            "analysis_summary": summary_txt,
+        }
+
+        if use_llm and not (preserve_manual and existing["manual_override"]):
+            llm_ref = self._synthesize_style_with_llm(account=acc, sent_digests=digests, deterministic=det_data)
+            if llm_ref:
+                for k in ("greeting_style", "closing_style", "formality_level", "length_preference", "tone_notes", "analysis_summary"):
+                    if llm_ref.get(k):
+                        det_data[k] = llm_ref[k]
+
+        keep_manual = bool(preserve_manual and existing["manual_override"])
+        eff_greeting = existing["greeting_style"] if keep_manual and existing["greeting_style"] else det_data["greeting_style"]
+        eff_closing = existing["closing_style"] if keep_manual and existing["closing_style"] else det_data["closing_style"]
+        eff_sig = existing["signature_block"] if keep_manual and existing["signature_block"] else det_data["signature_block"]
+        eff_form = existing["formality_level"] if keep_manual else det_data["formality_level"]
+        eff_len = existing["length_preference"] if keep_manual else det_data["length_preference"]
+        eff_tone = existing["tone_notes"] if keep_manual and existing["tone_notes"] else det_data["tone_notes"]
+
+        with self.catalog.atomic("mail_style_analyze"):
+            self.catalog._conn.execute(
+                """
+                INSERT INTO email_account_profiles (
+                    account_id, owner_user_id, greeting_style, closing_style, signature_block,
+                    formality_level, length_preference, tone_notes, characteristic_phrases_json,
+                    custom_rules, learned_rules_json, pinned_examples_json, analysis_summary,
+                    analyzed_sent_count, auto_analyzed_at, manual_override, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    greeting_style = excluded.greeting_style,
+                    closing_style = excluded.closing_style,
+                    signature_block = excluded.signature_block,
+                    formality_level = excluded.formality_level,
+                    length_preference = excluded.length_preference,
+                    tone_notes = excluded.tone_notes,
+                    characteristic_phrases_json = excluded.characteristic_phrases_json,
+                    analysis_summary = excluded.analysis_summary,
+                    analyzed_sent_count = excluded.analyzed_sent_count,
+                    auto_analyzed_at = excluded.auto_analyzed_at,
+                    manual_override = excluded.manual_override,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(account_id),
+                    str(acc["owner_user_id"]),
+                    eff_greeting,
+                    eff_closing,
+                    eff_sig,
+                    eff_form,
+                    eff_len,
+                    eff_tone,
+                    json.dumps(phrases[:8], ensure_ascii=False),
+                    existing["custom_rules"],
+                    json.dumps(existing["learned_rules"], ensure_ascii=False),
+                    json.dumps(existing["pinned_example_items"], ensure_ascii=False),
+                    det_data["analysis_summary"],
+                    len(sent_rows),
+                    now,
+                    1 if keep_manual else 0,
+                    now,
+                ),
+            )
+            for rec_email, r_info in recip_updates.items():
+                name_row = self.catalog._conn.execute(
+                    """
+                    SELECT sender_name FROM email_messages
+                    WHERE account_id = ? AND folder_role = 'inbox' AND sender_email = ? AND sender_name != ''
+                    ORDER BY sent_at_ts DESC LIMIT 1
+                    """,
+                    (str(account_id), rec_email),
+                ).fetchone()
+                rec_name = str(name_row["sender_name"] or "").strip() if name_row else ""
+                self.catalog._conn.execute(
+                    """
+                    INSERT INTO email_recipient_styles (
+                        account_id, recipient_email, recipient_name, last_greeting,
+                        formality_hint, sent_count, last_sent_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(account_id, recipient_email) DO UPDATE SET
+                        recipient_name = CASE WHEN excluded.recipient_name != '' THEN excluded.recipient_name ELSE email_recipient_styles.recipient_name END,
+                        last_greeting = CASE WHEN excluded.last_greeting != '' THEN excluded.last_greeting ELSE email_recipient_styles.last_greeting END,
+                        formality_hint = CASE WHEN excluded.formality_hint != '' THEN excluded.formality_hint ELSE email_recipient_styles.formality_hint END,
+                        sent_count = excluded.sent_count,
+                        last_sent_at = excluded.last_sent_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        str(account_id),
+                        rec_email,
+                        rec_name,
+                        r_info["last_greeting"],
+                        r_info["formality_hint"],
+                        int(r_info["sent_count"]),
+                        r_info["last_sent_at"],
+                        now,
+                    ),
+                )
+        return self._read_account_style_profile_row(account_id, fallback_row=acc)
+
+

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -97,7 +98,14 @@ class MainViewModel:
 
     def start_archive_automation(self, *, run_startup_reconcile: bool = True) -> dict[str, Any]:
         """Otomatik dosya izleyici ve tek ağır alım işçisini başlatır."""
-        return self.archive_ops_vm.start_automation(run_startup_reconcile=run_startup_reconcile)
+        res = self.archive_ops_vm.start_automation(run_startup_reconcile=run_startup_reconcile)
+        if not self._closed and not os.getenv("PYTEST_CURRENT_TEST"):
+            try:
+                if getattr(self, "mail_vm", None) is not None:
+                    self.mail_vm.start_worker()
+            except Exception:
+                pass
+        return res
 
     def reload_runtime_profile(
         self,
@@ -151,6 +159,15 @@ class MainViewModel:
                 pass
         if was_watching:
             self.archive_ops_vm.start_automation(run_startup_reconcile=True)
+        if (
+            not self._closed
+            and not os.getenv("PYTEST_CURRENT_TEST")
+            and str(getattr(self.engine.catalog, "db_path", ":memory:")) != ":memory:"
+        ):
+            try:
+                self.mail_vm.start_worker()
+            except Exception:
+                pass
         return self.get_system_status()
 
     def get_hardware_and_compute(self, *, refresh: bool = False) -> dict[str, Any]:

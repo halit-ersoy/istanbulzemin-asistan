@@ -305,6 +305,169 @@ class MailViewModel:
     def reject_draft(self, draft_id: str, owner_user_id: str) -> dict[str, Any]:
         return self.service.reject_and_delete_draft(draft_id, owner_user_id)
 
+    def list_tenders(
+        self,
+        owner_user_id: str,
+        *,
+        status: str = "active",
+        account_id: Optional[str] = None,
+        rescan: bool = False,
+        auto_scan: bool = True,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        return self.service.list_tender_radar(
+            owner_user_id,
+            status=status,
+            account_id=account_id,
+            rescan=rescan,
+            auto_scan=auto_scan,
+            limit=limit,
+        )
+
+    def scan_tenders(
+        self,
+        owner_user_id: str,
+        *,
+        account_id: Optional[str] = None,
+        force: bool = True,
+        limit: int = 400,
+    ) -> dict[str, Any]:
+        with self._op_lock:
+            return self.service.scan_messages_for_tenders(
+                owner_user_id=owner_user_id,
+                account_id=account_id,
+                force=force,
+                limit=limit,
+            )
+
+    def update_tender(
+        self,
+        tender_id: int,
+        owner_user_id: str,
+        *,
+        manual_status: Optional[str] = None,
+        deadline_at: Optional[str] = None,
+        clear_deadline: bool = False,
+        project_name: Optional[str] = None,
+        company_name: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> dict[str, Any]:
+        return self.service.update_tender_entry(
+            tender_id,
+            owner_user_id,
+            manual_status=manual_status,
+            deadline_at=deadline_at,
+            clear_deadline=clear_deadline,
+            project_name=project_name,
+            company_name=company_name,
+            notes=notes,
+        )
+
+    def get_style_profile(self, account_id: str, owner_user_id: str) -> dict[str, Any]:
+        return self.service.get_account_style_profile(account_id, owner_user_id)
+
+    def update_style_profile(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        payload: dict[str, Any],
+        *,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.update_account_style_profile(
+            account_id,
+            owner_user_id,
+            payload,
+            is_admin=is_admin,
+        )
+
+    def analyze_style_profile(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        use_llm: bool = True,
+        limit: int = 80,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.analyze_account_style_profile(
+            account_id,
+            owner_user_id,
+            use_llm=use_llm,
+            preserve_manual=False,
+            limit=limit,
+            require_manage=True,
+            is_admin=is_admin,
+        )
+
+    def instruct_style_profile(
+        self,
+        account_id: Optional[str],
+        owner_user_id: str,
+        instruction: str,
+        *,
+        account_query: Optional[str] = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.instruct_account_style_profile(
+            account_id,
+            owner_user_id,
+            instruction,
+            account_query=account_query,
+            is_admin=is_admin,
+        )
+
+    def manage_style_example(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        action: str,
+        example_id: Optional[str] = None,
+        text: Optional[str] = None,
+        label: Optional[str] = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.manage_style_example(
+            account_id,
+            owner_user_id,
+            action=action,
+            example_id=example_id,
+            text=text,
+            label=label,
+            is_admin=is_admin,
+        )
+
+    def manage_style_learned_rule(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        action: str,
+        rule_id: Optional[str] = None,
+        rule: Optional[str] = None,
+        reason: Optional[str] = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.manage_style_learned_rule(
+            account_id,
+            owner_user_id,
+            action=action,
+            rule_id=rule_id,
+            rule=rule,
+            reason=reason,
+            is_admin=is_admin,
+        )
+
+    def list_draft_feedback(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        return self.service.list_draft_feedback(account_id, owner_user_id, limit=limit)
+
     # ------------------------------------------------------------------
     # Arka Plan Otomatik Mail İzleme İşçisi
     # ------------------------------------------------------------------
@@ -352,13 +515,15 @@ class MailViewModel:
         return synced
 
     def _worker_loop(self) -> None:
-        while not self._stop_event.wait(timeout=15.0):
-            if self._closed or getattr(self.engine.catalog, "_is_closed", False):
-                break
+        if self._stop_event.wait(timeout=2.0):
+            return
+        while not self._closed and not getattr(self.engine.catalog, "_is_closed", False):
             try:
                 self.run_poll_cycle_once()
             except Exception:
-                continue
+                pass
+            if self._stop_event.wait(timeout=15.0):
+                break
 
     def start_worker(self) -> bool:
         if self._closed:

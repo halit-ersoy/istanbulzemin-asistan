@@ -1271,6 +1271,8 @@ class CatalogModel:
                 cc_emails_json TEXT NOT NULL DEFAULT '[]',
                 subject TEXT NOT NULL,
                 body_text TEXT NOT NULL,
+                initial_subject TEXT NOT NULL DEFAULT '',
+                initial_body_text TEXT NOT NULL DEFAULT '',
                 reasoning TEXT NOT NULL DEFAULT '',
                 confidence REAL NOT NULL DEFAULT 0.0,
                 urgency TEXT NOT NULL DEFAULT 'normal',
@@ -1294,6 +1296,80 @@ class CatalogModel:
                 updated_by TEXT,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS email_tender_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL REFERENCES email_accounts(id) ON DELETE CASCADE,
+                owner_user_id TEXT NOT NULL,
+                source_message_id INTEGER NOT NULL UNIQUE REFERENCES email_messages(id) ON DELETE CASCADE,
+                thread_key TEXT NOT NULL DEFAULT '',
+                project_name TEXT NOT NULL DEFAULT '',
+                company_name TEXT NOT NULL DEFAULT '',
+                sender_name TEXT NOT NULL DEFAULT '',
+                sender_email TEXT NOT NULL DEFAULT '',
+                work_items_json TEXT NOT NULL DEFAULT '[]',
+                deadline_at TEXT,
+                deadline_ts REAL,
+                deadline_source TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.0,
+                manual_status TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                detected_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_email_tenders_owner_deadline ON email_tender_entries(owner_user_id, deadline_ts);
+            CREATE INDEX IF NOT EXISTS idx_email_tenders_account_status ON email_tender_entries(account_id, manual_status, deadline_ts);
+
+            CREATE TABLE IF NOT EXISTS email_account_profiles (
+                account_id TEXT PRIMARY KEY REFERENCES email_accounts(id) ON DELETE CASCADE,
+                owner_user_id TEXT NOT NULL,
+                greeting_style TEXT NOT NULL DEFAULT '',
+                closing_style TEXT NOT NULL DEFAULT '',
+                signature_block TEXT NOT NULL DEFAULT '',
+                formality_level TEXT NOT NULL DEFAULT 'yarı-resmi',
+                length_preference TEXT NOT NULL DEFAULT 'orta',
+                tone_notes TEXT NOT NULL DEFAULT '',
+                characteristic_phrases_json TEXT NOT NULL DEFAULT '[]',
+                custom_rules TEXT NOT NULL DEFAULT '',
+                learned_rules_json TEXT NOT NULL DEFAULT '[]',
+                pinned_examples_json TEXT NOT NULL DEFAULT '[]',
+                analysis_summary TEXT NOT NULL DEFAULT '',
+                analyzed_sent_count INTEGER NOT NULL DEFAULT 0,
+                auto_analyzed_at TEXT,
+                manual_override INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS email_recipient_styles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL REFERENCES email_accounts(id) ON DELETE CASCADE,
+                recipient_email TEXT NOT NULL,
+                recipient_name TEXT NOT NULL DEFAULT '',
+                last_greeting TEXT NOT NULL DEFAULT '',
+                formality_hint TEXT NOT NULL DEFAULT '',
+                sent_count INTEGER NOT NULL DEFAULT 1,
+                last_sent_at TEXT,
+                updated_at TEXT NOT NULL,
+                UNIQUE(account_id, recipient_email)
+            );
+            CREATE INDEX IF NOT EXISTS idx_email_recip_styles_acc ON email_recipient_styles(account_id, sent_count DESC, last_sent_at DESC);
+
+            CREATE TABLE IF NOT EXISTS email_draft_feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL REFERENCES email_accounts(id) ON DELETE CASCADE,
+                draft_id TEXT NOT NULL,
+                source_message_id INTEGER,
+                original_subject TEXT NOT NULL DEFAULT '',
+                edited_subject TEXT NOT NULL DEFAULT '',
+                original_body TEXT NOT NULL DEFAULT '',
+                edited_body TEXT NOT NULL DEFAULT '',
+                diff_summary TEXT NOT NULL DEFAULT '',
+                learned_rule TEXT NOT NULL DEFAULT '',
+                example_id TEXT NOT NULL DEFAULT '',
+                rule_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_email_draft_fb_acc ON email_draft_feedback(account_id, created_at DESC);
         """)
         vc_cols = {
             r[1]
@@ -1313,8 +1389,31 @@ class CatalogModel:
         }
         if "is_shared" not in mail_acc_cols:
             self._conn.execute("ALTER TABLE email_accounts ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 0")
+        mail_msg_cols = {
+            r[1]
+            for r in self._conn.execute("PRAGMA table_info(email_messages)").fetchall()
+        }
+        if "tender_scanned" not in mail_msg_cols:
+            self._conn.execute("ALTER TABLE email_messages ADD COLUMN tender_scanned INTEGER NOT NULL DEFAULT 0")
+        mail_draft_cols = {
+            r[1]
+            for r in self._conn.execute("PRAGMA table_info(email_drafts)").fetchall()
+        }
+        for col_name, col_def in (
+            ("initial_subject", "TEXT NOT NULL DEFAULT ''"),
+            ("initial_body_text", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in mail_draft_cols:
+                self._conn.execute(f"ALTER TABLE email_drafts ADD COLUMN {col_name} {col_def}")
+        mail_prof_cols = {
+            r[1]
+            for r in self._conn.execute("PRAGMA table_info(email_account_profiles)").fetchall()
+        }
+        if "learned_rules_json" not in mail_prof_cols:
+            self._conn.execute("ALTER TABLE email_account_profiles ADD COLUMN learned_rules_json TEXT NOT NULL DEFAULT '[]'")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_accounts_shared ON email_accounts(is_shared, enabled)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_msgs_message_id ON email_messages(message_id_header)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_msgs_tender_scan ON email_messages(account_id, folder_role, tender_scanned, sent_at_ts DESC)")
         self._conn.commit()
 
     def _ensure_mail_search_index(self) -> None:
