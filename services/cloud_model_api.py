@@ -66,28 +66,42 @@ def _request(endpoint, provider, model, key, prompt, max_tokens):
 
 def _event(protocol, data):
     kind = data.get("type")
-    if data.get("error") or kind in {"error", "response.failed", "response.incomplete", "response.refusal.delta"}:
-        return "", "error"
+    if data.get("error"):
+        return "", "error", "error"
+    if kind == "response.incomplete":
+        return "", "error", "length"
+    if kind == "response.refusal.delta":
+        return "", "error", "refusal"
+    if kind in {"error", "response.failed"}:
+        return "", "error", "error"
     if protocol == "responses":
         if kind == "response.output_text.delta":
-            return data.get("delta") or "", ""
-        return "", "done" if kind == "response.completed" else ""
+            return data.get("delta") or "", "", ""
+        return "", ("done" if kind == "response.completed" else ""), ""
     if protocol == "anthropic":
         delta = data.get("delta") or {}
         if kind == "content_block_delta" and delta.get("type") == "text_delta":
-            return delta.get("text") or "", ""
-        if kind == "message_delta" and delta.get("stop_reason") in {"max_tokens", "refusal"}:
-            return "", "error"
-        return "", "done" if kind == "message_stop" else ""
+            return delta.get("text") or "", "", ""
+        if kind == "message_delta":
+            stop_reason = delta.get("stop_reason")
+            if stop_reason == "max_tokens":
+                return "", "error", "length"
+            if stop_reason == "refusal":
+                return "", "error", "refusal"
+        return "", ("done" if kind == "message_stop" else ""), ""
     choices = data.get("choices") or []
     if not choices:
-        return "", ""
+        return "", "", ""
     choice = choices[0]
     reason = choice.get("finish_reason")
     text = (choice.get("delta") or {}).get("content") or ""
     if isinstance(text, list):
         text = "".join(part.get("text", "") for part in text if isinstance(part, dict) and part.get("type") == "text")
-    return text, "error" if reason in {"length", "content_filter"} else "done" if reason == "stop" else ""
+    if reason == "length":
+        return text, "error", "length"
+    if reason == "content_filter":
+        return text, "error", "content_filter"
+    return text, ("done" if reason == "stop" else ""), ""
 
 
 def stream_text(choice, prompt, key, *, workspace="", deadline=None, cancel_event=None, max_tokens=8192):
@@ -101,45 +115,110 @@ def stream_text(choice, prompt, key, *, workspace="", deadline=None, cancel_even
         if cancel_event is not None and cancel_event.is_set():
             return {"type": "cancelled", "message": "Bulut model isteği durduruldu."}
         if time.monotonic() >= end:
-            return {"type": "error", "message": f"{title} zamanında yanıt vermedi."}
+            return {"type": "error", "truncated": False, "retryable": True, "message": f"{title} zamanında yanıt vermedi."}
         return None
 
     stopped = stop_event()
     if stopped:
         yield stopped
         return
-    timeout = min(45.0, max(0.1, end - time.monotonic()))
-    sent = False
-    try:
-        with httpx.stream("POST", url, headers=headers, json=payload, timeout=httpx.Timeout(timeout, connect=min(timeout, 8)), follow_redirects=False) as response:
-            if not 200 <= response.status_code < 300:
-                yield {"type": "error", "message": f"{title} API isteğini tamamlayamadı (HTTP {response.status_code})."}
-                return
-            for line in response.iter_lines():
-                stopped = stop_event()
-                if stopped:
-                    yield stopped
-                    return
-                if not line.startswith("data:"):
-                    continue
-                raw = line[5:].strip()
-                if raw == "[DONE]":
-                    if sent:
+
+    def _can_retry_pre_token(attempt_idx: int, sent_any: bool) -> bool:
+        if attempt_idx > 0 or sent_any:
+            return False
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        return (end - time.monotonic()) > 6.0
+
+    def _sleep_retry() -> bool:
+        delay = min(0.35, max(0.05, end - time.monotonic() - 4.0))
+        if cancel_event is not None:
+            return not cancel_event.wait(delay)
+        time.sleep(delay)
+        return True
+
+    termination_reason = ""
+    last_http_status: int | None = None
+    for attempt in range(2):
+        timeout = min(45.0, max(0.1, end - time.monotonic()))
+        sent = False
+        termination_reason = ""
+        last_http_status = None
+        should_retry = False
+        try:
+            with httpx.stream("POST", url, headers=headers, json=payload, timeout=httpx.Timeout(timeout, connect=min(timeout, 8)), follow_redirects=False) as response:
+                if not 200 <= response.status_code < 300:
+                    last_http_status = int(response.status_code)
+                    if response.status_code in {429, 500, 502, 503, 504} and _can_retry_pre_token(attempt, sent):
+                        should_retry = True
+                    else:
+                        yield {
+                            "type": "error",
+                            "truncated": False,
+                            "retryable": response.status_code in {429, 500, 502, 503, 504},
+                            "message": f"{title} API isteğini tamamlayamadı (HTTP {response.status_code}).",
+                        }
                         return
-                    break
-                text, status = _event(endpoint.protocol, json.loads(raw))
-                if text:
-                    sent = True
-                    yield {"type": "token", "delta": text}
-                if status == "error":
-                    break
-                if status == "done" and sent:
-                    return
-                if status == "done":
-                    break
-    except (httpx.HTTPError, ValueError, TypeError, AttributeError, IndexError):
-        stopped = stop_event()
-        if stopped:
-            yield stopped
-            return
-    yield {"type": "error", "message": f"{title} tamamlanmış bir yanıt döndürmedi."}
+                else:
+                    for line in response.iter_lines():
+                        stopped = stop_event()
+                        if stopped:
+                            yield stopped
+                            return
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            if sent:
+                                return
+                            break
+                        text, status, reason = _event(endpoint.protocol, json.loads(raw))
+                        if text:
+                            sent = True
+                            yield {"type": "token", "delta": text}
+                        if reason:
+                            termination_reason = reason
+                        if status == "error":
+                            break
+                        if status == "done" and sent:
+                            return
+                        if status == "done":
+                            break
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError, IndexError):
+            stopped = stop_event()
+            if stopped:
+                yield stopped
+                return
+            if _can_retry_pre_token(attempt, sent):
+                should_retry = True
+        if should_retry:
+            if not _sleep_retry():
+                yield {"type": "cancelled", "message": "Bulut model isteği durduruldu."}
+                return
+            continue
+        break
+
+    if termination_reason == "length":
+        yield {
+            "type": "error",
+            "truncated": True,
+            "retryable": True,
+            "finish_reason": "length",
+            "message": f"{title} yanıtı uzunluk sınırında kesildi.",
+        }
+        return
+    if termination_reason in {"content_filter", "refusal"}:
+        yield {
+            "type": "error",
+            "truncated": False,
+            "retryable": False,
+            "finish_reason": termination_reason,
+            "message": f"{title} güvenlik/içerik politikası nedeniyle yanıtı durdurdu.",
+        }
+        return
+    yield {
+        "type": "error",
+        "truncated": False,
+        "retryable": last_http_status is None or last_http_status in {429, 500, 502, 503, 504},
+        "message": f"{title} tamamlanmış bir yanıt döndürmedi.",
+    }

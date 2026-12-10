@@ -106,11 +106,12 @@ def run_job(endpoint, token, model, job, stop_event=None):
     batch = []
     last_send = time.monotonic()
     complete = False
+    trunc_reason = ""
     try:
         payload = {
             "model": model, "prompt": job["prompt"], "stream": True,
             "think": bool(job.get("think")),
-            "options": {"num_ctx": 32768, "num_predict": 3072},
+            "options": {"num_ctx": 32768, "num_predict": 8192 if job.get("think") else 4096},
         }
         if isinstance(job.get("json_schema"), dict):
             payload["format"] = job["json_schema"]
@@ -135,7 +136,8 @@ def run_job(endpoint, token, model, job, stop_event=None):
                     batch.clear()
                     last_send = time.monotonic()
                 if item.get("done"):
-                    complete = item.get("done_reason") != "length"
+                    trunc_reason = str(item.get("done_reason") or "").strip().lower()
+                    complete = trunc_reason != "length"
                     break
     except (OSError, ValueError):
         pass
@@ -143,7 +145,16 @@ def run_job(endpoint, token, model, job, stop_event=None):
         finished.set()
     if not stopping():
         if not complete:
-            batch.append({"type": "error", "message": "Bilgisayardaki Ollama yanıtı tamamlayamadı."})
+            batch.append({
+                "type": "error",
+                "truncated": trunc_reason == "length",
+                "retryable": True,
+                "message": (
+                    "Bilgisayardaki Ollama yanıtı uzunluk sınırında kesildi."
+                    if trunc_reason == "length"
+                    else "Bilgisayardaki Ollama yanıtı tamamlayamadı."
+                ),
+            })
         report(batch, complete=True)
 
 

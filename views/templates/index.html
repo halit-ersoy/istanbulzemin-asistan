@@ -1165,6 +1165,13 @@
               <label for="admin-new-password">Başlangıç Şifresi</label>
               <input id="admin-new-password" type="password" required minlength="6" maxlength="128" placeholder="En az 6 karakter">
             </div>
+            <div class="auth-field">
+              <label for="admin-new-role">Yetki Rolü</label>
+              <select id="admin-new-role">
+                <option value="user" selected>Kullanıcı</option>
+                <option value="admin">Yönetici</option>
+              </select>
+            </div>
           </div>
           <div class="admin-form-actions">
             <button id="admin-create-user-btn" class="button" type="submit">Kullanıcı Oluştur</button>

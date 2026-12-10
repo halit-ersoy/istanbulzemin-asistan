@@ -225,7 +225,7 @@ class PasswordVaultService:
         owner_id = str(row["owner_user_id"] or "").strip()
         is_shared = bool(row["is_shared"])
         is_owner = owner_id == viewer_user_id
-        can_modify = is_owner or (is_shared and bool(is_admin))
+        can_modify = is_owner or bool(is_admin)
         cat_key = normalize_vault_category(row["category"])
         return {
             "id": str(row["id"]),
@@ -276,20 +276,33 @@ class PasswordVaultService:
                 resolved_id = int(row["id"])
         return resolved_id, resolved_name
 
-    def _fetch_accessible_rows(self, viewer_user_id: str) -> list[dict[str, Any]]:
-        rows = self.catalog._conn.execute(
-            """
-            SELECT v.*,
-                   d.file_name AS doc_file_name,
-                   COALESCE(NULLIF(u.full_name, ''), u.email, '') AS owner_display_name
-            FROM password_vault_entries v
-            LEFT JOIN documents d ON d.id = v.doc_id AND d.is_deleted = 0
-            LEFT JOIN users u ON u.id = v.owner_user_id
-            WHERE v.owner_user_id = ? OR v.is_shared = 1
-            ORDER BY v.updated_at DESC, v.created_at DESC
-            """,
-            (viewer_user_id,),
-        ).fetchall()
+    def _fetch_accessible_rows(self, viewer_user_id: str, *, is_admin: bool = False) -> list[dict[str, Any]]:
+        if is_admin:
+            rows = self.catalog._conn.execute(
+                """
+                SELECT v.*,
+                       d.file_name AS doc_file_name,
+                       COALESCE(NULLIF(u.full_name, ''), u.email, '') AS owner_display_name
+                FROM password_vault_entries v
+                LEFT JOIN documents d ON d.id = v.doc_id AND d.is_deleted = 0
+                LEFT JOIN users u ON u.id = v.owner_user_id
+                ORDER BY v.updated_at DESC, v.created_at DESC
+                """
+            ).fetchall()
+        else:
+            rows = self.catalog._conn.execute(
+                """
+                SELECT v.*,
+                       d.file_name AS doc_file_name,
+                       COALESCE(NULLIF(u.full_name, ''), u.email, '') AS owner_display_name
+                FROM password_vault_entries v
+                LEFT JOIN documents d ON d.id = v.doc_id AND d.is_deleted = 0
+                LEFT JOIN users u ON u.id = v.owner_user_id
+                WHERE v.owner_user_id = ? OR v.is_shared = 1
+                ORDER BY v.updated_at DESC, v.created_at DESC
+                """,
+                (viewer_user_id,),
+            ).fetchall()
         return [dict(r) for r in rows]
 
     @staticmethod
@@ -317,7 +330,7 @@ class PasswordVaultService:
         is_admin: bool = False,
     ) -> dict[str, Any]:
         viewer = self._clean_owner(owner_user_id)
-        rows = self._fetch_accessible_rows(viewer)
+        rows = self._fetch_accessible_rows(viewer, is_admin=is_admin)
         cat_filter = normalize_vault_category(category) if str(category or "").strip() else ""
         q_norm = normalize_turkish(str(query or "").strip().lower())
         q_tokens = [tok for tok in q_norm.replace("/", " ").replace("-", " ").split() if tok]
@@ -363,7 +376,13 @@ class PasswordVaultService:
             ],
         }
 
-    def reveal_entry_secret(self, entry_id: str, owner_user_id: Optional[str]) -> dict[str, Any]:
+    def reveal_entry_secret(
+        self,
+        entry_id: str,
+        owner_user_id: Optional[str],
+        *,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         viewer = self._clean_owner(owner_user_id)
         eid = str(entry_id or "").strip()
         if not eid:
@@ -376,7 +395,7 @@ class PasswordVaultService:
             raise KeyError("Şifre kaydı bulunamadı.")
         row_owner = str(row["owner_user_id"] or "").strip()
         is_shared = bool(row["is_shared"])
-        if row_owner != viewer and not is_shared:
+        if row_owner != viewer and not is_shared and not is_admin:
             raise PermissionError("Bu özel şifre kaydını görüntüleme yetkiniz yok.")
         password = self.cipher.decrypt(str(row["encrypted_secret"] or ""))
         return {
@@ -490,7 +509,7 @@ class PasswordVaultService:
 
         row_owner = str(existing["owner_user_id"] or "").strip()
         row_shared = bool(existing["is_shared"])
-        if row_owner != actor and not (row_shared and is_admin):
+        if row_owner != actor and not is_admin:
             raise PermissionError("Bu şifre kaydını düzenleme yetkiniz yok.")
 
         new_title = str(existing["title"] or "") if title is None else str(title).strip()
@@ -574,8 +593,7 @@ class PasswordVaultService:
         if existing is None:
             return False
         row_owner = str(existing["owner_user_id"] or "").strip()
-        row_shared = bool(existing["is_shared"])
-        if row_owner != actor and not (row_shared and is_admin):
+        if row_owner != actor and not is_admin:
             raise PermissionError("Bu şifre kaydını silme yetkiniz yok.")
         with self.catalog._write_lock:
             cur = self.catalog._conn.execute(
@@ -606,9 +624,10 @@ class PasswordVaultService:
         category: str = "",
         target_name: str = "",
         limit: int = 8,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         viewer = self._clean_owner(owner_user_id)
-        rows = self._fetch_accessible_rows(viewer)
+        rows = self._fetch_accessible_rows(viewer, is_admin=is_admin)
         eff_limit = max(1, min(int(limit or 8), 20))
         if not rows:
             return {"matches": [], "total_accessible": 0}
@@ -703,6 +722,7 @@ class PasswordVaultService:
                     "notes": str(r.get("notes") or ""),
                     "is_shared": bool(r.get("is_shared")),
                     "is_owner": str(r.get("owner_user_id") or "") == viewer,
+                    "owner_name": str(r.get("owner_display_name") or ""),
                     "updated_at": str(r.get("updated_at") or ""),
                 }
             )

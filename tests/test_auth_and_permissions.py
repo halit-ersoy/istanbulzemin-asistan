@@ -340,13 +340,15 @@ def test_admin_user_management_standard_permissions_and_isolation(tmp_path: Path
         assert [c["id"] for c in only_anon] == [anon_sid]
         assert only_anon[0]["is_anonymous_owner"] is True
 
-        # Admin Zeynep'in sohbetini salt-okunur olarak açar; kendi sohbeti salt-okunur değildir
+        # Admin Zeynep'in sohbetini tam yetkili müdahale modunda açar; kendi sohbeti yabancı değildir
         z_detail = admin_client.get(f"/api/admin/chats/{z_sid}").json()
-        assert z_detail["is_read_only"] is True
+        assert z_detail["is_read_only"] is False
+        assert z_detail["is_foreign_owner"] is True
         assert len(z_detail["messages"]) >= 2
 
         adm_detail = admin_client.get(f"/api/admin/chats/{adm_sid}").json()
         assert adm_detail["is_read_only"] is False
+        assert adm_detail["is_foreign_owner"] is False
 
         # Admin kullanıcıyı pasif yapar -> oturumu düşer ve giriş engellenir (403)
         dis_res = admin_client.patch(f"/api/admin/users/{ahmet_user['id']}", json={"is_active": False})
@@ -375,6 +377,128 @@ def test_admin_user_management_standard_permissions_and_isolation(tmp_path: Path
         vm.close()
 
 
+def test_admin_full_control_chats_tasks_and_roles(tmp_path: Path) -> None:
+    vm, app, _ = _build_env(tmp_path)
+    try:
+        admin_client = TestClient(app)
+        assert (
+            admin_client.post(
+                "/api/auth/login",
+                json={"email": "admin@istanbulzemin.com", "password": "12345678"},
+            ).status_code
+            == 200
+        )
+        admin_me = admin_client.get("/api/auth/me").json()["user"]
+
+        # 1) Rol yönetimi: yeni admin oluşturma, yükseltme/düşürme ve kendini/son admini koruma
+        zeynep = admin_client.post(
+            "/api/admin/users",
+            json={"email": "zeynep@istanbulzemin.com", "full_name": "Zeynep Kaya", "password": "zeynep123", "role": "user"},
+        ).json()
+        assert zeynep["role"] == "user"
+
+        ikinci_admin = admin_client.post(
+            "/api/admin/users",
+            json={"email": "mudur@istanbulzemin.com", "full_name": "Müdür Bey", "password": "mudur123", "role": "admin"},
+        ).json()
+        assert ikinci_admin["role"] == "admin"
+
+        # Kendini düşüremez (422)
+        assert admin_client.patch(f"/api/admin/users/{admin_me['id']}", json={"role": "user"}).status_code == 422
+
+        # Müdür hesabına giriş yapıp rol değişince oturumunun düşmesini test edelim
+        mudur_client = TestClient(app)
+        assert mudur_client.post("/api/auth/login", json={"email": "mudur@istanbulzemin.com", "password": "mudur123"}).status_code == 200
+        assert mudur_client.get("/api/admin/users").status_code == 200
+
+        demote = admin_client.patch(f"/api/admin/users/{ikinci_admin['id']}", json={"role": "user"})
+        assert demote.status_code == 200
+        assert demote.json()["role"] == "user"
+        assert mudur_client.get("/api/auth/me").json()["authenticated"] is False
+
+        # Yükseltme (user -> admin) ve ardından düşürme
+        promo = admin_client.patch(f"/api/admin/users/{zeynep['id']}", json={"role": "admin"})
+        assert promo.status_code == 200
+        assert promo.json()["role"] == "admin"
+        assert admin_client.patch(f"/api/admin/users/{zeynep['id']}", json={"role": "user"}).status_code == 200
+
+        # Son etkin yönetici koruması (servis seviyesinde doğrudan sınama)
+        with __import__("pytest").raises(ValueError):
+            vm.auth_service.update_user(admin_me["id"], role="user", actor_user_id=None)
+
+        # 2) Admin başka kullanıcının ve anonimin sohbetini okuyabilir, yeniden adlandırabilir, ek yükleyebilir, yanıt yazabilir, silebilir
+        zeynep_client = TestClient(app)
+        assert zeynep_client.post("/api/auth/login", json={"email": "zeynep@istanbulzemin.com", "password": "zeynep123"}).status_code == 200
+
+        z_sid = zeynep_client.post("/api/chats", json={"title": "Zeynep Orijinal"}).json()["id"]
+        z_att = zeynep_client.post(
+            f"/api/chats/attachments?file_name=z_not.txt&session_id={z_sid}",
+            headers={"Content-Type": "text/plain"},
+            content=b"Zeynep ozel icerik",
+        ).json()
+        assert (
+            zeynep_client.post(
+                "/api/assistant/ask",
+                json={"question": "İlk mesaj", "session_id": z_sid, "allow_web_search": False, "allow_archive_search": False},
+            ).status_code
+            == 200
+        )
+
+        anon_client = TestClient(app)
+        anon_sid = anon_client.post("/api/chats", json={"title": "Anonim Oturum"}).json()["id"]
+
+        # Admin doğrudan /api/chats/{sid} üzerinden okur ve is_foreign_owner=True, is_read_only=False alır
+        got_z = admin_client.get(f"/api/chats/{z_sid}")
+        assert got_z.status_code == 200
+        assert got_z.json()["is_read_only"] is False
+        assert got_z.json()["is_foreign_owner"] is True
+
+        # Admin başlığı değiştirebilir
+        ren = admin_client.patch(f"/api/chats/{z_sid}", json={"title": "Yönetici Güncelledi"})
+        assert ren.status_code == 200
+        assert ren.json()["title"] == "Yönetici Güncelledi"
+
+        # Admin yabancı sohbete kendi ekini yükleyip Zeynep'in ekini de referans vererek müdahale mesajı yazabilir
+        adm_att = admin_client.post(
+            f"/api/chats/attachments?file_name=adm_not.txt&session_id={z_sid}",
+            headers={"Content-Type": "text/plain"},
+            content=b"Yonetici mudahele eki",
+        )
+        assert adm_att.status_code == 200
+        adm_ask = admin_client.post(
+            "/api/assistant/ask",
+            json={
+                "question": "Yönetici müdahale notu ekle",
+                "session_id": z_sid,
+                "allow_web_search": False,
+                "allow_archive_search": False,
+                "attachment_ids": [z_att["attachment_id"], adm_att.json()["attachment_id"]],
+            },
+        )
+        assert adm_ask.status_code == 200
+
+        # Admin bir kullanıcının görevini iptal edebilir; üçüncü standart kullanıcı iptal edemez (403)
+        task_id = vm.query_vm.assistant_service.task_registry.create_task(
+            "assistant_research",
+            "Zeynep Görevi",
+            task_id="task_z_cancel",
+            session_id=z_sid,
+        )
+        assert mudur_client.post("/api/auth/login", json={"email": "mudur@istanbulzemin.com", "password": "mudur123"}).status_code == 200
+        assert mudur_client.post(f"/api/tasks/{task_id}/cancel").status_code == 403
+        cancel_ok = admin_client.post(f"/api/tasks/{task_id}/cancel")
+        assert cancel_ok.status_code == 200
+        assert cancel_ok.json()["status"] == "cancelled"
+
+        # Admin anonim sohbeti ve Zeynep'in sohbetini silebilir; /api/chats yine yalnızca adminin kişisel sohbetlerini gösterir
+        assert admin_client.delete(f"/api/chats/{anon_sid}").status_code == 200
+        assert admin_client.get(f"/api/chats/{anon_sid}").status_code == 404
+        assert admin_client.delete(f"/api/chats/{z_sid}").status_code == 200
+        assert admin_client.get("/api/chats").json() == []
+    finally:
+        vm.close()
+
+
 def test_frontend_csp_static_safety_on_auth_ui() -> None:
     root = Path(__file__).resolve().parent.parent
     html = (root / "views" / "templates" / "index.html").read_text(encoding="utf-8")
@@ -385,6 +509,7 @@ def test_frontend_csp_static_safety_on_auth_ui() -> None:
     assert 'id="admin-dialog"' in html
     assert 'id="sidebar-profile-btn"' in html
     assert 'id="chat-inspection-banner"' in html
+    assert 'id="admin-new-role"' in html
     assert "style=" not in html
     assert not re.search(r"\bon[a-z]+\s*=", html, flags=re.IGNORECASE)
     assert not re.search(r"\.innerHTML\b", js)

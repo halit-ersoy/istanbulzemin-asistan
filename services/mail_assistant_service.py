@@ -316,19 +316,35 @@ class MailAssistantService:
     def _is_row_shared(row: dict[str, Any], cfg: Optional[dict[str, Any]] = None) -> bool:
         return bool(row.get("is_shared")) or bool((cfg or {}).get("is_shared"))
 
-    def _accessible_accounts_rows(self, owner_user_id: str) -> list[dict[str, Any]]:
-        rows = self.catalog._conn.execute(
-            """
-            SELECT * FROM email_accounts
-            WHERE owner_user_id = ? OR is_shared = 1
-            ORDER BY is_shared ASC, updated_at DESC, created_at DESC
-            """,
-            (str(owner_user_id),),
-        ).fetchall()
+    def _accessible_accounts_rows(self, owner_user_id: str, *, is_admin: bool = False) -> list[dict[str, Any]]:
+        if is_admin:
+            rows = self.catalog._conn.execute(
+                """
+                SELECT ea.*,
+                       COALESCE(NULLIF(u.full_name, ''), u.email, '') AS owner_display_name,
+                       COALESCE(u.email, '') AS owner_email
+                FROM email_accounts ea
+                LEFT JOIN users u ON u.id = ea.owner_user_id
+                ORDER BY ea.is_shared ASC, ea.updated_at DESC, ea.created_at DESC
+                """
+            ).fetchall()
+        else:
+            rows = self.catalog._conn.execute(
+                """
+                SELECT ea.*,
+                       COALESCE(NULLIF(u.full_name, ''), u.email, '') AS owner_display_name,
+                       COALESCE(u.email, '') AS owner_email
+                FROM email_accounts ea
+                LEFT JOIN users u ON u.id = ea.owner_user_id
+                WHERE ea.owner_user_id = ? OR ea.is_shared = 1
+                ORDER BY ea.is_shared ASC, ea.updated_at DESC, ea.created_at DESC
+                """,
+                (str(owner_user_id),),
+            ).fetchall()
         return [dict(r) for r in rows]
 
-    def _accessible_account_ids(self, owner_user_id: str) -> list[str]:
-        return [str(r["id"]) for r in self._accessible_accounts_rows(owner_user_id)]
+    def _accessible_account_ids(self, owner_user_id: str, *, is_admin: bool = False) -> list[str]:
+        return [str(r["id"]) for r in self._accessible_accounts_rows(owner_user_id, is_admin=is_admin)]
 
     def _sanitize_account(self, row: dict[str, Any], *, viewer_user_id: Optional[str] = None) -> dict[str, Any]:
         try:
@@ -344,9 +360,25 @@ class MailAssistantService:
         shared_forward_addresses = _normalize_email_list(cfg.get("shared_forward_addresses"))
         creds = self._decrypt_creds(row)
         stats = self._account_message_stats(str(row["id"]))
+        owner_uid = str(row["owner_user_id"])
+        owner_display_name = str(row.get("owner_display_name") or "").strip()
+        owner_email = str(row.get("owner_email") or "").strip()
+        if not owner_display_name and not owner_email and owner_uid:
+            try:
+                u_row = self.catalog._conn.execute(
+                    "SELECT full_name, email FROM users WHERE id = ?",
+                    (owner_uid,),
+                ).fetchone()
+                if u_row:
+                    owner_email = str(u_row["email"] or "").strip()
+                    owner_display_name = str(u_row["full_name"] or "").strip() or owner_email
+            except Exception:
+                pass
         out = {
             "id": str(row["id"]),
-            "owner_user_id": str(row["owner_user_id"]),
+            "owner_user_id": owner_uid,
+            "owner_display_name": owner_display_name,
+            "owner_email": owner_email,
             "display_name": str(row.get("display_name") or ""),
             "email_address": str(row.get("email_address") or ""),
             "provider_type": str(row.get("provider_type") or "imap_smtp"),
@@ -376,7 +408,7 @@ class MailAssistantService:
             "updated_at": row.get("updated_at"),
         }
         if viewer_user_id is not None:
-            out["is_owner"] = str(row["owner_user_id"]) == str(viewer_user_id)
+            out["is_owner"] = owner_uid == str(viewer_user_id)
         return out
 
     def _account_message_stats(self, account_id: str) -> dict[str, int]:
@@ -424,7 +456,14 @@ class MailAssistantService:
         is_admin: bool = False,
     ) -> dict[str, Any]:
         row = self.catalog._conn.execute(
-            "SELECT * FROM email_accounts WHERE id = ?",
+            """
+            SELECT ea.*,
+                   COALESCE(NULLIF(u.full_name, ''), u.email, '') AS owner_display_name,
+                   COALESCE(u.email, '') AS owner_email
+            FROM email_accounts ea
+            LEFT JOIN users u ON u.id = ea.owner_user_id
+            WHERE ea.id = ?
+            """,
             (str(account_id),),
         ).fetchone()
         if not row:
@@ -432,7 +471,7 @@ class MailAssistantService:
         d = dict(row)
         is_owner = str(d["owner_user_id"]) == str(owner_user_id)
         is_shared = bool(d.get("is_shared"))
-        if not is_owner and not is_shared:
+        if not is_owner and not is_shared and not is_admin:
             raise LookupError("E-posta hesabı bulunamadı veya erişim yetkiniz yok.")
         if require_manage and not is_owner and not is_admin:
             raise PermissionError("Ortak hesabın ayarlarını yalnızca hesap sahibi veya yönetici değiştirebilir.")
@@ -442,8 +481,8 @@ class MailAssistantService:
     # Hesap Yönetimi & Özet
     # ------------------------------------------------------------------
 
-    def list_accounts(self, owner_user_id: str) -> list[dict[str, Any]]:
-        rows = self._accessible_accounts_rows(owner_user_id)
+    def list_accounts(self, owner_user_id: str, *, is_admin: bool = False) -> list[dict[str, Any]]:
+        rows = self._accessible_accounts_rows(owner_user_id, is_admin=is_admin)
         return [self._sanitize_account(r, viewer_user_id=owner_user_id) for r in rows]
 
     def get_default_draft_model(self, owner_user_id: str) -> str:
@@ -537,8 +576,8 @@ class MailAssistantService:
             "updated_accounts": updated_accounts,
         }
 
-    def get_overview(self, owner_user_id: str) -> dict[str, Any]:
-        accounts = self.list_accounts(owner_user_id)
+    def get_overview(self, owner_user_id: str, *, is_admin: bool = False) -> dict[str, Any]:
+        accounts = self.list_accounts(owner_user_id, is_admin=is_admin)
         acc_ids = [str(a["id"]) for a in accounts]
         if acc_ids:
             ph = ",".join("?" for _ in acc_ids)
@@ -579,7 +618,7 @@ class MailAssistantService:
         latest_sync_at = max(sync_times) if sync_times else None
         tender_summary = {"total_active": 0, "urgent_count": 0, "overdue_count": 0}
         try:
-            tender_data = self.list_tender_radar(owner_user_id, status="active", auto_scan=True, limit=50)
+            tender_data = self.list_tender_radar(owner_user_id, status="active", auto_scan=True, limit=50, is_admin=is_admin)
             tender_summary = dict(tender_data.get("summary") or tender_summary)
         except Exception:
             pass
@@ -634,10 +673,16 @@ class MailAssistantService:
         if acc_id:
             existing = self._get_account_row(acc_id, owner_user_id, require_manage=True, is_admin=is_admin)
         else:
-            dup = self.catalog._conn.execute(
-                "SELECT * FROM email_accounts WHERE (owner_user_id = ? OR is_shared = 1) AND email_address = ?",
-                (str(owner_user_id), email_address),
-            ).fetchone()
+            if is_admin:
+                dup = self.catalog._conn.execute(
+                    "SELECT * FROM email_accounts WHERE email_address = ?",
+                    (email_address,),
+                ).fetchone()
+            else:
+                dup = self.catalog._conn.execute(
+                    "SELECT * FROM email_accounts WHERE (owner_user_id = ? OR is_shared = 1) AND email_address = ?",
+                    (str(owner_user_id), email_address),
+                ).fetchone()
             if dup:
                 dup_dict = dict(dup)
                 if allow_upsert_by_email and (str(dup_dict["owner_user_id"]) == str(owner_user_id) or is_admin):
@@ -786,7 +831,10 @@ class MailAssistantService:
                     ),
                 )
 
-        return self._sanitize_account(self._get_account_row(target_id, owner_user_id), viewer_user_id=owner_user_id)
+        return self._sanitize_account(
+            self._get_account_row(target_id, owner_user_id, is_admin=is_admin),
+            viewer_user_id=owner_user_id,
+        )
 
     def delete_account(self, account_id: str, owner_user_id: str, *, is_admin: bool = False) -> bool:
         self._get_account_row(account_id, owner_user_id, require_manage=True, is_admin=is_admin)
@@ -808,8 +856,9 @@ class MailAssistantService:
         owner_user_id: str,
         *,
         connector: Optional[Any] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
-        row = self._get_account_row(account_id, owner_user_id)
+        row = self._get_account_row(account_id, owner_user_id, is_admin=is_admin)
         cfg = json.loads(row.get("config_json") or "{}")
         creds = self._hydrate_oauth_credentials(self._decrypt_creds(row), str(row.get("provider_type") or ""))
         conn_impl = connector or self.connector
@@ -1104,11 +1153,19 @@ class MailAssistantService:
             "error": None,
         }
 
-    def get_google_oauth_flow_status(self, flow_id: str, owner_user_id: str) -> dict[str, Any]:
+    def get_google_oauth_flow_status(
+        self,
+        flow_id: str,
+        owner_user_id: str,
+        *,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         with self._oauth_lock:
             self._prune_expired_oauth_flows_locked()
             for flow in self._oauth_flows.values():
-                if flow.get("flow_id") == str(flow_id) and flow.get("owner_user_id") == str(owner_user_id):
+                if flow.get("flow_id") == str(flow_id) and (
+                    is_admin or flow.get("owner_user_id") == str(owner_user_id)
+                ):
                     return {
                         "flow_id": flow["flow_id"],
                         "status": flow["status"],
@@ -1348,8 +1405,9 @@ class MailAssistantService:
         connector: Optional[Any] = None,
         process_new: bool = False,
         lookback_days: int = 14,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
-        row = self._get_account_row(account_id, owner_user_id)
+        row = self._get_account_row(account_id, owner_user_id, is_admin=is_admin)
         cfg = json.loads(row.get("config_json") or "{}")
         creds = self._hydrate_oauth_credentials(self._decrypt_creds(row), str(row.get("provider_type") or ""))
         conn_impl = connector or self.connector
@@ -1563,6 +1621,7 @@ class MailAssistantService:
                 owner_user_id,
                 lookback_days=lookback_days,
                 connector=conn_impl,
+                is_admin=is_admin,
             )
 
         return {
@@ -1574,7 +1633,7 @@ class MailAssistantService:
             "message": msg_summary,
             "process_result": process_result,
             "account": self._sanitize_account(
-                self._get_account_row(account_id, owner_user_id),
+                self._get_account_row(account_id, owner_user_id, is_admin=is_admin),
                 viewer_user_id=owner_user_id,
             ),
         }
@@ -1612,12 +1671,13 @@ class MailAssistantService:
         sender_email: Optional[str] = None,
         exclude_msg_id: Optional[int] = None,
         top_k: int = 8,
+        is_admin: bool = False,
     ) -> list[dict[str, Any]]:
         if account_id:
-            self._get_account_row(str(account_id), owner_user_id)
+            self._get_account_row(str(account_id), owner_user_id, is_admin=is_admin)
             scoped_ids = [str(account_id)]
         else:
-            scoped_ids = self._accessible_account_ids(owner_user_id)
+            scoped_ids = self._accessible_account_ids(owner_user_id, is_admin=is_admin)
         if not scoped_ids:
             return []
 
@@ -2514,8 +2574,9 @@ class MailAssistantService:
         force: bool = False,
         draft_model: Optional[str] = None,
         connector: Optional[Any] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
-        account = self._get_account_row(account_id, owner_user_id)
+        account = self._get_account_row(account_id, owner_user_id, is_admin=is_admin)
         try:
             acct_cfg = json.loads(account.get("config_json") or "{}")
             if not isinstance(acct_cfg, dict):
@@ -2598,6 +2659,7 @@ class MailAssistantService:
             sender_email=str(incoming.get("sender_email") or ""),
             exclude_msg_id=int(message_id),
             top_k=6,
+            is_admin=is_admin,
         )
         archive_hits, has_confidential = self._gather_archive_context(
             str(incoming.get("subject") or ""),
@@ -2838,6 +2900,7 @@ class MailAssistantService:
                 owner_user_id,
                 auto_mode=True,
                 connector=connector,
+                is_admin=is_admin,
             )
             return {
                 "action": "auto_sent",
@@ -2845,7 +2908,7 @@ class MailAssistantService:
                 "draft": sent_draft,
             }
 
-        draft_obj = self.get_draft(draft_id, owner_user_id)
+        draft_obj = self.get_draft(draft_id, owner_user_id, is_admin=is_admin)
         return {
             "action": "draft_created",
             "message_id": int(message_id),
@@ -2860,8 +2923,9 @@ class MailAssistantService:
         lookback_days: int = 14,
         max_messages: int = 20,
         connector: Optional[Any] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
-        self._get_account_row(account_id, owner_user_id)
+        self._get_account_row(account_id, owner_user_id, is_admin=is_admin)
         cutoff_ts = time.time() - (max(1, int(lookback_days)) * 86400.0)
         rows = self.catalog._conn.execute(
             """
@@ -2889,6 +2953,7 @@ class MailAssistantService:
                     owner_user_id,
                     force=False,
                     connector=connector,
+                    is_admin=is_admin,
                 )
                 act = res.get("action")
                 if act == "draft_created":
@@ -2971,14 +3036,14 @@ class MailAssistantService:
             },
         }
 
-    def get_draft(self, draft_id: str, owner_user_id: str) -> dict[str, Any]:
+    def get_draft(self, draft_id: str, owner_user_id: str, *, is_admin: bool = False) -> dict[str, Any]:
         row = self.catalog._conn.execute(
             "SELECT * FROM email_drafts WHERE id = ?",
             (str(draft_id),),
         ).fetchone()
         if not row:
             raise LookupError("E-posta taslağı bulunamadı.")
-        self._get_account_row(str(row["account_id"]), owner_user_id)
+        self._get_account_row(str(row["account_id"]), owner_user_id, is_admin=is_admin)
         return self._hydrate_draft_row(dict(row))
 
     def list_drafts(
@@ -2988,8 +3053,9 @@ class MailAssistantService:
         status: Optional[str] = "pending_approval",
         account_id: Optional[str] = None,
         limit: int = 100,
+        is_admin: bool = False,
     ) -> list[dict[str, Any]]:
-        acc_ids = self._accessible_account_ids(owner_user_id)
+        acc_ids = self._accessible_account_ids(owner_user_id, is_admin=is_admin)
         if account_id:
             acc_ids = [str(account_id)] if str(account_id) in acc_ids else []
         if not acc_ids:
@@ -3014,8 +3080,9 @@ class MailAssistantService:
         cc_emails: Optional[Sequence[str]] = None,
         subject: Optional[str] = None,
         body_text: Optional[str] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
-        cur = self.get_draft(draft_id, owner_user_id)
+        cur = self.get_draft(draft_id, owner_user_id, is_admin=is_admin)
         if cur["status"] not in {"pending_approval", "failed"}:
             raise ValueError("Yalnızca onay bekleyen veya yeniden gönderilecek taslaklar düzenlenebilir.")
 
@@ -3054,7 +3121,7 @@ class MailAssistantService:
                     str(draft_id),
                 ),
             )
-        return self.get_draft(draft_id, owner_user_id)
+        return self.get_draft(draft_id, owner_user_id, is_admin=is_admin)
 
     def approve_and_send_draft(
         self,
@@ -3067,8 +3134,9 @@ class MailAssistantService:
         body_text: Optional[str] = None,
         auto_mode: bool = False,
         connector: Optional[Any] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
-        pre_draft = self.get_draft(draft_id, owner_user_id)
+        pre_draft = self.get_draft(draft_id, owner_user_id, is_admin=is_admin)
         orig_subject = str(pre_draft.get("initial_subject") or pre_draft.get("subject") or "")
         orig_body = str(pre_draft.get("initial_body_text") or pre_draft.get("body_text") or "")
 
@@ -3080,6 +3148,7 @@ class MailAssistantService:
                 cc_emails=cc_emails,
                 subject=subject,
                 body_text=body_text,
+                is_admin=is_admin,
             )
         else:
             draft = pre_draft
@@ -3087,7 +3156,7 @@ class MailAssistantService:
         if draft["status"] not in {"pending_approval", "failed"}:
             raise ValueError("Bu taslak zaten gönderilmiş.")
 
-        account = self._get_account_row(draft["account_id"], owner_user_id)
+        account = self._get_account_row(draft["account_id"], owner_user_id, is_admin=is_admin)
         cfg = json.loads(account.get("config_json") or "{}")
         creds = self._hydrate_oauth_credentials(
             self._decrypt_creds(account),
@@ -3227,13 +3296,13 @@ class MailAssistantService:
             except Exception:
                 learned_fb = None
 
-        result_draft = self.get_draft(draft_id, owner_user_id)
+        result_draft = self.get_draft(draft_id, owner_user_id, is_admin=is_admin)
         if learned_fb:
             result_draft["learned_feedback"] = learned_fb
         return result_draft
 
-    def reject_and_delete_draft(self, draft_id: str, owner_user_id: str) -> dict[str, Any]:
-        draft = self.get_draft(draft_id, owner_user_id)
+    def reject_and_delete_draft(self, draft_id: str, owner_user_id: str, *, is_admin: bool = False) -> dict[str, Any]:
+        draft = self.get_draft(draft_id, owner_user_id, is_admin=is_admin)
         with self.catalog.atomic("mail_reject_delete_draft"):
             self.catalog._conn.execute(
                 "DELETE FROM email_drafts WHERE id = ?",
@@ -3258,8 +3327,9 @@ class MailAssistantService:
         account_id: Optional[str] = None,
         folder_role: Optional[str] = None,
         limit: int = 80,
+        is_admin: bool = False,
     ) -> list[dict[str, Any]]:
-        acc_ids = self._accessible_account_ids(owner_user_id)
+        acc_ids = self._accessible_account_ids(owner_user_id, is_admin=is_admin)
         if account_id:
             acc_ids = [str(account_id)] if str(account_id) in acc_ids else []
         if not acc_ids:
@@ -3386,15 +3456,16 @@ class MailAssistantService:
         owner_user_id: str,
         *,
         account_id: Optional[str] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         clean_owner = str(owner_user_id or "").strip()
         if not clean_owner:
             raise PermissionError("E-posta verilerine erişim için doğrulanmış kullanıcı oturumu gereklidir.")
 
         if account_id:
-            self._get_account_row(str(account_id).strip(), clean_owner)
+            self._get_account_row(str(account_id).strip(), clean_owner, is_admin=is_admin)
 
-        accounts_all = self.list_accounts(clean_owner)
+        accounts_all = self.list_accounts(clean_owner, is_admin=is_admin)
         scoped_accounts = (
             [a for a in accounts_all if str(a.get("id")) == str(account_id).strip()]
             if account_id
@@ -3455,10 +3526,12 @@ class MailAssistantService:
         *,
         account_id: Optional[str] = None,
         limit: int = 5,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         status_info = self.inspect_mailbox_status_for_assistant(
             owner_user_id,
             account_id=account_id,
+            is_admin=is_admin,
         )
         ordering_note = (
             "E-postalar, harici ulaşma zamanı (INTERNALDATE) yerine senkronize kayıtlar "
@@ -3537,10 +3610,12 @@ class MailAssistantService:
         account_id: Optional[str] = None,
         folder_role: Optional[str] = None,
         limit: int = 8,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         status_info = self.inspect_mailbox_status_for_assistant(
             owner_user_id,
             account_id=account_id,
+            is_admin=is_admin,
         )
         scoped_ids = [str(a["id"]) for a in status_info.get("accounts") or []]
         if status_info["status"] != "ok" or not scoped_ids:
@@ -3629,6 +3704,7 @@ class MailAssistantService:
                 clean_q,
                 account_id=str(account_id).strip() if account_id else None,
                 top_k=max(24, eff_limit * 4),
+                is_admin=is_admin,
             )
             memory_by_id = {int(h["id"]): h for h in mem_hits}
 
@@ -3969,6 +4045,7 @@ class MailAssistantService:
         account_id: Optional[str] = None,
         force: bool = False,
         limit: int = 400,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         if rows is not None:
             target_rows = [dict(r) for r in rows]
@@ -3976,7 +4053,7 @@ class MailAssistantService:
             params: list[Any] = []
             clauses = ["m.folder_role = 'inbox'"]
             if owner_user_id is not None:
-                acc_ids = self._accessible_account_ids(owner_user_id)
+                acc_ids = self._accessible_account_ids(owner_user_id, is_admin=is_admin)
                 if account_id:
                     if str(account_id) not in acc_ids:
                         return {"scanned_count": 0, "detected_count": 0}
@@ -4134,8 +4211,9 @@ class MailAssistantService:
         auto_scan: bool = True,
         limit: int = 100,
         now_ts: Optional[float] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
-        acc_ids = self._accessible_account_ids(owner_user_id)
+        acc_ids = self._accessible_account_ids(owner_user_id, is_admin=is_admin)
         if account_id:
             if str(account_id) not in acc_ids:
                 acc_ids = []
@@ -4162,6 +4240,7 @@ class MailAssistantService:
                 owner_user_id=owner_user_id,
                 account_id=account_id,
                 force=True,
+                is_admin=is_admin,
             )
         elif auto_scan:
             ph_chk = ",".join("?" for _ in acc_ids)
@@ -4174,6 +4253,7 @@ class MailAssistantService:
                     owner_user_id=owner_user_id,
                     account_id=account_id,
                     force=False,
+                    is_admin=is_admin,
                 )
 
         ph = ",".join("?" for _ in acc_ids)
@@ -4381,6 +4461,7 @@ class MailAssistantService:
         project_name: Optional[str] = None,
         company_name: Optional[str] = None,
         notes: Optional[str] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         row = self.catalog._conn.execute(
             "SELECT * FROM email_tender_entries WHERE id = ?",
@@ -4389,7 +4470,7 @@ class MailAssistantService:
         if not row:
             raise LookupError("İhale kaydı bulunamadı.")
         d = dict(row)
-        acc_ids = self._accessible_account_ids(owner_user_id)
+        acc_ids = self._accessible_account_ids(owner_user_id, is_admin=is_admin)
         if str(d["account_id"]) not in acc_ids:
             raise LookupError("İhale kaydı bulunamadı veya erişim yetkiniz yok.")
 
@@ -4427,7 +4508,7 @@ class MailAssistantService:
                 f"UPDATE email_tender_entries SET {set_clause} WHERE id = ?",
                 tuple(params),
             )
-        radar = self.list_tender_radar(owner_user_id, status="all", auto_scan=False, limit=500)
+        radar = self.list_tender_radar(owner_user_id, status="all", auto_scan=False, limit=500, is_admin=is_admin)
         for item in radar["items"]:
             if int(item["id"]) == int(tender_id):
                 return {"item": item, "summary": radar["summary"]}
@@ -4794,8 +4875,8 @@ class MailAssistantService:
             "updated_at": d.get("updated_at"),
         }
 
-    def get_account_style_profile(self, account_id: str, owner_user_id: str) -> dict[str, Any]:
-        acc = self._get_account_row(account_id, owner_user_id)
+    def get_account_style_profile(self, account_id: str, owner_user_id: str, *, is_admin: bool = False) -> dict[str, Any]:
+        acc = self._get_account_row(account_id, owner_user_id, is_admin=is_admin)
         return self._read_account_style_profile_row(account_id, fallback_row=acc)
 
     def _persist_style_profile_state(
@@ -5090,8 +5171,9 @@ class MailAssistantService:
         owner_user_id: str,
         *,
         limit: int = 20,
+        is_admin: bool = False,
     ) -> list[dict[str, Any]]:
-        self._get_account_row(account_id, owner_user_id)
+        self._get_account_row(account_id, owner_user_id, is_admin=is_admin)
         rows = self.catalog._conn.execute(
             """
             SELECT id, account_id, draft_id, source_message_id, original_subject, edited_subject,
@@ -5380,7 +5462,7 @@ class MailAssistantService:
     ) -> dict[str, Any]:
         if account_id:
             return self._get_account_row(str(account_id), owner_user_id, require_manage=require_manage, is_admin=is_admin)
-        accounts = self.list_accounts(owner_user_id)
+        accounts = self.list_accounts(owner_user_id, is_admin=is_admin)
         if not accounts:
             raise LookupError("Bağlı bir e-posta hesabı bulunamadı.")
         q_clean = normalize_turkish(str(account_query or "").strip().lower())

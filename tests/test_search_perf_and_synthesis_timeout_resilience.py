@@ -558,3 +558,267 @@ def test_gemini_sse_max_tokens_still_marks_length_truncated(tmp_path: Path, monk
     assert done["status"] == "partial"
     assert any("uzunluk/bağlam sınırında kesildi" in w.lower() for w in done["warnings"])
 
+
+def test_looks_like_truncated_prose_and_stitch_continuation_unit_cases() -> None:
+    from services.general_assistant_service import GeneralAssistantService
+
+    # Kısa/tam cümleler yanlış pozitif vermemeli
+    assert GeneralAssistantService._looks_like_truncated_prose("Kısmi özet yanıtı.") is False
+    assert GeneralAssistantService._looks_like_truncated_prose("315 kPa.") is False
+    assert (
+        GeneralAssistantService._looks_like_truncated_prose(
+            "Enes Halim Alkan'ın doğum yeri Bahçelievler ve baba adı Yakup'tur."
+        )
+        is False
+    )
+
+    # Yarım kesilen cümle/ek/kod bloğu/tablo yakalanmalı
+    assert (
+        GeneralAssistantService._looks_like_truncated_prose(
+            "Kurum arşivinde bulunan SGK işe giriş bildirgesine dayanarak Enes Halim Alkan'"
+        )
+        is True
+    )
+    assert (
+        GeneralAssistantService._looks_like_truncated_prose(
+            "Aşağıdaki Python betiği ile özet hazırlanmıştır:\n```python\nprint(123)"
+        )
+        is True
+    )
+    assert (
+        GeneralAssistantService._looks_like_truncated_prose(
+            "Kurum arşivindeki belgelere göre Enes Halim Alkan ile"
+        )
+        is True
+    )
+    assert (
+        GeneralAssistantService._looks_like_truncated_prose(
+            "| Ad | Değer |\n| --- | --- |\n| Enes Alkan | 1997"
+        )
+        is True
+    )
+
+    # Kesme işareti sonrası ek ekleme (boşluk bırakmadan)
+    stitched_apostrophe = GeneralAssistantService._stitch_continuation(
+        "Kayıtlara dayanarak Enes Halim Alkan'",
+        "'ın doğum yeri Bahçelievler'dir.",
+    )
+    assert stitched_apostrophe == "Kayıtlara dayanarak Enes Halim Alkan'ın doğum yeri Bahçelievler'dir."
+
+    # Kesme işaretli yarım kelimenin model tarafından baştan yazılması
+    stitched_overlap = GeneralAssistantService._stitch_continuation(
+        "Kayıtlara dayanarak Enes Halim Alkan'",
+        "Alkan'ın baba adı Yakup'tur.",
+    )
+    assert stitched_overlap == "Kayıtlara dayanarak Enes Halim Alkan'ın baba adı Yakup'tur."
+
+    # Aynı parçanın tekrarı çoğaltma yapmaz
+    assert (
+        GeneralAssistantService._stitch_continuation("Birim Bedel 100 TL", "Birim Bedel 100 TL")
+        == "Birim Bedel 100 TL"
+    )
+
+    # Tam yeniden yazım desteği
+    rewritten = GeneralAssistantService._stitch_continuation(
+        "Kurum arşivinde bulunan SGK sigortalı bildirge kayıtlarına göre Enes Halim Alkan'",
+        "Kurum arşivinde bulunan SGK sigortalı bildirge kayıtlarına göre Enes Halim Alkan'ın doğum yeri Bahçelievler'dir.",
+    )
+    assert rewritten == "Kurum arşivinde bulunan SGK sigortalı bildirge kayıtlarına göre Enes Halim Alkan'ın doğum yeri Bahçelievler'dir."
+
+
+def test_mid_word_apostrophe_cutoff_with_error_auto_continues_to_completed(tmp_path: Path) -> None:
+    _, vm, catalog = _build_temp_app(tmp_path, db_name="auto_cont_err.db")
+    doc_id, _ = _seed_text_doc(
+        catalog,
+        tmp_path / "archive",
+        file_name="Enes_Halim_Alkan_IGB.pdf",
+        pages=[
+            (
+                1,
+                "SGK Sigortalı İşe Giriş Bildirgesi — Adı Soyadı: Enes Halim Alkan, Doğum Tarihi: 29.07.1997, "
+                "Doğum Yeri: Bahçelievler, Baba Adı: Yakup, Ana Adı: Güler Ay.",
+            )
+        ],
+        sha_tag="enes-igb-cont-1",
+    )
+
+    class _CutoffThenContinueProvider(_DummyProvider):
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def stream_ollama_api(self, prompt: str, **kwargs: Any):
+            self.calls.append(prompt)
+            if "ASİSTAN YARIM KALAN YANIT" in prompt:
+                yield {"type": "token", "delta": "'ın doğum yeri Bahçelievler, baba adı Yakup ve ana adı Güler Ay'dır."}
+                return
+            if "ARAÇ SONUCU" not in prompt:
+                yield {
+                    "type": "token",
+                    "delta": json.dumps(
+                        {"tool": "read_archive_document", "args": {"doc_id": doc_id}},
+                        ensure_ascii=False,
+                    ),
+                }
+                return
+            yield {
+                "type": "token",
+                "delta": (
+                    f"Kurum arşivinde bulunan Enes_Halim_Alkan_IGB.pdf (doc_id={doc_id}) "
+                    "kaydına dayanarak Enes Halim Alkan'"
+                ),
+            }
+            yield {
+                "type": "error",
+                "truncated": True,
+                "retryable": True,
+                "message": "Model yanıtı uzunluk sınırında kesildi.",
+            }
+
+        stream_gemini_api = stream_ollama_api
+
+    vm.engine.provider = _CutoffThenContinueProvider()
+    events = list(
+        vm.query_vm.assistant_service.stream_run(
+            "Enes Alkan bilgilerini listele, ailesini söyle.",
+            allow_web_search=False,
+            prefer_cloud=False,
+        )
+    )
+    done = next(e["payload"] for e in events if e["type"] == "done")
+    assert any(e.get("type") == "status" and e.get("stage") == "auto_continue" for e in events)
+    assert done["status"] == "completed"
+    assert done["coverage"]["truncated"] is False
+    assert done["coverage"]["verified"] is True
+    assert "Enes Halim Alkan'ın doğum yeri Bahçelievler" in done["answer_text"]
+    assert "Yakup" in done["answer_text"] and "Güler Ay" in done["answer_text"]
+    assert not any("uzunluk/bağlam" in w.lower() for w in done["warnings"])
+
+
+def test_silent_mid_word_cutoff_without_error_auto_continues_to_completed(tmp_path: Path) -> None:
+    _, vm, catalog = _build_temp_app(tmp_path, db_name="auto_cont_silent.db")
+    doc_id, _ = _seed_text_doc(
+        catalog,
+        tmp_path / "archive",
+        file_name="Enes_Halim_Alkan_IGB.pdf",
+        pages=[
+            (
+                1,
+                "Adı Soyadı: Enes Halim Alkan | Doğum Tarihi: 29.07.1997 | Doğum Yeri: Bahçelievler | Baba Adı: Yakup",
+            )
+        ],
+        sha_tag="enes-igb-silent-1",
+    )
+
+    class _SilentCutoffProvider(_DummyProvider):
+        def stream_ollama_api(self, prompt: str, **kwargs: Any):
+            if "ASİSTAN YARIM KALAN YANIT" in prompt:
+                yield {"type": "token", "delta": "Alkan'ın doğum tarihi 29.07.1997, baba adı ise Yakup'tur."}
+                return
+            if "ARAÇ SONUCU" not in prompt:
+                yield {
+                    "type": "token",
+                    "delta": json.dumps({"tool": "read_archive_document", "args": {"doc_id": doc_id}}),
+                }
+                return
+            # Hata eventi olmadan tam kelime+kesme işareti sonunda akış kapanıyor
+            yield {
+                "type": "token",
+                "delta": f"Kurum arşivindeki Enes_Halim_Alkan_IGB.pdf belgesine dayanarak Enes Halim Alkan'",
+            }
+
+        stream_gemini_api = stream_ollama_api
+
+    vm.engine.provider = _SilentCutoffProvider()
+    events = list(
+        vm.query_vm.assistant_service.stream_run(
+            "Enes Alkan bilgilerini listele.",
+            allow_web_search=False,
+            prefer_cloud=False,
+        )
+    )
+    done = next(e["payload"] for e in events if e["type"] == "done")
+    assert any(e.get("type") == "status" and e.get("stage") == "auto_continue" for e in events)
+    assert done["status"] == "completed"
+    assert "Enes Halim Alkan'ın doğum tarihi 29.07.1997" in done["answer_text"]
+    assert "AlkanAlkan" not in done["answer_text"]
+    assert done["warnings"] == []
+
+
+def test_retryable_empty_error_auto_retries_within_step_and_completes(tmp_path: Path) -> None:
+    _, vm, _ = _build_temp_app(tmp_path, db_name="auto_retry_step.db")
+
+    class _TransientThenOkProvider(_DummyProvider):
+        def __init__(self) -> None:
+            self.n = 0
+
+        def stream_ollama_api(self, prompt: str, **kwargs: Any):
+            self.n += 1
+            if self.n == 1:
+                yield {"type": "error", "truncated": False, "retryable": True, "message": "Geçici 503 ağ kesintisi"}
+                return
+            yield {"type": "token", "delta": "Merhaba, isteğiniz için yardımcı olabilirim."}
+
+        stream_gemini_api = stream_ollama_api
+
+    provider = _TransientThenOkProvider()
+    vm.engine.provider = provider
+    events = list(
+        vm.query_vm.assistant_service.stream_run(
+            "Merhaba",
+            allow_web_search=False,
+            allow_archive_search=False,
+            prefer_cloud=False,
+        )
+    )
+    done = next(e["payload"] for e in events if e["type"] == "done")
+    assert provider.n == 2
+    assert any(e.get("type") == "status" and e.get("stage") == "auto_retry" for e in events)
+    assert done["status"] == "completed"
+    assert done["answer_text"] == "Merhaba, isteğiniz için yardımcı olabilirim."
+    assert done["warnings"] == []
+
+
+def test_max_steps_final_synthesis_auto_continues_on_truncation(tmp_path: Path) -> None:
+    _, vm, catalog = _build_temp_app(tmp_path, db_name="max_steps_cont.db")
+    doc_id, _ = _seed_text_doc(
+        catalog,
+        tmp_path / "archive",
+        file_name="Beykoz_Sonuc.pdf",
+        pages=[(1, "Beykoz 1541 parsel için 80 cm çaplı jetgrout kolonları önerilmiştir.")],
+        sha_tag="beykoz-max-step-cont",
+    )
+
+    class _MaxStepTruncProvider(_DummyProvider):
+        def stream_ollama_api(self, prompt: str, **kwargs: Any):
+            if "ASİSTAN YARIM KALAN YANIT" in prompt:
+                yield {"type": "token", "delta": "80 cm çaplı jetgrout kolonları önerilmiştir."}
+                return
+            if "ARAÇ SONUCU" not in prompt:
+                yield {
+                    "type": "token",
+                    "delta": json.dumps({"tool": "read_archive_document", "args": {"doc_id": doc_id}}),
+                }
+                return
+            yield {
+                "type": "token",
+                "delta": "Beykoz_Sonuc.pdf belgesine göre 1541 parsel için",
+            }
+            yield {"type": "error", "truncated": True, "retryable": True, "message": "Uzunluk sınırı"}
+
+        stream_gemini_api = stream_ollama_api
+
+    vm.engine.provider = _MaxStepTruncProvider()
+    events = list(
+        vm.query_vm.assistant_service.stream_run(
+            "Beykoz 1541 parsel önerisi nedir?",
+            allow_web_search=False,
+            prefer_cloud=False,
+            max_steps=1,
+        )
+    )
+    done = next(e["payload"] for e in events if e["type"] == "done")
+    assert done["status"] == "completed"
+    assert "80 cm çaplı jetgrout kolonları önerilmiştir." in done["answer_text"]
+    assert done["coverage"]["truncated"] is False
+
+

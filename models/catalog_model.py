@@ -5745,11 +5745,12 @@ class CatalogModel:
         anon_token_hash: Optional[str] = None,
         is_admin: bool = False,
         allow_admin_read: bool = False,
+        allow_admin_write: bool = False,
         enforce_scope: bool = True,
     ) -> bool:
         if not enforce_scope:
             return True
-        if is_admin and allow_admin_read:
+        if is_admin and (allow_admin_read or allow_admin_write):
             return True
         uid, anon = CatalogModel._clean_owner_scope(owner_user_id, anon_token_hash)
         row_uid = (row_owner_user_id or "").strip() or None
@@ -5768,6 +5769,7 @@ class CatalogModel:
         anon_token_hash: Optional[str] = None,
         is_admin: bool = False,
         allow_admin_read: bool = False,
+        allow_admin_write: bool = False,
         enforce_scope: bool = True,
     ) -> str:
         """Returns 'not_found', 'allowed', or 'forbidden'."""
@@ -5787,6 +5789,7 @@ class CatalogModel:
             anon_token_hash=anon_token_hash,
             is_admin=is_admin,
             allow_admin_read=allow_admin_read,
+            allow_admin_write=allow_admin_write or is_admin,
             enforce_scope=enforce_scope,
         ):
             return "allowed"
@@ -5801,6 +5804,7 @@ class CatalogModel:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> dict[str, Any]:
         target = self._prepare_write_target()
@@ -5812,6 +5816,7 @@ class CatalogModel:
                 model_name=model_name,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
         uid, anon = self._clean_owner_scope(owner_user_id, anon_token_hash)
@@ -5866,6 +5871,8 @@ class CatalogModel:
                             existing["anon_token_hash"],
                             owner_user_id=uid,
                             anon_token_hash=anon,
+                            is_admin=is_admin,
+                            allow_admin_write=True,
                             enforce_scope=True,
                         ):
                             raise PermissionError("Bu sohbet oturumuna erişim yetkiniz yok.")
@@ -5897,6 +5904,7 @@ class CatalogModel:
                 model_name=model_name,
                 owner_user_id=uid,
                 anon_token_hash=anon,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
         return {
@@ -6013,6 +6021,7 @@ class CatalogModel:
             anon_token_hash=anon_token_hash,
             is_admin=is_admin,
             allow_admin_read=True,
+            allow_admin_write=True,
             enforce_scope=True,
         ):
             raise PermissionError("Bu sohbet oturumuna erişim yetkiniz yok.")
@@ -6024,7 +6033,8 @@ class CatalogModel:
         if session["is_anonymous_owner"] and not session.get("owner_full_name"):
             session["owner_full_name"] = "Anonim Oturum"
         req_uid = (owner_user_id or "").strip() or None
-        session["is_read_only"] = bool(is_admin and req_uid and session.get("owner_user_id") != req_uid)
+        session["is_foreign_owner"] = bool(is_admin and req_uid and session.get("owner_user_id") != req_uid)
+        session["is_read_only"] = False
         if not include_messages:
             cnt_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM chat_messages WHERE session_id = ?", (sid,)).fetchone()
             session["message_count"] = int(cnt_row["cnt"]) if cnt_row else 0
@@ -6070,6 +6080,7 @@ class CatalogModel:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> Optional[dict[str, Any]]:
         target = self._prepare_write_target()
@@ -6079,6 +6090,7 @@ class CatalogModel:
                 title=title,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
         sid = (session_id or "").strip()
@@ -6104,7 +6116,8 @@ class CatalogModel:
                     existing["anon_token_hash"],
                     owner_user_id=owner_user_id,
                     anon_token_hash=anon_token_hash,
-                    allow_admin_read=False,
+                    is_admin=is_admin,
+                    allow_admin_write=True,
                     enforce_scope=True,
                 ):
                     raise PermissionError("Bu sohbet oturumunu yeniden adlandırma yetkiniz yok.")
@@ -6120,12 +6133,14 @@ class CatalogModel:
                 title=title,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
         return self.get_chat_session(
             sid,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
             enforce_scope=enforce_scope,
         )
 
@@ -6203,6 +6218,7 @@ class CatalogModel:
         retry_budget_sec: float = 0.8,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> bool:
         target = self._prepare_write_target()
@@ -6212,6 +6228,7 @@ class CatalogModel:
                 retry_budget_sec=retry_budget_sec,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
         sid = (session_id or "").strip()
@@ -6231,6 +6248,7 @@ class CatalogModel:
                             retry_budget_sec=retry_budget_sec,
                             owner_user_id=owner_user_id,
                             anon_token_hash=anon_token_hash,
+                            is_admin=is_admin,
                             enforce_scope=enforce_scope,
                         )
                     prev_timeout_row = self._conn.execute("PRAGMA busy_timeout").fetchone()
@@ -6249,7 +6267,8 @@ class CatalogModel:
                                 existing["anon_token_hash"],
                                 owner_user_id=owner_user_id,
                                 anon_token_hash=anon_token_hash,
-                                allow_admin_read=False,
+                                is_admin=is_admin,
+                                allow_admin_write=True,
                                 enforce_scope=True,
                             ):
                                 raise PermissionError("Bu sohbet oturumunu silme yetkiniz yok.")
@@ -6318,6 +6337,7 @@ class CatalogModel:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> dict[str, Any]:
         target = self._prepare_write_target()
@@ -6343,6 +6363,7 @@ class CatalogModel:
                 attachments=attachments,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
         uid, anon = self._clean_owner_scope(owner_user_id, anon_token_hash)
@@ -6410,7 +6431,9 @@ class CatalogModel:
                             sess["anon_token_hash"],
                             owner_user_id=uid,
                             anon_token_hash=anon,
+                            is_admin=is_admin,
                             allow_admin_read=False,
+                            allow_admin_write=True,
                             enforce_scope=True,
                         ):
                             raise PermissionError("Bu sohbet oturumuna mesaj ekleme yetkiniz yok.")
@@ -6483,6 +6506,7 @@ class CatalogModel:
                 attachments=attachments,
                 owner_user_id=uid,
                 anon_token_hash=anon,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
         return {
@@ -6650,7 +6674,8 @@ class CatalogModel:
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
                 is_admin=is_admin,
-                allow_admin_read=allow_admin_read,
+                allow_admin_read=allow_admin_read or is_admin,
+                allow_admin_write=is_admin,
                 enforce_scope=True,
             ):
                 raise PermissionError("Bu dosya ekine erişim yetkiniz yok.")
@@ -6666,6 +6691,7 @@ class CatalogModel:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> None:
         clean_ids = [str(aid or "").strip() for aid in (attachment_ids or []) if str(aid or "").strip()]
@@ -6679,6 +6705,7 @@ class CatalogModel:
                 clean_sid,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
             return
@@ -6692,7 +6719,7 @@ class CatalogModel:
                 placeholders = ",".join("?" for _ in clean_ids)
                 scope_sql = ""
                 params: list[Any] = [clean_sid, *clean_ids]
-                if enforce_scope:
+                if enforce_scope and not is_admin:
                     if uid is not None:
                         scope_sql = " AND owner_user_id = ?"
                         params.append(uid)
@@ -6711,6 +6738,7 @@ class CatalogModel:
                 clean_sid,
                 owner_user_id=uid,
                 anon_token_hash=anon,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
 

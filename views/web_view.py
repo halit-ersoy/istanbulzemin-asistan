@@ -337,6 +337,8 @@ class SharedModelEvent(BaseModel):
     type: Literal["token", "thinking", "error"]
     delta: str = Field(default="", max_length=8000)
     message: str = Field(default="", max_length=300)
+    truncated: bool = False
+    retryable: bool = False
 
 
 class SharedModelReport(BaseModel):
@@ -555,6 +557,7 @@ class AdminCreateUserRequest(BaseModel):
     email: str = Field(min_length=3, max_length=200)
     full_name: str = Field(min_length=1, max_length=120)
     password: str = Field(min_length=6, max_length=200)
+    role: Literal["admin", "user"] = "user"
 
 
 class AdminUpdateUserRequest(BaseModel):
@@ -562,6 +565,7 @@ class AdminUpdateUserRequest(BaseModel):
     full_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     is_active: Optional[bool] = None
     new_password: Optional[str] = Field(default=None, max_length=200)
+    role: Optional[Literal["admin", "user"]] = None
 
 
 class MailAccountSaveRequest(BaseModel):
@@ -1140,6 +1144,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             kw["anon_token_hash"] = scope["anon_token_hash"]
         if _accepts_kwarg(fn, "enforce_scope"):
             kw["enforce_scope"] = scope["enforce_scope"]
+        if _accepts_kwarg(fn, "is_admin"):
+            kw["is_admin"] = bool(scope.get("is_admin"))
         return kw
 
     from models.ollama_model import LocalModelUnavailable
@@ -1313,7 +1319,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         if auth_service is None:
             raise HTTPException(status_code=503, detail="Kimlik doğrulama servisi kullanılamıyor.")
         try:
-            return auth_service.create_user(req.email, req.full_name, req.password)
+            return auth_service.create_user(req.email, req.full_name, req.password, role=req.role)
         except FileExistsError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -1328,6 +1334,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 full_name=req.full_name,
                 is_active=req.is_active,
                 new_password=req.new_password,
+                role=req.role,
                 actor_user_id=actor["id"] if actor else None,
             )
         except LookupError as exc:
@@ -1925,24 +1932,29 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         cat = getattr(getattr(main_vm, "engine", None), "catalog", None)
         if cat is None:
             return
+        is_adm = bool(scope.get("is_admin"))
         clean_sid = (session_id or "").strip()
         if clean_sid and hasattr(cat, "check_chat_session_access"):
-            status = cat.check_chat_session_access(
-                clean_sid,
-                owner_user_id=scope["owner_user_id"],
-                anon_token_hash=scope["anon_token_hash"],
-                enforce_scope=True,
-            )
+            chk_kw: dict[str, Any] = {
+                "owner_user_id": scope["owner_user_id"],
+                "anon_token_hash": scope["anon_token_hash"],
+                "enforce_scope": True,
+            }
+            if _accepts_kwarg(cat.check_chat_session_access, "is_admin"):
+                chk_kw["is_admin"] = is_adm
+            status = cat.check_chat_session_access(clean_sid, **chk_kw)
             if status == "forbidden":
                 raise HTTPException(status_code=403, detail="Bu sohbet oturumuna erişim yetkiniz yok.")
         if attachment_ids and hasattr(cat, "get_chat_attachments_by_ids"):
             try:
-                cat.get_chat_attachments_by_ids(
-                    attachment_ids,
-                    owner_user_id=scope["owner_user_id"],
-                    anon_token_hash=scope["anon_token_hash"],
-                    enforce_scope=True,
-                )
+                att_kw: dict[str, Any] = {
+                    "owner_user_id": scope["owner_user_id"],
+                    "anon_token_hash": scope["anon_token_hash"],
+                    "enforce_scope": True,
+                }
+                if _accepts_kwarg(cat.get_chat_attachments_by_ids, "is_admin"):
+                    att_kw["is_admin"] = is_adm
+                cat.get_chat_attachments_by_ids(attachment_ids, **att_kw)
             except PermissionError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
 
@@ -2376,6 +2388,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             base_kw["allow_vault_search"] = eff_allow_vault
         if _accepts_kwarg(main_vm.query_vm.ask_assistant, "vault_owner_user_id"):
             base_kw["vault_owner_user_id"] = vault_owner_id
+        if _accepts_kwarg(main_vm.query_vm.ask_assistant, "vault_is_admin"):
+            base_kw["vault_is_admin"] = _is_vault_admin(request) if not is_anon else False
         if _accepts_kwarg(main_vm.query_vm.ask_assistant, "attachment_ids"):
             base_kw["attachment_ids"] = req.attachment_ids
         kw = _query_kw_with_scope(main_vm.query_vm.ask_assistant, base_kw, scope)
@@ -2410,6 +2424,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         mail_owner_id = scope["owner_user_id"] if auth_enforced else _mail_owner_id(request)
         vault_owner_id = scope["owner_user_id"] if auth_enforced else _mail_owner_id(request)
         mail_admin_flag = _is_mail_admin(request) if not is_anon else False
+        vault_admin_flag = _is_vault_admin(request) if not is_anon else False
 
         def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
             base_kw: dict[str, Any] = {
@@ -2438,6 +2453,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 base_kw["allow_vault_search"] = eff_allow_vault
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "vault_owner_user_id"):
                 base_kw["vault_owner_user_id"] = vault_owner_id
+            if _accepts_kwarg(main_vm.query_vm.stream_assistant, "vault_is_admin"):
+                base_kw["vault_is_admin"] = vault_admin_flag
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "attachment_ids"):
                 base_kw["attachment_ids"] = req.attachment_ids
             if _accepts_kwarg(main_vm.query_vm.stream_assistant, "cancel_event"):
@@ -3172,7 +3189,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.get("/api/mail/overview")
     def get_mail_overview(request: Request) -> dict[str, Any]:
         owner_id = _mail_owner_id(request)
-        return _get_mail_vm().get_overview(owner_id)
+        return _get_mail_vm().get_overview(owner_id, is_admin=_is_mail_admin(request))
 
     @app.get("/api/mail/model")
     def get_mail_draft_model(request: Request) -> dict[str, Any]:
@@ -3200,7 +3217,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.get("/api/mail/accounts")
     def list_mail_accounts(request: Request) -> list[dict[str, Any]]:
         owner_id = _mail_owner_id(request)
-        return _get_mail_vm().list_accounts(owner_id)
+        return _get_mail_vm().list_accounts(owner_id, is_admin=_is_mail_admin(request))
 
     @app.post("/api/mail/accounts")
     def save_mail_account(req: MailAccountSaveRequest, request: Request) -> dict[str, Any]:
@@ -3233,7 +3250,11 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def test_mail_account(account_id: str, request: Request) -> dict[str, Any]:
         owner_id = _mail_owner_id(request)
         try:
-            return _get_mail_vm().test_account_connection(account_id, owner_id)
+            return _get_mail_vm().test_account_connection(
+                account_id, owner_id, is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -3254,7 +3275,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 limit_per_folder=body.limit_per_folder,
                 process_new=body.process_new,
                 lookback_days=body.lookback_days,
+                is_admin=_is_mail_admin(request),
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -3274,7 +3298,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 owner_user_id=owner_id,
                 lookback_days=lookback_days,
                 max_messages=max_messages,
+                is_admin=_is_mail_admin(request),
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -3282,7 +3309,11 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def get_mail_account_style_profile(account_id: str, request: Request) -> dict[str, Any]:
         owner_id = _mail_owner_id(request)
         try:
-            return _get_mail_vm().get_style_profile(account_id, owner_id)
+            return _get_mail_vm().get_style_profile(
+                account_id, owner_id, is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -3491,7 +3522,11 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     ) -> list[dict[str, Any]]:
         owner_id = _mail_owner_id(request)
         try:
-            return _get_mail_vm().list_draft_feedback(account_id, owner_id, limit=limit)
+            return _get_mail_vm().list_draft_feedback(
+                account_id, owner_id, limit=limit, is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -3508,6 +3543,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             account_id=account_id,
             folder_role=folder_role,
             limit=limit,
+            is_admin=_is_mail_admin(request),
         )
 
     @app.post("/api/mail/messages/{message_id}/draft")
@@ -3531,7 +3567,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 owner_id,
                 force=True,
                 draft_model=req.draft_model if req else None,
+                is_admin=_is_mail_admin(request),
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -3543,6 +3582,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             req.query,
             account_id=req.account_id,
             top_k=req.top_k,
+            is_admin=_is_mail_admin(request),
         )
 
     @app.get("/api/mail/drafts")
@@ -3558,6 +3598,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             status=status,
             account_id=account_id,
             limit=limit,
+            is_admin=_is_mail_admin(request),
         )
 
     @app.put("/api/mail/drafts/{draft_id}")
@@ -3571,7 +3612,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 cc_emails=req.cc_emails,
                 subject=req.subject,
                 body_text=req.body_text,
+                is_admin=_is_mail_admin(request),
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -3593,7 +3637,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 cc_emails=body.cc_emails,
                 subject=body.subject,
                 body_text=body.body_text,
+                is_admin=_is_mail_admin(request),
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -3603,7 +3650,11 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def reject_mail_draft(draft_id: str, request: Request) -> dict[str, Any]:
         owner_id = _mail_owner_id(request)
         try:
-            return _get_mail_vm().reject_draft(draft_id, owner_id)
+            return _get_mail_vm().reject_draft(
+                draft_id, owner_id, is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -3622,6 +3673,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             account_id=account_id,
             rescan=rescan,
             limit=limit,
+            is_admin=_is_mail_admin(request),
         )
 
     @app.post("/api/mail/tenders/scan")
@@ -3630,6 +3682,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         req: Optional[MailTenderScanRequest] = Body(default=None),
     ) -> dict[str, Any]:
         owner_id = _mail_owner_id(request)
+        is_adm = _is_mail_admin(request)
         body = req or MailTenderScanRequest()
         mvm = _get_mail_vm()
         scan_res = mvm.scan_tenders(
@@ -3637,6 +3690,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             account_id=body.account_id,
             force=body.force,
             limit=body.limit,
+            is_admin=is_adm,
         )
         radar = mvm.list_tenders(
             owner_id,
@@ -3644,6 +3698,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             account_id=body.account_id,
             auto_scan=False,
             limit=100,
+            is_admin=is_adm,
         )
         return {**scan_res, **radar}
 
@@ -3664,7 +3719,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 project_name=req.project_name,
                 company_name=req.company_name,
                 notes=req.notes,
+                is_admin=_is_mail_admin(request),
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -3736,7 +3794,11 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def get_mail_google_oauth_status(flow_id: str, request: Request) -> dict[str, Any]:
         owner_id = _mail_owner_id(request)
         try:
-            return _get_mail_vm().get_google_oauth_flow_status(flow_id, owner_id)
+            return _get_mail_vm().get_google_oauth_flow_status(
+                flow_id, owner_id, is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -3864,9 +3926,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.get("/api/vault/entries/{entry_id}/secret")
     def reveal_vault_entry_secret(entry_id: str, request: Request) -> JSONResponse:
         owner_id = _vault_owner_id(request)
+        is_adm = _is_vault_admin(request)
         vs = _get_vault_service()
         try:
-            res = vs.reveal_entry_secret(entry_id, owner_id)
+            res = vs.reveal_entry_secret(entry_id, owner_id, is_admin=is_adm)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PermissionError as exc:

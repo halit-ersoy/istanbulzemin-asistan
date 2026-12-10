@@ -227,14 +227,19 @@ def test_vault_auth_isolation_private_vs_shared_entries(tmp_path: Path) -> None:
         assert zeynep_client.put(f"/api/vault/entries/{priv['id']}", json={"title": "Hack"}).status_code == 403
         assert zeynep_client.delete(f"/api/vault/entries/{priv['id']}").status_code == 403
 
-        # Admin bile Yakup'un kişisel kaydını göremez / değiştiremez; ama ortak kaydı yönetebilir
-        a_ids = {e["id"] for e in admin_client.get("/api/vault/entries").json()["entries"]}
-        assert priv["id"] not in a_ids
+        # Admin Yakup'un özel kaydını da görür, şifresini açar, düzenler ve silebilir; ayrıca ortak kaydı da yönetir
+        a_entries = admin_client.get("/api/vault/entries").json()["entries"]
+        a_ids = {e["id"] for e in a_entries}
+        assert priv["id"] in a_ids
         assert shared["id"] in a_ids
-        assert admin_client.get(f"/api/vault/entries/{priv['id']}/secret").status_code == 403
-        assert admin_client.put(f"/api/vault/entries/{priv['id']}", json={"title": "AdminHack"}).status_code == 403
-        assert admin_client.delete(f"/api/vault/entries/{priv['id']}").status_code == 403
+        priv_from_admin = next(e for e in a_entries if e["id"] == priv["id"])
+        assert priv_from_admin["is_owner"] is False
+        assert priv_from_admin["can_edit"] is True
+        assert priv_from_admin["can_delete"] is True
+        assert admin_client.get(f"/api/vault/entries/{priv['id']}/secret").json()["password"] == "PrivSecret!987"
+        assert admin_client.put(f"/api/vault/entries/{priv['id']}", json={"title": "Yönetici Düzenledi"}).status_code == 200
         assert admin_client.put(f"/api/vault/entries/{shared['id']}", json={"notes": "Yönetici güncelledi"}).status_code == 200
+        assert admin_client.delete(f"/api/vault/entries/{priv['id']}").status_code == 200
     finally:
         vm.engine.close()
 
@@ -256,6 +261,7 @@ def test_assistant_vault_tool_lookup_isolation_and_zero_secret_persistence(tmp_p
 
         yakup_client = _login_client(app, "yakup@istanbulzemin.com", "YakupPass!123")
         zeynep_client = _login_client(app, "zeynep@istanbulzemin.com", "ZeynepPass!123")
+        admin_client = _login_client(app, "admin@istanbulzemin.com", "12345678")
         anon_client = TestClient(app)
 
         yakup_secret = "Kys!2026#Gizli"
@@ -350,7 +356,23 @@ def test_assistant_vault_tool_lookup_isolation_and_zero_secret_persistence(tmp_p
         z_priv_done = next(e["payload"] for e in z_priv_events if e["type"] == "done")
         assert yakup_secret not in z_priv_done["answer_text"]
 
-        # 3) Zeynep ortak paylaşımlı şifreye asistan üzerinden erişebilmeli
+        # 3) Admin, Yakup'un özel belge şifresine asistan üzerinden erişebilmeli ve şifre task_steps/citations'a sızmamalı
+        a_priv_events = _stream_assistant_raw_events(
+            admin_client,
+            question="Kayaşehir Sözleşme pdf belgesinin şifresi ne?",
+        )
+        a_priv_done = next(e["payload"] for e in a_priv_events if e["type"] == "done")
+        assert a_priv_done["status"] == "completed"
+        assert yakup_secret in a_priv_done["answer_text"]
+        assert yakup_secret not in json.dumps(a_priv_done["citations"], ensure_ascii=False)
+        admin_steps = vm.engine.catalog._conn.execute(
+            "SELECT output_json FROM task_steps WHERE task_id = ?",
+            (a_priv_done["task_id"],),
+        ).fetchall()
+        for st in admin_steps:
+            assert yakup_secret not in str(st["output_json"] or "")
+
+        # 4) Zeynep ortak paylaşımlı şifreye asistan üzerinden erişebilmeli
         z_shared_events = _stream_assistant_raw_events(
             zeynep_client,
             question="İBB Ruhsat Portalı şifresi nedir?",
@@ -359,7 +381,7 @@ def test_assistant_vault_tool_lookup_isolation_and_zero_secret_persistence(tmp_p
         assert z_shared_done["status"] == "completed"
         assert shared_secret in z_shared_done["answer_text"]
 
-        # 4) Anonim kullanıcı sohbetinde search_password_vault tamamen kapalı olmalı
+        # 5) Anonim kullanıcı sohbetinde search_password_vault tamamen kapalı olmalı
         anon_events = _stream_assistant_raw_events(
             anon_client,
             question="anonim deneme - şifrem ne?",

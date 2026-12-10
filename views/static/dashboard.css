@@ -5581,9 +5581,11 @@ dialog.admin-dialog::backdrop {
   color: #c5cad6;
 }
 .auth-field input,
+.auth-field select,
 .admin-chats-filters input,
 .admin-chats-filters select,
-.admin-user-edit-grid input {
+.admin-user-edit-grid input,
+.admin-user-edit-grid select {
   width: 100%;
   padding: 10px 12px;
   border-radius: 12px;
@@ -5593,9 +5595,11 @@ dialog.admin-dialog::backdrop {
   font-size: 14px;
 }
 .auth-field input:focus,
+.auth-field select:focus,
 .admin-chats-filters input:focus,
 .admin-chats-filters select:focus,
-.admin-user-edit-grid input:focus {
+.admin-user-edit-grid input:focus,
+.admin-user-edit-grid select:focus {
   outline: none;
   border-color: rgba(168, 199, 250, 0.65);
   box-shadow: 0 0 0 3px rgba(168, 199, 250, 0.14);
@@ -5760,7 +5764,7 @@ dialog.admin-dialog::backdrop {
 }
 .admin-form-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 .admin-form-actions {
@@ -5838,7 +5842,7 @@ dialog.admin-dialog::backdrop {
 }
 .admin-user-edit-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 10px;
 }
 .admin-chats-filters {
@@ -9525,9 +9529,11 @@ body[data-theme] .admin-row-sub,
 body[data-theme] .admin-chat-preview,
 body[data-theme] .mail-oauth-guide { color: var(--th-ink-soft); }
 body[data-theme] .auth-field input,
+body[data-theme] .auth-field select,
 body[data-theme] .admin-chats-filters input,
 body[data-theme] .admin-chats-filters select,
-body[data-theme] .admin-user-edit-grid input {
+body[data-theme] .admin-user-edit-grid input,
+body[data-theme] .admin-user-edit-grid select {
   background: var(--th-input-bg);
   border-color: var(--th-line-strong);
   color: var(--th-ink);

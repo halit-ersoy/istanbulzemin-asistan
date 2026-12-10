@@ -198,11 +198,16 @@ class SharedModelService:
                 delta = str(event.get("delta") or "")
                 job.size += len(delta)
                 if job.size > MAX_OUTPUT_CHARS:
-                    job.events.append({"type": "error", "message": "Paylaşılan model çıktı sınırına ulaştı."})
+                    job.events.append({"type": "error", "truncated": True, "message": "Paylaşılan model çıktı sınırına ulaştı."})
                     finished = True
                     break
                 if event["type"] == "error":
-                    job.events.append({"type": "error", "message": str(event.get("message") or "Yerel model hata verdi.")[:300]})
+                    err_ev = {"type": "error", "message": str(event.get("message") or "Yerel model hata verdi.")[:300]}
+                    if event.get("truncated"):
+                        err_ev["truncated"] = True
+                    if event.get("retryable"):
+                        err_ev["retryable"] = True
+                    job.events.append(err_ev)
                     finished = True
                     break
                 if delta:

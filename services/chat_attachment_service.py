@@ -349,7 +349,7 @@ class ChatAttachmentService:
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
             is_admin=is_admin,
-            allow_admin_read=allow_admin_read,
+            allow_admin_read=allow_admin_read or is_admin,
             enforce_scope=enforce_scope,
         )
 
@@ -360,6 +360,7 @@ class ChatAttachmentService:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> None:
         clean_ids = [str(x).strip() for x in (attachment_ids or []) if str(x or "").strip()]
@@ -369,5 +370,6 @@ class ChatAttachmentService:
                 session_id,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )

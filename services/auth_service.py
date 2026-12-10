@@ -286,13 +286,23 @@ class AuthService:
             items.append(item)
         return items
 
-    def create_user(self, email: str, full_name: str, password: str) -> dict[str, Any]:
+    def create_user(
+        self,
+        email: str,
+        full_name: str,
+        password: str,
+        *,
+        role: str = "user",
+    ) -> dict[str, Any]:
         clean_email = self.validate_email(email)
         clean_name = " ".join((full_name or "").strip().split())
         if not clean_name:
             raise ValueError("Ad soyad alanı boş olamaz.")
         if len(str(password or "")) < 6:
             raise ValueError("Şifre en az 6 karakter olmalıdır.")
+        clean_role = str(role or "user").strip().lower()
+        if clean_role not in {"admin", "user"}:
+            raise ValueError("Rol yalnızca 'admin' veya 'user' olabilir.")
         cat = self._active_catalog()
         target = cat._prepare_write_target() if hasattr(cat, "_prepare_write_target") else cat
         existing = target._conn.execute(
@@ -308,9 +318,9 @@ class AuthService:
             target._conn.execute(
                 """
                 INSERT INTO users (id, email, full_name, password_hash, role, is_active, created_at, updated_at, last_login_at)
-                VALUES (?, ?, ?, ?, 'user', 1, ?, ?, NULL)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL)
                 """,
-                (user_id, clean_email, clean_name[:120], pw_hash, now, now),
+                (user_id, clean_email, clean_name[:120], pw_hash, clean_role, now, now),
             )
         row = target._conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         result = self._sanitize_user(row)
@@ -323,6 +333,7 @@ class AuthService:
         *,
         full_name: Optional[str] = None,
         is_active: Optional[bool] = None,
+        role: Optional[str] = None,
         new_password: Optional[str] = None,
         actor_user_id: Optional[str] = None,
     ) -> dict[str, Any]:
@@ -346,12 +357,32 @@ class AuthService:
             updates.append("full_name = ?")
             params.append(clean_name[:120])
 
+        effective_role = str(existing["role"] or "user").strip().lower()
+        if role is not None:
+            next_role = str(role).strip().lower()
+            if next_role not in {"admin", "user"}:
+                raise ValueError("Rol yalnızca 'admin' veya 'user' olabilir.")
+            if next_role != effective_role:
+                if effective_role == "admin" and next_role != "admin":
+                    if actor_user_id and actor_user_id == uid:
+                        raise ValueError("Kendi yönetici yetkinizi kaldıramazsınız.")
+                    other_admins = target._conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+                        (uid,),
+                    ).fetchone()
+                    if not other_admins or int(other_admins["cnt"] or 0) == 0:
+                        raise ValueError("Sistemdeki son aktif yönetici hesabının rolü düşürülemez.")
+                effective_role = next_role
+                updates.append("role = ?")
+                params.append(next_role)
+                revoke_sessions = True
+
         if is_active is not None:
             next_active = bool(is_active)
             if not next_active:
                 if actor_user_id and actor_user_id == uid:
                     raise ValueError("Kendi hesabınızı devre dışı bırakamazsınız.")
-                if str(existing["role"]) == "admin":
+                if effective_role == "admin":
                     other_active = target._conn.execute(
                         "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
                         (uid,),

@@ -324,3 +324,47 @@ def test_mail_legacy_model_and_cloud_policy_do_not_trigger_cloud_fallback(tmp_pa
         assert calls == ["cloud"]
     finally:
         vm.close()
+
+
+def test_shared_model_length_truncation_marks_truncated_and_retryable(tmp_path):
+    vm, app, _ = _build_env(tmp_path)
+    try:
+        with (
+            TestClient(app, base_url="https://testserver") as admin,
+            TestClient(app, base_url="https://testserver") as workstation,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            assert admin.post("/api/auth/login", json={
+                "email": "admin@istanbulzemin.com", "password": "12345678",
+            }).status_code == 200
+            share = admin.post("/api/models/shared", json={"label": "Uzunluk Test PC", "model": "qwen3:8b"}).json()
+            root = "/api/models/shared/" + share["id"]
+            headers = {"Authorization": "Bearer " + share["token"]}
+            workstation.post(root + "/poll", headers=headers, json={"model": "qwen3:8b"})
+
+            fut = pool.submit(lambda: list(vm.engine.shared_models.stream("shared:" + share["id"], "Merhaba")))
+            deadline = time.monotonic() + 5
+            job = None
+            while time.monotonic() < deadline:
+                poll_res = workstation.post(root + "/poll", headers=headers, json={"model": "qwen3:8b"}).json()
+                if poll_res["job"]:
+                    job = poll_res["job"]
+                    break
+                time.sleep(0.02)
+            assert job is not None
+            rep = workstation.post(root + "/report", headers=headers, json={
+                "job_id": job["id"],
+                "finished": True,
+                "events": [
+                    {"type": "token", "delta": "Enes Halim Alkan'"},
+                    {"type": "error", "truncated": True, "retryable": True, "message": "Bilgisayardaki Ollama yanıtı uzunluk sınırında kesildi."},
+                ],
+            })
+            assert rep.json()["accepted"]
+            evs = fut.result(timeout=5)
+            err = next(e for e in evs if e["type"] == "error")
+            assert err["truncated"] is True
+            assert err["retryable"] is True
+    finally:
+        vm.close()
+

@@ -22,8 +22,8 @@ class MailViewModel:
         self._worker_thread: Optional[threading.Thread] = None
         self._closed = False
 
-    def get_overview(self, owner_user_id: str) -> dict[str, Any]:
-        ov = self.service.get_overview(owner_user_id)
+    def get_overview(self, owner_user_id: str, *, is_admin: bool = False) -> dict[str, Any]:
+        ov = self.service.get_overview(owner_user_id, is_admin=is_admin)
         ov["worker_running"] = bool(self._worker_thread and self._worker_thread.is_alive())
         return ov
 
@@ -47,8 +47,8 @@ class MailViewModel:
             is_admin=is_admin,
         )
 
-    def list_accounts(self, owner_user_id: str) -> list[dict[str, Any]]:
-        return self.service.list_accounts(owner_user_id)
+    def list_accounts(self, owner_user_id: str, *, is_admin: bool = False) -> list[dict[str, Any]]:
+        return self.service.list_accounts(owner_user_id, is_admin=is_admin)
 
     def save_account(
         self,
@@ -65,8 +65,14 @@ class MailViewModel:
     def delete_account(self, account_id: str, owner_user_id: str, *, is_admin: bool = False) -> bool:
         return self.service.delete_account(account_id, owner_user_id, is_admin=is_admin)
 
-    def test_account_connection(self, account_id: str, owner_user_id: str) -> dict[str, Any]:
-        return self.service.test_account_connection(account_id, owner_user_id)
+    def test_account_connection(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.test_account_connection(account_id, owner_user_id, is_admin=is_admin)
 
     def get_google_oauth_app_status(self) -> dict[str, Any]:
         return self.service.get_google_oauth_app_status()
@@ -127,8 +133,14 @@ class MailViewModel:
             self.start_worker()
         return res
 
-    def get_google_oauth_flow_status(self, flow_id: str, owner_user_id: str) -> dict[str, Any]:
-        return self.service.get_google_oauth_flow_status(flow_id, owner_user_id)
+    def get_google_oauth_flow_status(
+        self,
+        flow_id: str,
+        owner_user_id: str,
+        *,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.get_google_oauth_flow_status(flow_id, owner_user_id, is_admin=is_admin)
 
     def sync_account(
         self,
@@ -138,6 +150,7 @@ class MailViewModel:
         limit_per_folder: Optional[int] = None,
         process_new: bool = True,
         lookback_days: int = 14,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         with self._op_lock:
             return self.service.sync_account_history(
@@ -146,6 +159,7 @@ class MailViewModel:
                 limit_per_folder=limit_per_folder,
                 process_new=process_new,
                 lookback_days=lookback_days,
+                is_admin=is_admin,
             )
 
     def process_account(
@@ -155,6 +169,7 @@ class MailViewModel:
         *,
         lookback_days: int = 14,
         max_messages: int = 20,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         with self._op_lock:
             return self.service.process_account_inbox(
@@ -162,6 +177,7 @@ class MailViewModel:
                 owner_user_id,
                 lookback_days=lookback_days,
                 max_messages=max_messages,
+                is_admin=is_admin,
             )
 
     def list_messages(
@@ -171,12 +187,14 @@ class MailViewModel:
         account_id: Optional[str] = None,
         folder_role: Optional[str] = None,
         limit: int = 80,
+        is_admin: bool = False,
     ) -> list[dict[str, Any]]:
         return self.service.list_messages(
             owner_user_id,
             account_id=account_id,
             folder_role=folder_role,
             limit=limit,
+            is_admin=is_admin,
         )
 
     def generate_draft_for_message(
@@ -187,6 +205,7 @@ class MailViewModel:
         *,
         force: bool = True,
         draft_model: Optional[str] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         with self._op_lock:
             return self.service.evaluate_and_draft_message(
@@ -195,6 +214,7 @@ class MailViewModel:
                 owner_user_id,
                 force=force,
                 draft_model=draft_model,
+                is_admin=is_admin,
             )
 
     def search_memory(
@@ -204,12 +224,14 @@ class MailViewModel:
         *,
         account_id: Optional[str] = None,
         top_k: int = 10,
+        is_admin: bool = False,
     ) -> list[dict[str, Any]]:
         return self.service.search_mail_memory(
             owner_user_id,
             query,
             account_id=account_id,
             top_k=top_k,
+            is_admin=is_admin,
         )
 
     def list_inbox_for_assistant(
@@ -218,11 +240,13 @@ class MailViewModel:
         *,
         account_id: Optional[str] = None,
         limit: int = 5,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         return self.service.list_inbox_messages_for_assistant(
             owner_user_id,
             account_id=account_id,
             limit=limit,
+            is_admin=is_admin,
         )
 
     def search_for_assistant(
@@ -236,6 +260,7 @@ class MailViewModel:
         account_id: Optional[str] = None,
         folder_role: Optional[str] = None,
         limit: int = 8,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         return self.service.search_messages_for_assistant(
             owner_user_id,
@@ -246,6 +271,7 @@ class MailViewModel:
             account_id=account_id,
             folder_role=folder_role,
             limit=limit,
+            is_admin=is_admin,
         )
 
     def list_drafts(
@@ -255,12 +281,14 @@ class MailViewModel:
         status: Optional[str] = "pending_approval",
         account_id: Optional[str] = None,
         limit: int = 100,
+        is_admin: bool = False,
     ) -> list[dict[str, Any]]:
         return self.service.list_drafts(
             owner_user_id,
             status=status,
             account_id=account_id,
             limit=limit,
+            is_admin=is_admin,
         )
 
     def update_draft(
@@ -272,6 +300,7 @@ class MailViewModel:
         cc_emails: Optional[Sequence[str]] = None,
         subject: Optional[str] = None,
         body_text: Optional[str] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         return self.service.update_draft(
             draft_id,
@@ -280,6 +309,7 @@ class MailViewModel:
             cc_emails=cc_emails,
             subject=subject,
             body_text=body_text,
+            is_admin=is_admin,
         )
 
     def approve_draft(
@@ -291,6 +321,7 @@ class MailViewModel:
         cc_emails: Optional[Sequence[str]] = None,
         subject: Optional[str] = None,
         body_text: Optional[str] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         with self._op_lock:
             return self.service.approve_and_send_draft(
@@ -300,10 +331,17 @@ class MailViewModel:
                 cc_emails=cc_emails,
                 subject=subject,
                 body_text=body_text,
+                is_admin=is_admin,
             )
 
-    def reject_draft(self, draft_id: str, owner_user_id: str) -> dict[str, Any]:
-        return self.service.reject_and_delete_draft(draft_id, owner_user_id)
+    def reject_draft(
+        self,
+        draft_id: str,
+        owner_user_id: str,
+        *,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.reject_and_delete_draft(draft_id, owner_user_id, is_admin=is_admin)
 
     def list_tenders(
         self,
@@ -314,6 +352,7 @@ class MailViewModel:
         rescan: bool = False,
         auto_scan: bool = True,
         limit: int = 100,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         return self.service.list_tender_radar(
             owner_user_id,
@@ -322,6 +361,7 @@ class MailViewModel:
             rescan=rescan,
             auto_scan=auto_scan,
             limit=limit,
+            is_admin=is_admin,
         )
 
     def scan_tenders(
@@ -331,6 +371,7 @@ class MailViewModel:
         account_id: Optional[str] = None,
         force: bool = True,
         limit: int = 400,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         with self._op_lock:
             return self.service.scan_messages_for_tenders(
@@ -338,6 +379,7 @@ class MailViewModel:
                 account_id=account_id,
                 force=force,
                 limit=limit,
+                is_admin=is_admin,
             )
 
     def update_tender(
@@ -351,6 +393,7 @@ class MailViewModel:
         project_name: Optional[str] = None,
         company_name: Optional[str] = None,
         notes: Optional[str] = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         return self.service.update_tender_entry(
             tender_id,
@@ -361,10 +404,17 @@ class MailViewModel:
             project_name=project_name,
             company_name=company_name,
             notes=notes,
+            is_admin=is_admin,
         )
 
-    def get_style_profile(self, account_id: str, owner_user_id: str) -> dict[str, Any]:
-        return self.service.get_account_style_profile(account_id, owner_user_id)
+    def get_style_profile(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.get_account_style_profile(account_id, owner_user_id, is_admin=is_admin)
 
     def update_style_profile(
         self,
@@ -465,8 +515,14 @@ class MailViewModel:
         owner_user_id: str,
         *,
         limit: int = 20,
+        is_admin: bool = False,
     ) -> list[dict[str, Any]]:
-        return self.service.list_draft_feedback(account_id, owner_user_id, limit=limit)
+        return self.service.list_draft_feedback(
+            account_id,
+            owner_user_id,
+            limit=limit,
+            is_admin=is_admin,
+        )
 
     # ------------------------------------------------------------------
     # Arka Plan Otomatik Mail İzleme İşçisi

@@ -184,6 +184,9 @@ class _FakeMailConnector:
             "updated_credentials": None,
         }
 
+    def fetch_raw_message(self, **kwargs: Any) -> bytes:
+        raise RuntimeError("Sahte bağlayıcıda ham ileti tanımlanmadı.")
+
 
 def _seed_doc(
     vm: MainViewModel,
@@ -1688,6 +1691,152 @@ def test_shared_mailbox_multiuser_api_visibility_and_admin_guard(tmp_path: Path)
         assert admin_client.delete(f"/api/mail/accounts/{acc_info['id']}").status_code == 200
     finally:
         vm.close()
+
+
+def test_admin_full_control_all_personal_mailboxes_tenders_and_style(tmp_path: Path) -> None:
+    archive_dir = tmp_path / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    vm = MainViewModel(allowed_roots=[archive_dir], db_path=tmp_path / "mail_admin_full.db")
+    try:
+        _install_fast_deterministic_embeddings(vm)
+        fake_conn = _FakeMailConnector()
+        vm.mail_vm.service.connector = fake_conn
+
+        app = create_app(vm, enforce_auth=True)
+        admin_client = TestClient(app)
+        assert admin_client.post("/api/auth/login", json={"email": "admin@istanbulzemin.com", "password": "12345678"}).status_code == 200
+        assert admin_client.post("/api/admin/users", json={"email": "enes@istanbulzemin.com", "full_name": "Enes Alkan", "password": "parola123"}).status_code == 200
+        assert admin_client.post("/api/admin/users", json={"email": "yakup@istanbulzemin.com", "full_name": "Yakup Alkan", "password": "parola123"}).status_code == 200
+
+        c_enes = TestClient(app)
+        assert c_enes.post("/api/auth/login", json={"email": "enes@istanbulzemin.com", "password": "parola123"}).status_code == 200
+        c_yakup = TestClient(app)
+        assert c_yakup.post("/api/auth/login", json={"email": "yakup@istanbulzemin.com", "password": "parola123"}).status_code == 200
+
+        paired = _paired_mail_model(vm)
+        assert c_enes.post("/api/mail/model", json={"draft_model": paired}).status_code == 200
+
+        acc_enes = c_enes.post(
+            "/api/mail/accounts",
+            json={
+                "provider_type": "gmail_app",
+                "email_address": "enes@istanbulzemin.com",
+                "display_name": "Enes Alkan",
+                "password": "enes-secret-pw",
+                "automation_mode": "draft_approval",
+                "is_shared": False,
+                "draft_model": paired,
+            },
+        ).json()
+
+        fake_conn.messages_by_email["enes@istanbulzemin.com"] = [
+            parse_raw_email(
+                _make_raw_mime(
+                    sender="İhale Kurumu <ihale@belediye.gov.tr>",
+                    to="enes@istanbulzemin.com",
+                    subject="Zemin Etüdü İhale Teklif Talebi - Son Tarih 25.12.2026",
+                    body_text="Sayın Enes Bey, 25.12.2026 tarihli ihale için birim fiyat teklifi bekliyoruz.",
+                    message_id="<enes-ihale-1@belediye.gov.tr>",
+                ),
+                external_uid="e-1",
+                folder_role="inbox",
+                account_email="enes@istanbulzemin.com",
+            ),
+            parse_raw_email(
+                _make_raw_mime(
+                    sender="Enes Alkan <enes@istanbulzemin.com>",
+                    to="musteri@ornek.com",
+                    subject="Re: Önceki Teklif",
+                    body_text="Merhaba Ahmet Bey,\n\nTeklifimiz ektedir.\n\nİyi çalışmalar,\nEnes Alkan",
+                    message_id="<enes-sent-1@istanbulzemin.com>",
+                ),
+                external_uid="e-sent-1",
+                folder_role="sent",
+                account_email="enes@istanbulzemin.com",
+            ),
+        ]
+
+        vm.engine.provider.cloud_readiness = lambda: {"ready": False}  # type: ignore[method-assign]
+        vm.engine.provider.call_ollama_api = lambda prompt, **kw: json.dumps(  # type: ignore[method-assign]
+            {
+                "needs_reply": True,
+                "confidence": 0.92,
+                "urgency": "high",
+                "reason": "İhale teklif talebi.",
+                "subject": "Re: Zemin Etüdü İhale Teklif Talebi",
+                "reply_body": "Merhaba, teklif hazırlığımızı paylaşıyoruz. Saygılarımızla",
+            }
+        )
+
+        # Admin: başka kullanıcının kişisel hesabını overview ve accounts listesinde sahibiyle görür
+        ov = admin_client.get("/api/mail/overview").json()
+        assert ov["account_count"] >= 1
+        accs = admin_client.get("/api/mail/accounts").json()
+        enes_from_admin = next(a for a in accs if a["id"] == acc_enes["id"])
+        assert enes_from_admin["is_owner"] is False
+        assert enes_from_admin["owner_display_name"] == "Enes Alkan"
+
+        # Bağlantı testi, tarama ve değerlendirme admin tarafından yapılabilir; Yakup yapamaz (404)
+        assert c_yakup.post(f"/api/mail/accounts/{acc_enes['id']}/test").status_code == 404
+        assert c_yakup.post(f"/api/mail/accounts/{acc_enes['id']}/sync", json={"process_new": False}).status_code == 404
+        assert admin_client.post(f"/api/mail/accounts/{acc_enes['id']}/test").status_code == 200
+        assert admin_client.post(f"/api/mail/accounts/{acc_enes['id']}/sync", json={"process_new": True}).status_code == 200
+        assert admin_client.post(f"/api/mail/accounts/{acc_enes['id']}/process").status_code == 200
+
+        # Mesajlar, bellek arama ve İhale Radarı admine açık, Yakup'a kapalı
+        msgs_admin = admin_client.get(f"/api/mail/messages?account_id={acc_enes['id']}").json()
+        assert len(msgs_admin) == 2
+        inbox_msg = next(m for m in msgs_admin if m["folder_role"] == "inbox")
+        assert c_yakup.post(f"/api/mail/messages/{inbox_msg['id']}/draft", json={}).status_code == 404
+        assert any("İhale" in (r.get("subject") or "") for r in admin_client.post("/api/mail/search", json={"query": "ihale"}).json())
+        assert c_yakup.post("/api/mail/search", json={"query": "ihale"}).json() == []
+
+        radar_scan = admin_client.post("/api/mail/tenders/scan", json={"account_id": acc_enes["id"], "force": True})
+        assert radar_scan.status_code == 200
+        tenders_admin = admin_client.get(f"/api/mail/tenders?account_id={acc_enes['id']}").json()
+        assert len(tenders_admin["items"]) >= 1
+        tid = tenders_admin["items"][0]["id"]
+        assert c_yakup.patch(f"/api/mail/tenders/{tid}", json={"manual_status": "submitted"}).status_code == 404
+        assert admin_client.patch(f"/api/mail/tenders/{tid}", json={"manual_status": "submitted", "notes": "Admin onayladı"}).status_code == 200
+
+        # Taslak üretimi, düzenleme, onay/gönderme ve reddetme
+        drafts = admin_client.get(f"/api/mail/drafts?account_id={acc_enes['id']}").json()
+        assert len(drafts) >= 1
+        d1_id = drafts[0]["id"]
+        assert c_yakup.put(f"/api/mail/drafts/{d1_id}", json={"subject": "Hack"}).status_code == 404
+        assert admin_client.put(f"/api/mail/drafts/{d1_id}", json={"body_text": "Yönetici düzenlediği yanıt"}).status_code == 200
+        assert admin_client.post(f"/api/mail/drafts/{d1_id}/approve", json={}).json()["status"] == "approved_sent"
+
+        gen2 = admin_client.post(f"/api/mail/messages/{inbox_msg['id']}/draft", json={})
+        assert gen2.status_code == 200
+        d2_id = gen2.json()["draft"]["id"]
+        assert admin_client.delete(f"/api/mail/drafts/{d2_id}").status_code == 200
+
+        # Üslup profili: okuma, güncelleme, analiz, örnek/kural CRUD, talimat ve geri bildirim
+        assert c_yakup.get(f"/api/mail/accounts/{acc_enes['id']}/style-profile").status_code == 404
+        assert admin_client.get(f"/api/mail/accounts/{acc_enes['id']}/style-profile").status_code == 200
+        assert admin_client.put(f"/api/mail/accounts/{acc_enes['id']}/style-profile", json={"tone_notes": "Admin üslup notu"}).status_code == 200
+        assert admin_client.post(f"/api/mail/accounts/{acc_enes['id']}/style-profile/analyze", json={"use_llm": False}).status_code == 200
+        ex = admin_client.post(f"/api/mail/accounts/{acc_enes['id']}/style-profile/examples", json={"text": "Sayın Yetkili,\nTalebiniz incelenmiştir.", "label": "Resmi"}).json()
+        ex_id = ex["pinned_example_items"][0]["id"]
+        assert admin_client.put(f"/api/mail/accounts/{acc_enes['id']}/style-profile/examples/{ex_id}", json={"text": "Sayın İlgili,\nGüncel örnek."}).status_code == 200
+        assert admin_client.delete(f"/api/mail/accounts/{acc_enes['id']}/style-profile/examples/{ex_id}").status_code == 200
+        ru = admin_client.post(f"/api/mail/accounts/{acc_enes['id']}/style-profile/rules", json={"rule": "Kısa ve net cümleler kur."}).json()
+        r_id = ru["learned_rules"][0]["id"]
+        assert admin_client.put(f"/api/mail/accounts/{acc_enes['id']}/style-profile/rules/{r_id}", json={"rule": "En fazla 3 paragraf yaz."}).status_code == 200
+        assert admin_client.post(f"/api/mail/accounts/{acc_enes['id']}/style-profile/instruct", json={"instruction": "Saygılarımla ile bitir."}).status_code == 200
+        assert admin_client.delete(f"/api/mail/accounts/{acc_enes['id']}/style-profile/rules/{r_id}").status_code == 200
+        assert admin_client.get(f"/api/mail/accounts/{acc_enes['id']}/style-profile/feedback").status_code == 200
+
+        # Admin yabancı hesabı güncelleyip silebilir
+        assert admin_client.post(
+            "/api/mail/accounts",
+            json={"id": acc_enes["id"], "email_address": "enes@istanbulzemin.com", "display_name": "Enes (Admin Güncelledi)", "provider_type": "gmail_app", "is_shared": False},
+        ).status_code == 200
+        assert admin_client.delete(f"/api/mail/accounts/{acc_enes['id']}").status_code == 200
+    finally:
+        vm.close()
+
 
 
 

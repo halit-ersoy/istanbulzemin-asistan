@@ -1657,14 +1657,18 @@ function setInspectionMode(session){
  const titleEl=$('chat-inspection-title');
  const metaEl=$('chat-inspection-meta');
  const queryInput=$('query'),attachTrig=$('composer-attach-trigger'),thinkToggle=$('chat-think-toggle'),renameBtn=$('rename-chat-btn');
- if(session&&session.is_read_only){
+ if(session&&(session.is_read_only||session.is_foreign_owner)){
   state.activeInspectionSession=session;
   const ownerName=session.owner_full_name||(session.is_anonymous_owner?'Anonim Oturum':'Kullanıcı');
   const ownerEmail=session.owner_email?(session.owner_email):'Anonimsiz kayıt';
-  if(titleEl)titleEl.textContent='Yönetici İnceleme Modu (Salt Okunur)';
+  const readOnly=Boolean(session.is_read_only);
+  if(titleEl)titleEl.textContent=readOnly?'Yönetici İnceleme Modu (Salt Okunur)':'Yönetici Müdahale Modu (Tam Yetkili)';
   if(metaEl)metaEl.textContent=`Sahip: ${ownerName} (${ownerEmail}) · ${session.title||'Sohbet'}`;
   if(banner)banner.hidden=false;
-  if(renameBtn)renameBtn.hidden=true;
+  if(renameBtn)renameBtn.hidden=readOnly;
+  if(queryInput)queryInput.disabled=false;
+  if(attachTrig)attachTrig.disabled=false;
+  if(thinkToggle)syncChatThinkControl();
  }else{
   state.activeInspectionSession=null;
   if(banner)banner.hidden=true;
@@ -1862,7 +1866,16 @@ function renderAdminUsersList(){
   const pwLbl=document.createElement('label');pwLbl.textContent='Yeni Şifre (isteğe bağlı)';
   const pwIn=document.createElement('input');pwIn.type='password';pwIn.minLength=6;pwIn.maxLength=128;pwIn.placeholder='Değiştirmek için yazın';
   pwField.append(pwLbl,pwIn);
-  editGrid.append(nameField,pwField);
+  const roleField=document.createElement('div');roleField.className='auth-field';
+  const roleLbl=document.createElement('label');roleLbl.textContent='Yetki Rolü';
+  const roleSel=document.createElement('select');
+  roleSel.append(new Option('Kullanıcı','user'),new Option('Yönetici','admin'));
+  roleSel.value=isAdmin?'admin':'user';
+  const lastAdmin=isAdmin&&activeAdminCount<=1;
+  roleSel.disabled=isSelf||lastAdmin;
+  if(roleSel.disabled)roleSel.title=isSelf?'Kendi rolünüzü değiştiremezsiniz.':'Son etkin yöneticinin rolü düşürülemez.';
+  roleField.append(roleLbl,roleSel);
+  editGrid.append(nameField,pwField,roleField);
   const editFb=document.createElement('div');editFb.className='auth-feedback';editFb.hidden=true;
   const editActs=document.createElement('div');editActs.className='admin-row-actions';
   const saveEditBtn=document.createElement('button');saveEditBtn.type='submit';saveEditBtn.className='button small-cta';saveEditBtn.textContent='Kaydet';
@@ -1875,6 +1888,7 @@ function renderAdminUsersList(){
    setInlineFeedback(editFb,'');
    const body={full_name:nameIn.value.trim()};
    if(pwIn.value)body.new_password=pwIn.value;
+   if(!roleSel.disabled)body.role=roleSel.value;
    saveEditBtn.disabled=true;
    try{
     await api(`/api/admin/users/${encodeURIComponent(u.id)}`,body,'PATCH');
@@ -1913,7 +1927,6 @@ function renderAdminUsersList(){
 
   const delBtn=document.createElement('button');delBtn.type='button';delBtn.className='button secondary danger-ghost small-cta';
   delBtn.textContent='Sil';
-  const lastAdmin=isAdmin&&activeAdminCount<=1;
   delBtn.disabled=isSelf||lastAdmin;
   if(delBtn.disabled)delBtn.title=isSelf?'Kendi hesabınızı silemezsiniz.':'Son yönetici silinemez.';
   delBtn.addEventListener('click',async()=>{
@@ -1945,20 +1958,21 @@ async function loadAdminUsers(){
 }
 async function handleAdminCreateUserSubmit(event){
  event.preventDefault();
- const nameEl=$('admin-new-fullname'),emailEl=$('admin-new-email'),pwEl=$('admin-new-password');
+ const nameEl=$('admin-new-fullname'),emailEl=$('admin-new-email'),pwEl=$('admin-new-password'),roleEl=$('admin-new-role');
  const fb=$('admin-user-feedback'),btn=$('admin-create-user-btn');
  setInlineFeedback(fb,'');
- const fullName=(nameEl?.value||'').trim(),email=(emailEl?.value||'').trim(),password=pwEl?.value||'';
+ const fullName=(nameEl?.value||'').trim(),email=(emailEl?.value||'').trim(),password=pwEl?.value||'',role=roleEl?roleEl.value:'user';
  if(!fullName||!email||password.length<6){
   setInlineFeedback(fb,'Ad soyad, geçerli e-posta ve en az 6 karakter şifre gereklidir.','error');
   return;
  }
  if(btn)btn.disabled=true;
  try{
-  await api('/api/admin/users',{full_name:fullName,email,password});
+  await api('/api/admin/users',{full_name:fullName,email,password,role});
   if(nameEl)nameEl.value='';
   if(emailEl)emailEl.value='';
   if(pwEl)pwEl.value='';
+  if(roleEl)roleEl.value='user';
   setInlineFeedback(fb,'Yeni kullanıcı oluşturuldu.','ok');
   await loadAdminUsers();
  }catch(err){
@@ -2002,7 +2016,25 @@ function renderAdminChatsList(){
   const inspectBtn=document.createElement('button');inspectBtn.type='button';inspectBtn.className='button secondary small-cta';
   inspectBtn.textContent='İncele';
   inspectBtn.addEventListener('click',()=>{openAdminInspectChat(c.id).catch(()=>{});});
-  actions.append(inspectBtn);
+  const delBtn=document.createElement('button');delBtn.type='button';delBtn.className='button secondary danger-ghost small-cta';
+  delBtn.textContent='Sil';
+  delBtn.addEventListener('click',async()=>{
+   if(!window.confirm(`"${c.title||'Bu sohbet'}" oturumunu kalıcı olarak silmek istiyor musunuz?`))return;
+   delBtn.disabled=true;
+   try{
+    await api(`/api/chats/${encodeURIComponent(c.id)}`,undefined,'DELETE');
+    if(state.activeSessionId===c.id){
+     if(state.chatBusy)state.chatBusy=false;
+     startNewChat({focus:false});
+    }
+    await Promise.all([loadAdminChats(),loadChatSessions().catch(()=>{})]);
+    notice('Sohbet silindi.');
+   }catch(err){
+    notice(err.message||'Sohbet silinemedi.',true);
+    delBtn.disabled=false;
+   }
+  });
+  actions.append(inspectBtn,delBtn);
   main.append(info,actions);
   row.append(main);
   host.append(row);
@@ -3882,7 +3914,7 @@ async function renderSessionIntoThread(session,{readOnly=false,signal}={}){
   setActiveSessionId(session.id);
  }
  updateChatHeader({...session,message_count:messages.length});
- setInspectionMode(readOnly?{...session,is_read_only:true}:null);
+ setInspectionMode((readOnly||session.is_foreign_owner)?{...session,is_read_only:Boolean(readOnly)}:null);
  renderChatSessionsList();
  const thread=$('chat-thread'),ans=$('answer');
  ans.className='answer';ans.replaceChildren();
@@ -7979,6 +8011,9 @@ function renderMailAccounts(accounts) {
   const badges = document.createElement('div');
   badges.className = 'mail-badges-row';
   if (acc.is_shared) badges.append(makeMailBadge('Ortak Hesap', 'is-auto'));
+  if (!acc.is_owner && (acc.owner_display_name || acc.owner_email)) {
+   badges.append(makeMailBadge(`Sahip: ${acc.owner_display_name || acc.owner_email}`));
+  }
   badges.append(makeMailBadge(mailProviderLabels[acc.provider_type] || acc.provider_type));
   const isAuto = acc.automation_mode === 'auto_reply';
   badges.append(makeMailBadge(isAuto ? 'Otomatik gönderim' : 'Onaylı gönderim', isAuto ? 'is-auto' : 'is-pending'));

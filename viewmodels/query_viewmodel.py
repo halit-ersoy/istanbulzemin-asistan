@@ -206,6 +206,7 @@ class QueryViewModel:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> Optional[dict[str, Any]]:
         return self.engine.catalog.rename_chat_session(
@@ -213,6 +214,7 @@ class QueryViewModel:
             title,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
             enforce_scope=enforce_scope,
         )
 
@@ -234,6 +236,7 @@ class QueryViewModel:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> bool:
         from services.task_registry_service import TaskRegistryService
@@ -242,6 +245,7 @@ class QueryViewModel:
             session_id,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
             enforce_scope=enforce_scope,
         )
         if deleted:
@@ -257,6 +261,7 @@ class QueryViewModel:
         session_id: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> dict[str, Any]:
         clean_sid = (session_id or "").strip() or None
@@ -265,6 +270,8 @@ class QueryViewModel:
                 clean_sid,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
+                allow_admin_write=is_admin,
                 enforce_scope=True,
             )
             if status == "forbidden":
@@ -285,12 +292,15 @@ class QueryViewModel:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
         resolved = self.attachment_service.get_attachments(
             attachment_ids,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
+            allow_admin_read=is_admin,
             enforce_scope=enforce_scope,
         )
         lightweight = [self.attachment_service.to_public_dto(r) for r in resolved]
@@ -313,6 +323,7 @@ class QueryViewModel:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> tuple[Optional[str], list[dict[str, str]], Optional[PreparedConversationContext]]:
         sid = (session_id or "").strip() or None
@@ -326,6 +337,7 @@ class QueryViewModel:
             model_name=model_name,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
             enforce_scope=enforce_scope,
         )
         if isinstance(created, dict) and created.get("deleted"):
@@ -346,6 +358,7 @@ class QueryViewModel:
                 sid,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
         msg_res = self.engine.catalog.append_chat_message(
@@ -357,6 +370,7 @@ class QueryViewModel:
             attachments=clean_att_meta,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
             enforce_scope=enforce_scope,
         )
         if isinstance(msg_res, dict) and msg_res.get("ignored_deleted"):
@@ -373,6 +387,7 @@ class QueryViewModel:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> None:
         if not session_id or self._is_session_deleted(session_id):
@@ -412,6 +427,7 @@ class QueryViewModel:
             interactive_cards=interactive_cards,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
             enforce_scope=enforce_scope,
         )
         if isinstance(saved_msg, dict) and saved_msg.get("ignored_deleted"):
@@ -591,6 +607,7 @@ class QueryViewModel:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> dict[str, Any]:
         mode = "cloud" if prefer_cloud else "local"
@@ -604,6 +621,7 @@ class QueryViewModel:
                 model_name=used_model,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
             if session_id and self._is_session_deleted(session_id):
@@ -619,6 +637,7 @@ class QueryViewModel:
                     meta_label=meta_str,
                     owner_user_id=owner_user_id,
                     anon_token_hash=anon_token_hash,
+                    is_admin=is_admin,
                     enforce_scope=enforce_scope,
                 )
                 return cont_payload
@@ -639,6 +658,7 @@ class QueryViewModel:
                 meta_label=meta_str,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
             return payload
@@ -655,6 +675,7 @@ class QueryViewModel:
         *,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> Iterator[dict[str, Any]]:
         mode = "cloud" if prefer_cloud else "local"
@@ -665,6 +686,8 @@ class QueryViewModel:
                 clean_sid,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
+                allow_admin_write=is_admin,
                 enforce_scope=True,
             ) == "forbidden":
                 raise PermissionError("Bu sohbet oturumuna erişim yetkiniz yok.")
@@ -712,6 +735,7 @@ class QueryViewModel:
                     model_name=used_model,
                     owner_user_id=owner_user_id,
                     anon_token_hash=anon_token_hash,
+                    is_admin=is_admin,
                     enforce_scope=enforce_scope,
                 )
                 if sid is None or self._is_session_deleted(clean_sid):
@@ -735,6 +759,7 @@ class QueryViewModel:
                         meta_label=meta_str,
                         owner_user_id=owner_user_id,
                         anon_token_hash=anon_token_hash,
+                        is_admin=is_admin,
                         enforce_scope=enforce_scope,
                     )
                     yield {"type": "done", "payload": cont_payload}
@@ -774,6 +799,7 @@ class QueryViewModel:
                             meta_label=meta_str,
                             owner_user_id=owner_user_id,
                             anon_token_hash=anon_token_hash,
+                            is_admin=is_admin,
                             enforce_scope=enforce_scope,
                         )
                         ev = {"type": "done", "payload": payload}
@@ -818,9 +844,11 @@ class QueryViewModel:
         mail_is_admin: bool = False,
         allow_vault_search: bool = True,
         vault_owner_user_id: Optional[str] = None,
+        vault_is_admin: bool = False,
         cloud_model: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> dict[str, Any]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
@@ -830,6 +858,7 @@ class QueryViewModel:
             attachment_ids,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
             enforce_scope=enforce_scope,
         )
         lock = self._get_session_lock(session_id)
@@ -842,6 +871,7 @@ class QueryViewModel:
                 attachments=att_meta,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
             if session_id and self._is_session_deleted(session_id):
@@ -878,6 +908,8 @@ class QueryViewModel:
                 run_kw["allow_vault_search"] = allow_vault_search
             if self._accepts_kwarg(self.assistant_service.run, "vault_owner_user_id"):
                 run_kw["vault_owner_user_id"] = vault_owner_user_id
+            if self._accepts_kwarg(self.assistant_service.run, "vault_is_admin"):
+                run_kw["vault_is_admin"] = vault_is_admin
             if self._accepts_kwarg(self.assistant_service.run, "owner_user_id"):
                 run_kw["owner_user_id"] = owner_user_id
             if self._accepts_kwarg(self.assistant_service.run, "enforce_scope"):
@@ -892,6 +924,7 @@ class QueryViewModel:
                 meta_label=meta_str,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
             return payload
@@ -917,9 +950,11 @@ class QueryViewModel:
         mail_is_admin: bool = False,
         allow_vault_search: bool = True,
         vault_owner_user_id: Optional[str] = None,
+        vault_is_admin: bool = False,
         cloud_model: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
         enforce_scope: bool = False,
     ) -> Iterator[dict[str, Any]]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
@@ -930,6 +965,8 @@ class QueryViewModel:
                 clean_sid,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
+                allow_admin_write=is_admin,
                 enforce_scope=True,
             ) == "forbidden":
                 raise PermissionError("Bu sohbet oturumuna erişim yetkiniz yok.")
@@ -938,6 +975,7 @@ class QueryViewModel:
             attachment_ids,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
             enforce_scope=enforce_scope,
         )
         if not clean_sid:
@@ -971,6 +1009,8 @@ class QueryViewModel:
                 stream_kw["allow_vault_search"] = allow_vault_search
             if self._accepts_kwarg(self.assistant_service.stream_run, "vault_owner_user_id"):
                 stream_kw["vault_owner_user_id"] = vault_owner_user_id
+            if self._accepts_kwarg(self.assistant_service.stream_run, "vault_is_admin"):
+                stream_kw["vault_is_admin"] = vault_is_admin
             if self._accepts_kwarg(self.assistant_service.stream_run, "owner_user_id"):
                 stream_kw["owner_user_id"] = owner_user_id
             if self._accepts_kwarg(self.assistant_service.stream_run, "enforce_scope"):
@@ -1012,6 +1052,7 @@ class QueryViewModel:
                     attachments=att_meta,
                     owner_user_id=owner_user_id,
                     anon_token_hash=anon_token_hash,
+                    is_admin=is_admin,
                     enforce_scope=enforce_scope,
                 )
                 if sid is None or self._is_session_deleted(clean_sid):
@@ -1051,6 +1092,8 @@ class QueryViewModel:
                     stream_kw["allow_vault_search"] = allow_vault_search
                 if self._accepts_kwarg(self.assistant_service.stream_run, "vault_owner_user_id"):
                     stream_kw["vault_owner_user_id"] = vault_owner_user_id
+                if self._accepts_kwarg(self.assistant_service.stream_run, "vault_is_admin"):
+                    stream_kw["vault_is_admin"] = vault_is_admin
                 if self._accepts_kwarg(self.assistant_service.stream_run, "owner_user_id"):
                     stream_kw["owner_user_id"] = owner_user_id
                 if self._accepts_kwarg(self.assistant_service.stream_run, "enforce_scope"):
@@ -1086,6 +1129,7 @@ class QueryViewModel:
                             meta_label=meta_str,
                             owner_user_id=owner_user_id,
                             anon_token_hash=anon_token_hash,
+                            is_admin=is_admin,
                             enforce_scope=enforce_scope,
                         )
                         ev = {"type": "done", "payload": payload}
@@ -1100,6 +1144,7 @@ class QueryViewModel:
                             meta_label=meta_str,
                             owner_user_id=owner_user_id,
                             anon_token_hash=anon_token_hash,
+                            is_admin=is_admin,
                             enforce_scope=enforce_scope,
                         )
                         ev = dict(ev)

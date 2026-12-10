@@ -1613,6 +1613,7 @@ class ProviderModel:
         self.last_cloud_backend = None
         key = api_key or self.gemini_api_key or os.getenv("GEMINI_API_KEY")
         rest_attempted = False
+        emitted_delta = False
         if eff_backend in {"auto", "rest"} and key:
             rest_attempted = True
             target_model = _normalize_gemini_rest_model(model or self.gemini_model)
@@ -1712,6 +1713,7 @@ class ProviderModel:
                                 yield {
                                     "type": "error",
                                     "truncated": saw_bad_finish == "MAX_TOKENS",
+                                    "retryable": saw_bad_finish in {"MAX_TOKENS", "OTHER", "RECITATION"},
                                     "finish_reason": saw_bad_finish,
                                     "message": f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish}).",
                                 }
@@ -1751,7 +1753,13 @@ class ProviderModel:
             return
         # Antigravity CLI fallback (REST zaten denendi ve başarısız olduysa yalnızca agy.exe mevcutsa CLI'ya düş)
         if eff_backend == "rest" or (rest_attempted and (deadline is not None or self._resolve_antigravity_cli() is None)):
-            yield {"type": "error", "message": self.last_cloud_error or "Bulut akışı tamamlanamadı."}
+            is_transient_err = self._is_transient_cloud_error(self.last_cloud_error or "")
+            yield {
+                "type": "error",
+                "truncated": False,
+                "retryable": bool(is_transient_err or emitted_delta),
+                "message": self.last_cloud_error or "Bulut akışı tamamlanamadı.",
+            }
             return
         yield {"type": "meta", "model": self.agy_model, "num_ctx": 200000}
         if deadline is not None and eff_backend != "rest":

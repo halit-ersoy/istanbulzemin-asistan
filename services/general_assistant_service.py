@@ -1298,9 +1298,85 @@ class GeneralAssistantService:
             flags=re.IGNORECASE,
         ):
             return True
+        if s.lstrip().startswith("{") and re.search(r'"final_answer"\s*:', s, flags=re.IGNORECASE):
+            return True
         if '"tool"' in low and '"run_python"' in low and '"code"' in low:
             return True
         return False
+
+    @staticmethod
+    def _looks_like_truncated_prose(text: str) -> bool:
+        """Düz metin yanıtının cümle/kelime veya Markdown bloğu ortasında yarım kesilip kesilmediğini saptar."""
+        s = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
+        if len(s) < 24:
+            return False
+        if s.count("```") % 2 == 1:
+            return True
+        if re.search(r"[A-Za-zÇĞIİÖŞÜçğıöşü0-9][(\[{]\s*$", s):
+            return True
+        if re.search(r"[A-Za-zÇĞIİÖŞÜçğıöşü0-9]['’]\s*$", s) and not re.search(r"[.!?…]\s*['’]\s*$", s):
+            last_line = s.splitlines()[-1]
+            if (
+                last_line.count("'") % 2 == 1
+                or last_line.count("’") % 2 == 1
+                or re.search(r"[A-Za-zÇĞIİÖŞÜçğıöşü]{2,}['’]$", s)
+            ):
+                return True
+        if len(s) >= 40:
+            last_line = s.splitlines()[-1].rstrip()
+            if last_line.count("**") % 2 == 1:
+                return True
+            if re.match(r"^\|\s*[-: ]*$", last_line) or (
+                last_line.startswith("|") and not last_line.endswith("|") and len(last_line) > 3
+            ):
+                return True
+            if re.search(r"[,;(]\s*$", s):
+                return True
+            if re.search(r"(?:şu\s+şekildedir|şunlardır|aşağıdaki\s+gibidir)\s*:\s*$", s, flags=re.IGNORECASE):
+                return True
+            if re.search(
+                r"\b(?:ve|veya|ile|için|icin|ancak|fakat|çünkü|cunku|dolayısıyla|dolayisiyla|dayanarak)\s*$",
+                s,
+                flags=re.IGNORECASE,
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _stitch_continuation(prefix: str, suffix: str) -> str:
+        """Yarım kalmış yanıt ile devam parçasını örtüşen kelime/eki tekrarlamadan birleştirir."""
+        p = str(prefix or "")
+        s = str(suffix or "").lstrip("\r\n")
+        if not s.strip():
+            return p
+        if not p.strip():
+            return s.strip()
+        if s.strip() == p.strip():
+            return p
+        p_head = " ".join(p.strip()[:72].lower().split())
+        s_head = " ".join(s.strip()[:160].lower().split())
+        if len(p_head) >= 24 and p_head in s_head and len(s.strip()) >= len(p.strip()):
+            return s.strip()
+        max_k = min(len(p), len(s), 220)
+        for k in range(max_k, 0, -1):
+            if p.endswith(s[:k]):
+                if k >= 3 or (k == 1 and p[-1] in "'’\"([{-–—"):
+                    return p + s[k:]
+        p_trimmed = p.rstrip("'’\" \t")
+        if p_trimmed != p:
+            max_k2 = min(len(p_trimmed), len(s), 220)
+            for k in range(max_k2, 2, -1):
+                if p_trimmed.endswith(s[:k]):
+                    return p_trimmed + s[k:]
+        if p[-1].isspace() or p[-1] in "'’\"([{-–—/" or s[0] in ".,;:!?)]}'’\"%":
+            return p + s
+        if p[-1] in "'’" and re.match(
+            r"^(?:ın|in|un|ün|nın|nin|nun|nün|ya|ye|da|de|ta|te|dan|den|tan|ten|la|le|yla|yle)\b",
+            s,
+            flags=re.IGNORECASE,
+        ):
+            return p + s
+        return f"{p} {s}"
 
     @classmethod
     def _extract_tool_call(cls, text: str) -> Optional[tuple[str, dict[str, Any]]]:
@@ -2716,6 +2792,7 @@ class GeneralAssistantService:
         mail_is_admin: bool = False,
         allow_vault_search: bool = False,
         vault_owner_user_id: Optional[str] = None,
+        vault_is_admin: bool = False,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
         tname = tool_name.strip().lower()
@@ -2769,6 +2846,18 @@ class GeneralAssistantService:
                     False,
                 )
 
+            eff_vault_admin = bool(vault_is_admin)
+            if not eff_vault_admin and clean_vault_owner != "__legacy__":
+                auth_svc = getattr(self.engine, "auth_service", None)
+                if auth_svc is not None:
+                    try:
+                        u_row = auth_svc.get_user_by_id(clean_vault_owner)
+                        eff_vault_admin = bool(u_row and u_row.get("role") == "admin")
+                    except Exception:
+                        pass
+            elif clean_vault_owner == "__legacy__":
+                eff_vault_admin = True
+
             try:
                 req_limit = int(args.get("limit") or args.get("top_k") or 8)
             except (TypeError, ValueError):
@@ -2784,6 +2873,7 @@ class GeneralAssistantService:
                     category=cat_str,
                     target_name=tgt_str,
                     limit=max(1, min(20, req_limit)),
+                    is_admin=eff_vault_admin,
                 )
             except Exception as exc:
                 if tool_meta_out is not None:
@@ -2817,13 +2907,17 @@ class GeneralAssistantService:
                 title = str(item.get("title") or "Kayıt").strip()
                 cat_lbl = str(item.get("category_label") or "Diğer").strip()
                 scope_lbl = "Ortak" if item.get("is_shared") else "Kişisel"
+                owner_disp = str(item.get("owner_name") or "").strip()
                 tgt_disp = str(item.get("target_name") or item.get("doc_file_name") or "").strip()
                 uname = str(item.get("username") or "").strip()
                 pwd = str(item.get("password") or "")
                 url_disp = str(item.get("url") or "").strip()
                 notes_disp = str(item.get("notes") or "").strip()
 
-                parts = [f"[{idx}] Başlık: {title} | Kategori: {cat_lbl} ({scope_lbl})"]
+                header = f"[{idx}] Başlık: {title} | Kategori: {cat_lbl} ({scope_lbl})"
+                if owner_disp and eff_vault_admin and not item.get("is_owner"):
+                    header += f" | Sahip: {owner_disp}"
+                parts = [header]
                 if tgt_disp:
                     parts.append(f"Hedef/Belge: {tgt_disp}")
                 if uname:
@@ -2905,6 +2999,18 @@ class GeneralAssistantService:
                     False,
                 )
 
+            eff_mail_admin = bool(mail_is_admin)
+            if not eff_mail_admin and clean_owner != "__legacy__":
+                auth_svc = getattr(self.engine, "auth_service", None)
+                if auth_svc is not None:
+                    try:
+                        u_row = auth_svc.get_user_by_id(clean_owner)
+                        eff_mail_admin = bool(u_row and u_row.get("role") == "admin")
+                    except Exception:
+                        pass
+            elif clean_owner == "__legacy__":
+                eff_mail_admin = True
+
             req_account_id = str(args.get("account_id") or "").strip() or None
             try:
                 if tname == "list_inbox_emails":
@@ -2916,6 +3022,7 @@ class GeneralAssistantService:
                         clean_owner,
                         account_id=req_account_id,
                         limit=max(1, min(20, req_limit)),
+                        is_admin=eff_mail_admin,
                     )
                 else:
                     try:
@@ -2931,6 +3038,7 @@ class GeneralAssistantService:
                         account_id=req_account_id,
                         folder_role=args.get("folder_role"),
                         limit=max(1, min(20, req_limit)),
+                        is_admin=eff_mail_admin,
                     )
             except (LookupError, PermissionError) as exc:
                 if tool_meta_out is not None:
@@ -3107,7 +3215,7 @@ class GeneralAssistantService:
 
             try:
                 if req_action == "inspect" or not req_instruction:
-                    accounts = self.mail_service.list_accounts(clean_owner)
+                    accounts = self.mail_service.list_accounts(clean_owner, is_admin=eff_is_admin)
                     if not accounts:
                         return "Durum: no_account\nBağlı bir e-posta hesabı bulunamadı.", new_sources, False
                     target_accounts = accounts
@@ -3123,7 +3231,11 @@ class GeneralAssistantService:
                             target_accounts = filtered
                     blocks: list[str] = []
                     for acc_item in target_accounts:
-                        sp = self.mail_service.get_account_style_profile(str(acc_item["id"]), clean_owner)
+                        sp = self.mail_service.get_account_style_profile(
+                            str(acc_item["id"]),
+                            clean_owner,
+                            is_admin=eff_is_admin,
+                        )
                         rules_lines = [
                             f"  {i}. [{r['id']}] ({r.get('source', '')}) {r['rule']}"
                             for i, r in enumerate(sp.get("learned_rules") or [], start=1)
@@ -4045,6 +4157,7 @@ class GeneralAssistantService:
         mail_is_admin: bool = False,
         allow_vault_search: bool = True,
         vault_owner_user_id: Optional[str] = None,
+        vault_is_admin: bool = False,
         owner_user_id: Optional[str] = None,
         enforce_scope: bool = False,
     ) -> Iterator[dict[str, Any]]:
@@ -4587,6 +4700,224 @@ class GeneralAssistantService:
                 "rejected_namesakes": list(tool_meta_acc["archive_namesake_files"]),
             }
 
+        def _build_turn_kw(for_final_synth: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+            okw: dict[str, Any] = {"multi_step": True}
+            gkw: dict[str, Any] = {}
+            rem_wall = max(8.0, 180.0 - (time.perf_counter() - run_started_t))
+            if provider_name == "cloud_gemini":
+                if self._accepts_kwarg(cloud_stream, "cancel_event"):
+                    gkw["cancel_event"] = effective_cancel_event
+                if self._accepts_kwarg(cloud_stream, "deadline"):
+                    if synthesis_deadline is not None:
+                        gkw["deadline"] = synthesis_deadline
+                    elif archive_budget.deadline:
+                        gkw["deadline"] = archive_budget.deadline + SYNTHESIS_SECONDS
+                    elif scope is not None or for_final_synth:
+                        gkw["deadline"] = time.monotonic() + min(SYNTHESIS_SECONDS, max(12.0, rem_wall - 2.0))
+            else:
+                if clean_local_model:
+                    okw["model"] = clean_local_model
+                if think_mode is not None:
+                    okw["think_override"] = think_mode
+                if shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
+                    okw["cancel_event"] = effective_cancel_event
+                if shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "deadline"):
+                    if synthesis_deadline is not None:
+                        okw["deadline"] = synthesis_deadline
+                    elif archive_budget.deadline and scope is None and not for_final_synth:
+                        okw["deadline"] = archive_budget.deadline + SYNTHESIS_SECONDS
+                    elif scope is not None or for_final_synth:
+                        okw["deadline"] = time.monotonic() + min(SYNTHESIS_SECONDS, max(12.0, rem_wall - 2.0))
+            return gkw, okw
+
+        def _strip_md_wrapper(text: str) -> str:
+            return re.sub(
+                r"^```(?:markdown|md)\s*\n(.*?)\n```\s*$",
+                r"\1",
+                (text or "").strip(),
+                flags=re.DOTALL | re.IGNORECASE,
+            ).strip()
+
+        def _run_continuation_recovery(
+            initial_prose: str,
+            *,
+            step_no: int,
+            had_err: Optional[str],
+            had_trunc: bool,
+            had_loop: bool,
+            step_warn_msgs: list[str],
+            already_streamed_live: bool,
+        ):
+            """Kesilen veya yarım kalan yanıtı kaldığı yerden otomatik devam ettirip tamamlamaya çalışır."""
+            nonlocal is_cancelled, last_prompt_chars, stream_error, stream_truncated, turn_error
+            accumulated = str(initial_prose or "")
+            eff_err = had_err
+            eff_trunc = bool(had_trunc)
+            eff_loop = bool(had_loop)
+            eff_warns = list(step_warn_msgs)
+            recovered_cleanly = False
+
+            for cont_idx in range(2):
+                rem_wall = 180.0 - (time.perf_counter() - run_started_t)
+                if rem_wall <= 12.0 or _is_cancelled() or is_cancelled:
+                    break
+                yield {
+                    "type": "status",
+                    "stage": "auto_continue",
+                    "task_id": active_task_id,
+                    "message": (
+                        f"Yanıt akışı kesintiye uğradı; kaldığı yerden otomatik devam ediliyor ({cont_idx + 1}/2)…"
+                    ),
+                }
+                cont_history = list(history) + [
+                    {"role": "ASİSTAN YARIM KALAN YANIT", "content": accumulated},
+                    {
+                        "role": "SİSTEM",
+                        "content": (
+                            "Önceki yanıtın tam sonunda kesildi (yarım cümle, kesilmiş ek, eksik liste veya kapanmamış biçim). "
+                            "Yukarıdaki yarım kalan metni BAĞLAM OLARAK kullan; metni baştan tekrar yazma, "
+                            "TAM OLARAK son karakter/kelimeden devam ederek cümleyi ve tüm eksik bilgileri düzenli Türkçe Markdown "
+                            "ve dayanak dosya adlarıyla eksiksiz tamamla. JSON araç çağrısı veya ```markdown bloğu kullanma."
+                        ),
+                    },
+                ]
+                cont_prompt = self._build_agent_prompt(
+                    question=question,
+                    history=cont_history,
+                    allow_web_search=False,
+                    allow_archive_search=allow_archive_search,
+                    conversation_history=conversation_history,
+                    prepared_context=prepared_context,
+                    pending_disambiguation=pending_disambiguation,
+                    final_synthesis_only=True,
+                    attachments=clean_attachments,
+                    allow_official_documents=allow_official_documents,
+                    allow_mail_search=effective_allow_mail,
+                    allow_vault_search=effective_allow_vault,
+                )
+                last_prompt_chars = len(cont_prompt)
+                c_gkw, c_okw = _build_turn_kw(for_final_synth=True)
+                cont_tokens: list[str] = []
+                cont_err: Optional[str] = None
+                cont_trunc = False
+                cont_loop = False
+                cont_warns: list[str] = []
+
+                archive_budget.pause()
+                try:
+                    c_iter = (
+                        cloud_stream(cont_prompt, **c_gkw)
+                        if provider_name == "cloud_gemini"
+                        else stream_local_model(cont_prompt, **c_okw)
+                    )
+                    for ev in c_iter:
+                        if _is_cancelled() or ev.get("type") == "cancelled":
+                            is_cancelled = True
+                            cmsg = str(ev.get("message") or "Görev kullanıcı isteğiyle iptal edildi.")
+                            notes.append(cmsg)
+                            stream_warnings.append(cmsg)
+                            yield {"type": "status", "stage": "cancelled", "task_id": active_task_id, "message": cmsg}
+                            break
+                        ev_t = ev.get("type")
+                        if ev_t == "thinking":
+                            delta = str(ev.get("delta") or "")
+                            if delta:
+                                thinking_parts.append(delta)
+                                yield ev
+                        elif ev_t == "loop_detected":
+                            lmsg = str(ev.get("message") or "Model tekrar döngüsüne girdiği için devam adımı durduruldu.")
+                            cont_loop = True
+                            cont_trunc = True
+                            cont_warns.append(lmsg)
+                        elif ev_t == "token":
+                            delta = str(ev.get("delta") or "")
+                            if delta:
+                                cont_tokens.append(delta)
+                        elif ev_t == "error":
+                            emsg = str(ev.get("message") or "Model akışı tamamlanamadı.")
+                            cont_err = emsg
+                            if ev.get("truncated"):
+                                cont_trunc = True
+                            cont_warns.append(emsg)
+                except Exception as exc:
+                    cont_err = f"Devam çağrısı başarısız oldu: {exc}"
+                    cont_warns.append(cont_err)
+                finally:
+                    archive_budget.resume()
+
+                if is_cancelled or _is_cancelled():
+                    is_cancelled = True
+                    break
+                if not cont_tokens:
+                    if cont_err:
+                        eff_err = cont_err
+                        eff_trunc = eff_trunc or cont_trunc
+                        eff_warns.extend(w for w in cont_warns if w not in eff_warns)
+                    break
+
+                cont_raw = provider._strip_thinking_trace("".join(cont_tokens))
+                cont_parsed = self._extract_tool_calls(cont_raw)
+                if cont_parsed.get("final_answer") is not None:
+                    cont_text = str(cont_parsed["final_answer"])
+                elif not cont_parsed.get("tool_calls") and not self._looks_like_malformed_tool_call(cont_raw):
+                    cont_text = _strip_md_wrapper(cont_raw)
+                else:
+                    cont_text = ""
+
+                if not cont_text.strip() or cont_text.strip() == accumulated.strip():
+                    if cont_err:
+                        eff_err = cont_err
+                        eff_trunc = eff_trunc or cont_trunc
+                        eff_warns.extend(w for w in cont_warns if w not in eff_warns)
+                    break
+
+                merged = self._stitch_continuation(accumulated, cont_text)
+                if merged.strip() == accumulated.strip():
+                    if cont_err:
+                        eff_err = cont_err
+                        eff_trunc = eff_trunc or cont_trunc
+                        eff_warns.extend(w for w in cont_warns if w not in eff_warns)
+                    break
+
+                if already_streamed_live and merged.startswith(accumulated):
+                    tail_delta = merged[len(accumulated):]
+                    if tail_delta:
+                        yield {"type": "token", "delta": tail_delta}
+
+                accumulated = merged
+                eff_err = cont_err
+                eff_trunc = cont_trunc
+                eff_loop = cont_loop
+                eff_warns = list(cont_warns)
+
+                if not cont_err and not cont_trunc and not cont_loop and not self._looks_like_truncated_prose(accumulated):
+                    recovered_cleanly = True
+                    notes.append("Yanıt akışı kesintiye uğradığı için kaldığı yerden otomatik devam ettirilerek tamamlandı.")
+                    _record_activity("action", "Kesilen yanıt kaldığı yerden otomatik tamamlandı", step_no=step_no, status="ok")
+                    break
+
+            if not recovered_cleanly and not is_cancelled:
+                if eff_err or eff_loop or eff_trunc:
+                    stream_error = True
+                    turn_error = eff_err or turn_error or "Model akışı tamamlanamadı."
+                    if eff_trunc or eff_loop:
+                        stream_truncated = True
+                    for w in eff_warns:
+                        if w not in stream_warnings:
+                            stream_warnings.append(w)
+                        if w not in notes:
+                            notes.append(w)
+                elif self._looks_like_truncated_prose(accumulated):
+                    stream_truncated = True
+                    stream_error = True
+                    msg = "Model yanıtı cümle ortasında kesildiği için kısmi olarak işaretlendi."
+                    if msg not in stream_warnings:
+                        stream_warnings.append(msg)
+            elif recovered_cleanly:
+                turn_error = None
+
+            return accumulated, recovered_cleanly
+
         turn_error: Optional[str] = None
         last_prompt_chars = 0
         step = 0
@@ -4655,142 +4986,160 @@ class GeneralAssistantService:
                 ),
             }
 
-            ollama_kw: dict[str, Any] = {"multi_step": True}
-            gemini_kw: dict[str, Any] = {}
-            if provider_name == "cloud_gemini":
-                if self._accepts_kwarg(cloud_stream, "cancel_event"):
-                    gemini_kw["cancel_event"] = effective_cancel_event
-                if self._accepts_kwarg(cloud_stream, "deadline"):
-                    if synthesis_deadline is not None:
-                        gemini_kw["deadline"] = synthesis_deadline
-                    elif archive_budget.deadline:
-                        gemini_kw["deadline"] = archive_budget.deadline + SYNTHESIS_SECONDS
-                    elif scope is not None:
-                        gemini_kw["deadline"] = time.monotonic() + SYNTHESIS_SECONDS
-            else:
-                if clean_local_model:
-                    ollama_kw["model"] = clean_local_model
-                if think_mode is not None:
-                    ollama_kw["think_override"] = think_mode
-                if shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
-                    ollama_kw["cancel_event"] = effective_cancel_event
-                if shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "deadline"):
-                    if synthesis_deadline is not None:
-                        ollama_kw["deadline"] = synthesis_deadline
-                    elif archive_budget.deadline and scope is None:
-                        ollama_kw["deadline"] = archive_budget.deadline + SYNTHESIS_SECONDS
-                    elif scope is not None:
-                        ollama_kw["deadline"] = time.monotonic() + SYNTHESIS_SECONDS
-
             turn_buf = ""
             streaming_direct = False
             is_tool_candidate = False
             defer_step_tokens = bool(nudge_now or delegated_results or evidence_entries or scope is not None)
             turn_tokens: list[str] = []
-            turn_error: Optional[str] = None
+            turn_error = None
+            step_truncated = False
+            step_retryable = False
+            step_loop_detected = False
+            step_warn_msgs: list[str] = []
             step_has_thinking = False
 
-            archive_budget.pause()
-            try:
-                stream_iter = (
-                    cloud_stream(prompt, **gemini_kw)
-                    if provider_name == "cloud_gemini"
-                    else stream_local_model(prompt, **ollama_kw)
-                )
-                for ev in stream_iter:
-                    if _is_cancelled() or ev.get("type") == "cancelled":
-                        is_cancelled = True
-                        msg = str(ev.get("message") or "Görev kullanıcı isteğiyle iptal edildi.")
-                        notes.append(msg)
-                        stream_warnings.append(msg)
-                        yield {"type": "status", "stage": "cancelled", "task_id": active_task_id, "message": msg}
-                        break
-                    ev_type = ev.get("type")
-                    if ev_type == "meta":
-                        if ev.get("num_ctx"):
-                            note = f"Otomatik bağlam penceresi: num_ctx={ev['num_ctx']}"
-                            if note not in notes:
-                                notes.append(note)
-                        yield ev
-                    elif ev_type == "thinking":
-                        delta = str(ev.get("delta") or "")
-                        if delta:
-                            if not step_has_thinking:
-                                step_has_thinking = True
-                                header = f"--- {step}. Adım ---\n" if not thinking_parts else f"\n\n--- {step}. Adım ---\n"
-                                thinking_parts.append(header)
-                                yield {"type": "thinking", "delta": header}
-                            thinking_parts.append(delta)
+            for in_step_attempt in range(2):
+                turn_buf = ""
+                streaming_direct = False
+                is_tool_candidate = False
+                turn_tokens = []
+                turn_error = None
+                step_truncated = False
+                step_retryable = False
+                step_loop_detected = False
+                step_warn_msgs = []
+                gemini_kw, ollama_kw = _build_turn_kw(for_final_synth=False)
+
+                archive_budget.pause()
+                try:
+                    stream_iter = (
+                        cloud_stream(prompt, **gemini_kw)
+                        if provider_name == "cloud_gemini"
+                        else stream_local_model(prompt, **ollama_kw)
+                    )
+                    for ev in stream_iter:
+                        if _is_cancelled() or ev.get("type") == "cancelled":
+                            is_cancelled = True
+                            msg = str(ev.get("message") or "Görev kullanıcı isteğiyle iptal edildi.")
+                            notes.append(msg)
+                            stream_warnings.append(msg)
+                            yield {"type": "status", "stage": "cancelled", "task_id": active_task_id, "message": msg}
+                            break
+                        ev_type = ev.get("type")
+                        if ev_type == "meta":
+                            if ev.get("num_ctx"):
+                                note = f"Otomatik bağlam penceresi: num_ctx={ev['num_ctx']}"
+                                if note not in notes:
+                                    notes.append(note)
                             yield ev
-                    elif ev_type == "loop_detected":
-                        msg = str(ev.get("message") or "Model tekrar döngüsüne girdiği için adım erken durduruldu.")
-                        notes.append(f"{step}. Adım: {msg}")
-                        stream_error = True
-                        stream_truncated = True
-                        stream_warnings.append(msg)
-                        yield {
-                            "type": "status",
-                            "stage": "loop_recovery",
-                            "message": "Tekrar döngüsü algılandı, yanıt toparlanıyor…",
-                        }
-                    elif ev_type == "token":
-                        delta = str(ev.get("delta") or "")
-                        if not delta:
-                            continue
-                        turn_tokens.append(delta)
-                        if streaming_direct:
-                            yield {"type": "token", "delta": delta}
-                            streamed_raw_tokens = True
-                        else:
-                            turn_buf += delta
-                            stripped = turn_buf.lstrip()
-                            if not is_tool_candidate and len(stripped) >= 20:
-                                low_head = stripped.lower()
-                                if (
-                                    low_head.startswith("{")
-                                    or low_head.startswith("[")
-                                    or low_head.startswith("<tool_call")
-                                    or low_head.startswith("<run_python")
-                                    or low_head.startswith("```json")
-                                    or low_head.startswith("```tool")
-                                    or (
-                                        getattr(self, "python_executor", None) is not None
-                                        and (low_head.startswith("```python") or low_head.startswith("```py"))
-                                    )
-                                ):
-                                    is_tool_candidate = True
-                                    yield {
-                                        "type": "status",
-                                        "stage": "tool_prepare",
-                                        "message": "YZ araç / eylem planı hazırlıyor…",
-                                    }
-                                elif not defer_step_tokens:
-                                    streaming_direct = True
-                                    yield {"type": "token", "delta": turn_buf}
-                                    streamed_raw_tokens = True
-                                    turn_buf = ""
-                    elif ev_type == "error":
-                        err_msg = str(ev.get("message") or "Model akışı tamamlanamadı.")
-                        turn_error = err_msg
-                        notes.append(err_msg)
-                        stream_error = True
-                        if ev.get("truncated"):
-                            stream_truncated = True
-                        stream_warnings.append(err_msg)
-            except Exception as exc:
-                exc_msg = f"Seçili model çağrısı başarısız oldu: {exc}"
-                turn_error = exc_msg
-                notes.append(exc_msg)
-                stream_error = True
-                stream_warnings.append(exc_msg)
-            finally:
-                archive_budget.resume()
+                        elif ev_type == "thinking":
+                            delta = str(ev.get("delta") or "")
+                            if delta:
+                                if not step_has_thinking:
+                                    step_has_thinking = True
+                                    header = f"--- {step}. Adım ---\n" if not thinking_parts else f"\n\n--- {step}. Adım ---\n"
+                                    thinking_parts.append(header)
+                                    yield {"type": "thinking", "delta": header}
+                                thinking_parts.append(delta)
+                                yield ev
+                        elif ev_type == "loop_detected":
+                            msg = str(ev.get("message") or "Model tekrar döngüsüne girdiği için adım erken durduruldu.")
+                            notes.append(f"{step}. Adım: {msg}")
+                            step_loop_detected = True
+                            step_truncated = True
+                            step_warn_msgs.append(msg)
+                            yield {
+                                "type": "status",
+                                "stage": "loop_recovery",
+                                "message": "Tekrar döngüsü algılandı, yanıt toparlanıyor…",
+                            }
+                        elif ev_type == "token":
+                            delta = str(ev.get("delta") or "")
+                            if not delta:
+                                continue
+                            turn_tokens.append(delta)
+                            if streaming_direct:
+                                yield {"type": "token", "delta": delta}
+                                streamed_raw_tokens = True
+                            else:
+                                turn_buf += delta
+                                stripped = turn_buf.lstrip()
+                                if not is_tool_candidate and len(stripped) >= 20:
+                                    low_head = stripped.lower()
+                                    if (
+                                        low_head.startswith("{")
+                                        or low_head.startswith("[")
+                                        or low_head.startswith("<tool_call")
+                                        or low_head.startswith("<run_python")
+                                        or low_head.startswith("```json")
+                                        or low_head.startswith("```tool")
+                                        or (
+                                            getattr(self, "python_executor", None) is not None
+                                            and (low_head.startswith("```python") or low_head.startswith("```py"))
+                                        )
+                                    ):
+                                        is_tool_candidate = True
+                                        yield {
+                                            "type": "status",
+                                            "stage": "tool_prepare",
+                                            "message": "YZ araç / eylem planı hazırlıyor…",
+                                        }
+                                    elif not defer_step_tokens:
+                                        streaming_direct = True
+                                        yield {"type": "token", "delta": turn_buf}
+                                        streamed_raw_tokens = True
+                                        turn_buf = ""
+                        elif ev_type == "error":
+                            err_msg = str(ev.get("message") or "Model akışı tamamlanamadı.")
+                            turn_error = err_msg
+                            if ev.get("truncated"):
+                                step_truncated = True
+                            if ev.get("retryable"):
+                                step_retryable = True
+                            step_warn_msgs.append(err_msg)
+                except Exception as exc:
+                    exc_msg = f"Seçili model çağrısı başarısız oldu: {exc}"
+                    turn_error = exc_msg
+                    step_warn_msgs.append(exc_msg)
+                finally:
+                    archive_budget.resume()
+
+                if is_cancelled or _is_cancelled():
+                    is_cancelled = True
+                    break
+
+                rem_wall_retry = 180.0 - (time.perf_counter() - run_started_t)
+                if (
+                    in_step_attempt == 0
+                    and turn_error
+                    and not turn_tokens
+                    and (step_retryable or step_truncated or step_loop_detected)
+                    and rem_wall_retry > 15.0
+                ):
+                    notes.append(f"{step}. Adım geçici akış hatası sonrası otomatik yeniden deneniyor: {turn_error}")
+                    _record_activity("action", f"{step}. Adım geçici hata sonrası otomatik yeniden deneniyor", step_no=step, status="ok")
+                    yield {
+                        "type": "status",
+                        "stage": "auto_retry",
+                        "task_id": active_task_id,
+                        "message": "Model bağlantısı kesildi; adım otomatik yeniden deneniyor…",
+                    }
+                    continue
+                break
 
             if is_cancelled or _is_cancelled():
                 is_cancelled = True
                 break
 
             if turn_error and not turn_tokens:
+                stream_error = True
+                if step_truncated:
+                    stream_truncated = True
+                for w in step_warn_msgs:
+                    if w not in stream_warnings:
+                        stream_warnings.append(w)
+                    if w not in notes:
+                        notes.append(w)
                 break
 
             raw_turn = provider._strip_thinking_trace("".join(turn_tokens))
@@ -5324,6 +5673,7 @@ class GeneralAssistantService:
                             mail_is_admin=mail_is_admin,
                             allow_vault_search=effective_allow_vault,
                             vault_owner_user_id=resolved_vault_owner_id,
+                            vault_is_admin=vault_is_admin,
                         )
 
                     for _ddid in (turn_tool_meta.get("discovered_doc_ids") or []):
@@ -5632,7 +5982,7 @@ class GeneralAssistantService:
                     continue
 
             # Araç çağrısı ayrıştırılamadıysa ama çıktı bozuk JSON / <run_python> taslağıysa kullanıcıya sızdırma
-            if self._looks_like_malformed_tool_call(raw_turn):
+            if parsed_turn.get("final_answer") is None and self._looks_like_malformed_tool_call(raw_turn):
                 notes.append(f"{step}. Adım: Bozuk araç çağrısı ayrıştırılamadı, yeniden biçimlendirme isteniyor.")
                 if step < max_steps:
                     history.append(
@@ -5648,6 +5998,12 @@ class GeneralAssistantService:
                         }
                     )
                     continue
+                stream_error = True
+                if step_truncated or step_loop_detected:
+                    stream_truncated = True
+                for w in step_warn_msgs:
+                    if w not in stream_warnings:
+                        stream_warnings.append(w)
                 turn_buf = ""
                 break
 
@@ -5656,27 +6012,58 @@ class GeneralAssistantService:
             if nudge_now:
                 break
 
+            step_err_msg = turn_error
             direct_final_text = parsed_turn.get("final_answer")
             if direct_final_text is not None:
-                final_answer_text = direct_final_text
-                if final_answer_text and not defer_step_tokens:
-                    yield {"type": "token", "delta": final_answer_text}
-                    streamed_raw_tokens = True
-                model_actions.append({"step": step, "action": "final_answer", "status": "ok"})
+                candidate_prose = str(direct_final_text)
             else:
-                if not streaming_direct and turn_buf and not defer_step_tokens:
-                    yield {"type": "token", "delta": turn_buf}
-                    streamed_raw_tokens = True
                 turn_buf = ""
                 if raw_turn:
-                    cleaned_turn = re.sub(
-                        r"^```(?:markdown|md)\s*\n(.*?)\n```\s*$",
-                        r"\1",
-                        raw_turn.strip(),
-                        flags=re.DOTALL | re.IGNORECASE,
-                    ).strip()
-                    final_answer_text = cleaned_turn or raw_turn
-                    model_actions.append({"step": step, "action": "final_answer", "status": "ok"})
+                    cleaned_turn = _strip_md_wrapper(raw_turn)
+                    candidate_prose = cleaned_turn or raw_turn
+                else:
+                    candidate_prose = ""
+
+            needs_cont_recovery = bool(
+                candidate_prose.strip()
+                and not is_cancelled
+                and not _is_cancelled()
+                and (
+                    step_err_msg
+                    or step_truncated
+                    or step_loop_detected
+                    or self._looks_like_truncated_prose(candidate_prose)
+                )
+            )
+            if needs_cont_recovery:
+                final_answer_text, cont_recovered = yield from _run_continuation_recovery(
+                    candidate_prose,
+                    step_no=step,
+                    had_err=step_err_msg,
+                    had_trunc=step_truncated,
+                    had_loop=step_loop_detected,
+                    step_warn_msgs=step_warn_msgs,
+                    already_streamed_live=streaming_direct,
+                )
+                if streaming_direct and len(final_answer_text) > len(candidate_prose) and final_answer_text.startswith(candidate_prose):
+                    streamed_raw_tokens = True
+            else:
+                final_answer_text = candidate_prose
+                if step_err_msg or step_truncated or step_loop_detected:
+                    stream_error = True
+                    if step_truncated or step_loop_detected:
+                        stream_truncated = True
+                    for w in step_warn_msgs:
+                        if w not in stream_warnings:
+                            stream_warnings.append(w)
+                        if w not in notes:
+                            notes.append(w)
+
+            if final_answer_text and not defer_step_tokens and not streaming_direct and not is_cancelled:
+                yield {"type": "token", "delta": final_answer_text}
+                streamed_raw_tokens = True
+            if final_answer_text:
+                model_actions.append({"step": step, "action": "final_answer", "status": "ok"})
 
             final_data_absent = bool(
                 final_answer_text
@@ -5732,73 +6119,126 @@ class GeneralAssistantService:
                 "task_id": active_task_id,
                 "message": "Toplanan kaynaklar doğrultusunda nihai yanıt hazırlanıyor…",
             }
-            synth_ollama_kw: dict[str, Any] = {"multi_step": True}
-            synth_gemini_kw: dict[str, Any] = {}
-            if provider_name == "cloud_gemini":
-                if self._accepts_kwarg(cloud_stream, "cancel_event"):
-                    synth_gemini_kw["cancel_event"] = effective_cancel_event
-                if archive_tool_called and self._accepts_kwarg(cloud_stream, "deadline"):
-                    synth_gemini_kw["deadline"] = synthesis_deadline or time.monotonic() + SYNTHESIS_SECONDS
-            else:
-                if clean_local_model:
-                    synth_ollama_kw["model"] = clean_local_model
-                if think_mode is not None:
-                    synth_ollama_kw["think_override"] = think_mode
-                if shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
-                    synth_ollama_kw["cancel_event"] = effective_cancel_event
-                if archive_tool_called and (shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "deadline")):
-                    synth_ollama_kw["deadline"] = synthesis_deadline or time.monotonic() + SYNTHESIS_SECONDS
             synth_tokens: list[str] = []
-            try:
-                synth_iter = (
-                    cloud_stream(synth_prompt, **synth_gemini_kw)
-                    if provider_name == "cloud_gemini"
-                    else stream_local_model(synth_prompt, **synth_ollama_kw)
-                )
-                for ev in synth_iter:
-                    if _is_cancelled() or ev.get("type") == "cancelled":
-                        is_cancelled = True
-                        break
-                    ev_type = ev.get("type")
-                    if ev_type == "thinking":
-                        delta = str(ev.get("delta") or "")
-                        if delta:
-                            thinking_parts.append(delta)
-                            yield ev
-                    elif ev_type == "token":
-                        delta = str(ev.get("delta") or "")
-                        if delta:
-                            synth_tokens.append(delta)
-                    elif ev_type == "error":
-                        err_msg = str(ev.get("message") or "Model akışı tamamlanamadı.")
-                        turn_error = err_msg
-                        notes.append(err_msg)
-                        stream_error = True
-                        stream_warnings.append(err_msg)
-            except Exception as exc:
-                err_msg = f"Nihai sentez çağrısı başarısız oldu: {exc}"
-                turn_error = err_msg
-                notes.append(err_msg)
-                stream_error = True
-                stream_warnings.append(err_msg)
+            synth_err: Optional[str] = None
+            synth_trunc = False
+            synth_retryable = False
+            synth_loop = False
+            synth_warns: list[str] = []
+            for synth_attempt in range(2):
+                synth_tokens = []
+                synth_err = None
+                synth_trunc = False
+                synth_retryable = False
+                synth_loop = False
+                synth_warns = []
+                synth_gemini_kw, synth_ollama_kw = _build_turn_kw(for_final_synth=True)
+                archive_budget.pause()
+                try:
+                    synth_iter = (
+                        cloud_stream(synth_prompt, **synth_gemini_kw)
+                        if provider_name == "cloud_gemini"
+                        else stream_local_model(synth_prompt, **synth_ollama_kw)
+                    )
+                    for ev in synth_iter:
+                        if _is_cancelled() or ev.get("type") == "cancelled":
+                            is_cancelled = True
+                            break
+                        ev_type = ev.get("type")
+                        if ev_type == "thinking":
+                            delta = str(ev.get("delta") or "")
+                            if delta:
+                                thinking_parts.append(delta)
+                                yield ev
+                        elif ev_type == "loop_detected":
+                            lmsg = str(ev.get("message") or "Model tekrar döngüsüne girdiği için nihai sentez erken durduruldu.")
+                            synth_loop = True
+                            synth_trunc = True
+                            synth_warns.append(lmsg)
+                        elif ev_type == "token":
+                            delta = str(ev.get("delta") or "")
+                            if delta:
+                                synth_tokens.append(delta)
+                        elif ev_type == "error":
+                            err_msg = str(ev.get("message") or "Model akışı tamamlanamadı.")
+                            synth_err = err_msg
+                            if ev.get("truncated"):
+                                synth_trunc = True
+                            if ev.get("retryable"):
+                                synth_retryable = True
+                            synth_warns.append(err_msg)
+                except Exception as exc:
+                    err_msg = f"Nihai sentez çağrısı başarısız oldu: {exc}"
+                    synth_err = err_msg
+                    synth_warns.append(err_msg)
+                finally:
+                    archive_budget.resume()
+
+                if is_cancelled or _is_cancelled():
+                    is_cancelled = True
+                    break
+                rem_wall_synth = 180.0 - (time.perf_counter() - run_started_t)
+                if (
+                    synth_attempt == 0
+                    and synth_err
+                    and not synth_tokens
+                    and (synth_retryable or synth_trunc or synth_loop)
+                    and rem_wall_synth > 15.0
+                ):
+                    notes.append(f"Nihai sentez adımı geçici akış hatası sonrası otomatik yeniden deneniyor: {synth_err}")
+                    yield {
+                        "type": "status",
+                        "stage": "auto_retry",
+                        "task_id": active_task_id,
+                        "message": "Nihai yanıt akışı kesildi; otomatik yeniden deneniyor…",
+                    }
+                    continue
+                break
+
             if not is_cancelled and synth_tokens:
                 synth_raw = provider._strip_thinking_trace("".join(synth_tokens))
                 synth_parsed = self._extract_tool_calls(synth_raw)
-                if synth_parsed.get("final_answer"):
-                    final_answer_text = str(synth_parsed["final_answer"])
-                    last_step_was_tool = False
-                    model_actions.append({"step": step + 1, "action": "final_answer", "status": "ok"})
+                synth_candidate = ""
+                if synth_parsed.get("final_answer") is not None:
+                    synth_candidate = str(synth_parsed["final_answer"])
                 elif not synth_parsed.get("tool_calls") and not self._looks_like_malformed_tool_call(synth_raw):
-                    cleaned_synth = re.sub(
-                        r"^```(?:markdown|md)\s*\n(.*?)\n```\s*$",
-                        r"\1",
-                        synth_raw.strip(),
-                        flags=re.DOTALL | re.IGNORECASE,
-                    ).strip()
-                    if cleaned_synth:
-                        final_answer_text = cleaned_synth
+                    synth_candidate = _strip_md_wrapper(synth_raw)
+                if synth_candidate.strip():
+                    if synth_err or synth_trunc or synth_loop or self._looks_like_truncated_prose(synth_candidate):
+                        final_answer_text, _ = yield from _run_continuation_recovery(
+                            synth_candidate,
+                            step_no=step + 1,
+                            had_err=synth_err,
+                            had_trunc=synth_trunc,
+                            had_loop=synth_loop,
+                            step_warn_msgs=synth_warns,
+                            already_streamed_live=False,
+                        )
+                    else:
+                        final_answer_text = synth_candidate
+                    if final_answer_text:
                         last_step_was_tool = False
                         model_actions.append({"step": step + 1, "action": "final_answer", "status": "ok"})
+                elif synth_err or synth_trunc or synth_loop:
+                    turn_error = synth_err or "Model akışı tamamlanamadı."
+                    stream_error = True
+                    if synth_trunc or synth_loop:
+                        stream_truncated = True
+                    for w in synth_warns:
+                        if w not in stream_warnings:
+                            stream_warnings.append(w)
+                        if w not in notes:
+                            notes.append(w)
+            elif not is_cancelled and (synth_err or synth_trunc or synth_loop):
+                turn_error = synth_err or "Model akışı tamamlanamadı."
+                stream_error = True
+                if synth_trunc or synth_loop:
+                    stream_truncated = True
+                for w in synth_warns:
+                    if w not in stream_warnings:
+                        stream_warnings.append(w)
+                    if w not in notes:
+                        notes.append(w)
 
         curated_evidence = self._curate_evidence_entries(evidence_entries, query=question, max_items=16) if evidence_entries else []
         partial_timeout_recovery = False
@@ -5811,8 +6251,11 @@ class GeneralAssistantService:
             )
         )
         if (
-            turn_error
-            and not final_answer_text
+            (turn_error or stream_error or stream_truncated)
+            and (
+                not final_answer_text
+                or (not streamed_raw_tokens and (stream_error or stream_truncated))
+            )
             and not is_cancelled
             and not created_outputs
             and not delegated_results
@@ -5822,6 +6265,8 @@ class GeneralAssistantService:
             and delegated_explicit_cancelled is None
             and (curated_evidence or sources)
         ):
+            preserved_partial_answer = final_answer_text
+            final_answer_text = ""
             total_turn_budget_s = 180.0
             remaining_wall_s = max(0.0, total_turn_budget_s - (time.perf_counter() - run_started_t))
             fb_cand = self._select_single_synthesis_fallback(
@@ -5890,6 +6335,7 @@ class GeneralAssistantService:
                 fb_deadline = time.monotonic() + min(45.0, max(15.0, remaining_wall_s - 2.0))
                 fb_tokens: list[str] = []
                 fb_err: Optional[str] = None
+                fb_trunc = False
                 try:
                     if fb_cand["kind"] == "cloud_gemini":
                         fb_kw: dict[str, Any] = {}
@@ -5926,6 +6372,8 @@ class GeneralAssistantService:
                                 fb_tokens.append(delta)
                         elif ev_type == "error":
                             fb_err = str(ev.get("message") or "Yedek model akışı tamamlanamadı.")
+                            if ev.get("truncated"):
+                                fb_trunc = True
                 except Exception as exc:
                     fb_err = f"Yedek model çağrısı başarısız oldu: {exc}"
 
@@ -5936,16 +6384,12 @@ class GeneralAssistantService:
                     if fb_parsed.get("final_answer"):
                         fb_ans = str(fb_parsed["final_answer"]).strip()
                     elif not fb_parsed.get("tool_calls") and not self._looks_like_malformed_tool_call(fb_raw):
-                        fb_ans = re.sub(
-                            r"^```(?:markdown|md)\s*\n(.*?)\n```\s*$",
-                            r"\1",
-                            fb_raw.strip(),
-                            flags=re.DOTALL | re.IGNORECASE,
-                        ).strip()
-                    if fb_ans:
+                        fb_ans = _strip_md_wrapper(fb_raw)
+                    if fb_ans and not fb_err and not fb_trunc and not self._looks_like_truncated_prose(fb_ans):
                         final_answer_text = fb_ans
                         last_step_was_tool = False
                         stream_error = False
+                        stream_truncated = False
                         turn_error = None
                         model_selected_provider = str(fb_cand.get("provider_used") or model_selected_provider)
                         fallback_attempted_info["succeeded"] = True
@@ -5959,15 +6403,18 @@ class GeneralAssistantService:
                     notes.append(fb_err)
 
             if not final_answer_text and not is_cancelled:
-                partial_timeout_recovery = True
-                last_step_was_tool = False
-                final_answer_text = self._build_partial_findings_markdown(
-                    curated_evidence,
-                    sources,
-                    error_detail=str(turn_error or ""),
-                )
-                notes.append("Son model çağrısı zaman aşımına uğradığı için doğrulanan bulgular kaynaklarıyla kısmi sonuç olarak korundu.")
-                _record_activity("action", "Zaman aşımı sonrası doğrulanan bulgular kısmi yanıt olarak korundu", step_no=step + 1, status="partial")
+                if preserved_partial_answer:
+                    final_answer_text = preserved_partial_answer
+                else:
+                    partial_timeout_recovery = True
+                    last_step_was_tool = False
+                    final_answer_text = self._build_partial_findings_markdown(
+                        curated_evidence,
+                        sources,
+                        error_detail=str(turn_error or ""),
+                    )
+                    notes.append("Son model çağrısı zaman aşımına uğradığı için doğrulanan bulgular kaynaklarıyla kısmi sonuç olarak korundu.")
+                    _record_activity("action", "Zaman aşımı sonrası doğrulanan bulgular kısmi yanıt olarak korundu", step_no=step + 1, status="partial")
 
         budget_exceeded = bool(
             step >= max_steps
@@ -7302,6 +7749,7 @@ class GeneralAssistantService:
         mail_is_admin: bool = False,
         allow_vault_search: bool = True,
         vault_owner_user_id: Optional[str] = None,
+        vault_is_admin: bool = False,
         owner_user_id: Optional[str] = None,
         enforce_scope: bool = False,
     ) -> dict[str, Any]:
@@ -7331,6 +7779,7 @@ class GeneralAssistantService:
             mail_is_admin=mail_is_admin,
             allow_vault_search=allow_vault_search,
             vault_owner_user_id=vault_owner_user_id,
+            vault_is_admin=vault_is_admin,
             owner_user_id=owner_user_id,
             enforce_scope=enforce_scope,
         ):

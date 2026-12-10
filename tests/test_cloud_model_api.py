@@ -1,6 +1,7 @@
 
 import json
 from contextlib import contextmanager
+from typing import Any
 
 import httpx
 import pytest
@@ -29,7 +30,7 @@ def test_cloud_model_uses_documented_endpoint_and_text_protocol(choice, monkeypa
         events = [{"choices": [{"delta": {"content": "test"}}]}, {"choices": [{"finish_reason": "stop"}]}]
 
     @contextmanager
-    def fake_stream(method, url, *, headers, json: dict, **kwargs):
+    def fake_stream(method: str, url: str, *, headers: dict[str, str], json: dict[str, Any], **kwargs: Any):
         assert method == "POST"
         assert url == expected_url
         assert json["model"] == model
@@ -44,7 +45,7 @@ def test_cloud_model_uses_documented_endpoint_and_text_protocol(choice, monkeypa
         yield httpx.Response(200, text=body)
 
     lines = [json.dumps(event) for event in events]
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr("httpx.stream", fake_stream)
     assert list(cloud_model_api.stream_text(choice, "sentetik istem", "test-key", workspace=workspace)) == [
         {"type": "token", "delta": "test"}
     ]
@@ -99,3 +100,61 @@ def test_cloud_model_configuration_and_routing(tmp_path, monkeypatch):
             assert seen[-1][:2] == (choice, "E-posta eki")
     finally:
         vm.close()
+
+
+def test_cloud_model_pre_token_transient_retry_and_length_truncation(monkeypatch):
+    calls = {"n": 0}
+    lines = [
+        json.dumps({"choices": [{"delta": {"content": "İlk deneme sonrası tam yanıt."}}]}),
+        json.dumps({"choices": [{"finish_reason": "stop"}]}),
+    ]
+
+    @contextmanager
+    def fake_retry_stream(method: str, url: str, *, headers: dict[str, str], json: dict[str, Any], **kwargs: Any):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            yield httpx.Response(503, text="unavailable")
+            return
+        body = "".join(f"data: {event}\n\n" for event in lines)
+        yield httpx.Response(200, text=body)
+
+    monkeypatch.setattr("httpx.stream", fake_retry_stream)
+    events = list(cloud_model_api.stream_text("api:qwen3.8-flash", "test", "test-key"))
+    assert calls["n"] == 2
+    assert events == [{"type": "token", "delta": "İlk deneme sonrası tam yanıt."}]
+
+    len_lines = [
+        json.dumps({"choices": [{"delta": {"content": "Yarım kalan yanıt Alkan'"}}]}),
+        json.dumps({"choices": [{"finish_reason": "length"}]}),
+    ]
+
+    @contextmanager
+    def fake_length_stream(method: str, url: str, *, headers: dict[str, str], json: dict[str, Any], **kwargs: Any):
+        body = "".join(f"data: {event}\n\n" for event in len_lines)
+        yield httpx.Response(200, text=body)
+
+    monkeypatch.setattr("httpx.stream", fake_length_stream)
+    trunc_events = list(cloud_model_api.stream_text("api:qwen3.8-flash", "test", "test-key"))
+    err = next(e for e in trunc_events if e["type"] == "error")
+    assert err["truncated"] is True
+    assert err["retryable"] is True
+    assert err["finish_reason"] == "length"
+
+    resp_lines = [
+        json.dumps({"type": "response.output_text.delta", "delta": "Yarım kalan responses"}),
+        json.dumps({"type": "response.incomplete"}),
+    ]
+
+    @contextmanager
+    def fake_resp_incomplete(method: str, url: str, *, headers: dict[str, str], json: dict[str, Any], **kwargs: Any):
+        body = "".join(f"data: {event}\n\n" for event in resp_lines)
+        yield httpx.Response(200, text=body)
+
+    monkeypatch.setattr("httpx.stream", fake_resp_incomplete)
+    resp_events = list(cloud_model_api.stream_text("api:gpt-6-luna", "test", "test-key"))
+    resp_err = next(e for e in resp_events if e["type"] == "error")
+    assert resp_err["truncated"] is True
+    assert resp_err["retryable"] is True
+    assert resp_err["finish_reason"] == "length"
+
+

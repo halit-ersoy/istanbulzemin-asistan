@@ -898,3 +898,83 @@ def test_shared_corporate_mailbox_chat_access_while_personal_isolated(tmp_path: 
     finally:
         vm.close()
 
+
+def test_admin_general_chat_can_query_and_instruct_all_personal_mailboxes(tmp_path: Path) -> None:
+    vm, app, _ = _build_env(tmp_path, enforce_auth=True)
+    try:
+        user_enes = vm.auth_service.create_user(
+            email="enes@istanbulzemin.com",
+            full_name="Enes Alkan",
+            password="PasswordEnes123!",
+        )
+        acc_enes = _seed_mailbox_messages(
+            vm,
+            owner_user_id=str(user_enes["id"]),
+            account_email="enes@istanbulzemin.com",
+            is_shared=False,
+            messages=[
+                parse_raw_email(
+                    _make_mime_with_date(
+                        sender="Özel Kurum <kurum@ozel.com>",
+                        to="enes@istanbulzemin.com",
+                        subject="Enes Özel Sondaj Gizli",
+                        body_text="ENES_ADMIN_GORUR_456: Özel sondaj bilgisi.",
+                        date_header="Wed, 09 Dec 2026 12:30:00 +0300",
+                        message_id="<admin-chat-priv-1@ozel.com>",
+                    ),
+                    external_uid="adm-priv-1",
+                    folder_role="inbox",
+                    folder_name="INBOX",
+                    account_email="enes@istanbulzemin.com",
+                )
+            ],
+        )
+
+        admin_client = _build_auth_client_with_session(app, "admin@istanbulzemin.com", "12345678")
+
+        def respond_admin_mail_inbox(prompt: str, call: int) -> str:
+            if call == 1:
+                return json.dumps({"tool": "list_inbox_emails", "args": {"limit": 5}}, ensure_ascii=False)
+            assert "Enes Özel Sondaj Gizli" in prompt
+            return "Tüm kutulardaki en yeni ileti: **Enes Özel Sondaj Gizli**."
+
+        vm.engine.provider = _ScriptedAssistantProvider(respond_admin_mail_inbox)
+        p_adm_inbox = _stream_assistant_http(admin_client, question="Son gelen e-postayı söyle")
+        assert "Enes Özel Sondaj Gizli" in p_adm_inbox["answer_text"]
+
+        def respond_admin_search_and_style(prompt: str, call: int) -> str:
+            if "üslup kuralı" in prompt.lower():
+                if "[ARAÇ SONUCU (manage_mail_style)]" not in prompt:
+                    return json.dumps(
+                        {
+                            "tool": "manage_mail_style",
+                            "args": {
+                                "action": "instruct",
+                                "account_id": acc_enes["id"],
+                                "instruction": "Kural ekle: Her zaman kibar ve kısa yaz.",
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                assert "güncellendi" in prompt.lower() or "kibar" in prompt.lower()
+                return "Enes hesabının üslup kuralı güncellendi."
+            if "[ARAÇ SONUCU (search_emails)]" not in prompt:
+                return json.dumps(
+                    {"tool": "search_emails", "args": {"query": "sondaj", "account_id": acc_enes["id"]}},
+                    ensure_ascii=False,
+                )
+            assert "ENES_ADMIN_GORUR_456" in prompt
+            return "Enes hesabında **Enes Özel Sondaj Gizli** bulundu."
+
+        vm.engine.provider = _ScriptedAssistantProvider(respond_admin_search_and_style)
+        p_adm_search = _stream_assistant_http(admin_client, question="Enes'in hesabında sondaj mailini ara")
+        assert "Enes Özel Sondaj Gizli" in p_adm_search["answer_text"]
+
+        p_adm_style = _stream_assistant_http(admin_client, question="Enes'in mail üslup kuralı olarak kısa yaz ekle")
+        assert "güncellendi" in p_adm_style["answer_text"]
+        prof = admin_client.get(f"/api/mail/accounts/{acc_enes['id']}/style-profile").json()
+        assert any("kibar" in r["rule"].lower() for r in prof["learned_rules"])
+    finally:
+        vm.close()
+
+
