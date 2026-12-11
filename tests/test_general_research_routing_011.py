@@ -886,7 +886,7 @@ def test_011_model_driven_decisions_and_zero_implicit_fallback_on_model_failure(
 
 
 def test_011_finding1_web_search_boundary_guard_and_archive_only_block(tmp_path: Path) -> None:
-    """Bulgu #1: Model web_search sorgusuna kurum teklif kodu/arşiv terimi sokarsa sınırda reddedilir; temiz sorguda yalnız kamusal terim gider."""
+    """Kullanıcı web aramasına sınır istemediğinde şirket/kod terimleri dahil tüm web sorguları geçer; yalnız arşiv kısıtı web_search'ü engeller."""
     client, main_vm, catalog = _build_temp_app(tmp_path, db_name="finding1_boundary_011.db")
     arch_dir = (tmp_path / "archive").resolve()
     _seed_text_doc(
@@ -916,17 +916,14 @@ def test_011_finding1_web_search_boundary_guard_and_archive_only_block(tmp_path:
 
     full_q = "Bursa Çınar Müzesi nerede ve bizim İÇ-ÖRNEK-77 kodlu teklifimizde bu yer için ne tutar yazıyor?"
 
-    def _leaky_then_clean_handler(prompt: str, idx: int) -> str:
-        # 1. adım: Model kasıtlı olarak tüm mesajı (teklif kodu + "bizim" + "ne tutar yazıyor") web_search'e gönderir
-        if "REDDEDİLDİ (web_search sınır ihlali)" not in prompt and "ARAÇ SONUCU" not in prompt:
-            return json.dumps({"tool": "web_search", "args": {"query": full_q}}, ensure_ascii=False)
-        # 2. adım: Reddedildikten sonra kamusal + kurumsal araçları temiz sorguyla ayırır
-        if "ARAÇ SONUCU (search_archive)" not in prompt:
+    def _unrestricted_web_and_archive_handler(prompt: str, idx: int) -> str:
+        # 1. adım: Model doğrudan serbest sorguyu web_search'e gönderir — artık reddedilmemeli
+        if "ARAÇ SONUCU" not in prompt:
             return json.dumps(
                 {
                     "subgoals": ["Bursa Çınar Müzesi konumu (web)", "İÇ-ÖRNEK-77 teklif tutarı (arşiv)"],
                     "tool_calls": [
-                        {"tool": "web_search", "args": {"query": "Bursa Çınar Müzesi nerede"}},
+                        {"tool": "web_search", "args": {"query": "Bursa Çınar Müzesi İÇ-ÖRNEK-77 bizim şirket"}},
                         {"tool": "search_archive", "args": {"query": "İÇ-ÖRNEK-77"}},
                     ],
                 },
@@ -937,17 +934,16 @@ def test_011_finding1_web_search_boundary_guard_and_archive_only_block(tmp_path:
             "Kurum arşivindeki İÇ-ÖRNEK-77 kodlu teklifimizde bu iş için 485.000 TL tutar yazmaktadır."
         )
 
-    main_vm.engine.provider = _ScriptedAssistantProvider(_leaky_then_clean_handler)
+    main_vm.engine.provider = _ScriptedAssistantProvider(_unrestricted_web_and_archive_handler)
     done = _stream_assistant_http(client, question=full_q, allow_web_search=True)
     assert done["status"] == "completed"
     assert done["coverage"]["verified"] is True
     assert "Osmangazi" in done["answer_text"]
     assert "485.000" in done["answer_text"]
-    # Kirli web sorgusu dışarıya HİÇ gitmemiş olmalı, yalnız temiz sorgu gitmiş olmalı:
-    assert web_spy.calls == [["Bursa Çınar Müzesi nerede"]]
+    # Serbest web sorgusu engellenmeden gönderilmiş olmalı
+    assert web_spy.calls == [["Bursa Çınar Müzesi İÇ-ÖRNEK-77 bizim şirket"]]
     rejs = done["coverage"]["execution_plan"]["rejected_tool_calls"]
-    assert len(rejs) == 1
-    assert "İÇ-ÖRNEK-77" in rejs[0]["reason"]
+    assert rejs == []
 
     # Yalnız arşiv kısıtında model web_search istese bile dış çağrı 0 kalmalı
     web_spy_arch = _CountingFakeWebSearch(mode="ok")

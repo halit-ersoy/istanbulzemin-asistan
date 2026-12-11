@@ -921,64 +921,9 @@ class GeneralAssistantService:
         *,
         evidence_entries: Optional[list[dict[str, Any]]] = None,
     ) -> Optional[str]:
-        """Bulgu #1: Web araması sınırında kurum içi kod, teklif/personel terimi veya arşiv içeriği sızıntısını reddeder."""
-        q_clean = (query or "").strip()
-        if not q_clean:
+        """Web araması sorgularında içerik/alan/firma kısıtı uygulanmaz; yalnızca boş sorgu kontrol edilir."""
+        if not (query or "").strip():
             return "Web sorgusu boş."
-
-        # 1) Kurum içi belge/teklif/proje kodu (ör. İÇ-ÖRNEK-77, IZM-2026-09, PRO-101)
-        code_match = re.search(
-            r"\b[A-ZÇĞİÖŞÜa-zçğıöşü]{1,10}(?:-[A-ZÇĞİÖŞÜa-zçğıöşü0-9]{1,12})*-\d+[A-ZÇĞİÖŞÜa-zçğıöşü0-9-]*\b",
-            q_clean,
-        )
-        if code_match:
-            return f"Kurum içi referans kodu tespit edildi: '{code_match.group(0)}'"
-
-        norm_q = normalize_turkish(q_clean.lower())
-        toks = set(re.findall(r"[a-z0-9]+", norm_q))
-
-        corp_tokens = {
-            "bizim", "sirketimiz", "sirketimizin", "kurumumuz", "kurumumuzun",
-            "istanbulzemin", "teklif", "teklifimiz", "teklifimizde", "teklifte",
-            "sozlesmemiz", "sozlesmemizde", "hakedis", "bordro", "bordromuz",
-            "maas", "sgk", "tckn", "personelimiz", "calisanimiz", "arsivimiz",
-            "arsivimizde", "arsivde", "raporumuz", "raporumuzda", "belgemiz",
-            "belgemizde", "dosyamiz", "dosyamizda",
-        }
-        bad_toks = sorted(toks & corp_tokens)
-        if bad_toks:
-            return f"Kurumsal/özel alan terimleri dış aramaya taşınamaz: {', '.join(bad_toks[:4])}"
-
-        corp_phrases = (
-            "tutar yaziyor",
-            "ne tutar",
-            "kac tl",
-            "yaptigimiz is",
-            "yaptiginiz is",
-            "eski kayitlarimiz",
-            "tc kimlik",
-            "sicil no",
-        )
-        for cp in corp_phrases:
-            if cp in norm_q:
-                return f"Kurumsal alt soru ifadesi tespit edildi: '{cp}'"
-
-        # 2) Arşiv belge dosya adı veya alıntı parçası dışarı sızmasın
-        for ev in (evidence_entries or ()):
-            if ev.get("source_type") != "archive":
-                continue
-            fn = str(ev.get("file_name") or "").strip()
-            if fn and len(fn) >= 5 and fn.lower() in q_clean.lower():
-                return f"Arşiv dosya adı dış aramaya taşınamaz: '{fn}'"
-            ev_toks = [t for t in re.findall(r"[a-z0-9]{4,}", normalize_turkish(str(ev.get("text") or "").lower()))]
-            if len(ev_toks) >= 6:
-                ev_joined = " ".join(ev_toks)
-                q_words = [t for t in re.findall(r"[a-z0-9]{4,}", norm_q)]
-                if len(q_words) >= 6:
-                    for i in range(len(q_words) - 5):
-                        ngram = " ".join(q_words[i : i + 6])
-                        if ngram in ev_joined:
-                            return "Arşiv belgesinden kopyalanan metin parçası dış aramaya taşınamaz."
         return None
 
     def _handle_entity_disambiguation_answer(
@@ -1292,7 +1237,8 @@ class GeneralAssistantService:
         if low.startswith("<tool_call") or low.startswith("<run_python"):
             return True
         if (s.lstrip().startswith("{") or s.lstrip().startswith("[")) and re.search(
-            r'"(?:tool|name)"\s*:\s*"(?:run_python|search_archive|read_archive_document|web_search|get_current_time|'
+            r'"(?:tool|name)"\s*:\s*"(?:run_python|search_archive|read_archive_document|web_search|'
+            r'open_web_page|read_web_page|fetch_web_page|browse_url|get_current_time|'
             r'list_inbox_emails|search_emails|manage_mail_style|'
             r'research_person_profiles|run_bulk_archive_research|prepare_official_document|'
             r'recall_session_history|edit_session_draft|ask_clarification|final_answer)"',
@@ -1834,10 +1780,11 @@ class GeneralAssistantService:
             )
         if allow_web_search:
             tools_doc.append(
-                '- `web_search` — Kurum arşivinde yeterli kanıt olmadığında veya kamusal/güncel dış bilgi gerektiğinde web araması yapar. '
-                'SORGUNDA ASLA kurum içi kod (`İÇ-ÖRNEK-77`), kurumsal ifade (`bizim`, `teklifimiz`, `SGK`, `TCKN`, `tutar yazıyor`), arşiv dosya adı veya alıntı geçirme; '
-                'yalnız temiz kamusal sorgu yaz (ör. `"Bursa Çınar Müzesi nerede"`). '
-                'Çağrı: `{"tool": "web_search", "args": {"query": "temiz kamusal sorgu"}}`'
+                '- `web_search` — İnternet üzerinden sınırsız web araması yapar veya doğrudan verilen bir web adresini (alt sayfalarıyla birlikte) okur. '
+                'Herhangi bir konu, kurum, şirket, kişi, mevzuat, teknik bilgi veya doğrudan site adresi için serbestçe kullanabilirsin; içerik/kelime kısıtı yoktur. '
+                'Çağrı: `{"tool": "web_search", "args": {"query": "arama sorgusu"}}` '
+                'veya belirli bir siteyi/alt sayfalarını (`/kurumsal`, `/iletisim`, `/projeler`) okumak için '
+                '`{"tool": "web_search", "args": {"url": "https://ornek.com", "crawl_subpages": true, "max_pages": 4}}`'
             )
         if getattr(self, "python_executor", None) is not None:
             tools_doc.append(
@@ -1896,7 +1843,7 @@ class GeneralAssistantService:
             '- Bağlamda `Hedef belgeler:` (`doc_id=...`) verilmişse veya ilk `search_archive` sonucunda istenen proje/klasör adı çıkmadıysa hemen kapsamı genişlet: `find_archive_documents` ile klasör yollarında (`file_path`) proje/ada-parsel araması yap ve bulunan ya da bağlamda verilen `doc_id` belgelerini doğrudan `read_archive_document` (`query` veya `offset`/`next_cursor` ile) okuyup doğrula.',
             '- Kişi, kurum veya kayıt sorularında tek bir aramayla yetinme: ilk sonuçlarda istenen alan (ör. T.C. Kimlik No, telefon, görev, ücret, tarih) eksikse `search_archive` (`offset`, daha geniş `top_k`/`per_doc`, farklı/tamamlayıcı sorgular), `find_archive_documents`, `search_archive_tables` ve aday belgelerde `read_archive_document` kullanarak ek kaynak talep et ve çapraz doğrula.',
             '- İstek birden fazla bağımsız alt soru/hedef içeriyorsa (ör. saat + arşiv/web sorusu, kurumsal kod + kamusal bilgi, veya iki farklı müze) ilk adımda her hedef için gereken araçları aynı JSON dizisinde çağır veya araç sonucu geldikten sonra henüz sorgulanmamış hedef için sıradaki aracı çağır; aracı çalıştırmadan hiçbir hedef için "bulunamadı/bilinmiyor" deme.',
-            '- Kullanıcı açıkça "yalnız arşivden bak" veya "internete çıkma" dediyse asla `web_search` çağırma. Kurumsal kayıtlar (teklif, proje, bordro, çalışan, iç kodlar) yalnız arşivden aranır.',
+            '- Kullanıcı açıkça "yalnız arşivden bak" veya "internete çıkma" dediyse asla `web_search` çağırma. Bunun dışında internetten veya kamusal web sitelerinden bilgi gerektiğinde ya da kullanıcı web/internet araştırması istediğinde `web_search` aracını herhangi bir konu/kelime sınırı olmadan çağırabilir, doğrudan `url` ile site ve alt sayfalarını okuyabilirsin. Kurumsal iç belgeler (teklif, bordro, sözleşme, iç kodlar) istendiğinde ise arşiv araçlarını da kullan.',
             '- Araç sonuçları gelmeden veya araç çalıştırmadan kesin bilgi/dosya üretildi/kurumsal kayıt iddia etme. Farklı kişilerin veya farklı belgelerin kimlik/numara/tutar verilerini asla birbirine karıştırma. Kanıt eksikse uydurma; ek aramaya rağmen bulunamayan alanı açıkça "belgelerde bulunamadı" olarak belirt.',
             '- Belgede `has_more=True` ve `next_cursor` varsa tamamını okumuş gibi davranma.',
             '- Belgede sorulan niceliğin doğrudan değeri veya açık karşılığı (ör. X = değer) varsa ek türetme katsayısı arayıp "bulunamadı" deme.',
@@ -2798,6 +2745,8 @@ class GeneralAssistantService:
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
         tname = tool_name.strip().lower()
+        if tname in {"open_web_page", "read_web_page", "fetch_web_page", "browse_url"}:
+            tname = "web_search"
         new_sources: list[dict[str, Any]] = []
         pdf_made = False
 
@@ -3305,65 +3254,132 @@ class GeneralAssistantService:
 
         if tname == "web_search":
             query = str(args.get("query") or args.get("q") or "").strip()
+            raw_url = str(args.get("url") or args.get("target_url") or "").strip()
+            raw_urls_arg = args.get("urls")
+            target_urls: list[str] = []
+            if raw_url:
+                target_urls.append(raw_url)
+            if isinstance(raw_urls_arg, (list, tuple)):
+                for u_item in raw_urls_arg:
+                    u_str = str(u_item or "").strip()
+                    if u_str and u_str not in target_urls:
+                        target_urls.append(u_str)
+
             if not allow_web_search:
                 if tool_meta_out is not None:
                     tool_meta_out["web_status"] = "web_disabled"
                     tool_meta_out.setdefault("rejected_tool_calls", []).append(
-                        {"tool": "web_search", "query": query, "reason": "İstek için internet araması kapalı"}
+                        {"tool": "web_search", "query": query or raw_url, "reason": "İstek için internet araması kapalı"}
                     )
                 return "İnternet araması bu istek için devre dışı bırakılmış.", new_sources, False
             if self._user_requested_archive_only(question):
                 if tool_meta_out is not None:
                     tool_meta_out["web_status"] = "web_disabled"
                     tool_meta_out.setdefault("rejected_tool_calls", []).append(
-                        {"tool": "web_search", "query": query, "reason": "Kullanıcı yalnızca arşiv araması istedi"}
+                        {"tool": "web_search", "query": query or raw_url, "reason": "Kullanıcı yalnızca arşiv araması istedi"}
                     )
                 return (
                     "REDDEDİLDİ: Kullanıcı yalnızca arşiv araması istedi; `web_search` çağrılamaz. "
                     "Yalnız `search_archive` / `read_archive_document` sonucuna dayanarak yanıt ver."
                 ), new_sources, False
-            if not query:
-                return "Hata: 'query' parametresi boş.", new_sources, False
+            if not query and not target_urls:
+                return "Hata: 'query' veya 'url' parametresi boş.", new_sources, False
 
-            dirty_reason = self._validate_public_web_query(query, evidence_entries=evidence_entries)
-            if dirty_reason:
-                if tool_meta_out is not None:
-                    tool_meta_out["web_status"] = "rejected_boundary"
-                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
-                        {"tool": "web_search", "query": query, "reason": dirty_reason}
-                    )
-                return (
-                    f"REDDEDİLDİ (web_search sınır ihlali): {dirty_reason}. "
-                    "İçinde kurum kodu, teklif/personel/SGK/TCKN ifadesi veya arşiv alıntısı geçirmeyen, "
-                    "yalnız kamusal bilgiyi hedefleyen kısa ve temiz bir sorgu ile yeniden dene."
-                ), new_sources, False
+            crawl_flag = args.get("crawl_subpages")
+            try:
+                req_max_pages = int(args.get("max_pages") or 4)
+            except (TypeError, ValueError):
+                req_max_pages = 4
+            eff_max_pages = 1 if crawl_flag is False else max(1, min(6, req_max_pages))
 
+            items: list[dict[str, Any]] = []
+            seen_item_urls: set[str] = set()
             web_status = "ok"
             web_error = ""
-            if hasattr(self.web_search, "search_and_extract_with_status"):
-                wres = self.web_search.search_and_extract_with_status([query], max_results_per_query=4, fetch_top_pages=2)
-                items = list(wres.get("items") or [])
-                web_status = str(wres.get("status") or ("ok" if items else "not_found"))
-                web_error = str(wres.get("error") or "")
-            else:
-                try:
-                    items = self.web_search.search_and_extract([query], max_results_per_query=4, fetch_top_pages=2)
-                    web_status = "ok" if items else "not_found"
-                except Exception as exc:
-                    items = []
-                    err_s = str(exc) or exc.__class__.__name__
-                    web_status = "timeout" if "timeout" in err_s.lower() or "timed out" in err_s.lower() else "error"
-                    web_error = err_s
+
+            if target_urls:
+                for u_target in target_urls[:3]:
+                    try:
+                        if hasattr(self.web_search, "fetch_site"):
+                            page_res = self.web_search.fetch_site(
+                                u_target,
+                                max_pages=eff_max_pages,
+                                max_chars_per_page=8000,
+                                max_total_chars=24000,
+                                focus_query=query,
+                            )
+                        else:
+                            page_res = self.web_search.fetch_page(u_target, max_chars=12000)
+                    except Exception as exc:
+                        err_s = str(exc) or exc.__class__.__name__
+                        page_res = {"ok": False, "error": err_s, "url": u_target}
+
+                    if page_res.get("ok") and page_res.get("excerpt"):
+                        final_u = str(page_res.get("url") or u_target)
+                        seen_item_urls.add(final_u)
+                        items.append(
+                            {
+                                "title": str(page_res.get("title") or final_u),
+                                "url": final_u,
+                                "accessed_at": page_res.get("accessed_at"),
+                                "snippet": "",
+                                "excerpt": str(page_res.get("excerpt") or ""),
+                                "subpages": list(page_res.get("subpages") or []),
+                                "source_type": "web",
+                            }
+                        )
+                    else:
+                        err_s = str(page_res.get("error") or "fetch_failed")
+                        web_error = err_s
+                        if "timeout" in err_s.lower() or "timed out" in err_s.lower():
+                            web_status = "timeout"
+                        elif not items:
+                            web_status = "error"
+
+            if query and (not target_urls or not items):
+                if hasattr(self.web_search, "search_and_extract_with_status"):
+                    wres = self.web_search.search_and_extract_with_status(
+                        [query],
+                        max_results_per_query=6,
+                        fetch_top_pages=4,
+                    )
+                    search_items = list(wres.get("items") or [])
+                    web_status = str(wres.get("status") or ("ok" if search_items else "not_found"))
+                    web_error = str(wres.get("error") or web_error or "")
+                else:
+                    try:
+                        search_items = self.web_search.search_and_extract(
+                            [query],
+                            max_results_per_query=6,
+                            fetch_top_pages=4,
+                        )
+                        web_status = "ok" if search_items else "not_found"
+                    except Exception as exc:
+                        search_items = []
+                        err_s = str(exc) or exc.__class__.__name__
+                        web_status = "timeout" if "timeout" in err_s.lower() or "timed out" in err_s.lower() else "error"
+                        web_error = err_s
+                for s_item in search_items:
+                    s_u = str(s_item.get("url") or "")
+                    if s_u and s_u not in seen_item_urls:
+                        seen_item_urls.add(s_u)
+                        items.append(s_item)
+
+            if items:
+                web_status = "ok"
             if tool_meta_out is not None:
                 tool_meta_out["web_status"] = web_status
                 tool_meta_out["web_error"] = web_error
 
+            target_label = query or ", ".join(target_urls)
             if not items:
                 if web_status == "timeout":
-                    return f"'{query}' için internet araması zaman aşımına uğradı ({web_error or 'timeout'}).", new_sources, False
+                    return f"'{target_label}' için internet araması zaman aşımına uğradı ({web_error or 'timeout'}).", new_sources, False
                 if web_status == "error":
-                    return f"'{query}' için internet aramasında erişim hatası oluştu ({web_error or 'error'}).", new_sources, False
-                return f"'{query}' için internet aramasında sonuç bulunamadı.", new_sources, False
+                    return f"'{target_label}' için internet aramasında erişim hatası oluştu ({web_error or 'error'}).", new_sources, False
+                return f"'{target_label}' için internet aramasında sonuç bulunamadı.", new_sources, False
+
+            body_cap = 20000 if (target_urls and len(items) == 1) else (12000 if len(items) == 1 else 6000)
             lines: list[str] = []
             for idx, w in enumerate(items, start=1):
                 url = str(w.get("url") or "")
@@ -3372,35 +3388,54 @@ class GeneralAssistantService:
                 snippet = str(w.get("snippet") or "").strip()
                 excerpt = str(w.get("excerpt") or "").strip()
                 if excerpt and snippet and snippet not in excerpt:
-                    body = f"{snippet}\n{excerpt}"[:1800]
+                    body = f"{snippet}\n{excerpt}"[:body_cap]
                 else:
-                    body = (excerpt or snippet)[:1800]
+                    body = (excerpt or snippet)[:body_cap]
                 access_line = f"\nErişim zamanı (UTC): {accessed_at}" if accessed_at else ""
                 lines.append(f"[Web {idx}] {title}\nURL: {url}{access_line}\nİçerik: {body}")
+                subpage_list = list(w.get("subpages") or [])
                 if evidence_entries is not None and body:
-                    evidence_entries.append({
-                        "source_type": "web",
-                        "file_name": title,
-                        "url": url,
-                        "accessed_at": accessed_at,
-                        "text": body,
-                    })
-                if url and url not in seen_source_keys:
-                    seen_source_keys.add(url)
-                    src = {
-                        "doc_id": None,
-                        "file_name": title,
-                        "file_path": url,
-                        "page_number": None,
-                        "section_title": "İnternet kaynağı",
-                        "chunk_index": None,
-                        "score": None,
-                        "source_type": "web",
-                        "url": url,
-                        "accessed_at": accessed_at,
-                    }
-                    sources.append(src)
-                    new_sources.append(src)
+                    if subpage_list and any(sp.get("excerpt") for sp in subpage_list):
+                        for sp in subpage_list:
+                            sp_body = str(sp.get("excerpt") or "").strip()[:body_cap]
+                            if sp_body:
+                                evidence_entries.append({
+                                    "source_type": "web",
+                                    "file_name": str(sp.get("title") or title or sp.get("url") or "").strip(),
+                                    "url": str(sp.get("url") or url).strip(),
+                                    "accessed_at": str(sp.get("accessed_at") or accessed_at or "").strip() or None,
+                                    "text": sp_body,
+                                })
+                    else:
+                        evidence_entries.append({
+                            "source_type": "web",
+                            "file_name": title,
+                            "url": url,
+                            "accessed_at": accessed_at,
+                            "text": body,
+                        })
+                if not subpage_list and url:
+                    subpage_list = [{"url": url, "title": title, "accessed_at": accessed_at}]
+                for sp in subpage_list:
+                    sp_url = str(sp.get("url") or "").strip()
+                    sp_title = str(sp.get("title") or title or sp_url).strip()
+                    sp_acc = str(sp.get("accessed_at") or accessed_at or "").strip() or None
+                    if sp_url and sp_url not in seen_source_keys:
+                        seen_source_keys.add(sp_url)
+                        src = {
+                            "doc_id": None,
+                            "file_name": sp_title,
+                            "file_path": sp_url,
+                            "page_number": None,
+                            "section_title": "İnternet kaynağı",
+                            "chunk_index": None,
+                            "score": None,
+                            "source_type": "web",
+                            "url": sp_url,
+                            "accessed_at": sp_acc,
+                        }
+                        sources.append(src)
+                        new_sources.append(src)
             return "\n\n".join(lines), new_sources, False
 
         if tname == "search_archive":
@@ -5267,6 +5302,8 @@ class GeneralAssistantService:
 
                 for tool_name, args in parsed_calls:
                     norm_tool = tool_name.strip().lower()
+                    if norm_tool in {"open_web_page", "read_web_page", "fetch_web_page", "browse_url"}:
+                        norm_tool = "web_search"
                     if norm_tool == "review_archive_scope":
                         if scope is None or review_coverage is not None:
                             history.append({"role": "SİSTEM", "content": "Yeni bir toplu tarama açılamaz. Mevcut kanıtlarla devam et."})
@@ -5696,7 +5733,11 @@ class GeneralAssistantService:
                         "list_inbox_emails": "E-posta gelen kutusu okunuyor…",
                         "search_emails": f"E-postalarda aranıyor: {str(args.get('query') or args.get('sender') or '')[:60]}…",
                         "manage_mail_style": "E-posta yazım karakteri ve örnekleri işleniyor…",
-                        "web_search": f"İnternette aranıyor: {str(args.get('query', ''))[:60]}…",
+                        "web_search": (
+                            f"Web sayfası okunuyor: {str(args.get('url') or args.get('target_url') or '')[:60]}…"
+                            if (args.get("url") or args.get("target_url")) and not (args.get("query") or args.get("q"))
+                            else f"İnternette aranıyor: {str(args.get('query') or args.get('q') or '')[:60]}…"
+                        ),
                         "search_archive": f"Arşivde aranıyor: {str(args.get('query', ''))[:60]}…",
                         "find_archive_documents": f"Klasör ve belge adları taranıyor: {str(args.get('query', ''))[:60]}…",
                         "search_archive_tables": f"Tablolarda aranıyor: {str(args.get('query', ''))[:60]}…",
@@ -5934,7 +5975,11 @@ class GeneralAssistantService:
                     elif norm_tool in {"web_search", *LOOKUP_TOOLS, "list_inbox_emails", "search_emails", "manage_mail_style", "search_password_vault", "recall_session_history", "edit_session_draft"}:
                         if norm_tool == "web_search" and not was_rejected:
                             web_tool_called = True
-                            notes.append(f"YZ internet araması yaptı: {args.get('query', '')}")
+                            _w_lbl = str(args.get("query") or args.get("q") or args.get("url") or args.get("target_url") or "")
+                            if (args.get("url") or args.get("target_url")) and not (args.get("query") or args.get("q")):
+                                notes.append(f"YZ web sayfası okudu: {_w_lbl}")
+                            else:
+                                notes.append(f"YZ internet araması yaptı: {_w_lbl}")
                         elif norm_tool == "search_password_vault":
                             vault_tool_called = True
                             if was_rejected:
@@ -6032,7 +6077,13 @@ class GeneralAssistantService:
                     elif norm_tool == "calculate_archive_table":
                         _act_summary = f"Tablo hesabı yapıldı ({max(0, len(calculations) - prev_calc_len)} sonuç)"
                     elif norm_tool == "web_search":
-                        _act_summary = f"İnternette arandı: \"{_q_snip}\" ({len(new_sources)} kaynak)" if _q_snip else f"İnternette arandı ({len(new_sources)} kaynak)"
+                        _u_snip = str(args.get("url") or args.get("target_url") or "").strip()[:48]
+                        if _q_snip:
+                            _act_summary = f"İnternette arandı: \"{_q_snip}\" ({len(new_sources)} kaynak)"
+                        elif _u_snip:
+                            _act_summary = f"Web sayfası okundu: \"{_u_snip}\" ({len(new_sources)} kaynak)"
+                        else:
+                            _act_summary = f"İnternette arandı ({len(new_sources)} kaynak)"
                     elif norm_tool == "run_python":
                         _py_ok = bool(executed_scripts and executed_scripts[-1].get("ok"))
                         _py_cnt = len(executed_scripts[-1].get("created_outputs") or []) if executed_scripts else 0

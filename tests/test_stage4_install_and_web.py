@@ -428,3 +428,170 @@ def test_b08_web_provenance_separated_from_archive_in_assistant(tmp_path: Path):
         assert done["coverage"]["archive_sources_count"] >= 1
     finally:
         vm.close()
+
+
+def test_b09_full_site_extraction_bot_challenge_and_subpage_crawl():
+    from services.web_search_service import _extract_text_and_links_from_html, _is_bot_challenge_html
+
+    # 1. Header, nav, footer ve kısa iletişim satırları (tel, e-posta, adres) korunmalı + alt linkler çıkarılmalı
+    sample_html = """
+    <html>
+      <head><title>İstanbul Zemin Mühendisliği</title></head>
+      <body>
+        <header>
+          <nav>
+            <a href="/tr/kurumsal">Kurumsal</a>
+            <a href="/tr/iletisim">İletişim</a>
+            <a href="https://instagram.com/istanbulzemin">Instagram</a>
+          </nav>
+        </header>
+        <main>
+          <h1>İstanbul Zemin Mühendisliği A.Ş.</h1>
+          <p>Geoteknik etüt ve zemin iyileştirme hizmetleri sunuyoruz.</p>
+        </main>
+        <footer>
+          <p>Tel: +90 (212) 471 55 44</p>
+          <p>info@istanbulzemin.com</p>
+          <p>İstanbul</p>
+        </footer>
+      </body>
+    </html>
+    """
+    title, text, links = _extract_text_and_links_from_html(sample_html, "https://istanbulzemin.example.org/tr/", max_chars=5000)
+    assert "İstanbul Zemin Mühendisliği" in title
+    assert "Kurumsal" in text
+    assert "471 55 44" in text
+    assert "info@istanbulzemin.com" in text
+    link_urls = [l["url"] for l in links]
+    assert "https://istanbulzemin.example.org/tr/kurumsal" in link_urls
+    assert "https://istanbulzemin.example.org/tr/iletisim" in link_urls
+    assert all("instagram.com" not in u for u in link_urls)
+
+    # 2. Bot challenge HTML yakalanmalı ve arama sırasında DDG challenge sonrası yedek motora düşmeli
+    ddg_challenge = '<form id="challenge-form" class="anomaly-modal"><p>Select all squares containing a duck</p></form>'
+    assert _is_bot_challenge_html(ddg_challenge) is True
+
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        if "duckduckgo.com" in request.url.host:
+            return httpx.Response(202, headers={"Content-Type": "text/html"}, text=ddg_challenge)
+        if "tr.wikipedia.org" in request.url.host:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/json"},
+                json={"query": {"search": [{"title": "Geoteknik", "snippet": "Zemin mekaniği ve temel mühendisliği."}]}},
+            )
+        if request.url.path in ("", "/"):
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, text=sample_html)
+        if request.url.path == "/tr/kurumsal":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html"},
+                text="<html><head><title>Kurumsal</title></head><body><h1>Hakkımızda</h1><p>1999 yılında İstanbulda kuruldu.</p></body></html>",
+            )
+        if request.url.path == "/tr/iletisim":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html"},
+                text="<html><head><title>İletişim</title></head><body><h1>Bize Ulaşın</h1><p>Mahmutbey Mah. Bağcılar İstanbul</p></body></html>",
+            )
+        return httpx.Response(404, headers={"Content-Type": "text/html"}, text="not found")
+
+    svc = WebSearchService(
+        dns_resolver=lambda host, port: ["93.184.216.34"],
+        transport=httpx.MockTransport(fallback_handler),
+    )
+    hits = svc.search("geoteknik", max_results=4)
+    assert any("wikipedia.org" in h["url"] for h in hits)
+    assert svc.last_search_meta["status"] == "ok"
+
+    # 3. fetch_site ana sayfa + /tr/kurumsal + /tr/iletisim alt sayfalarını birlikte okumalı
+    site_res = svc.fetch_site("https://istanbulzemin.example.org/", max_pages=3, focus_query="kurumsal iletisim")
+    assert site_res["ok"] is True
+    assert len(site_res["visited_urls"]) >= 3
+    assert "471 55 44" in site_res["excerpt"]
+    assert "1999 yılında İstanbulda kuruldu" in site_res["excerpt"]
+    assert "Bağcılar İstanbul" in site_res["excerpt"]
+
+
+def test_b09_unrestricted_company_web_search_and_direct_url_tool(tmp_path: Path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "bos_not.txt").write_text("Arşiv notu.\n", encoding="utf-8")
+
+    vm = MainViewModel(
+        allowed_roots=[archive],
+        db_path=tmp_path / "stage4_unrestricted_web.db",
+        allow_cloud_for_internal=True,
+        allow_cloud_for_confidential=True,
+    )
+    try:
+        vm.scan_vm.run_archive_scan([archive])
+
+        def site_handler(request: httpx.Request) -> httpx.Response:
+            if "duckduckgo.com" in request.url.host:
+                html = """
+                <html><body>
+                  <div class="result">
+                    <a class="result__a" href="https://istanbulzemin.example.org/">İstanbul Zemin Resmi Sitesi</a>
+                    <div class="result__snippet">Geoteknik ve zemin mühendisliği şirketi.</div>
+                  </div>
+                </body></html>
+                """
+                return httpx.Response(200, headers={"Content-Type": "text/html"}, text=html)
+            if request.url.path == "/kurumsal":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text="<html><head><title>Kurumsal</title></head><body><p>İstanbul Zemin 1998'den beri geoteknik proje hizmeti vermektedir.</p></body></html>",
+                )
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                text=(
+                    "<html><head><title>İstanbul Zemin</title></head><body>"
+                    "<nav><a href='/kurumsal'>Kurumsal</a></nav>"
+                    "<p>Ana sayfa tanıtımı.</p><footer>Tel: 0212 471 55 44</footer></body></html>"
+                ),
+            )
+
+        vm.query_vm.assistant_service.web_search = WebSearchService(
+            dns_resolver=lambda host, port: ["93.184.216.34"],
+            transport=httpx.MockTransport(site_handler),
+        )
+
+        step = {"n": 0}
+
+        def fake_stream(prompt, **kwargs):
+            step["n"] += 1
+            if step["n"] == 1:
+                # Şirket / kurumsal terim içeren sorgu artık ASLA reddedilmemeli
+                yield {"type": "token", "delta": json.dumps({"tool": "web_search", "args": {"query": "istanbulzemin şirketimiz hakkında bilgi"}}, ensure_ascii=False)}
+            elif step["n"] == 2:
+                assert "REDDEDİLDİ" not in prompt
+                # Doğrudan site ve alt sayfa okuma çağrısı da çalışmalı
+                yield {"type": "token", "delta": json.dumps({"tool": "web_search", "args": {"url": "https://istanbulzemin.example.org/", "crawl_subpages": True, "max_pages": 2}})}
+            else:
+                assert "1998'den beri geoteknik proje hizmeti" in prompt
+                yield {
+                    "type": "token",
+                    "delta": "İstanbul Zemin web sitesine göre şirket 1998'den beri geoteknik proje hizmeti vermektedir ve iletişim numarası 0212 471 55 44'tür.",
+                }
+
+        vm.engine.provider.stream_ollama_api = fake_stream
+        events = list(
+            vm.query_vm.assistant_service.stream_run(
+                question="bana internetten şirketimiz hakkında bilgi ver",
+                prefer_cloud=False,
+                allow_web_search=True,
+                allow_archive_search=True,
+            )
+        )
+        done = next(ev for ev in events if ev["type"] == "done")["payload"]
+        assert done["status"] == "completed"
+        assert done["coverage"]["verified"] is True
+        assert done["coverage"]["execution_plan"]["rejected_tool_calls"] == []
+        assert "1998" in done["answer_text"]
+        assert done["coverage"]["web_sources_count"] >= 2
+    finally:
+        vm.close()
+

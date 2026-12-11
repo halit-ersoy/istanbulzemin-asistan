@@ -13,25 +13,60 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import ipaddress
+import json
+from pathlib import Path
 import re
+import shutil
 import socket
+import subprocess
 import time
 import typing
 from typing import Any, Callable, Optional, Sequence
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse, urlunparse
 
 from httpcore._backends.sync import SyncBackend, SyncStream
 from httpcore._exceptions import ConnectError, ConnectTimeout, map_exceptions
 import httpx
 from lxml import html as lxml_html
+import pymupdf
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 _ORIG_HTTPX_POST = httpx.post
 _ORIG_HTTPX_GET = httpx.get
+
+_BROWSER_CANDIDATES = (
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+)
+
+_SKIP_LINK_EXTENSIONS = (
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".ico", ".bmp",
+    ".css", ".js", ".mjs", ".woff", ".woff2", ".ttf", ".eot",
+    ".mp4", ".mp3", ".avi", ".mov", ".webm", ".zip", ".rar", ".7z",
+)
+
+_HIGH_VALUE_SUBPAGE_SLUGS = (
+    "hakkimizda", "hakkinda", "about", "kurumsal", "corporate",
+    "iletisim", "contact", "projeler", "projects", "hizmetler", "services",
+    "faaliyet", "referans", "ekip", "team", "kalite", "belgeler", "makina",
+)
+
+_BOT_CHALLENGE_MARKERS = (
+    "anomaly-modal",
+    "unfortunately, bots use duckduckgo",
+    "showcaptchafast",
+    "cf-browser-verification",
+    "just a moment...",
+    "please verify you are a human",
+    "enable javascript and cookies to continue",
+    "are you a robot",
+)
 
 _LOCAL_HOSTNAMES = {
     "localhost",
@@ -264,6 +299,147 @@ def _decode_ddg_href(raw_href: str) -> str:
     return href
 
 
+def _decode_yahoo_href(raw_href: str) -> str:
+    href = (raw_href or "").strip()
+    if "/RU=" in href:
+        m = re.search(r"/RU=([^/]+)/RK=", href)
+        if m:
+            try:
+                return unquote(m.group(1))
+            except Exception:
+                pass
+    return href
+
+
+def _find_browser_exe() -> Optional[str]:
+    for cand in _BROWSER_CANDIDATES:
+        if Path(cand).exists():
+            return cand
+    for name in ("chrome", "google-chrome", "msedge", "chromium"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _is_bot_challenge_html(html_text: str) -> bool:
+    low = (html_text or "").lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _BOT_CHALLENGE_MARKERS)
+
+
+def _normalize_public_url(raw_url: str) -> str:
+    u = (raw_url or "").strip().strip("<>\"'")
+    if not u:
+        return ""
+    if u.startswith("//"):
+        u = "https:" + u
+    elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", u):
+        # Alan adı / yol gibi görünüyorsa https ekle (örn. istanbulzemin.com -> https://istanbulzemin.com)
+        if "." in u.split("/", 1)[0]:
+            u = "https://" + u
+    return u
+
+
+def _build_url_fallbacks(url: str) -> list[str]:
+    """Bare apex HTTPS bağlantıları zaman aşımına uğradığında www. / http:// alternatiflerini üretir."""
+    norm = _normalize_public_url(url)
+    if not norm:
+        return []
+    parsed = urlparse(norm)
+    host = (parsed.hostname or "").strip().lower()
+    if not host or parsed.port is not None:
+        return []
+    cands: list[str] = []
+    if not host.startswith("www."):
+        www_netloc = f"www.{host}"
+        cands.append(urlunparse((parsed.scheme, www_netloc, parsed.path or "/", parsed.params, parsed.query, "")))
+    if parsed.scheme.lower() == "https":
+        cands.append(urlunparse(("http", parsed.netloc, parsed.path or "/", parsed.params, parsed.query, "")))
+        if not host.startswith("www."):
+            cands.append(urlunparse(("http", f"www.{host}", parsed.path or "/", parsed.params, parsed.query, "")))
+    deduped: list[str] = []
+    for c in cands:
+        if c != norm and c not in deduped and is_safe_public_url(c):
+            deduped.append(c)
+    return deduped
+
+
+def _extract_text_and_links_from_html(
+    html_text: str,
+    base_url: str,
+    *,
+    max_chars: int = 12000,
+) -> tuple[str, str, list[dict[str, str]]]:
+    """HTML belgeden başlık, anlamlı tam sayfa metni (header/footer/iletişim dahil) ve aynı alan adı alt linklerini çıkarır."""
+    doc = lxml_html.fromstring(html_text)
+    title_els = doc.xpath("//title")
+    page_title = " ".join(title_els[0].text_content().split()).strip() if title_els else ""
+
+    # Aynı alan adındaki alt sayfa bağlantılarını temizlemeden önce topla
+    base_parsed = urlparse(base_url)
+    base_host = (base_parsed.hostname or "").strip().lower().removeprefix("www.")
+    links: list[dict[str, str]] = []
+    seen_link_urls: set[str] = set()
+    for a_el in doc.xpath("//a[@href]"):
+        raw_href = (a_el.get("href") or "").strip()
+        if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:", "whatsapp:")):
+            continue
+        abs_url = urljoin(base_url, raw_href).split("#", 1)[0]
+        p_link = urlparse(abs_url)
+        link_host = (p_link.hostname or "").strip().lower().removeprefix("www.")
+        if not base_host or link_host != base_host:
+            continue
+        low_path = (p_link.path or "").lower()
+        if any(low_path.endswith(ext) for ext in _SKIP_LINK_EXTENSIONS):
+            continue
+        if abs_url.rstrip("/") == base_url.split("#", 1)[0].rstrip("/"):
+            continue
+        if abs_url in seen_link_urls or not is_safe_public_url(abs_url):
+            continue
+        seen_link_urls.add(abs_url)
+        anchor_txt = " ".join(a_el.text_content().split()).strip()
+        links.append({"url": abs_url, "text": anchor_txt[:120]})
+
+    for bad in doc.xpath("//script|//style|//noscript|//svg|//template"):
+        parent = bad.getparent()
+        if parent is not None:
+            parent.remove(bad)
+
+    body_nodes = doc.xpath("//body")
+    root_el = body_nodes[0] if body_nodes else doc
+    raw_lines = (root_el.text_content() or "").splitlines()
+    blocks: list[str] = []
+    recent_set: set[str] = set()
+    total_len = 0
+    for raw_ln in raw_lines:
+        clean_ln = " ".join(raw_ln.split()).strip()
+        if len(clean_ln) < 2:
+            continue
+        # Carousel/slider tekrarlarını ayıkla ama farklı kısa satırları (telefon, e-posta, adres, yıl) koru
+        if clean_ln in recent_set:
+            continue
+        blocks.append(clean_ln)
+        recent_set.add(clean_ln)
+        total_len += len(clean_ln) + 1
+        if total_len >= max_chars + 800:
+            break
+
+    # Çok az satır çıktıysa klasik blok XPath'e de bak
+    if len("\n".join(blocks)) < 80:
+        for el in doc.xpath("//h1|//h2|//h3|//h4|//p|//li|//tr|//td|//th|//div"):
+            txt = " ".join(el.text_content().split()).strip()
+            if len(txt) >= 3 and txt not in recent_set:
+                blocks.append(txt)
+                recent_set.add(txt)
+                if sum(len(b) for b in blocks) >= max_chars + 400:
+                    break
+
+    excerpt = "\n".join(blocks)[:max_chars]
+    return page_title, excerpt, links
+
+
 class WebSearchService:
     """Çok aşamalı genel asistan için kontrollü internet arama ve sayfa özetleme servisi."""
 
@@ -271,7 +447,7 @@ class WebSearchService:
         self,
         timeout_sec: float = 12.0,
         max_redirects: int = 5,
-        max_bytes: int = 1_048_576,
+        max_bytes: int = 4_194_304,
         dns_resolver: Optional[DnsResolver] = None,
         transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
@@ -496,13 +672,15 @@ class WebSearchService:
                             }
 
                     enc = resp.encoding or "utf-8"
-                    text = bytes(buf).decode(enc, errors="replace")
+                    raw_bytes = bytes(buf)
+                    text = raw_bytes.decode(enc, errors="replace")
                     return {
                         "ok": status == 200,
                         "status_code": status,
                         "url": current_url,
                         "headers": {k.lower(): v for k, v in resp.headers.items()},
                         "text": text,
+                        "raw_bytes": raw_bytes,
                         "bytes_read": len(buf),
                         "redirects": redirects_done,
                         "accessed_at": _utc_now_iso(),
@@ -515,6 +693,7 @@ class WebSearchService:
                 "url": current_url,
                 "headers": {},
                 "text": "",
+                "raw_bytes": b"",
                 "bytes_read": 0,
                 "redirects": redirects_done,
                 "accessed_at": _utc_now_iso(),
@@ -528,6 +707,7 @@ class WebSearchService:
             "url": current_url,
             "headers": {},
             "text": "",
+            "raw_bytes": b"",
             "bytes_read": 0,
             "redirects": redirects_done,
             "accessed_at": _utc_now_iso(),
@@ -540,6 +720,96 @@ class WebSearchService:
         if method.upper() == "POST":
             return httpx.post is not _ORIG_HTTPX_POST
         return httpx.get is not _ORIG_HTTPX_GET
+
+    def _can_use_browser_fallback(self) -> bool:
+        if self.transport is not None or self.dns_resolver is not None:
+            return False
+        if self._use_legacy_monkeypatched_http("GET") or self._use_legacy_monkeypatched_http("POST"):
+            return False
+        return _find_browser_exe() is not None
+
+    def _fetch_dom_via_browser(
+        self,
+        url: str,
+        *,
+        timeout_sec: float = 12.0,
+        wait_budget_ms: int = 3500,
+    ) -> dict[str, Any]:
+        """Gerçek Chrome/Edge headless motoruyla JS ağırlıklı veya HTTP bot engelli sayfaları güvenle açar."""
+        norm_url = _normalize_public_url(url)
+        ok_url, _pinned_ip, _ips, reason = resolve_and_validate_url(
+            norm_url, dns_resolver=self.dns_resolver
+        )
+        if not ok_url:
+            return {
+                "ok": False,
+                "url": norm_url,
+                "text": "",
+                "accessed_at": _utc_now_iso(),
+                "error": reason or "unsafe_url",
+            }
+        browser_exe = _find_browser_exe()
+        if not browser_exe:
+            return {
+                "ok": False,
+                "url": norm_url,
+                "text": "",
+                "accessed_at": _utc_now_iso(),
+                "error": "browser_unavailable",
+            }
+        try:
+            proc = subprocess.run(
+                [
+                    browser_exe,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-blink-features=AutomationControlled",
+                    f"--user-agent={_USER_AGENT}",
+                    f"--virtual-time-budget={int(wait_budget_ms)}",
+                    "--dump-dom",
+                    norm_url,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(5.0, float(timeout_sec)),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            dom_text = str(proc.stdout or "")
+            if proc.returncode == 0 and len(dom_text.strip()) >= 100:
+                return {
+                    "ok": True,
+                    "url": norm_url,
+                    "text": dom_text,
+                    "accessed_at": _utc_now_iso(),
+                    "error": "",
+                }
+            return {
+                "ok": False,
+                "url": norm_url,
+                "text": dom_text,
+                "accessed_at": _utc_now_iso(),
+                "error": f"browser_empty_or_rc_{proc.returncode}",
+            }
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "url": norm_url,
+                "text": "",
+                "accessed_at": _utc_now_iso(),
+                "error": "timeout",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "url": norm_url,
+                "text": "",
+                "accessed_at": _utc_now_iso(),
+                "error": str(exc) or "browser_failed",
+            }
 
     def _search_duckduckgo_html(self, query: str, max_results: int = 5) -> list[dict[str, str]]:
         headers = {
@@ -572,6 +842,9 @@ class WebSearchService:
                 accessed_at = str(res["accessed_at"] or _utc_now_iso())
                 req_err = str(res.get("error") or "")
 
+            if _is_bot_challenge_html(html_text):
+                self._provider_outcomes.append(("error", "ddg_bot_challenge"))
+                return []
             if req_err and status != 200:
                 self._provider_outcomes.append((self._classify_search_error(req_err), req_err))
             if status != 200 or not html_text:
@@ -634,6 +907,9 @@ class WebSearchService:
                 accessed_at = str(res["accessed_at"] or _utc_now_iso())
                 req_err = str(res.get("error") or "")
 
+            if _is_bot_challenge_html(html_text):
+                self._provider_outcomes.append(("error", "ddg_lite_bot_challenge"))
+                return []
             if req_err and status != 200:
                 self._provider_outcomes.append((self._classify_search_error(req_err), req_err))
             if status != 200 or not html_text:
@@ -660,6 +936,95 @@ class WebSearchService:
                     break
             self._provider_outcomes.append(("ok" if results else "not_found", ""))
             return results
+        except Exception as exc:
+            err_s = str(exc) or exc.__class__.__name__
+            self._provider_outcomes.append((self._classify_search_error(err_s), err_s))
+            return []
+
+    @staticmethod
+    def _parse_yahoo_results(html_text: str, accessed_at: str, max_results: int = 8) -> list[dict[str, str]]:
+        if not html_text or _is_bot_challenge_html(html_text):
+            return []
+        doc = lxml_html.fromstring(html_text)
+        results: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
+        for node in doc.xpath("//div[contains(@class,'algo')]"):
+            h3_els = node.xpath(".//h3")
+            title = " ".join(h3_els[0].text_content().split()).strip() if h3_els else ""
+            real_url = ""
+            for a_el in node.xpath(".//a[@href]"):
+                cand = _decode_yahoo_href(str(a_el.get("href") or ""))
+                parsed_c = urlparse(cand)
+                host_c = (parsed_c.hostname or "").lower()
+                if not cand.startswith(("http://", "https://")):
+                    continue
+                if any(bad in host_c for bad in ("yahoo.com", "bingj.com", "doubleclick.net", "googleadservices.com")):
+                    continue
+                if is_safe_public_url(cand):
+                    real_url = cand
+                    if not title:
+                        title = " ".join(a_el.text_content().split()).strip()
+                    break
+            if not real_url or not title or real_url in seen_urls:
+                continue
+            seen_urls.add(real_url)
+            snip_els = node.xpath(".//div[contains(@class,'compText')] | .//p")
+            snippet = " ".join(snip_els[0].text_content().split()).strip() if snip_els else ""
+            results.append(
+                {
+                    "title": title,
+                    "url": real_url,
+                    "snippet": snippet,
+                    "source_type": "web",
+                    "accessed_at": accessed_at,
+                }
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+    def _search_yahoo_browser(self, query: str, max_results: int = 8) -> list[dict[str, str]]:
+        if not self._can_use_browser_fallback():
+            return []
+        search_url = f"https://search.yahoo.com/search?p={quote_plus(query)}"
+        res = self._fetch_dom_via_browser(search_url, timeout_sec=min(14.0, max(10.0, self.timeout_sec)), wait_budget_ms=3500)
+        if not res.get("ok") or not res.get("text"):
+            err_s = str(res.get("error") or "yahoo_browser_failed")
+            self._provider_outcomes.append((self._classify_search_error(err_s), err_s))
+            return []
+        try:
+            parsed = self._parse_yahoo_results(str(res["text"]), str(res["accessed_at"]), max_results=max_results)
+            self._provider_outcomes.append(("ok" if parsed else "not_found", ""))
+            return parsed
+        except Exception as exc:
+            err_s = str(exc) or exc.__class__.__name__
+            self._provider_outcomes.append((self._classify_search_error(err_s), err_s))
+            return []
+
+    def _search_yahoo_httpx(self, query: str, max_results: int = 8) -> list[dict[str, str]]:
+        headers = {
+            "User-Agent": _USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+        }
+        try:
+            res = self._request_controlled(
+                "GET",
+                "https://search.yahoo.com/search",
+                params={"p": query},
+                headers=headers,
+            )
+            if int(res["status_code"]) != 200 or not res["text"]:
+                req_err = str(res.get("error") or f"http_{res['status_code']}")
+                self._provider_outcomes.append((self._classify_search_error(req_err), req_err))
+                return []
+            parsed = self._parse_yahoo_results(
+                str(res["text"]),
+                str(res.get("accessed_at") or _utc_now_iso()),
+                max_results=max_results,
+            )
+            self._provider_outcomes.append(("ok" if parsed else "not_found", ""))
+            return parsed
         except Exception as exc:
             err_s = str(exc) or exc.__class__.__name__
             self._provider_outcomes.append((self._classify_search_error(err_s), err_s))
@@ -701,8 +1066,6 @@ class WebSearchService:
                     req_err = str(res.get("error") or f"http_{res['status_code']}")
                     self._provider_outcomes.append((self._classify_search_error(req_err), req_err))
                     return []
-                import json
-
                 data = json.loads(res["text"])
                 accessed_at = str(res["accessed_at"] or _utc_now_iso())
 
@@ -730,7 +1093,7 @@ class WebSearchService:
             self._provider_outcomes.append((self._classify_search_error(err_s), err_s))
             return []
 
-    def search(self, query: str, max_results: int = 5) -> list[dict[str, str]]:
+    def search(self, query: str, max_results: int = 8) -> list[dict[str, str]]:
         """Web araması yapar ve en alakalı herkese açık sonuçları döner."""
         clean_q = " ".join((query or "").split()).strip()
         self._provider_outcomes: list[tuple[str, str]] = []
@@ -738,16 +1101,42 @@ class WebSearchService:
             self.last_search_meta = {"status": "not_found", "error": "", "result_count": 0}
             return []
 
-        results = self._search_duckduckgo_html(clean_q, max_results=max_results)
+        results: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
+
+        def _merge_hits(hits: list[dict[str, str]]) -> None:
+            for item in hits:
+                u = str(item.get("url") or "").strip()
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    results.append(item)
+
+        # Sorgu doğrudan URL veya alan adı içeriyorsa (örn. istanbulzemin.com), onu da aday listesine al
+        for url_m in re.findall(r"(?:https?://[^\s<>\"']+|(?<!@)\b[a-zA-Z0-9-]{2,}\.(?:com|org|net|edu|gov|io|tr)(?:\.[a-z]{2})?(?:/[^\s<>\"']*)?)", clean_q, flags=re.IGNORECASE):
+            cand_u = _normalize_public_url(url_m.rstrip(".,;:!?)"))
+            if cand_u and is_safe_public_url(cand_u) and cand_u not in seen_urls:
+                seen_urls.add(cand_u)
+                results.append(
+                    {
+                        "title": urlparse(cand_u).hostname or cand_u,
+                        "url": cand_u,
+                        "snippet": "",
+                        "source_type": "web",
+                        "accessed_at": _utc_now_iso(),
+                    }
+                )
+
+        if len(results) < max_results:
+            _merge_hits(self._search_duckduckgo_html(clean_q, max_results=max_results))
         if not results:
-            results = self._search_duckduckgo_lite(clean_q, max_results=max_results)
+            _merge_hits(self._search_duckduckgo_lite(clean_q, max_results=max_results))
+        if len(results) < max_results and self._can_use_browser_fallback():
+            _merge_hits(self._search_yahoo_browser(clean_q, max_results=max_results))
+        if len(results) < 2 and self.transport is None and self.dns_resolver is None and not self._use_legacy_monkeypatched_http("GET"):
+            _merge_hits(self._search_yahoo_httpx(clean_q, max_results=max_results))
         if len(results) < 2:
-            wiki = self._search_wikipedia_tr(clean_q, max_results=max(1, max_results - len(results)))
-            seen_urls = {r["url"] for r in results}
-            for w in wiki:
-                if w["url"] not in seen_urls:
-                    results.append(w)
-                    seen_urls.add(w["url"])
+            _merge_hits(self._search_wikipedia_tr(clean_q, max_results=max(1, max_results - len(results))))
+
         for r in results:
             r.setdefault("source_type", "web")
             r.setdefault("accessed_at", _utc_now_iso())
@@ -767,75 +1156,266 @@ class WebSearchService:
                 self.last_search_meta = {"status": "not_found", "error": "", "result_count": 0}
         return final
 
-    def fetch_page(self, url: str, max_chars: int = 2400) -> dict[str, Any]:
-        """Güvenli web sayfasından temizlenmiş ana metin özeti ile kaynak/zaman bilgisini döner."""
-        requested_url = (url or "").strip()
-        headers = {"User-Agent": _USER_AGENT, "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8"}
+    def fetch_page(self, url: str, max_chars: int = 12000) -> dict[str, Any]:
+        """Güvenli web sayfasından temizlenmiş tam içerik, başlık, alt linkler ve kaynak/zaman bilgisini döner."""
+        requested_url = _normalize_public_url(url) or (url or "").strip()
+        headers = {
+            "User-Agent": _USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8",
+        }
         res = self._request_controlled(
             "GET",
             requested_url,
             headers=headers,
             timeout_sec=min(self.timeout_sec, 10.0),
         )
-        base_out = {
+
+        # Güvenlik/boyut/döngü dışındaki salt ağ/TLS/apex hatalarında www. / http:// alternatiflerini dene
+        non_retryable_errors = {
+            "unsafe_url",
+            "redirect_loop",
+            "too_many_redirects",
+            "missing_redirect_location",
+            "response_too_large",
+        }
+        if not res["ok"] and self.transport is None:
+            err_s = str(res.get("error") or "")
+            if (
+                int(res.get("status_code") or 0) == 0
+                and err_s not in non_retryable_errors
+                and "non_public" not in err_s
+            ):
+                for fb_url in _build_url_fallbacks(requested_url):
+                    fb_res = self._request_controlled(
+                        "GET",
+                        fb_url,
+                        headers=headers,
+                        timeout_sec=min(self.timeout_sec, 9.0),
+                    )
+                    if fb_res.get("ok") or int(fb_res.get("status_code") or 0) > 0:
+                        res = fb_res
+                        break
+
+        base_out: dict[str, Any] = {
             "ok": False,
-            "requested_url": requested_url,
+            "requested_url": (url or "").strip(),
             "url": str(res.get("url") or requested_url),
             "accessed_at": str(res.get("accessed_at") or _utc_now_iso()),
             "source_type": "web",
+            "title": "",
             "excerpt": "",
+            "links": [],
             "bytes_read": int(res.get("bytes_read") or 0),
             "redirects": int(res.get("redirects") or 0),
             "error": str(res.get("error") or ""),
         }
+
+        def _try_browser_render(target_u: str) -> Optional[dict[str, Any]]:
+            if not self._can_use_browser_fallback():
+                return None
+            cands = [target_u] + [
+                fb for fb in _build_url_fallbacks(target_u) if fb != target_u
+            ]
+            for cu in cands[:3]:
+                bres = self._fetch_dom_via_browser(cu, timeout_sec=min(14.0, max(10.0, self.timeout_sec)), wait_budget_ms=4000)
+                if bres.get("ok") and bres.get("text"):
+                    try:
+                        b_title, b_excerpt, b_links = _extract_text_and_links_from_html(
+                            str(bres["text"]),
+                            str(bres["url"]),
+                            max_chars=max_chars,
+                        )
+                        if b_excerpt and not _is_bot_challenge_html(b_excerpt):
+                            return {
+                                "ok": True,
+                                "requested_url": base_out["requested_url"],
+                                "url": str(bres["url"]),
+                                "accessed_at": str(bres["accessed_at"]),
+                                "source_type": "web",
+                                "title": b_title,
+                                "excerpt": b_excerpt,
+                                "links": b_links,
+                                "bytes_read": len(str(bres["text"]).encode("utf-8", errors="ignore")),
+                                "redirects": base_out["redirects"],
+                                "error": "",
+                            }
+                    except Exception:
+                        continue
+            return None
+
         if not res["ok"]:
+            # 403/429/503 veya bağlantı hatasında canlı ortamda tarayıcı fallback dene (SSRF/limit/döngü hariç)
+            err_s = str(res.get("error") or "")
+            if (
+                err_s not in non_retryable_errors
+                and "non_public" not in err_s
+                and self._can_use_browser_fallback()
+            ):
+                rendered = _try_browser_render(str(res.get("url") or requested_url))
+                if rendered is not None:
+                    return rendered
             return base_out
 
         hdrs = res.get("headers") or {}
         ctype = str(hdrs.get("content-type") or "").lower()
-        if "html" not in ctype and "text/plain" not in ctype:
-            base_out["error"] = "unsupported_content_type"
-            return base_out
+        raw_bytes = res.get("raw_bytes") or b""
 
-        raw_text = str(res.get("text") or "")
-        if "text/plain" in ctype:
+        # Açık web PDF belgelerini oku
+        if "pdf" in ctype or (isinstance(raw_bytes, (bytes, bytearray)) and bytes(raw_bytes[:5]) == b"%PDF-"):
+            try:
+                pdf_doc = pymupdf.open(stream=bytes(raw_bytes), filetype="pdf")
+                parts: list[str] = []
+                total_len = 0
+                for page in pdf_doc:
+                    ptxt = " ".join((page.get_text("text") or "").split()).strip()
+                    if ptxt:
+                        parts.append(ptxt)
+                        total_len += len(ptxt) + 1
+                    if total_len >= max_chars + 400:
+                        break
+                pdf_doc.close()
+                base_out["ok"] = True
+                base_out["excerpt"] = "\n".join(parts)[:max_chars]
+                base_out["error"] = ""
+                return base_out
+            except Exception as exc:
+                base_out["error"] = str(exc) or "pdf_parse_failed"
+                return base_out
+
+        if "text/plain" in ctype or "application/json" in ctype or "xml" in ctype:
+            raw_text = str(res.get("text") or "")
             excerpt = " ".join(raw_text.split())[:max_chars]
             base_out["ok"] = True
             base_out["excerpt"] = excerpt
             base_out["error"] = ""
             return base_out
 
+        if "html" not in ctype and ctype:
+            base_out["error"] = "unsupported_content_type"
+            return base_out
+
+        raw_text = str(res.get("text") or "")
+        if _is_bot_challenge_html(raw_text) and self._can_use_browser_fallback():
+            rendered = _try_browser_render(str(res.get("url") or requested_url))
+            if rendered is not None:
+                return rendered
+
         try:
-            doc = lxml_html.fromstring(raw_text)
-            for bad in doc.xpath("//script|//style|//noscript|//header|//footer|//nav|//aside"):
-                parent = bad.getparent()
-                if parent is not None:
-                    parent.remove(bad)
-            blocks: list[str] = []
-            for el in doc.xpath("//h1|//h2|//h3|//p|//li|//tr"):
-                txt = " ".join(el.text_content().split()).strip()
-                if len(txt) >= 20 and txt not in blocks:
-                    blocks.append(txt)
-                if sum(len(b) for b in blocks) >= max_chars + 400:
-                    break
-            excerpt = "\n".join(blocks)[:max_chars]
+            page_title, excerpt, links = _extract_text_and_links_from_html(
+                raw_text,
+                base_out["url"],
+                max_chars=max_chars,
+            )
+            # JS SPA siteleri (<250 karakter boş kabuk) için canlı tarayıcı ile DOM render et
+            if len(excerpt.strip()) < 250 and self._can_use_browser_fallback():
+                rendered = _try_browser_render(base_out["url"])
+                if rendered is not None and len(rendered.get("excerpt") or "") > len(excerpt):
+                    return rendered
             base_out["ok"] = True
+            base_out["title"] = page_title
             base_out["excerpt"] = excerpt
+            base_out["links"] = links
             base_out["error"] = ""
             return base_out
         except Exception as exc:
             base_out["error"] = str(exc) or "html_parse_failed"
             return base_out
 
-    def fetch_page_excerpt(self, url: str, max_chars: int = 2400) -> str:
+    def fetch_page_excerpt(self, url: str, max_chars: int = 12000) -> str:
         """Güvenli web sayfasından temizlenmiş ana metin özeti çıkarır."""
         return str(self.fetch_page(url, max_chars=max_chars).get("excerpt") or "")
+
+    def fetch_site(
+        self,
+        url: str,
+        *,
+        max_pages: int = 4,
+        max_chars_per_page: int = 7000,
+        max_total_chars: int = 20000,
+        focus_query: str = "",
+    ) -> dict[str, Any]:
+        """Bir web sitesinin ana/hedef sayfasını ve ilgili aynı alan adı alt sayfalarını birlikte okur."""
+        entry_page = self.fetch_page(url, max_chars=max_chars_per_page)
+        if not entry_page.get("ok"):
+            return entry_page
+
+        visited_urls: list[str] = [str(entry_page["url"])]
+        seen_norm = {str(entry_page["url"]).rstrip("/")}
+        subpages_meta: list[dict[str, str]] = [
+            {
+                "url": str(entry_page["url"]),
+                "title": str(entry_page.get("title") or ""),
+                "accessed_at": str(entry_page.get("accessed_at") or _utc_now_iso()),
+                "excerpt": str(entry_page.get("excerpt") or ""),
+            }
+        ]
+        sections: list[str] = []
+        head_title = str(entry_page.get("title") or entry_page["url"])
+        if entry_page.get("excerpt"):
+            sections.append(f"=== {head_title} ({entry_page['url']}) ===\n{entry_page['excerpt']}")
+
+        cand_links = list(entry_page.get("links") or [])
+        focus_toks = [
+            t for t in re.findall(r"[a-zçğıöşü0-9]+", (focus_query or "").lower()) if len(t) >= 3
+        ]
+
+        def _link_score(link_item: dict[str, str]) -> tuple[int, int]:
+            u_low = str(link_item.get("url") or "").lower()
+            t_low = str(link_item.get("text") or "").lower()
+            score = 0
+            for ft in focus_toks:
+                if ft in u_low or ft in t_low:
+                    score += 8
+            for slug in _HIGH_VALUE_SUBPAGE_SLUGS:
+                if slug in u_low or slug in t_low:
+                    score += 4
+            if "?" in u_low:
+                score -= 2
+            # Kısa temiz yolları tercih et
+            return score, -len(u_low)
+
+        cand_links.sort(key=_link_score, reverse=True)
+        limit_pages = max(1, min(8, int(max_pages)))
+        started_t = time.monotonic()
+
+        for lk in cand_links:
+            if len(visited_urls) >= limit_pages:
+                break
+            if time.monotonic() - started_t > max(12.0, self.timeout_sec * 1.5):
+                break
+            sub_u = str(lk.get("url") or "").strip()
+            if not sub_u or sub_u.rstrip("/") in seen_norm:
+                continue
+            seen_norm.add(sub_u.rstrip("/"))
+            sub_page = self.fetch_page(sub_u, max_chars=max_chars_per_page)
+            if sub_page.get("ok") and sub_page.get("excerpt"):
+                sub_title = str(sub_page.get("title") or lk.get("text") or sub_page["url"])
+                visited_urls.append(str(sub_page["url"]))
+                subpages_meta.append(
+                    {
+                        "url": str(sub_page["url"]),
+                        "title": sub_title,
+                        "accessed_at": str(sub_page.get("accessed_at") or _utc_now_iso()),
+                        "excerpt": str(sub_page.get("excerpt") or ""),
+                    }
+                )
+                sections.append(f"=== {sub_title} ({sub_page['url']}) ===\n{sub_page['excerpt']}")
+                if sum(len(s) for s in sections) >= max_total_chars:
+                    break
+
+        combined = "\n\n".join(sections)[:max_total_chars]
+        out = dict(entry_page)
+        out["excerpt"] = combined
+        out["visited_urls"] = visited_urls
+        out["subpages"] = subpages_meta
+        return out
 
     def search_and_extract(
         self,
         queries: Sequence[str] | list[str],
-        max_results_per_query: int = 4,
-        fetch_top_pages: int = 2,
+        max_results_per_query: int = 6,
+        fetch_top_pages: int = 4,
     ) -> list[dict[str, Any]]:
         """Birden fazla web sorgusunu birleştirir, tekilleştirir ve üst sayfaların içeriğini okur."""
         merged: list[dict[str, Any]] = []
@@ -862,12 +1442,23 @@ class WebSearchService:
         for item in merged:
             if fetched >= fetch_top_pages:
                 break
-            page = self.fetch_page(item["url"], max_chars=2200)
+            page = self.fetch_page(item["url"], max_chars=8000)
             if page.get("ok") and page.get("excerpt"):
-                item["excerpt"] = page["excerpt"]
+                excerpt_txt = str(page["excerpt"])
+                sub_links = [
+                    str(lk.get("url") or "")
+                    for lk in (page.get("links") or [])[:8]
+                    if lk.get("url")
+                ]
+                if sub_links:
+                    excerpt_txt = f"{excerpt_txt}\n\n[Site alt sayfaları]: {', '.join(sub_links)}"
+                item["excerpt"] = excerpt_txt
                 item["url"] = page["url"]
+                if page.get("title") and (not item.get("title") or item["title"] == urlparse(page["url"]).hostname):
+                    item["title"] = page["title"]
                 item["accessed_at"] = page["accessed_at"]
                 item["source_type"] = "web"
+                item["links"] = page.get("links") or []
                 fetched += 1
 
         if merged:
@@ -885,8 +1476,8 @@ class WebSearchService:
     def search_and_extract_with_status(
         self,
         queries: Sequence[str] | list[str],
-        max_results_per_query: int = 4,
-        fetch_top_pages: int = 2,
+        max_results_per_query: int = 6,
+        fetch_top_pages: int = 4,
     ) -> dict[str, Any]:
         """Web arama sonuçlarını durum bilgisi (`ok`/`not_found`/`timeout`/`error`) ile döndürür."""
         self.last_search_meta = {"status": "not_found", "error": "", "result_count": 0}

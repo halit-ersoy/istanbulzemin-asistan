@@ -5305,7 +5305,24 @@ def verify_question_grounding(
             )
         )
         codes = _INTERNAL_REF_CODE_RE.findall(cl)
-        is_corp = bool(not is_mail_mode and not is_vault_mode and (codes or any(c in cl_unquoted_norm for c in _CORP_CLAUSE_CUES)))
+        has_archive_doc_cue = any(
+            a in cl_unquoted_norm
+            for a in ("arsiv", "teklif", "sozlesme", "hakedis", "bordro", "personel", "rapor", "belge", "dosya", "etut")
+        )
+        is_explicit_web_clause = bool(
+            not codes
+            and not has_archive_doc_cue
+            and (
+                any(w in cl_unquoted_norm for w in ("internet", "web", "webden", "cevrimici", "web sitesi", "sitesi", "sitesinden", "site"))
+                or any(w in q_unquoted_norm for w in ("internetten", "internet", "webden", "web sitesi", "sitesinden", "cevrimici"))
+            )
+        )
+        is_corp = bool(
+            not is_mail_mode
+            and not is_vault_mode
+            and not is_explicit_web_clause
+            and (codes or any(c in cl_unquoted_norm for c in _CORP_CLAUSE_CUES))
+        )
         ent_lbl, ent_toks = _extract_clause_entity(cl)
         if not ent_lbl and last_entity_label and (
             any(w in cl_norm for w in ("burada", "oraya", "orada", "tarihce", "yaptigimiz", "bu yer"))
