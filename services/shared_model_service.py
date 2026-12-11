@@ -34,6 +34,7 @@ class _Job:
     think: bool
     json_schema: dict[str, Any] | None = None
     min_predict: int = 0
+    background: bool = False
     claimed: bool = False
     finished: bool = False
     size: int = 0
@@ -216,21 +217,26 @@ class SharedModelService:
             self._changed.notify_all()
             return True
 
-    def stream(self, choice, prompt, *, think=False, cancel_event=None, deadline=None, json_schema=None, min_predict=0):
+    def stream(self, choice, prompt, *, think=False, cancel_event=None, deadline=None, json_schema=None, min_predict=0, background=False):
         share_id = choice.removeprefix(MODEL_PREFIX)
         now = time.monotonic()
         if len(prompt) > MAX_PROMPT_CHARS:
             yield {"type": "error", "message": "İstem paylaşılan modelin boyut sınırını aşıyor."}
             return
-        job = _Job(uuid.uuid4().hex, prompt, min(deadline or now + 180, now + 180), bool(think), json_schema, min_predict)
+        job = _Job(
+            uuid.uuid4().hex, prompt, min(deadline or now + 180, now + 180),
+            bool(think), json_schema, min_predict, background=background,
+        )
         with self._changed:
+            current = self._jobs.get(share_id)
             if now - self._seen.get(share_id, float("-inf")) > HEARTBEAT_SECONDS:
                 failure = "Paylaşılan model çevrimdışı. Bilgisayardaki bağlantıyı açın veya başka model seçin."
-            elif share_id in self._jobs:
+            elif current and not (current.background and not background):
                 failure = "Paylaşılan model başka bir yanıt hazırlıyor."
             else:
                 failure = None
                 self._jobs[share_id] = job
+                self._changed.notify_all()
         if failure:
             yield {"type": "error", "message": failure, "unavailable": True}
             return
@@ -240,7 +246,9 @@ class SharedModelService:
                     yield {"type": "cancelled", "message": "Paylaşılan model isteği durduruldu."}
                     return
                 with self._changed:
-                    if time.monotonic() >= job.deadline:
+                    if self._jobs.get(share_id) is not job:
+                        event = {"type": "error", "message": "Yeni yanıt isteği arka plan işleminin yerini aldı."}
+                    elif time.monotonic() >= job.deadline:
                         event = {"type": "error", "message": "Paylaşılan model zamanında yanıt vermedi."}
                     elif job.events:
                         event = job.events.popleft()
@@ -256,4 +264,5 @@ class SharedModelService:
                     return
         finally:
             with self._changed:
-                self._jobs.pop(share_id, None)
+                if self._jobs.get(share_id) is job:
+                    self._jobs.pop(share_id, None)

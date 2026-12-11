@@ -59,7 +59,8 @@ def test_cloud_model_configuration_and_routing(tmp_path, monkeypatch):
 
     def fake_stream(model, prompt, key, **kwargs):
         seen.append((model, prompt, key))
-        yield {"type": "token", "delta": "Deneme yanıtı."}
+        title = "Şirket Bilgisi İncelemesi"
+        yield {"type": "token", "delta": title if "sohbet başlığı" in prompt else "Deneme yanıtı."}
 
     monkeypatch.setattr(cloud_model_api, "stream_text", fake_stream)
     try:
@@ -81,13 +82,23 @@ def test_cloud_model_configuration_and_routing(tmp_path, monkeypatch):
             assert tested.status_code == 200 and tested.json()["ok"]
             assert seen[-1][1] == "Reply with OK only."
             assert anon.post("/api/assistant/ask", json={"question": "Test", "prefer_cloud": True, "cloud_model": choice}).status_code == 401
+            sid = admin.post("/api/chats", json={"mode": "assistant"}).json()["id"]
             answer = admin.post("/api/assistant/ask", json={
+                "session_id": sid,
                 "question": "Gizli şirket bilgisi. Test isteği.", "prefer_cloud": True,
                 "cloud_model": choice, "allow_archive_search": False, "allow_web_search": False,
             })
             assert answer.status_code == 200
             assert seen[-1][0] == choice
             assert "Gizli şirket bilgisi" in seen[-1][1]
+            vm.query_vm.assistant_service.chat_title_service.wait_for_pending(sid)
+            session = admin.get(f"/api/chats/{sid}").json()
+            assert session["title"] == "Şirket Bilgisi İncelemesi"
+            assert session["title_source"] == "auto_llm"
+            title_calls = [call for call in seen if "sohbet başlığı" in call[1]]
+            assert len(title_calls) == 1
+            assert title_calls[0][0] == choice
+            assert "Deneme yanıtı." not in title_calls[0][1]
 
             def generate(prompt, model=None):
                 seen.append((model, prompt, "fake"))

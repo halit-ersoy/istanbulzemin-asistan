@@ -1,10 +1,10 @@
-"""Sohbet başlığı üretimi — yerel yapay zekâ, okunur yedek başlık ve kullanıcı başlığı koruması.
+"""Sohbet başlığı üretimi — yapay zekâ, okunur yedek başlık ve kullanıcı başlığı koruması.
 
 Kurallar:
 - İlk mesajdan kesik olmayan kısa geçici başlık üretilir.
-- Bekleyen kartlar tamamlanıp görev sonuçlandığında ilk istek, son düzeltmeler ve
-  gerçekleşen çıktıdan yerel modelle kısa Türkçe başlık üretilir (PDF teslimini bekletmeden).
-- Yerel model kapalıysa/erişilemiyorsa proje adı, kişi ve belge türünden okunur yedek başlık üretilir.
+- Bir yanıt kaydedildiğinde seçili model arka planda kısa bir Türkçe başlık üretir.
+- Üretilen başlık veya kullanıcının verdiği başlık sonraki yanıtlarda korunur.
+- Model kullanılamıyorsa proje adı, kişi ve belge türünden okunur yedek başlık üretilir.
 - Kullanıcının elle adlandırdığı sohbet başlığı (title_locked=1 / title_source='user') asla ezilmez.
 - T.C. kimlik numarası hiçbir koşulda sohbet başlığına yazılmaz.
 """
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from typing import Any, Optional
 
 from models.catalog_model import normalize_turkish
@@ -233,7 +234,7 @@ def sanitize_llm_generated_title(raw_title: str) -> Optional[str]:
     cand = lines[0]
     cand = cand.strip(" \"'`“”‘’*#")
     cand = re.sub(r"^(?:başlık|baslik|sohbet\s+başlığı|sohbet\s+basligi|title)\s*[:\-]\s*", "", cand, flags=re.IGNORECASE)
-    cand = re.sub(r"^[#*\-•\d.)\s]+", "", cand)
+    cand = re.sub(r"^(?:\d+[.)]\s+|[#*\-•]+\s*)", "", cand)
     cand = cand.strip(" \"'`“”‘’*#")
     cand = scrub_sensitive_title_text(cand)
     cand = re.sub(r"\(\s*\)|\[\s*]", "", cand)
@@ -249,7 +250,7 @@ def sanitize_llm_generated_title(raw_title: str) -> Optional[str]:
 
 
 class ChatTitleService:
-    """Görev tamamlandığında yerel model veya yedek strateji ile sohbet başlığı güncelleyen servis."""
+    """Görev tamamlandığında seçili model veya yedek strateji ile sohbet başlığı güncelleyen servis."""
 
     def __init__(
         self,
@@ -263,16 +264,7 @@ class ChatTitleService:
         self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
 
-    def is_user_locked(self, session_id: str) -> bool:
-        try:
-            sess = self.catalog.get_chat_session(session_id)
-        except Exception:
-            return False
-        if not sess:
-            return False
-        return bool(sess.get("title_locked")) or str(sess.get("title_source") or "") == "user"
-
-    def generate_title_with_local_llm(
+    def generate_title_with_model(
         self,
         *,
         initial_request: str,
@@ -280,11 +272,10 @@ class ChatTitleService:
         output_summary: str = "",
         document_fields: Optional[dict[str, Any]] = None,
         model: Optional[str] = None,
+        cloud_model: Optional[str] = None,
     ) -> Optional[str]:
-        """Bağlı paylaşılan model ile tek satırlık kısa Türkçe sohbet başlığı üretir."""
-        if self.provider is None or not hasattr(self.provider, "call_ollama_api"):
-            return None
-        if not model or not model.startswith("shared:"):
+        """Seçili modelle tek satırlık Türkçe sohbet başlığı üretir."""
+        if self.provider is None or (not model and cloud_model is None):
             return None
 
         safe_req = scrub_sensitive_title_text(initial_request)[:300]
@@ -304,8 +295,10 @@ class ChatTitleService:
             meta_bits.append(f"Belge Konusu: {scrub_sensitive_title_text(str(fields['topic_title']))}")
 
         prompt_lines = [
-            "Aşağıdaki tamamlanmış asistan görevi için YALNIZCA tek satırlık, kısa, anlamlı ve düzgün bir Türkçe sohbet başlığı üret.",
+            "Aşağıdaki sohbet için YALNIZCA tek satırlık, kısa ve açıklayıcı bir Türkçe sohbet başlığı üret.",
             "Kurallar:",
+            "- Sohbeti tanımlayan konuyu, proje adını ve belge veya işlem türünü uygun olduğunda kullan.",
+            "- İlk isteği tekrar etme. Konusu belirsiz başlıklardan kaçın.",
             "- En fazla 8 kelime ve en fazla 65 karakter olsun.",
             "- Tırnak işareti, madde işareti, 'Başlık:' öneki veya açıklama yazma.",
             "- T.C. kimlik numarası veya 11 haneli sayı ASLA yazma.",
@@ -323,17 +316,26 @@ class ChatTitleService:
         prompt_lines.append("Başlık:")
 
         prompt = "\n".join(prompt_lines)
+        deadline = time.monotonic() + 12
         try:
-            raw = self.provider.call_ollama_api(
-                prompt,
-                model=model,
-                min_ctx=2048,
-                multi_step=False,
-                think_override=False,
-            )
+            if cloud_model is not None:
+                events = self.provider.stream_gemini_api(
+                    prompt, model="" if cloud_model == "gemini" else cloud_model, deadline=deadline,
+                )
+            else:
+                shared = getattr(self.provider, "shared_models", None)
+                if shared is None:
+                    return None
+                events = shared.stream(model, prompt, deadline=deadline, background=True)
+            parts = []
+            for event in events:
+                if event["type"] in {"error", "cancelled"}:
+                    return None
+                if event["type"] == "token":
+                    parts.append(event["delta"])
+            return sanitize_llm_generated_title("".join(parts))
         except Exception:
             return None
-        return sanitize_llm_generated_title(raw or "")
 
     def schedule_session_title_refresh(
         self,
@@ -346,19 +348,22 @@ class ChatTitleService:
         document_fields: Optional[dict[str, Any]] = None,
         document_type: str = "",
         model: Optional[str] = None,
+        cloud_model: Optional[str] = None,
         run_async: bool = True,
     ) -> Optional[str]:
         """Görev tamamlandığında kullanıcı başlığını koruyarak sohbet başlığını günceller.
 
         1) Önce anlık (<1ms) okunur yedek başlığı yazar (PDF teslimini ASLA bekletmez).
-        2) Ardından arka planda yerel modelden daha doğal bir başlık üretip günceller.
+        2) Ardından arka planda seçili modelden daha doğal bir başlık üretip günceller.
         """
         sid = (session_id or "").strip()
         if not sid:
             return None
-        if self.is_user_locked(sid):
-            sess = self.catalog.get_chat_session(sid)
-            return str(sess.get("title") or "") if sess else None
+        session = self.catalog.get_chat_session(sid, include_messages=False)
+        if not session:
+            return None
+        if session.get("title_locked") or session.get("title_source") in {"user", "auto_llm"}:
+            return str(session.get("title") or "")
 
         # Oturumdaki ilk kullanıcı mesajını bul (initial_request boşsa)
         eff_initial = (initial_request or "").strip()
@@ -385,34 +390,37 @@ class ChatTitleService:
         updated = self.catalog.update_auto_chat_title(sid, fallback, title_source="auto_fallback")
         current_title = str((updated or {}).get("title") or fallback)
 
-        if not model or not model.startswith("shared:"):
+        shared_model = model if model and model.startswith("shared:") else None
+        if not shared_model and cloud_model is None:
             return current_title
 
         def _bg_worker() -> None:
             try:
-                if self.is_user_locked(sid):
-                    return
-                llm_title = self.generate_title_with_local_llm(
+                # Bulut başlığı için yalnızca kullanıcı isteğini kullan.
+                llm_title = self.generate_title_with_model(
                     initial_request=eff_initial,
                     latest_edits=eff_edits,
-                    output_summary=output_summary or output_title,
-                    document_fields=document_fields,
-                    model=model,
+                    output_summary=(output_summary or output_title) if shared_model else "",
+                    document_fields=document_fields if shared_model else None,
+                    model=shared_model,
+                    cloud_model=None if shared_model else cloud_model,
                 )
-                if llm_title and not self.is_user_locked(sid):
+                if llm_title:
                     self.catalog.update_auto_chat_title(sid, llm_title, title_source="auto_llm")
             except Exception:
                 pass
 
         if run_async:
-            t = threading.Thread(target=_bg_worker, name=f"chat-title-{sid[:8]}", daemon=True)
+            name = f"chat-title-{sid}"
             with self._lock:
                 self._threads = [th for th in self._threads if th.is_alive()]
-                self._threads.append(t)
-            t.start()
+                if not any(th.name == name for th in self._threads):
+                    thread = threading.Thread(target=_bg_worker, name=name, daemon=True)
+                    self._threads.append(thread)
+                    thread.start()
         else:
             _bg_worker()
-            refreshed = self.catalog.get_chat_session(sid)
+            refreshed = self.catalog.get_chat_session(sid, include_messages=False)
             if refreshed and refreshed.get("title"):
                 current_title = str(refreshed["title"])
 
@@ -422,7 +430,7 @@ class ChatTitleService:
         """Testlerde arka plan başlık iş parçacıklarının bitmesini bekler."""
         with self._lock:
             threads = list(self._threads)
-        prefix = f"chat-title-{session_id[:8]}" if session_id else None
+        name = f"chat-title-{session_id}" if session_id else None
         for t in threads:
-            if t.is_alive() and (prefix is None or t.name == prefix):
+            if t.is_alive() and (name is None or t.name == name):
                 t.join(timeout=timeout)

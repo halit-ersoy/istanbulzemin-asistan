@@ -386,6 +386,8 @@ class QueryViewModel:
         model_name: Optional[str] = None,
         meta_label: Optional[str] = None,
         *,
+        title_model: Optional[str] = None,
+        title_cloud_model: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
         is_admin: bool = False,
@@ -445,30 +447,40 @@ class QueryViewModel:
                         )
                     except Exception:
                         pass
-        # Görev tamamlandığında ve bekleyen soru kartı yoksa oturum başlığını engellemeden (asenkron yerel YZ + okunabilir yedek) yenile
-        if status == "completed" and not interactive_cards and not self._is_session_deleted(session_id):
-            if not payload.get("session_title"):
-                try:
+        shared_title_model = title_model or model_name
+        cloud_title_model = title_cloud_model if provider_used in {"cloud_gemini", "cloud_api", "cloud_antigravity_cli"} else None
+        has_title_model = bool(shared_title_model and shared_title_model.startswith("shared:")) or cloud_title_model is not None
+        if (
+            (status == "completed" and not interactive_cards and not payload.get("session_title"))
+            or (has_title_model and status in {"completed", "partial", "needs_clarification"})
+        ):
+            try:
+                sess_meta = self.engine.catalog.get_chat_session(session_id, include_messages=False)
+                if sess_meta and not sess_meta.get("title_locked") and sess_meta.get("title_source") not in {"user", "auto_llm"}:
                     sess_msgs = self.engine.catalog.get_session_context_messages(session_id, limit_messages=None)
-                    user_msgs = [str(m.get("content") or "") for m in sess_msgs if str(m.get("role") or "").lower() == "user"]
-                    init_req = user_msgs[0] if user_msgs else str(payload.get("question") or "")
-                    latest_edits = user_msgs[1:][-3:] if len(user_msgs) >= 2 else []
+                    user_msgs = [str(m.get("content") or "") for m in sess_msgs if m.get("role") == "user"]
                     doc_title_hint = ""
                     if file_exports and isinstance(file_exports[0], dict):
                         doc_title_hint = str(file_exports[0].get("title") or file_exports[0].get("file_name") or "")
-                    out_type = str(payload.get("document_type") or ("pdf" if file_exports else ""))
                     new_title = self.assistant_service.chat_title_service.schedule_session_title_refresh(
                         session_id,
-                        initial_request=init_req,
-                        latest_edits=latest_edits,
+                        initial_request=(
+                            user_msgs[-1 if cloud_title_model is not None else 0]
+                            if user_msgs else str(payload.get("question") or "")
+                        ),
+                        latest_edits=[] if cloud_title_model is not None else user_msgs[1:][-3:],
                         output_title=doc_title_hint,
                         output_summary=content[:500],
-                        document_type=out_type,
+                        document_type=str(payload.get("document_type") or ("pdf" if file_exports else "")),
+                        model=shared_title_model,
+                        cloud_model=cloud_title_model,
                     )
                     if new_title:
                         payload["session_title"] = new_title
-                except Exception:
-                    pass
+                elif sess_meta and sess_meta.get("title"):
+                    payload["session_title"] = str(sess_meta["title"])
+            except Exception:
+                pass
         if not payload.get("session_title") and not self._is_session_deleted(session_id):
             try:
                 sess_meta = self.engine.catalog.get_chat_session(session_id, include_messages=False)
@@ -613,6 +625,7 @@ class QueryViewModel:
     ) -> dict[str, Any]:
         mode = "cloud" if prefer_cloud else "local"
         used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
+        title_cloud_model = (getattr(self.engine.provider, "default_api_model", "") or "gemini") if prefer_cloud else None
         lock = self._get_session_lock(session_id)
         with (lock if lock is not None else nullcontext()):
             sid, _, prepared_ctx = self._prepare_chat_turn(
@@ -635,6 +648,8 @@ class QueryViewModel:
                     cont_payload,
                     mode=mode,
                     model_name=used_model,
+                    title_model=local_model,
+                    title_cloud_model=title_cloud_model,
                     meta_label=meta_str,
                     owner_user_id=owner_user_id,
                     anon_token_hash=anon_token_hash,
@@ -656,6 +671,8 @@ class QueryViewModel:
                 payload,
                 mode=mode,
                 model_name=used_model,
+                title_model=local_model,
+                title_cloud_model=title_cloud_model,
                 meta_label=meta_str,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
@@ -681,6 +698,7 @@ class QueryViewModel:
     ) -> Iterator[dict[str, Any]]:
         mode = "cloud" if prefer_cloud else "local"
         used_model = self.engine.provider.cloud_readiness()["model"] if prefer_cloud else (local_model or self.engine.provider.ollama_model)
+        title_cloud_model = (getattr(self.engine.provider, "default_api_model", "") or "gemini") if prefer_cloud else None
         clean_sid = (session_id or "").strip() or None
         if enforce_scope and clean_sid:
             if self.engine.catalog.check_chat_session_access(
@@ -757,6 +775,8 @@ class QueryViewModel:
                         cont_payload,
                         mode=mode,
                         model_name=used_model,
+                        title_model=local_model,
+                        title_cloud_model=title_cloud_model,
                         meta_label=meta_str,
                         owner_user_id=owner_user_id,
                         anon_token_hash=anon_token_hash,
@@ -797,6 +817,8 @@ class QueryViewModel:
                             payload,
                             mode=mode,
                             model_name=meta_model or used_model,
+                            title_model=local_model,
+                            title_cloud_model=title_cloud_model,
                             meta_label=meta_str,
                             owner_user_id=owner_user_id,
                             anon_token_hash=anon_token_hash,
@@ -854,6 +876,7 @@ class QueryViewModel:
     ) -> dict[str, Any]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
         used_model = self._assistant_model_label(prefer_cloud, local_model, cloud_model)
+        title_cloud_model = (cloud_model or getattr(self.engine.provider, "default_api_model", "") or "gemini") if prefer_cloud else None
         eff_question, resolved_atts, att_meta = self._resolve_turn_attachments(
             question,
             attachment_ids,
@@ -922,6 +945,8 @@ class QueryViewModel:
                 payload,
                 mode=mode,
                 model_name=used_model,
+                title_model=local_model,
+                title_cloud_model=title_cloud_model,
                 meta_label=meta_str,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
@@ -961,6 +986,7 @@ class QueryViewModel:
     ) -> Iterator[dict[str, Any]]:
         mode = "assistant_cloud" if prefer_cloud else "assistant"
         used_model = self._assistant_model_label(prefer_cloud, local_model, cloud_model)
+        title_cloud_model = (cloud_model or getattr(self.engine.provider, "default_api_model", "") or "gemini") if prefer_cloud else None
         clean_sid = (session_id or "").strip() or None
         if enforce_scope and clean_sid:
             if self.engine.catalog.check_chat_session_access(
@@ -1137,6 +1163,8 @@ class QueryViewModel:
                             payload,
                             mode=mode,
                             model_name=meta_model or used_model,
+                            title_model=local_model,
+                            title_cloud_model=title_cloud_model,
                             meta_label=meta_str,
                             owner_user_id=owner_user_id,
                             anon_token_hash=anon_token_hash,

@@ -16,6 +16,7 @@ from views.static import shared_model_worker
 
 def test_shared_model_pairing_and_server_archive_search(tmp_path):
     vm, app, default_model_prompts = _build_env(tmp_path)
+    vm.engine.provider.shared_models = vm.engine.shared_models
     try:
         with (
             TestClient(app, base_url="https://testserver") as admin,
@@ -45,11 +46,12 @@ def test_shared_model_pairing_and_server_archive_search(tmp_path):
             query = {"question": "İkitelli parsel zemin taşıma gücü nedir?", "local_model": choice}
             assert workstation.post("/api/assistant/stream", json=query).status_code == 401
 
-            request = pool.submit(admin.post, "/api/assistant/stream", json=query)
+            sid = admin.post("/api/chats", json={"mode": "assistant"}).json()["id"]
+            request = pool.submit(admin.post, "/api/assistant/stream", json={**query, "session_id": sid})
 
-            def next_job():
+            def next_job(*, after_answer=False):
                 deadline = time.monotonic() + 8
-                while time.monotonic() < deadline and not request.done():
+                while time.monotonic() < deadline and (after_answer or not request.done()):
                     reply = workstation.post(root + "/poll", headers=headers, json={"model": "qwen3:8b"})
                     assert reply.status_code == 200
                     if reply.json()["job"]:
@@ -77,10 +79,56 @@ def test_shared_model_pairing_and_server_archive_search(tmp_path):
             assert any(source.get("file_name") == "gizli_saha_raporu.txt" for source in payload["citations"])
             assert default_model_prompts == []
 
+            # Başlık işi tamamlanmadan asistan yanıtı teslim edilmiş olmalı.
+            title_job = next_job(after_answer=True)
+            assert "sohbet başlığı" in title_job["prompt"]
+            assert query["question"] in title_job["prompt"]
+            respond(title_job, "İkitelli Parseli Zemin Taşıma Gücü")
+            assert payload["session_id"] == sid
+            vm.query_vm.assistant_service.chat_title_service.wait_for_pending(sid)
+            session = admin.get(f"/api/chats/{sid}").json()
+            assert session["title"] == "İkitelli Parseli Zemin Taşıma Gücü"
+            assert session["title_source"] == "auto_llm"
+            assert next(item for item in admin.get("/api/chats").json() if item["id"] == sid)["title"] == session["title"]
+
             assert admin.delete(root).json()["revoked"]
             assert workstation.post(root + "/poll", headers=headers, json={"model": "qwen3:8b"}).status_code == 401
             offline = admin.post("/api/assistant/stream", json=query)
             assert "çevrimdışı" in offline.text
+    finally:
+        vm.close()
+
+
+def test_shared_model_foreground_request_replaces_background_title(tmp_path):
+    vm, _, _ = _build_env(tmp_path)
+    try:
+        shared = vm.engine.shared_models
+        model = "qwen3:8b"
+        share = shared.register("Test PC", model)
+        share_id, token = share["id"], share["token"]
+        choice = f"shared:{share_id}"
+        shared.poll(share_id, token, model)
+
+        def wait_for_job():
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                job = shared.poll(share_id, token, model)
+                if job is not None:
+                    return job
+                time.sleep(0.02)
+            raise AssertionError("Model işi kuyruğa ulaşmadı.")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            title = pool.submit(lambda: list(shared.stream(choice, "Başlık", background=True)))
+            title_job = wait_for_job()
+            answer = pool.submit(lambda: list(shared.stream(choice, "Yeni soru")))
+            assert title.result(timeout=3)[-1]["type"] == "error"
+            answer_job = wait_for_job()
+            assert answer_job["prompt"] == "Yeni soru"
+            assert not shared.publish(share_id, token, title_job["id"], [], True)
+            events = [{"type": "token", "delta": "Yanıt"}]
+            assert shared.publish(share_id, token, answer_job["id"], events, True)
+            assert answer.result(timeout=3) == events
     finally:
         vm.close()
 

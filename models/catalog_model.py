@@ -6189,7 +6189,6 @@ class CatalogModel:
         clean_title = clean_title[:120]
         clean_src = str(title_source or "auto_fallback").strip() or "auto_fallback"
         now = datetime.now(timezone.utc).isoformat()
-        already_locked = False
         with self.atomic(label="update_auto_chat_title"):
             retarget = self._resolve_active_catalog()
             if retarget is not self:
@@ -6202,9 +6201,7 @@ class CatalogModel:
                 ).fetchone()
                 if not row:
                     return None
-                if bool(row["title_locked"]) or str(row["title_source"] or "") == "user":
-                    already_locked = True
-                else:
+                if not row["title_locked"] and row["title_source"] not in {"user", "auto_llm"}:
                     self._conn.execute(
                         "UPDATE chat_sessions SET title = ?, title_source = ?, updated_at = ? WHERE id = ?",
                         (clean_title, clean_src, now, sid),
@@ -6215,8 +6212,7 @@ class CatalogModel:
                 title=title,
                 title_source=title_source,
             )
-        _ = already_locked
-        return self.get_chat_session(sid)
+        return self.get_chat_session(sid, include_messages=False)
 
     def is_chat_session_deleted(self, session_id: str) -> bool:
         sid = (session_id or "").strip()

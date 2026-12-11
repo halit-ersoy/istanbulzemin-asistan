@@ -3837,20 +3837,29 @@ function updateChatHeader(session){
   if(renameBtn)renameBtn.hidden=true;
  }
 }
-let titleSyncTimer=null;
+const titleSyncTimers=new Map();
 function scheduleAsyncTitleSync(sessionId){
  if(!sessionId)return;
- if(titleSyncTimer)clearTimeout(titleSyncTimer);
- titleSyncTimer=setTimeout(async()=>{
-  titleSyncTimer=null;
-  try{
-   await loadChatSessions();
-   if(state.activeSessionId===sessionId){
-    const meta=state.chatSessions.find(s=>s.id===sessionId);
-    if(meta)updateChatHeader(meta);
-   }
-  }catch{}
- },1800);
+ clearTimeout(titleSyncTimers.get(sessionId)?.timer);
+ const sync={timer:null};
+ const refresh=async(remaining)=>{
+  await loadChatSessions();
+  if(titleSyncTimers.get(sessionId)!==sync)return;
+  const session=state.chatSessions.find(s=>s.id===sessionId);
+  if(session&&state.activeSessionId===sessionId)updateChatHeader(session);
+  if(session&&!session.title_locked&&session.title_source!=='auto_llm'&&remaining>1){
+   sync.timer=setTimeout(()=>refresh(remaining-1),2500);
+  }else{
+   titleSyncTimers.delete(sessionId);
+  }
+ };
+ const session=state.chatSessions.find(s=>s.id===sessionId);
+ if(session&&!session.title_locked&&session.title_source!=='auto_llm'){
+  titleSyncTimers.set(sessionId,sync);
+  sync.timer=setTimeout(()=>refresh(6),1500);
+ }else{
+  titleSyncTimers.delete(sessionId);
+ }
 }
 function closeAllChatSessionMenus(exceptMenu=null){
  document.querySelectorAll('#chat-sessions-list .chat-session-menu').forEach(menu=>{
