@@ -9849,6 +9849,40 @@ class CatalogModel:
         row = self._conn.execute("SELECT * FROM archive_ingestion_queue WHERE id = ?", (qid,)).fetchone()
         return self._row_dict(row) if row else {"id": qid, "file_path": file_path}
 
+    def iter_unindexed_file_candidates(self):
+        """Read path metadata without changing the normal document search index."""
+        cursor = self._conn.execute("""
+            SELECT 'document' AS kind, id, file_path
+            FROM documents
+            WHERE is_deleted = 0 AND is_indexed = 0 AND searchable_version_id IS NULL
+            UNION ALL
+            SELECT 'queue' AS kind, q.id, q.file_path
+            FROM archive_ingestion_queue q
+            WHERE q.status IN ('pending', 'waiting_stable', 'processing', 'retry_wait', 'failed')
+              AND q.event_type NOT IN ('delete', 'deleted', 'removed')
+              AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.file_path = q.file_path)
+        """)
+        try:
+            while batch := cursor.fetchmany(128):
+                yield from map(dict, batch)
+        finally:
+            cursor.close()
+
+    def get_live_file_candidate(self, kind: str, candidate_id: int) -> Optional[dict[str, Any]]:
+        if kind == "document":
+            row = self._conn.execute(
+                "SELECT file_path FROM documents WHERE id = ? AND is_deleted = 0", (candidate_id,)
+            ).fetchone()
+        elif kind == "queue":
+            row = self._conn.execute("""
+                SELECT q.file_path FROM archive_ingestion_queue q
+                WHERE q.id = ? AND q.event_type NOT IN ('delete', 'deleted', 'removed')
+                  AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.file_path = q.file_path AND d.is_deleted = 1)
+            """, (candidate_id,)).fetchone()
+        else:
+            return None
+        return dict(row) if row else None
+
     def list_ingestion_queue(self, limit: int = 100, statuses: Optional[list[str]] = None) -> list[dict[str, Any]]:
         if statuses:
             ph = ",".join("?" for _ in statuses)

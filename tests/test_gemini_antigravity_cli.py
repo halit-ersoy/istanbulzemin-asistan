@@ -1,9 +1,8 @@
-"""Gemini REST API, Antigravity CLI (agy.exe) ve /api/research bulut destek testleri."""
+"""Gemini REST API, bulut ayarları ve /api/research bulut destek testleri."""
 
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 from typing import Iterator
 from unittest.mock import MagicMock
@@ -43,36 +42,27 @@ def cloud_engine(tmp_path: Path) -> Iterator[EngineModel]:
 
 _ORIGINAL_SHARED_CALL = ProviderModel.call_ollama_api
 
-def test_dispatch_auto_prefers_rest_when_key_present_else_antigravity_cli(tmp_path: Path, monkeypatch):
-    fake_agy = tmp_path / "agy.exe"
-    fake_agy.write_text("stub", encoding="utf-8")
 
+def test_dispatch_requires_api_key_and_ignores_legacy_cli_config(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    provider = ProviderModel(SecurityPolicy(), agy_cli_path=str(fake_agy))
+    legacy_cfg = tmp_path / "legacy-cloud.json"
+    legacy_cfg.write_text(
+        json.dumps({
+            "gemini_backend": "antigravity_cli",
+            "agy_model": "Gemini 4 Hydrogen (Low)",
+            "gemini_model": "Gemini 4 Hydrogen (Low)",
+        }),
+        encoding="utf-8",
+    )
+    provider = ProviderModel(SecurityPolicy(), cloud_settings_path=legacy_cfg)
 
-    # 1) Key yok -> Antigravity CLI seçilir
+    # 1) Key yok -> hazır değil, API dışı backend yok, bozuk model adı normalize edilir
+    assert provider.gemini_model == "gemini-3.5-flash-lite"
     readiness = provider.cloud_readiness()
-    assert readiness["ready"] is True
-    assert readiness["active_backend"] == "antigravity_cli"
-
-    def fake_run(cmd, input=None, cwd=None, **kwargs):
-        assert str(fake_agy) == cmd[0]
-        assert "--disable-slash-commands" in cmd
-        assert "--input-format" in cmd and "stream-json" in cmd
-        assert Path(cwd).exists()
-        assert Path(cwd) != Path.cwd()
-        parsed_in = json.loads(input.strip())
-        assert parsed_in["event"] == "user"
-        assert "Test promptu" in parsed_in["message"]["content"]
-        out = "\n".join([
-            json.dumps({"event": "init", "conversation_id": "c1"}),
-            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Antigravity CLI yaniti", "finished_reason": "stop"}}),
-        ])
-        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert provider._dispatch_gemini("Test promptu") == "Antigravity CLI yaniti"
-    assert provider.last_cloud_backend == "antigravity_cli"
+    assert readiness["ready"] is False
+    assert readiness["active_backend"] == "none"
+    assert provider._dispatch_gemini("Test promptu") is None
+    assert "GEMINI_API_KEY" in (provider.last_cloud_error or "")
 
     # 2) Key var -> REST API seçilir
     def fake_post(url, json=None, timeout=None, trust_env=None):
@@ -89,24 +79,21 @@ def test_dispatch_auto_prefers_rest_when_key_present_else_antigravity_cli(tmp_pa
     assert provider.last_cloud_backend == "gemini_rest_api"
 
 
-def test_antigravity_cli_rejects_error_and_length_truncation(tmp_path: Path, monkeypatch):
-    fake_agy = tmp_path / "agy.exe"
-    fake_agy.write_text("stub", encoding="utf-8")
-    provider = ProviderModel(SecurityPolicy(), gemini_backend="antigravity_cli", agy_cli_path=str(fake_agy))
+def test_gemini_rest_errors_and_timeout_fallback(monkeypatch):
+    provider = ProviderModel(SecurityPolicy(), gemini_api_key="AIzaTestTimeoutKey")
 
-    truncated = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Yarım", "finished_reason": "length"}})
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=truncated, stderr=""))
-    assert provider._call_antigravity_cli("soru") is None
-    assert "kesildi" in (provider.last_cloud_error or "")
+    def fake_err(url, json=None, timeout=None, trust_env=None):
+        req = httpx.Request("POST", url)
+        return httpx.Response(403, request=req, json={"error": {"message": "API key invalid"}})
 
-    errored = json.dumps({"event": "result", "result": {"status": "ERROR", "error": "auth_failed"}})
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, stdout=errored, stderr=""))
-    assert provider._call_antigravity_cli("soru") is None
-    assert "auth_failed" in (provider.last_cloud_error or "") or "çıkış=1" in (provider.last_cloud_error or "")
+    monkeypatch.setattr("httpx.post", fake_err)
+    assert provider._dispatch_gemini("soru") is None
+    assert "HTTP 403" in (provider.last_cloud_error or "")
 
     def fake_timeout(*a, **k):
-        raise subprocess.TimeoutExpired(cmd=a[0], timeout=90)
-    monkeypatch.setattr(subprocess, "run", fake_timeout)
+        raise httpx.TimeoutException("timed out")
+
+    monkeypatch.setattr("httpx.post", fake_timeout)
     monkeypatch.setattr(provider, "call_gemini_api", lambda prompt, api_key=None: provider._dispatch_gemini(prompt, api_key=api_key))
     payload = provider.synthesize_answer(
         "soru?",
@@ -115,7 +102,8 @@ def test_antigravity_cli_rejects_error_and_length_truncation(tmp_path: Path, mon
         prefer_cloud=True,
     )
     assert payload.provider_used == "extractive_fallback"
-    assert any("zaman aşımı" in n for n in payload.security_notes)
+    assert "TimeoutException" in (provider.last_cloud_error or "")
+
 
 
 def test_cloud_numeric_guard_blocks_gemini_hallucination(cloud_engine: EngineModel):
@@ -274,8 +262,6 @@ def test_confidential_and_pii_can_route_to_cloud_when_enabled(tmp_path: Path, ca
 
 def test_cloud_model_settings_persist_mask_and_refresh_readiness(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("ISTANBULZEMIN_AGY_PATH", raising=False)
-    monkeypatch.setattr(ProviderModel, "_resolve_antigravity_cli", lambda self: None)
 
     db_path = tmp_path / "cloud_cfg.db"
     policy = SecurityPolicy(allowed_roots=[], allow_cloud_for_internal=True)
@@ -296,7 +282,6 @@ def test_cloud_model_settings_persist_mask_and_refresh_readiness(tmp_path: Path,
             "/api/models/cloud",
             json={
                 "gemini_api_key": secret_key,
-                "gemini_backend": "rest",
                 "gemini_model": "gemini-2.5-pro",
             },
         )
@@ -350,84 +335,26 @@ def test_cloud_model_settings_persist_mask_and_refresh_readiness(tmp_path: Path,
         eng2.close()
 
 
-def test_cloud_install_antigravity_cli_endpoint_and_ui_presence(tmp_path: Path, monkeypatch):
+def test_cloud_cli_install_removed_and_api_ui_present(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("ISTANBULZEMIN_AGY_PATH", raising=False)
 
-    fake_local_app = tmp_path / "local_app"
-    fake_local_app.mkdir()
-    monkeypatch.setenv("LOCALAPPDATA", str(fake_local_app))
-    monkeypatch.setattr("shutil.which", lambda name: "powershell.exe" if "powershell" in name else None)
-
-    installed_bin = fake_local_app / "agy" / "bin" / "agy.exe"
-
-    # İlk yoklamada kurulu değil; install sonrası kurulu kabul et
-    def fake_resolve(self):
-        return installed_bin if installed_bin.is_file() else None
-
-    monkeypatch.setattr(ProviderModel, "_resolve_antigravity_cli", fake_resolve)
-
-    def fake_get(url, timeout=None, follow_redirects=None):
-        assert "antigravity.google/cli/install.ps1" in url
-        req = httpx.Request("GET", url)
-        return httpx.Response(200, request=req, text="Write-Host 'installed'")
-
-    auth_mode = {"authenticated": True}
-
-    def fake_run(cmd, **kwargs):
-        if str(cmd[0]).lower().endswith("powershell.exe") or str(cmd[0]).lower() == "powershell.exe":
-            installed_bin.parent.mkdir(parents=True, exist_ok=True)
-            installed_bin.write_text("stub agy", encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, stdout="Installed", stderr="")
-        if Path(cmd[0]) == installed_bin and len(cmd) > 1 and cmd[1] == "models":
-            if auth_mode["authenticated"]:
-                return subprocess.CompletedProcess(
-                    cmd,
-                    0,
-                    stdout="gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n",
-                    stderr="",
-                )
-            return subprocess.CompletedProcess(
-                cmd,
-                1,
-                stdout="",
-                stderr="Authentication required: please run agy to login.",
-            )
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr("httpx.get", fake_get)
-    monkeypatch.setattr("subprocess.run", fake_run)
-
-    db_path = tmp_path / "cli_install.db"
+    db_path = tmp_path / "api_ui.db"
     eng = EngineModel(SecurityPolicy(allowed_roots=[], allow_cloud_for_internal=True), db_path=db_path)
     try:
         vm = MainViewModel(engine=eng)
         client = TestClient(create_app(vm))
 
         install_res = client.post("/api/models/cloud/install-cli", json={"force_update": False})
-        assert install_res.status_code == 200
-        body = install_res.json()
-        assert body["installed"] is True
-        assert body["authenticated"] is True
-        assert body["ready"] is True
-        assert body["active_backend"] == "antigravity_cli"
-        assert Path(body["agy_path"]) == installed_bin
-
-        # Oturum açılmamışsa login_required=True ve açıklayıcı uyarı döner
-        auth_mode["authenticated"] = False
-        recheck = client.post("/api/models/cloud/install-cli", json={"force_update": False})
-        assert recheck.status_code == 200
-        re_body = recheck.json()
-        assert re_body["already_installed"] is True
-        assert re_body["authenticated"] is False
-        assert re_body["login_required"] is True
-        assert "Google" in re_body["message"]
+        assert install_res.status_code in {404, 405}
 
         html = client.get("/").text
         assert 'id="cloud-settings-form"' in html
         assert 'id="cloud-api-key-input"' in html
-        assert 'id="cloud-install-cli-btn"' in html
+        assert 'id="cloud-gemini-model-input"' in html
         assert 'id="cloud-test-btn"' in html
+        assert 'id="cloud-install-cli-btn"' not in html
+        assert 'id="cloud-backend-select"' not in html
+        assert 'id="cloud-agy-model-input"' not in html
         assert 'gemini-3.5-flash-lite' in html
         assert 'gemma-4-26b-a4b-it' in html
     finally:
@@ -437,7 +364,6 @@ def test_cloud_install_antigravity_cli_endpoint_and_ui_presence(tmp_path: Path, 
 def test_gemini_rest_defaults_gemma4_normalization_and_404_diagnostics(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("ISTANBULZEMIN_GEMINI_MODEL", raising=False)
-    monkeypatch.setattr(ProviderModel, "_resolve_antigravity_cli", lambda self: None)
 
     # Eski anahtarsız cloud-settings.json (gemini-2.5-flash) otomatik gemini-3.5-flash-lite olur
     legacy_cfg = tmp_path / "cloud-settings.json"
@@ -449,7 +375,7 @@ def test_gemini_rest_defaults_gemma4_normalization_and_404_diagnostics(tmp_path:
     provider = ProviderModel(SecurityPolicy(), cloud_settings_path=legacy_cfg)
     assert provider.gemini_model == "gemini-3.5-flash-lite"
 
-    settings = provider.get_cloud_settings(probe_cli=False)
+    settings = provider.get_cloud_settings()
     for expected in (
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
@@ -504,7 +430,6 @@ def test_gemini_rest_defaults_gemma4_normalization_and_404_diagnostics(tmp_path:
     monkeypatch.setattr("httpx.post", fake_post_404)
     res_404 = provider.test_cloud_connection(
         gemini_api_key="AIzaDirectFormKey",
-        gemini_backend="rest",
         gemini_model="gemini-2.5-flash",
     )
     assert res_404["ok"] is False
@@ -515,9 +440,8 @@ def test_gemini_rest_defaults_gemma4_normalization_and_404_diagnostics(tmp_path:
 
 def test_stream_gemini_api_gemma4_thought_parts_and_test_endpoint_overrides(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.setattr(ProviderModel, "_resolve_antigravity_cli", lambda self: None)
 
-    provider = ProviderModel(SecurityPolicy(), gemini_api_key="AIzaStreamKey", gemini_backend="rest", gemini_model="gemma-4-31b-it")
+    provider = ProviderModel(SecurityPolicy(), gemini_api_key="AIzaStreamKey", gemini_model="gemma-4-31b-it")
 
     class _FakeStreamResp:
         status_code = 200
@@ -557,7 +481,6 @@ def test_stream_gemini_api_gemma4_thought_parts_and_test_endpoint_overrides(tmp_
             "/api/models/cloud/test",
             json={
                 "gemini_api_key": "AIzaUnsavedKey99",
-                "gemini_backend": "rest",
                 "gemini_model": "models/gemini-3.5-flash-lite",
             },
         )
@@ -567,4 +490,5 @@ def test_stream_gemini_api_gemma4_thought_parts_and_test_endpoint_overrides(tmp_
         assert "gemini-3.5-flash-lite" in body["message"]
     finally:
         eng.close()
+
 

@@ -46,6 +46,7 @@ from services.archive_review_service import (
 )
 from services.bulk_research_service import BulkResearchService, is_bulk_research_request
 from services.chat_title_service import ChatTitleService
+from services.live_archive_search import read_locations, recovery_prompt, search_candidates, validate_recovery
 from services.clock_service import DEFAULT_TIMEZONE, get_current_time_info, resolve_timezone
 from services.conversation_context_service import (
     expand_paragraph_deterministically,
@@ -860,31 +861,6 @@ class GeneralAssistantService:
                             }
                 except Exception:
                     pass
-
-            if provider_name == "cloud_gemini" and not str(external_choice or "").startswith("api:"):
-                last_be = getattr(provider, "last_cloud_backend", None)
-                cfg_be = str(getattr(provider, "gemini_backend", "auto") or "auto").strip().lower()
-                has_rest_key = bool(getattr(provider, "gemini_api_key", None) or os.getenv("GEMINI_API_KEY", "").strip())
-                resolve_cli = getattr(provider, "_resolve_antigravity_cli", None)
-                has_cli = bool(callable(resolve_cli) and resolve_cli() is not None)
-                used_cli = (last_be == "antigravity_cli") or (last_be is None and cfg_be == "antigravity_cli")
-                used_rest = (last_be == "gemini_rest_api") or (last_be is None and cfg_be == "rest")
-                if used_cli and has_rest_key:
-                    return {
-                        "kind": "cloud_gemini",
-                        "model": "",
-                        "backend_override": "rest",
-                        "label": f"Gemini REST API ({getattr(provider, 'gemini_model', 'gemini')})",
-                        "provider_used": "cloud_gemini",
-                    }
-                if used_rest and has_cli:
-                    return {
-                        "kind": "cloud_gemini",
-                        "model": "",
-                        "backend_override": "antigravity_cli",
-                        "label": f"Antigravity CLI ({getattr(provider, 'agy_model', 'agy')})",
-                        "provider_used": "cloud_gemini",
-                    }
 
         shared_svc = getattr(self.engine, "shared_models", None)
         list_models_fn = getattr(shared_svc, "list_models", None) if shared_svc is not None else None
@@ -7514,7 +7490,16 @@ class GeneralAssistantService:
             ):
                 warnings.append("Sağlayıcı akışı tamamlanamadan kesildiği için çıktı kısmi olarak işaretlendi.")
 
-        if final_answer_text and not streamed_raw_tokens and not is_cancelled and not _is_cancelled():
+        may_try_live_archive = (
+            allow_archive_search and archive_tool_called and knowledge_type == "archive"
+            and (missing_evidence or abstained) and not verified
+            and not (
+                _is_cancelled() or is_cancelled or model_failed or validation_rejected or stream_error
+                or needs_clarification or interactive_cards or is_hybrid_doc_request or delegated_results
+                or calculations or review_coverage is not None or tool_meta_acc["ambiguous_candidates"]
+            )
+        )
+        if final_answer_text and not streamed_raw_tokens and not may_try_live_archive and not is_cancelled and not _is_cancelled():
             yield {"type": "token", "delta": final_answer_text}
             streamed_raw_tokens = True
 
@@ -7790,6 +7775,97 @@ class GeneralAssistantService:
         ):
             contract["status"] = "partial"
             contract["coverage"]["verified"] = False
+
+        if may_try_live_archive and contract["status"] in {"partial", "failed"}:
+            deadline = time.monotonic() + min(12.0, 180.0 - (time.perf_counter() - run_started_t))
+            cloud_live = provider_name == "cloud_gemini"
+            if cloud_live and not policy.can_send_to_cloud(ConfidentialityLevel.CONFIDENTIAL):
+                contract["coverage"]["live_archive_search"] = {"status": "requires_local_model"}
+            elif deadline > time.monotonic() + 1:
+                yield {
+                    "type": "status", "stage": "live_archive_search", "phase": "archive_search",
+                    "message": "Dosya adları ve klasör yollarında ek arama yapılıyor…", "task_id": active_task_id,
+                }
+                candidates = timings.call(
+                    "archive_search", search_candidates, self.engine.catalog, question,
+                    min(deadline, time.monotonic() + 2), _is_cancelled,
+                )
+                live_info = {"status": "no_match", "candidates": len(candidates), "locations": 0}
+                if candidates and not _is_cancelled():
+                    yield {
+                        "type": "status", "stage": "live_archive_read", "phase": "document_read",
+                        "message": "İndeks bekleyen dosyalarda ilgili bölümler okunuyor…", "task_id": active_task_id,
+                    }
+                    findings = timings.call(
+                        "document_read", read_locations, candidates, question, policy, cloud_live,
+                        min(deadline - 2, time.monotonic() + 5), _is_cancelled,
+                    )
+                    live_info.update(locations=len(findings), status="unverified")
+                    if findings and time.monotonic() < deadline and not _is_cancelled():
+                        yield {
+                            "type": "status", "stage": "live_archive_answer", "phase": "answer_generation",
+                            "message": "Ek dosya kanıtları değerlendiriliyor…", "task_id": active_task_id,
+                        }
+                        prompt = recovery_prompt(question, findings, policy.wrap_untrusted_document)
+                        chunks = []
+                        try:
+                            if cloud_live:
+                                live_events = cloud_stream(prompt, deadline=deadline, cancel_event=effective_cancel_event)
+                            else:
+                                live_events = stream_local_model(
+                                    prompt, think_override=False, deadline=deadline, cancel_event=effective_cancel_event,
+                                    **({"model": clean_local_model} if clean_local_model and not shared_choice else {}),
+                                )
+                            for live_event in timings.events("answer_generation", live_events):
+                                if _is_cancelled() or time.monotonic() >= deadline or live_event.get("type") in {"error", "cancelled"}:
+                                    chunks.clear()
+                                    break
+                                if live_event.get("type") == "token":
+                                    chunks.append(str(live_event.get("delta") or ""))
+                                    if sum(map(len, chunks)) > 4000:
+                                        chunks.clear()
+                                        break
+                        except Exception:
+                            logger.debug("Live archive synthesis failed", exc_info=True)
+                            chunks.clear()
+                        recovered = timings.call(
+                            "verification", validate_recovery, question, "".join(chunks), findings,
+                        ) if chunks and not _is_cancelled() else None
+                        if recovered and not _is_cancelled():
+                            recovered_answer, live_evidence = recovered
+                            live_info["status"] = "used"
+                            added = [
+                                {**{k: v for k, v in item.items() if k != "text"}, "excerpt": item["text"]}
+                                for item in live_evidence
+                            ]
+                            preserve_partial = bool(has_arch_ev or contract["citations"]) and not abstained
+                            if preserve_partial:
+                                final_answer_text += "\n\n**Ek dosya bulgusu**\n\n" + recovered_answer
+                            else:
+                                final_answer_text = recovered_answer
+                                abstained = False
+                            contract = finalize_contract_fields(
+                                mode="assistant", knowledge_type="archive", answer_text=final_answer_text,
+                                citations=[*contract["citations"], *added], catalog=self.engine.catalog,
+                                warnings=contract["warnings"] if preserve_partial else [],
+                                verified=not preserve_partial, missing_evidence=preserve_partial,
+                                evidence_char_count=sum(len(str(e.get("text") or "")) for e in [*evidence_entries, *live_evidence]),
+                                extra_coverage={**extra_coverage, "live_archive_search": live_info},
+                            )
+                            yield {"type": "sources", "sources": contract["citations"]}
+                            emitted_sources = True
+                contract["coverage"]["live_archive_search"] = live_info
+                if live_info["status"] == "unverified" and not _is_cancelled():
+                    contract["warnings"].append("Ek aramada incelenen bölümler sorulan bilgiyi doğrulamaya yetmedi.")
+
+        if may_try_live_archive:
+            if _is_cancelled():
+                is_cancelled = True
+                contract["status"] = "cancelled"
+                contract["coverage"].update(verified=False, response_tier="failed")
+                contract["warnings"].append("Ek arama kullanıcı isteğiyle iptal edildi.")
+            elif final_answer_text and not streamed_raw_tokens:
+                yield {"type": "token", "delta": final_answer_text}
 
         if contract["status"] == "partial":
             project_options = tool_meta_acc["ambiguous_candidates"] or tool_meta_acc["project_folder_choices"]

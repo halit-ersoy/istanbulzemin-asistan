@@ -278,53 +278,39 @@ class MainViewModel:
             "think_enabled": provider.get_think_enabled(),
             "cloud_provider": {
                 key: cloud[key] for key in
-                ("ready", "active_backend", "model", "gemini_model", "agy_model", "configured_backend")
+                ("ready", "active_backend", "model", "gemini_model")
                 if key in cloud
             },
         }
 
-    def get_cloud_model_settings(self, *, probe_cli: bool = False) -> dict[str, Any]:
-        """Bulut Gemini (REST API / Antigravity CLI) ayarlarını ve hazırlık durumunu döner."""
-        return self.engine.provider.get_cloud_settings(probe_cli=probe_cli)
+    def get_cloud_model_settings(self) -> dict[str, Any]:
+        """Bulut Gemini REST API ayarlarını ve hazırlık durumunu döner."""
+        return self.engine.provider.get_cloud_settings()
 
     def update_cloud_model_settings(
         self,
         *,
         gemini_api_key: Optional[str] = None,
         clear_api_key: bool = False,
-        gemini_backend: Optional[str] = None,
         gemini_model: Optional[str] = None,
-        agy_model: Optional[str] = None,
-        agy_cli_path: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Bulut Gemini API anahtarı ve model/arka uç tercihlerini günceller."""
+        """Bulut Gemini API anahtarı ve model tercihlerini günceller."""
         return self.engine.provider.update_cloud_settings(
             gemini_api_key=gemini_api_key,
             clear_api_key=clear_api_key,
-            gemini_backend=gemini_backend,
             gemini_model=gemini_model,
-            agy_model=agy_model,
-            agy_cli_path=agy_cli_path,
         )
-
-    def install_antigravity_cli(self, *, force_update: bool = False) -> dict[str, Any]:
-        """Antigravity CLI (`agy.exe`) ikilisini sunucuya kurar veya günceller."""
-        return self.engine.provider.install_antigravity_cli(force_update=force_update)
 
     def test_cloud_connection(
         self,
         *,
         gemini_api_key: Optional[str] = None,
-        gemini_backend: Optional[str] = None,
         gemini_model: Optional[str] = None,
-        agy_model: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Etkin Bulut Gemini bağlantısını doğrular."""
+        """Etkin Bulut Gemini REST API bağlantısını doğrular."""
         return self.engine.provider.test_cloud_connection(
             gemini_api_key=gemini_api_key,
-            gemini_backend=gemini_backend,
             gemini_model=gemini_model,
-            agy_model=agy_model,
         )
 
     def get_voice_status(self) -> dict[str, Any]:

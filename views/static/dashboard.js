@@ -418,12 +418,6 @@ function createSvgIcon(paths,viewBox='0 0 24 24',size=17){
  });
  return svg;
 }
-const CLOUD_THINKING_TIERS={
- Low:{label:'Düşük',pill:'Düşük',sub:'Hızlı ve dengeli yanıtlar'},
- Medium:{label:'Orta',pill:'Orta',sub:'Standart derinlikte akıl yürütme'},
- High:{label:'Yüksek',pill:'Yüksek',sub:'Ayrıntılı analiz ve karşılaştırma'},
- XHigh:{label:'Çok Yüksek',pill:'Çok Yüksek',sub:'En kapsamlı düşünme düzeyi'}
-};
 const DEFAULT_CLOUD_REST_MODELS=[
  'gemini-3.5-flash-lite',
  'gemini-3.1-flash-lite',
@@ -448,23 +442,15 @@ const CLOUD_REST_MODEL_HINTS={
 };
 function parseCloudModelName(rawName){
  const name=String(rawName||'').trim().replace(/^models\//i,'');
- const agyMatch=name.match(/^(Gemini\s+4\s+\w+)\s*\((Low|Medium|High|XHigh)\)$/i);
- if(agyMatch){
-  const familyRaw=agyMatch[1].replace(/\s+/g,' ').trim();
-  const family=familyRaw.replace(/carbon/i,'Carbon').replace(/neon/i,'Neon').replace(/hydrogen/i,'Hydrogen').replace(/^gemini/i,'Gemini');
-  const tierNorm=Object.keys(CLOUD_THINKING_TIERS).find(k=>k.toLowerCase()===agyMatch[2].toLowerCase())||'Low';
-  const variantDisplay=family.replace(/^Gemini\s+/i,'').replace(/Hydrogen/i,'Hidrojen').replace(/Carbon/i,'Karbon');
-  return {brand:'Gemini',variant:variantDisplay,family,tier:tierNorm,isAgy:true,raw:name};
- }
  if(/^gemma-/i.test(name)){
   const cleaned=name.replace(/^gemma-/i,'').replace(/-it$/i,'').replace(/-/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
-  return {brand:'Gemma',variant:cleaned,family:name,tier:null,isAgy:false,raw:name};
+  return {brand:'Gemma',variant:cleaned,family:name,raw:name};
  }
  if(/^gemini-/i.test(name)){
   const cleaned=name.replace(/^gemini-/i,'').replace(/-/g,' ').replace(/\b\w/g,c=>c.toUpperCase()).replace(/\bFlash\b/i,'Flash').replace(/\bLite\b/i,'Lite');
-  return {brand:'Gemini',variant:cleaned,family:name,tier:null,isAgy:false,raw:name};
+  return {brand:'Gemini',variant:cleaned,family:name,raw:name};
  }
- return {brand:name?'Bulut':'Gemini',variant:name||'Otomatik',family:name||'Gemini 4 Hydrogen',tier:null,isAgy:false,raw:name};
+ return {brand:name?'Bulut':'Gemini',variant:name||'Otomatik',family:name||'gemini-3.5-flash-lite',raw:name};
 }
 function getActiveModelSummary(){
  const select=$('local-model-select');
@@ -474,18 +460,17 @@ function getActiveModelSummary(){
  if(external)return {isCloud:true,backend:'external',parsed:null,brand:'Bulut',variant:external.label,thinkCurrent:'Otomatik',badgeText:external.label};
  const cp=state.cloudInfo||{};
  if(isCloud){
-  const activeCloudStr=cp.active_backend==='gemini_rest_api'?(cp.gemini_model||cp.model||'gemini-3.5-flash-lite'):(cp.agy_model||cp.model||'Gemini 4 Hydrogen (Low)');
+  const activeCloudStr=cp.gemini_model||cp.model||'gemini-3.5-flash-lite';
   const parsed=parseCloudModelName(activeCloudStr);
-  const tierMeta=parsed.tier?CLOUD_THINKING_TIERS[parsed.tier]:null;
   return {
    isCloud:true,
-   backend:cp.active_backend||'antigravity_cli',
+   backend:cp.active_backend||'none',
    parsed,
    brand:parsed.brand,
    variant:parsed.variant,
-   thinkPill:tierMeta?tierMeta.pill:'',
-   thinkCurrent:tierMeta?tierMeta.label:'Otomatik',
-   badgeText:`Bulut · ${parsed.variant}`+(tierMeta?` (${tierMeta.pill})`:'')
+   thinkPill:'',
+   thinkCurrent:'Otomatik',
+   badgeText:`Bulut · ${parsed.variant}`
   };
  }
  const shared=state.sharedModels.find(model=>model.choice===selectedVal);
@@ -512,7 +497,7 @@ function updateStudioModelDisplay(){
  if(sidebarBadge)sidebarBadge.textContent=summary.badgeText;
  if(settingsSub)settingsSub.textContent=summary.badgeText;
 }
-async function selectCloudModelAndTier(modelName,{isRest=false}={}){
+async function selectCloudModelAndTier(modelName){
  if(!canAccessArchive()){
   if(state.cloudInfo&&state.cloudInfo.ready){
    state.modelChoice='@cloud';
@@ -530,8 +515,7 @@ async function selectCloudModelAndTier(modelName,{isRest=false}={}){
  const pop=$('model-picker-popover');
  if(pop)pop.classList.add('is-saving');
  try{
-  const body=isRest?{gemini_model:modelName}:{agy_model:modelName};
-  const res=await api('/api/models/cloud',body);
+  const res=await api('/api/models/cloud',{gemini_model:modelName});
   state.modelChoice=state.defaultApiModel?'@gemini':'@cloud';
   try{localStorage.setItem('iz_chat_model',state.modelChoice);}catch{}
   renderCloudManagerState(res);
@@ -579,70 +563,39 @@ function openThinkingFlyout(target, rowEl, arrowBtn){
  const select=$('local-model-select');
  const selectedVal=select?select.value:(state.modelChoice||'@cloud');
  const isCloudSelected=selectedVal==='@gemini'||(selectedVal==='@cloud'&&!state.defaultApiModel);
- const cp=state.cloudInfo||{};
- const cloudReady=Boolean(cp.ready);
- const activeBackend=cp.active_backend||'antigravity_cli';
- const parsedCloud=parseCloudModelName(activeBackend==='gemini_rest_api'?(cp.gemini_model||cp.model):(cp.agy_model||cp.model));
-
- if(target.type==='cloud'){
-  const isThisModel=cloudReady&&isCloudSelected&&parsedCloud.isAgy&&parsedCloud.family===target.family;
-  const currentTier=parsedCloud.tier||'Low';
-  const tiers=['Low','Medium','High'];
-  if(!/carbon/i.test(target.family))tiers.push('XHigh');
-  tiers.forEach(tier=>{
-   const meta=CLOUD_THINKING_TIERS[tier];
-   const active=isThisModel&&currentTier===tier;
-   const btn=document.createElement('button');
-   btn.type='button';
-   btn.className='thinking-level-opt'+(active?' is-active':'');
-   const checkSlot=document.createElement('span');checkSlot.className='tl-check';
-   if(active)checkSlot.append(createSvgIcon('M20 6L9 17l-5-5','0 0 24 24',15));
-   const textWrap=document.createElement('span');textWrap.className='tl-text';
-   const tTitle=document.createElement('strong');tTitle.textContent=meta.label;
-   const tSub=document.createElement('small');tSub.textContent=meta.sub;
-   textWrap.append(tTitle,tSub);
-   btn.append(checkSlot,textWrap);
-   btn.addEventListener('click',e=>{
-    e.stopPropagation();
-    selectCloudModelAndTier(`${target.family} (${tier})`);
-   });
-   flyout.append(btn);
+ const isThisLocal=!isCloudSelected&&selectedVal===target.name;
+ const thinkOn=Boolean(state.chatThinkPreference ?? state.thinkEnabled);
+ [
+  {val:false,title:'Kapalı · Hızlı yanıt',sub:'Doğrudan ve kısa sürede cevap üretir'},
+  {val:true,title:'Açık · Derin düşünme',sub:'Destekleyen modellerde adım adım akıl yürütür'}
+ ].forEach(opt=>{
+  const active=isThisLocal&&thinkOn===opt.val;
+  const btn=document.createElement('button');
+  btn.type='button';
+  btn.className='thinking-level-opt'+(active?' is-active':'');
+  const checkSlot=document.createElement('span');checkSlot.className='tl-check';
+  if(active)checkSlot.append(createSvgIcon('M20 6L9 17l-5-5','0 0 24 24',15));
+  const textWrap=document.createElement('span');textWrap.className='tl-text';
+  const tTitle=document.createElement('strong');tTitle.textContent=opt.title;
+  const tSub=document.createElement('small');tSub.textContent=opt.sub;
+  textWrap.append(tTitle,tSub);
+  btn.append(checkSlot,textWrap);
+  btn.addEventListener('click',e=>{
+   e.stopPropagation();
+   if(select&&select.value!==target.name){
+    select.value=target.name;
+    select.dispatchEvent(new Event('change',{bubbles:true}));
+   }else{
+    state.modelChoice=target.name;
+    try{localStorage.setItem('iz_chat_model',target.name);}catch{}
+   }
+   state.chatThinkPreference=opt.val;
+   try{localStorage.setItem('iz_chat_think',String(opt.val));}catch{}
+   syncChatThinkControl();
+   closeModelPicker();
   });
- }else{
-  const isThisLocal=!isCloudSelected&&selectedVal===target.name;
-  const thinkOn=Boolean(state.chatThinkPreference ?? state.thinkEnabled);
-  [
-   {val:false,title:'Kapalı · Hızlı yanıt',sub:'Doğrudan ve kısa sürede cevap üretir'},
-   {val:true,title:'Açık · Derin düşünme',sub:'Destekleyen modellerde adım adım akıl yürütür'}
-  ].forEach(opt=>{
-   const active=isThisLocal&&thinkOn===opt.val;
-   const btn=document.createElement('button');
-   btn.type='button';
-   btn.className='thinking-level-opt'+(active?' is-active':'');
-   const checkSlot=document.createElement('span');checkSlot.className='tl-check';
-   if(active)checkSlot.append(createSvgIcon('M20 6L9 17l-5-5','0 0 24 24',15));
-   const textWrap=document.createElement('span');textWrap.className='tl-text';
-   const tTitle=document.createElement('strong');tTitle.textContent=opt.title;
-   const tSub=document.createElement('small');tSub.textContent=opt.sub;
-   textWrap.append(tTitle,tSub);
-   btn.append(checkSlot,textWrap);
-   btn.addEventListener('click',e=>{
-    e.stopPropagation();
-    if(select&&select.value!==target.name){
-     select.value=target.name;
-     select.dispatchEvent(new Event('change',{bubbles:true}));
-    }else{
-     state.modelChoice=target.name;
-     try{localStorage.setItem('iz_chat_model',target.name);}catch{}
-    }
-    state.chatThinkPreference=opt.val;
-    try{localStorage.setItem('iz_chat_think',String(opt.val));}catch{}
-    syncChatThinkControl();
-    closeModelPicker();
-   });
-   flyout.append(btn);
-  });
- }
+  flyout.append(btn);
+ });
 
  flyout.hidden=false;
  const popRect=pop.getBoundingClientRect();
@@ -671,8 +624,6 @@ function renderModelPickerPopover(){
  const isCloudSelected=selectedVal==='@gemini'||(selectedVal==='@cloud'&&!state.defaultApiModel);
  const cp=state.cloudInfo||{};
  const cloudReady=Boolean(cp.ready);
- const activeBackend=cp.active_backend||'antigravity_cli';
- const parsedCloud=parseCloudModelName(activeBackend==='gemini_rest_api'?(cp.gemini_model||cp.model):(cp.agy_model||cp.model));
 
  const makeOptionRow=({title,sub,active=false,locked=false,submenuTarget=null,onClick})=>{
   const row=document.createElement('div');
@@ -724,59 +675,32 @@ function renderModelPickerPopover(){
   return row;
  };
 
- if(cloudReady&&activeBackend==='gemini_rest_api'){
-  const lbl=document.createElement('div');lbl.className='model-picker-section-label';lbl.textContent='Bulut Modelleri (Doğrudan API)';
-  listEl.append(lbl);
-  const restCandidates=[...(Array.isArray(state.cloudRestModels)&&state.cloudRestModels.length?state.cloudRestModels:DEFAULT_CLOUD_REST_MODELS)];
-  if(cp.gemini_model&&!restCandidates.includes(cp.gemini_model))restCandidates.unshift(cp.gemini_model);
-  restCandidates.forEach(mName=>{
-   const parsed=parseCloudModelName(mName);
-   const hint=CLOUD_REST_MODEL_HINTS[mName];
-   const isCurrent=isCloudSelected&&(cp.gemini_model||cp.model)===mName;
-   const title=hint?hint.title:`${parsed.brand} ${parsed.variant}`;
-   const subBase=hint?hint.sub:'Doğrudan API modeli';
-   listEl.append(makeOptionRow({
-    title,
-    sub:isCurrent?`Etkin · ${subBase}`:subBase,
-    active:isCurrent,
-    onClick:()=>selectCloudModelAndTier(mName,{isRest:true})
-   }));
-  });
- }else{
-  const currentFamily=parsedCloud.isAgy?parsedCloud.family:'';
-  const currentTier=parsedCloud.tier||'Low';
-  const tierMeta=CLOUD_THINKING_TIERS[currentTier];
-  const agyPresets=[
-   {title:'Otomatik',sub:'İhtiyaçlarınıza uyum sağlar',shortTitle:'Otomatik',family:'Gemini 4 Hydrogen',fixedTier:'Low',matchAuto:true,hasSubmenu:false},
-   {title:'Günlük işlerde yardım',sub:'4 Hidrojen',shortTitle:'4 Hidrojen',family:'Gemini 4 Hydrogen',key:'agy:hydrogen',hasSubmenu:true},
-   {title:'Daha ayrıntılı analiz',sub:'4 Neon',shortTitle:'4 Neon',family:'Gemini 4 Neon',key:'agy:neon',hasSubmenu:true},
-   {title:'Kodlama ve karmaşık görevler',sub:'4 Karbon',shortTitle:'4 Karbon',family:'Gemini 4 Carbon',key:'agy:carbon',hasSubmenu:true}
-  ];
-  agyPresets.forEach(preset=>{
-   const isMatched=cloudReady&&isCloudSelected&&(
-    preset.matchAuto ? (currentFamily==='Gemini 4 Hydrogen'&&currentTier==='Low')
-     : (currentFamily===preset.family&&!(preset.family==='Gemini 4 Hydrogen'&&currentTier==='Low'))
-   );
-   const activeTierNote=(isMatched&&tierMeta&&!preset.matchAuto)?` · ${tierMeta.pill}`:'';
-   listEl.append(makeOptionRow({
-    title:preset.title,
-    sub:cloudReady?`${preset.sub}${activeTierNote}`:`${preset.sub} · Giriş veya anahtar gerekli`,
-    active:isMatched,
-    locked:!cloudReady,
-    submenuTarget:preset.hasSubmenu?{type:'cloud',key:preset.key,family:preset.family,title:preset.title,shortTitle:preset.shortTitle}:null,
-    onClick:()=>{
-     if(!cloudReady){
-      closeModelPicker();
-      openModelManager();
-      return;
-     }
-     let nextTier=preset.fixedTier||(currentTier||'Low');
-     if(/carbon/i.test(preset.family)&&nextTier==='XHigh')nextTier='High';
-     selectCloudModelAndTier(`${preset.family} (${nextTier})`);
+ const lbl=document.createElement('div');lbl.className='model-picker-section-label';lbl.textContent='Bulut Modelleri (Gemini API)';
+ listEl.append(lbl);
+ const restCandidates=[...(Array.isArray(state.cloudRestModels)&&state.cloudRestModels.length?state.cloudRestModels:DEFAULT_CLOUD_REST_MODELS)];
+ const currentGemModel=cp.gemini_model||cp.model;
+ if(currentGemModel&&!restCandidates.includes(currentGemModel))restCandidates.unshift(currentGemModel);
+ restCandidates.forEach(mName=>{
+  const parsed=parseCloudModelName(mName);
+  const hint=CLOUD_REST_MODEL_HINTS[mName];
+  const isCurrent=cloudReady&&isCloudSelected&&currentGemModel===mName;
+  const title=hint?hint.title:`${parsed.brand} ${parsed.variant}`;
+  const subBase=hint?hint.sub:'Gemini API modeli';
+  listEl.append(makeOptionRow({
+   title,
+   sub:isCurrent?`Etkin · ${subBase}`:(cloudReady?subBase:`${subBase} · API anahtarı gerekli`),
+   active:isCurrent,
+   locked:!cloudReady,
+   onClick:()=>{
+    if(!cloudReady){
+     closeModelPicker();
+     openModelManager();
+     return;
     }
-   }));
-  });
- }
+    selectCloudModelAndTier(mName);
+   }
+  }));
+ });
 
  const apiModels=state.apiModels.filter(model=>model.ready);
  if(apiModels.length){
@@ -911,7 +835,7 @@ function renderExternalCloudSettings(data){
  provider.replaceChildren(...Object.entries(data.providers).map(([id,p])=>new Option(p.label+(p.ready?' · Anahtar var':''),id)));
  if(data.providers[prior])provider.value=prior;
  const defaults=$('external-cloud-default');
- defaults.replaceChildren(new Option('Gemini / Antigravity',''),...data.models.map(m=>new Option(m.label,m.choice)));
+ defaults.replaceChildren(new Option('Gemini API',''),...data.models.map(m=>new Option(m.label,m.choice)));
  defaults.value=data.default_model;
  $('external-qwen-workspace').value=data.qwen_workspace;
  syncLocalModelUI({api_models:data.models,default_api_model:data.default_model});
@@ -977,51 +901,32 @@ function renderCloudManagerState(data={}){
  const badge=$('cloud-mgr-status-badge');
  const summary=$('cloud-mgr-summary');
  const errEl=$('cloud-mgr-error');
- const backendSel=$('cloud-backend-select');
  const gemModelIn=$('cloud-gemini-model-input');
- const agyModelIn=$('cloud-agy-model-input');
  const apiKeyIn=$('cloud-api-key-input');
  const clearKeyBtn=$('cloud-clear-key-btn');
- const installBtn=$('cloud-install-cli-btn');
- const probe=data&&data.cli_probe?data.cli_probe:null;
 
  if(badge){
   if(info.ready){
-   const lbl=info.active_backend==='gemini_rest_api'?'Hazır · Doğrudan API':'Hazır · Komut Satırı';
-   badge.textContent=lbl;
+   badge.textContent='Hazır · API';
    badge.className='tag ok';
-  }else if(info.antigravity_cli_available){
-   badge.textContent='Kurulu · Giriş Gerekli';
-   badge.className='tag is-paused';
   }else{
-   badge.textContent='Kurulu Değil';
+   badge.textContent='API Anahtarı Gerekli';
    badge.className='tag warn';
   }
  }
  if(summary){
-  const parts=[];
-  parts.push(info.rest_api_configured?`API Anahtarı: Kayıtlı (${info.rest_api_key_masked||'****'})`:'API Anahtarı: Yok');
-  if(info.antigravity_cli_available){
-   const authNote=probe?(probe.authenticated?'Oturum açık':'Google oturum girişi gerekli'):'Kurulu';
-   parts.push(`Komut Satırı: ${authNote} (${info.antigravity_cli_path||'agy.exe'})`);
-  }else{
-   parts.push('Komut Satırı Aracı (agy.exe): Kurulu değil');
-  }
-  summary.textContent=parts.join(' · ');
+  const activeModel=info.gemini_model||info.model||'gemini-3.5-flash-lite';
+  summary.textContent=info.rest_api_configured
+   ?`Gemini API Anahtarı: Kayıtlı (${info.rest_api_key_masked||'****'}) · Etkin model: ${activeModel}`
+   :'Gemini API Anahtarı: Yok — bulut yanıtlar için anahtar girin';
  }
- const errText=info.last_cloud_error||(probe&&!probe.authenticated&&probe.error)||'';
+ const errText=info.last_cloud_error||'';
  if(errEl){
   if(errText){errEl.hidden=false;errEl.textContent=errText;}
   else{errEl.hidden=true;errEl.textContent='';}
  }
- if(backendSel&&info.configured_backend&&document.activeElement!==backendSel){
-  backendSel.value=info.configured_backend;
- }
  if(gemModelIn&&info.gemini_model&&document.activeElement!==gemModelIn){
   gemModelIn.value=info.gemini_model;
- }
- if(agyModelIn&&info.agy_model&&document.activeElement!==agyModelIn){
-  agyModelIn.value=info.agy_model;
  }
  if(Array.isArray(data.rest_models)){
   state.cloudRestModels=data.rest_models.map(m=>String(m));
@@ -1044,25 +949,17 @@ function renderCloudManagerState(data={}){
    }));
   }
  }
- if(Array.isArray(data.agy_models)){
-  const dl=$('cloud-agy-models-list');
-  if(dl){dl.replaceChildren(...data.agy_models.map(m=>{const o=document.createElement('option');o.value=String(m);return o;}));}
- }
  if(apiKeyIn){
   apiKeyIn.placeholder=info.rest_api_configured
    ?`Kayıtlı (${info.rest_api_key_masked||'****'}) — değiştirmek için yeni anahtar girin`
-   :'AIza... (oturum doğrulaması gerektirmez)';
+   :'AIza... (Gemini API anahtarı)';
  }
  if(clearKeyBtn){
   clearKeyBtn.hidden=!(info.rest_api_configured&&info.rest_api_key_source==='config');
  }
- if(installBtn){
-  installBtn.textContent=info.antigravity_cli_available?'Komut Satırı Aracını Güncelle':'Komut Satırı Aracını Kur';
- }
 }
-async function refreshCloudModelsSettings({probe=false}={}){
- const qs=probe?'?probe=true':'';
- const data=await api('/api/models/cloud'+qs);
+async function refreshCloudModelsSettings(){
+ const data=await api('/api/models/cloud');
  renderCloudManagerState(data);
  syncLocalModelUI(data);
  return data;
@@ -1070,17 +967,13 @@ async function refreshCloudModelsSettings({probe=false}={}){
 async function handleCloudSettingsSubmit(event){
  event.preventDefault();
  const saveBtn=$('cloud-save-btn');
- const backendSel=$('cloud-backend-select');
  const gemModelIn=$('cloud-gemini-model-input');
- const agyModelIn=$('cloud-agy-model-input');
  const apiKeyIn=$('cloud-api-key-input');
  if(saveBtn)saveBtn.disabled=true;
  setCloudFeedback('Bulut ayarları kaydediliyor…');
  try{
   const body={
-   gemini_backend:backendSel?backendSel.value:'auto',
-   gemini_model:(gemModelIn?.value||'').trim()||'gemini-3.5-flash-lite',
-   agy_model:(agyModelIn?.value||'').trim()||'Gemini 4 Hydrogen (Low)'
+   gemini_model:(gemModelIn?.value||'').trim()||'gemini-3.5-flash-lite'
   };
   const rawKey=(apiKeyIn?.value||'').trim();
   if(rawKey)body.gemini_api_key=rawKey;
@@ -1116,41 +1009,16 @@ async function handleCloudClearKey(){
   if(btn)btn.disabled=false;
  }
 }
-async function handleCloudInstallCli(){
- const btn=$('cloud-install-cli-btn');
- const isUpdate=Boolean(state.cloudInfo?.antigravity_cli_available);
- if(btn)btn.disabled=true;
- setCloudFeedback(isUpdate?'Komut satırı aracı güncelleniyor…':'Komut satırı aracı (agy.exe) indiriliyor ve kuruluyor… Bu işlem bir dakika sürebilir.');
- try{
-  const res=await api('/api/models/cloud/install-cli',{force_update:isUpdate});
-  renderCloudManagerState(res);
-  syncLocalModelUI(res);
-  const needsLogin=Boolean(res.login_required&&!res.authenticated);
-  setCloudFeedback(res.message||'Komut satırı aracı hazır.',false);
-  notice(res.message||(needsLogin?'Komut satırı aracı kuruldu; sunucuda Google oturumu açılması gerekiyor.':'Komut satırı aracı hazır.'));
-  refresh().catch(()=>{});
- }catch(error){
-  setCloudFeedback(error.message||'Komut satırı aracı kurulumu başarısız oldu.',true);
-  notice(error.message||'Komut satırı aracı kurulamadı.',true);
- }finally{
-  if(btn)btn.disabled=false;
- }
-}
 async function handleCloudTestConnection(){
  const btn=$('cloud-test-btn');
- const backendSel=$('cloud-backend-select');
  const gemModelIn=$('cloud-gemini-model-input');
- const agyModelIn=$('cloud-agy-model-input');
  const apiKeyIn=$('cloud-api-key-input');
  if(btn)btn.disabled=true;
  setCloudFeedback('Bulut Gemini bağlantısı test ediliyor…');
  try{
   const body={};
-  if(backendSel?.value)body.gemini_backend=backendSel.value;
   const gemModel=(gemModelIn?.value||'').trim();
   if(gemModel)body.gemini_model=gemModel;
-  const agyModel=(agyModelIn?.value||'').trim();
-  if(agyModel)body.agy_model=agyModel;
   const rawKey=(apiKeyIn?.value||'').trim();
   if(rawKey)body.gemini_api_key=rawKey;
   const res=await api('/api/models/cloud/test',body);
@@ -1221,7 +1089,7 @@ async function openModelManager(options={}){
   await Promise.all([
    refreshWorkspaceModels(),
    refreshExternalCloudSettings().catch(error=>externalCloudFeedback(error.message)),
-   refreshCloudModelsSettings({probe:true}),
+   refreshCloudModelsSettings(),
    loadMailDraftModelPreference().catch(()=>null),
    typeof refreshVoiceModelsStatus==='function'?refreshVoiceModelsStatus().catch(()=>null):Promise.resolve(null)
   ]);
@@ -2914,7 +2782,7 @@ async function refreshSystemDetails(signal){
  syncLocalModelUI(status);
  syncScanComputeSelects(status.compute);
  const cp=status.cloud_provider||{};
- const backendNames={antigravity_cli:'Komut Satırı',gemini_rest_api:'Doğrudan API',none:'Hazır değil'};
+ const backendNames={gemini_rest_api:'Doğrudan API',none:'Hazır değil'};
  const apiDefault=state.apiModels.find(m=>m.choice===state.defaultApiModel);
  const cpLabel=apiDefault?.label||backendNames[cp.active_backend]||cp.active_backend||'Bilinmiyor';
  const cloudReady=apiDefault?.ready??cp.ready;
@@ -2993,7 +2861,7 @@ async function refresh(){
   button.disabled=false;
  }
 }
-function renderSources(sources){$('studio-sources').hidden=!sources.length;$('source-count').textContent=String(sources.length);const sourcesEl=$('sources');sourcesEl.replaceChildren();if(!sources.length){sourcesEl.textContent='Bu yanıt için kaynak bulunamadı.';return;}sources.forEach((s,i)=>{const item=document.createElement('div');item.className='source-item';const title=document.createElement('strong');const kind=s.source_type==='web'?'[Web] ':s.source_type==='email'?'[E-posta] ':s.source_type==='vault'?'[Şifre Kasası] ':'[Arşiv] ';title.textContent=`${i+1}. ${kind}${s.file_name||s.title||'Kaynak'}`;const location=document.createElement('p');location.textContent=[s.page_number?`Sayfa ${s.page_number}`:'',s.section_title||s.title||'',s.cell_address?`Hücre ${s.cell_address}`:'',s.chunk_index!=null?`Parça ${s.chunk_index}`:'',s.version_id!=null?`Sürüm #${s.version_id}`:'',s.sha256?`SHA ${String(s.sha256).slice(0,8)}`:''].filter(Boolean).join(' · ')||'Konum bilgisi verilmedi';const path=document.createElement('p');path.textContent=s.file_path||s.url||'';item.append(title,location,path);if(s.doc_id){const open=document.createElement('button');open.type='button';open.className='text-button';open.textContent='Kaynağı incele ↗';open.addEventListener('click',()=>openCitation(s));item.append(open);}else if(s.url&&/^https?:\/\//i.test(s.url)){const link=document.createElement('a');link.className='text-button';link.href=s.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Web sayfasını aç ↗';item.append(link);}sourcesEl.append(item);});}
+function renderSources(sources){$('studio-sources').hidden=!sources.length;$('source-count').textContent=String(sources.length);const sourcesEl=$('sources');sourcesEl.replaceChildren();if(!sources.length){sourcesEl.textContent='Bu yanıt için kaynak bulunamadı.';return;}sources.forEach((s,i)=>{const item=document.createElement('div');item.className='source-item';const title=document.createElement('strong');const kind=s.source_type==='web'?'[Web] ':s.source_type==='email'?'[E-posta] ':s.source_type==='vault'?'[Şifre Kasası] ':'[Arşiv] ';title.textContent=`${i+1}. ${kind}${s.file_name||s.title||'Kaynak'}`;const location=document.createElement('p');location.textContent=[s.page_number?`Sayfa ${s.page_number}`:'',s.section_title||s.title||'',s.cell_address?`Hücre ${s.cell_address}`:'',s.chunk_index!=null?`Parça ${s.chunk_index}`:'',s.version_id!=null?`Sürüm #${s.version_id}`:'',s.sha256?`SHA ${String(s.sha256).slice(0,8)}`:''].filter(Boolean).join(' · ')||'Konum bilgisi verilmedi';const path=document.createElement('p');path.textContent=s.file_path||s.url||'';item.append(title,location,path);if(s.doc_id){const open=document.createElement('button');open.type='button';open.className='text-button';open.textContent='Kaynağı incele ↗';open.addEventListener('click',()=>openCitation(s));item.append(open);}else if(citationHref(s)){const link=document.createElement('a');link.className='text-button';link.href=citationHref(s);link.target='_blank';link.rel='noopener noreferrer';link.textContent=s.source_type==='archive_live'?'Kaynağı aç ↗':'Web sayfasını aç ↗';item.append(link);}sourcesEl.append(item);});}
  async function streamNdjson(path,body,onEvent,{signal=null,firstEventTimeoutMs=45000,idleTimeoutMs=240000}={}){
   const internalController=new AbortController();
   let abortReason='';
@@ -4824,8 +4692,8 @@ function startNewChat({focus=true}={}){
     const btn=document.createElement('button');btn.type='button';btn.className='evidence-chip';btn.textContent=`${chipLabel} ↗`;
     btn.addEventListener('click',()=>openCitation(s));
     evList.append(btn);
-   }else if(s.url&&/^https?:\/\//i.test(s.url)){
-    const a=document.createElement('a');a.className='evidence-chip';a.href=s.url;a.target='_blank';a.rel='noopener noreferrer';a.textContent=`${chipLabel} ↗`;
+   }else if(citationHref(s)){
+    const a=document.createElement('a');a.className='evidence-chip';a.href=citationHref(s);a.target='_blank';a.rel='noopener noreferrer';a.textContent=`${chipLabel} ↗`;
     evList.append(a);
    }else{
     const span=document.createElement('span');span.className='evidence-chip is-static';span.textContent=chipLabel;
@@ -5137,7 +5005,7 @@ function startNewChat({focus=true}={}){
   const cloud=choice==='@cloud'||choice==='@gemini'||choice.startsWith('api:');
   const mode=cloud?'assistant_cloud':'assistant';
   const selectedModel=cloud?getActiveModelSummary().variant:choice;
-  const providerNames={local_qwen3:'Paylaşılan model',cloud_gemini:'Bulut modeli (Gemini)',cloud_api:'Bulut modeli (API)',cloud_antigravity_cli:'Bulut Komut Satırı',python_analytics:'Kaynak hücrelerle hesaplama',research_agent:'Kaynak araştırması',deterministic_analytics:'Kesin tablo analizi',knowledge_graph:'Bilgi grafı',official_document_workflow:'Resmî Belge Asistanı',general_pdf_workflow:'Belge Hazırlama Asistanı',bulk_research_pipeline:'Kanıtlı Toplu Araştırma',person_field_table_workflow:'Kaynaklı Alan Tablosu',extractive_fallback:'Model yanıtı alınamadı · Kaynak alıntıları',none:'Yeterli kanıt bulunamadı'};
+  const providerNames={local_qwen3:'Paylaşılan model',cloud_gemini:'Bulut modeli (Gemini)',cloud_api:'Bulut modeli (API)',python_analytics:'Kaynak hücrelerle hesaplama',research_agent:'Kaynak araştırması',deterministic_analytics:'Kesin tablo analizi',knowledge_graph:'Bilgi grafı',official_document_workflow:'Resmî Belge Asistanı',general_pdf_workflow:'Belge Hazırlama Asistanı',bulk_research_pipeline:'Kanıtlı Toplu Araştırma',person_field_table_workflow:'Kaynaklı Alan Tablosu',extractive_fallback:'Model yanıtı alınamadı · Kaynak alıntıları',none:'Yeterli kanıt bulunamadı'};
   const thread=$('chat-thread'),ans=$('answer');
   let turnBox=null,streamedTextState='',latestSourcesState=[],livePanel=null;
   const mergeActivityCoverage=rawCov=>{
@@ -5597,7 +5465,7 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  $('external-cloud-form').addEventListener('submit',saveExternalCloudSettings);
  $('external-cloud-test').addEventListener('click',testExternalCloud);
  $('external-cloud-clear').addEventListener('click',clearExternalCloudKey);
- const cloudForm=$('cloud-settings-form'),cloudClearKey=$('cloud-clear-key-btn'),cloudInstallCli=$('cloud-install-cli-btn'),cloudTestBtn=$('cloud-test-btn');
+ const cloudForm=$('cloud-settings-form'),cloudClearKey=$('cloud-clear-key-btn'),cloudTestBtn=$('cloud-test-btn');
  if(modelMgrClose)modelMgrClose.addEventListener('click',closeModelManager);
  const composerMicBtn=$('voice-mic-btn');
  if(composerMicBtn)composerMicBtn.addEventListener('click',()=>{
@@ -5608,7 +5476,6 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  });
  if(cloudForm)cloudForm.addEventListener('submit',handleCloudSettingsSubmit);
  if(cloudClearKey)cloudClearKey.addEventListener('click',handleCloudClearKey);
- if(cloudInstallCli)cloudInstallCli.addEventListener('click',handleCloudInstallCli);
  if(cloudTestBtn)cloudTestBtn.addEventListener('click',handleCloudTestConnection);
  document.querySelectorAll('[data-job]').forEach(b=>b.addEventListener('click',async()=>{
   const action=b.dataset.job;
@@ -6454,6 +6321,11 @@ async function resumeArchiveOperations(){
 
 
 let sourceDocumentId=null,sourceRequest=0,activeSourceQuestionCtx=null;
+function citationHref(source){
+ const url=String(source.url||'');
+ if(source.source_type==='archive_live')return /^\/api\/archive\/live\/(?:queue|document)\/\d+\?/.test(url)?url:'';
+ return /^https?:\/\//i.test(url)?url:'';
+}
 function citationLocation(source){
  const address=String(source.cell_address||source.cell_range||'');
  const split=address.lastIndexOf('!');
@@ -6945,9 +6817,7 @@ function formatMailModelLabel(value) {
   const external=state.apiModels.find(m=>m.choice===state.defaultApiModel);
   if(external)return 'Bulut · Etkin ('+external.label+')';
   const cp = state.cloudInfo || {};
-  const activeCloud = cp.active_backend === 'gemini_rest_api'
-   ? (cp.gemini_model || cp.model || 'Gemini')
-   : (cp.agy_model || cp.model || 'Gemini');
+  const activeCloud = cp.gemini_model || cp.model || 'Gemini';
   return `Bulut · Etkin (${activeCloud})`;
  }
  if (val.startsWith('cloud:')) return `Bulut · ${val.slice(6)}`;
@@ -6967,7 +6837,7 @@ function populateMailModelSelect(sel, { emptyLabel = 'Otomatik (Bulut)', selecte
  const externalDefault=state.apiModels.find(m=>m.choice===state.defaultApiModel);
  if (cloudReady || externalDefault || prevVal === '@cloud' || prevVal.startsWith('cloud:')) {
   const cloudGroup = document.createElement('optgroup');
-  cloudGroup.label = 'Bulut Modelleri (Gemini)';
+  cloudGroup.label = 'Bulut Modelleri (Gemini API)';
   cloudGroup.append(new Option(formatMailModelLabel('@cloud'), '@cloud'));
 
   const cloudCandidates = [];
@@ -6975,18 +6845,9 @@ function populateMailModelSelect(sel, { emptyLabel = 'Otomatik (Bulut)', selecte
    const clean = String(name || '').trim();
    if (clean && !cloudCandidates.includes(clean)) cloudCandidates.push(clean);
   };
-  const wantRest = Boolean(cp.rest_api_configured || cp.active_backend === 'gemini_rest_api' || ((prevVal.startsWith('cloud:gemini-') || prevVal.startsWith('cloud:gemma-')) && cp.rest_api_configured !== false));
-  const wantAgy = Boolean(cp.antigravity_cli_available || cp.active_backend === 'antigravity_cli' || (prevVal.startsWith('cloud:Gemini ') && cp.antigravity_cli_available !== false));
-  if (wantRest) {
-   addCandidate(cp.gemini_model);
-   (Array.isArray(state.cloudRestModels) && state.cloudRestModels.length ? state.cloudRestModels : DEFAULT_CLOUD_REST_MODELS).forEach(addCandidate);
-   Array.from($('cloud-gemini-models-list')?.options || []).forEach(o => addCandidate(o.value));
-  }
-  if (wantAgy || !wantRest) {
-   addCandidate(cp.agy_model);
-   ['Gemini 4 Hydrogen (Low)', 'Gemini 4 Neon (Low)', 'Gemini 4 Carbon (High)'].forEach(addCandidate);
-   Array.from($('cloud-agy-models-list')?.options || []).forEach(o => addCandidate(o.value));
-  }
+  addCandidate(cp.gemini_model);
+  (Array.isArray(state.cloudRestModels) && state.cloudRestModels.length ? state.cloudRestModels : DEFAULT_CLOUD_REST_MODELS).forEach(addCandidate);
+  Array.from($('cloud-gemini-models-list')?.options || []).forEach(o => addCandidate(o.value));
   cloudCandidates.forEach(name => {
    cloudGroup.append(new Option(`Bulut · ${name}`, `cloud:${name}`));
   });

@@ -52,12 +52,11 @@ def _build_env(tmp_path: Path):
         yield {"type": "token", "delta": "Test yanıtı üretildi."}
 
     prov.stream_ollama_api = _fake_stream  # type: ignore[method-assign]
-    prov.get_cloud_settings = lambda probe_cli=False: {  # type: ignore[attr-defined]
+    prov.get_cloud_settings = lambda: {  # type: ignore[attr-defined]
         "active_backend": "gemini_rest_api",
         "gemini_api_key": "AIzaSecretTestKey123",
         "gemini_api_key_masked": "AIza...123",
-        "agy_cli_path": "C:/secret/agy.exe",
-        "gemini_model": "gemini-2.5-flash",
+        "gemini_model": "gemini-3.5-flash-lite",
     }
     app = create_app(vm, enforce_auth=True)
     return vm, app, captured_prompts

@@ -11,8 +11,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import subprocess
 import tempfile
 import threading
 import time
@@ -242,7 +240,6 @@ class AnswerPayload:
     file_exports: list[dict[str, Any]] = field(default_factory=list)
 
 
-_VALID_GEMINI_BACKENDS = {"auto", "rest", "antigravity_cli"}
 DEFAULT_GEMINI_REST_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
@@ -321,21 +318,6 @@ GEMINI_REST_MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "role": "Kısa sınıflandırma ve özetler (16K giriş tokenı/dk sınırı)",
     },
 )
-DEFAULT_ANTIGRAVITY_MODELS: tuple[str, ...] = (
-    "Gemini 4 Hydrogen (Low)",
-    "Gemini 4 Hydrogen (Medium)",
-    "Gemini 4 Hydrogen (High)",
-    "Gemini 4 Hydrogen (XHigh)",
-    "Gemini 4 Neon (Low)",
-    "Gemini 4 Neon (Medium)",
-    "Gemini 4 Neon (High)",
-    "Gemini 4 Neon (XHigh)",
-    "Gemini 4 Carbon (Low)",
-    "Gemini 4 Carbon (Medium)",
-    "Gemini 4 Carbon (High)",
-)
-ANTIGRAVITY_INSTALL_PS1_URL = "https://antigravity.google/cli/install.ps1"
-ANTIGRAVITY_INSTALL_SH_URL = "https://antigravity.google/cli/install.sh"
 
 
 def _normalize_gemini_rest_model(raw: Optional[str], default: str = "gemini-3.5-flash-lite") -> str:
@@ -347,7 +329,9 @@ def _normalize_gemini_rest_model(raw: Optional[str], default: str = "gemini-3.5-
     for suffix in (":generateContent", ":streamGenerateContent"):
         if clean.lower().endswith(suffix.lower()):
             clean = clean[: -len(suffix)].strip()
-    return clean or default
+    if not clean or " " in clean or "(" in clean or ")" in clean:
+        return default
+    return clean
 
 
 def _mask_secret_key(raw: Optional[str]) -> Optional[str]:
@@ -360,7 +344,7 @@ def _mask_secret_key(raw: Optional[str]) -> Optional[str]:
 
 
 class ProviderModel:
-    """Bulut (Gemini API / Antigravity CLI) ve paylaşılan model yönlendiricisi ve Prompt Injection koruma katmanı."""
+    """Bulut API (Gemini REST API / harici sağlayıcılar) ve paylaşılan model yönlendiricisi."""
 
     def __init__(
         self,
@@ -369,11 +353,7 @@ class ProviderModel:
         ollama_base_url: str = "http://127.0.0.1:11434",
         ollama_model: str = "qwen3:8b",
         ollama_timeout_sec: float = 120.0,
-        gemini_backend: Optional[str] = None,
         gemini_model: Optional[str] = None,
-        agy_cli_path: Optional[str] = None,
-        agy_model: Optional[str] = None,
-        agy_timeout_sec: float = 90.0,
         cloud_settings_path: Optional[Path | str] = None,
     ) -> None:
         self.security_policy = security_policy
@@ -409,14 +389,6 @@ class ProviderModel:
             self.gemini_api_key = None
             self._api_key_from_config = False
 
-        raw_backend = (
-            gemini_backend
-            or str(saved_cloud.get("gemini_backend") or "")
-            or os.getenv("ISTANBULZEMIN_GEMINI_BACKEND", "auto")
-        ).strip().lower()
-        if raw_backend not in _VALID_GEMINI_BACKENDS:
-            raise ValueError("Geçersiz Gemini arka ucu. İzin verilen değerler: auto, rest, antigravity_cli")
-        self.gemini_backend = raw_backend
         saved_model = str(saved_cloud.get("gemini_model") or "").strip()
         if not saved_key and saved_model in {"gemini-2.5-flash", "gemini-2.0-flash"}:
             saved_model = "gemini-3.5-flash-lite"
@@ -425,14 +397,6 @@ class ProviderModel:
             or saved_model
             or os.getenv("ISTANBULZEMIN_GEMINI_MODEL", "gemini-3.5-flash-lite")
         )
-        saved_agy_path = str(saved_cloud.get("agy_cli_path") or "").strip()
-        self.agy_cli_path = (agy_cli_path or saved_agy_path or os.getenv("ISTANBULZEMIN_AGY_PATH") or "").strip() or None
-        self.agy_model = (
-            agy_model
-            or str(saved_cloud.get("agy_model") or "")
-            or os.getenv("ISTANBULZEMIN_AGY_MODEL", "Gemini 4 Hydrogen (Low)")
-        ).strip()
-        self.agy_timeout_sec = agy_timeout_sec
         self.last_cloud_backend: Optional[str] = None
         self.last_cloud_error: Optional[str] = None
 
@@ -466,17 +430,13 @@ class ProviderModel:
         if path is None:
             return
         payload: dict[str, Any] = {
-            "gemini_backend": self.gemini_backend,
             "gemini_model": self.gemini_model,
-            "agy_model": self.agy_model,
             "provider_keys": self._provider_keys,
             "default_api_model": self.default_api_model,
             "qwen_workspace": self._qwen_workspace,
         }
         if self._api_key_from_config and self.gemini_api_key:
             payload["gemini_api_key"] = self.gemini_api_key
-        if self.agy_cli_path:
-            payload["agy_cli_path"] = self.agy_cli_path
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as file:
             temp_path = Path(file.name)
@@ -578,33 +538,8 @@ class ProviderModel:
             return bool(self.think_enabled)
         return os.getenv("ISTANBULZEMIN_OLLAMA_THINK", "0").strip().lower() in {"1", "true", "yes"}
 
-    def _resolve_antigravity_cli(self) -> Optional[Path]:
-        candidates: list[Path] = []
-        if self.agy_cli_path:
-            candidates.append(Path(self.agy_cli_path))
-        env_agy = os.getenv("ISTANBULZEMIN_AGY_PATH", "").strip()
-        if env_agy:
-            candidates.append(Path(env_agy))
-        which_agy = shutil.which("agy")
-        if which_agy:
-            candidates.append(Path(which_agy))
-        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-        if local_app_data:
-            candidates.append(Path(local_app_data) / "agy" / "bin" / "agy.exe")
-        candidates.append(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
-        candidates.append(Path.home() / ".local" / "bin" / "agy")
-        if self.cloud_settings_path is not None:
-            candidates.append(self.cloud_settings_path.parent / "tools" / "agy" / "agy.exe")
-        for candidate in candidates:
-            try:
-                if candidate.exists() and candidate.is_file():
-                    return candidate
-            except OSError:
-                continue
-        return None
-
     def cloud_readiness(self) -> dict[str, Any]:
-        """Bulut Gemini sağlayıcısının (REST API veya Antigravity CLI) hazırlık durumunu döner."""
+        """Bulut Gemini REST API sağlayıcısının hazırlık durumunu döner."""
         env_key = os.getenv("GEMINI_API_KEY", "").strip()
         effective_key = str(self.gemini_api_key or env_key).strip()
         has_rest_key = bool(effective_key)
@@ -613,127 +548,23 @@ class ProviderModel:
             if (self._api_key_from_config and self.gemini_api_key)
             else ("config" if (self.gemini_api_key and not env_key) else ("env" if env_key else "none"))
         )
-        agy_path = self._resolve_antigravity_cli()
-        if self.gemini_backend == "rest":
-            active = "gemini_rest_api" if has_rest_key else "none"
-        elif self.gemini_backend == "antigravity_cli":
-            active = "antigravity_cli" if agy_path else "none"
-        else:
-            if has_rest_key:
-                active = "gemini_rest_api"
-            elif agy_path:
-                active = "antigravity_cli"
-            else:
-                active = "none"
-        model_name = (
-            self.gemini_model
-            if active == "gemini_rest_api"
-            else (self.agy_model if active == "antigravity_cli" else self.gemini_model)
-        )
+        active = "gemini_rest_api" if has_rest_key else "none"
         return {
             "ready": active != "none",
-            "configured_backend": self.gemini_backend,
             "active_backend": active,
             "rest_api_configured": has_rest_key,
             "rest_api_key_masked": _mask_secret_key(effective_key),
             "rest_api_key_source": key_source,
             "gemini_model": self.gemini_model,
-            "agy_model": self.agy_model,
-            "antigravity_cli_available": agy_path is not None,
-            "antigravity_cli_path": str(agy_path) if agy_path else None,
             "last_cloud_backend": self.last_cloud_backend,
             "last_cloud_error": self.last_cloud_error,
             "settings_persisted": self.cloud_settings_path is not None,
-            "model": model_name,
+            "model": self.gemini_model,
         }
 
-    def probe_antigravity_cli(self, *, timeout_sec: float = 12.0) -> dict[str, Any]:
-        """Kurulu `agy` CLI ikilisinin model listesi ve oturum durumunu yoklar."""
-        agy_path = self._resolve_antigravity_cli()
-        if agy_path is None:
-            return {
-                "installed": False,
-                "agy_path": None,
-                "authenticated": False,
-                "login_required": False,
-                "models": [],
-                "error": "Antigravity CLI (agy.exe) bu sunucuda kurulu değil.",
-            }
-        try:
-            proc = subprocess.run(
-                [str(agy_path), "models"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except subprocess.TimeoutExpired:
-            return {
-                "installed": True,
-                "agy_path": str(agy_path),
-                "authenticated": False,
-                "login_required": False,
-                "models": [],
-                "error": "Antigravity CLI model listesi zaman aşımına uğradı.",
-            }
-        except Exception as exc:
-            return {
-                "installed": True,
-                "agy_path": str(agy_path),
-                "authenticated": False,
-                "login_required": False,
-                "models": [],
-                "error": f"Antigravity CLI çalıştırılamadı: {type(exc).__name__}",
-            }
-
-        models: list[dict[str, str]] = []
-        for raw_line in (proc.stdout or "").splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            if "\t" in line:
-                mid, label = line.split("\t", 1)
-                if mid.strip():
-                    models.append({"id": mid.strip(), "label": label.strip() or mid.strip()})
-        stderr = (proc.stderr or "").strip()
-        combined_lower = f"{stderr}\n{proc.stdout or ''}".lower()
-        auth_hint = any(
-            tok in combined_lower
-            for tok in ("login", "sign in", "authenticate", "auth", "oauth", "not logged", "unauthorized")
-        )
-        if proc.returncode == 0 and models:
-            return {
-                "installed": True,
-                "agy_path": str(agy_path),
-                "authenticated": True,
-                "login_required": False,
-                "models": models,
-                "error": None,
-            }
-        first_err = stderr.splitlines()[0][:220] if stderr else ""
-        return {
-            "installed": True,
-            "agy_path": str(agy_path),
-            "authenticated": False,
-            "login_required": bool(auth_hint or proc.returncode != 0),
-            "models": models,
-            "error": first_err or f"Antigravity CLI çıkış={proc.returncode} (oturum doğrulaması gerekebilir).",
-        }
-
-    def get_cloud_settings(self, *, probe_cli: bool = False) -> dict[str, Any]:
-        """Arayüz Model Yönetimi penceresi için güvenli bulut/Gemini durumunu döner."""
+    def get_cloud_settings(self) -> dict[str, Any]:
+        """Arayüz Model Yönetimi penceresi için güvenli bulut/Gemini API durumunu döner."""
         readiness = self.cloud_readiness()
-        cli_probe = self.probe_antigravity_cli() if probe_cli else None
-        agy_choices: list[str] = list(DEFAULT_ANTIGRAVITY_MODELS)
-        if self.agy_model and self.agy_model not in agy_choices:
-            agy_choices.insert(0, self.agy_model)
-        if cli_probe and isinstance(cli_probe.get("models"), list):
-            for item in cli_probe["models"]:
-                lbl = str(item.get("label") or item.get("id") or "").strip()
-                if lbl and lbl not in agy_choices:
-                    agy_choices.append(lbl)
         rest_choices: list[str] = list(DEFAULT_GEMINI_REST_MODELS)
         if self.gemini_model and self.gemini_model not in rest_choices:
             rest_choices.insert(0, self.gemini_model)
@@ -742,8 +573,6 @@ class ProviderModel:
             "cloud_provider": readiness,
             "rest_models": rest_choices,
             "rest_model_catalog": [dict(item) for item in GEMINI_REST_MODEL_CATALOG],
-            "agy_models": agy_choices,
-            "cli_probe": cli_probe,
         }
 
     def update_cloud_settings(
@@ -751,31 +580,15 @@ class ProviderModel:
         *,
         gemini_api_key: Optional[str] = None,
         clear_api_key: bool = False,
-        gemini_backend: Optional[str] = None,
         gemini_model: Optional[str] = None,
-        agy_model: Optional[str] = None,
-        agy_cli_path: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Bulut Gemini (REST API veya Antigravity CLI) ayarlarını çalışma zamanında günceller ve diske yazar."""
+        """Bulut Gemini REST API ayarlarını çalışma zamanında günceller ve diske yazar."""
         with self._cloud_config_lock:
-            if gemini_backend is not None:
-                clean_backend = gemini_backend.strip().lower()
-                if clean_backend not in _VALID_GEMINI_BACKENDS:
-                    raise ValueError("Geçersiz Gemini arka ucu. İzin verilen değerler: auto, rest, antigravity_cli")
-                self.gemini_backend = clean_backend
             if gemini_model is not None:
                 clean_gm = _normalize_gemini_rest_model(gemini_model, default="")
                 if not clean_gm:
                     raise ValueError("Gemini REST model adı boş olamaz.")
                 self.gemini_model = clean_gm
-            if agy_model is not None:
-                clean_am = agy_model.strip()
-                if not clean_am:
-                    raise ValueError("Antigravity CLI model adı boş olamaz.")
-                self.agy_model = clean_am
-            if agy_cli_path is not None:
-                clean_path = agy_cli_path.strip()
-                self.agy_cli_path = clean_path or None
             if clear_api_key:
                 env_key = os.getenv("GEMINI_API_KEY", "").strip()
                 self.gemini_api_key = env_key or None
@@ -787,178 +600,12 @@ class ProviderModel:
                     self._api_key_from_config = True
             self.last_cloud_error = None
             self._save_cloud_config()
-        state = self.get_cloud_settings(probe_cli=False)
+        state = self.get_cloud_settings()
         if state.get("ready"):
-            backend_lbl = "Gemini REST API" if state["active_backend"] == "gemini_rest_api" else "Antigravity CLI"
-            state["message"] = f"Bulut ayarları kaydedildi · Aktif sağlayıcı: {backend_lbl} ({state['model']})"
+            state["message"] = f"Bulut ayarları kaydedildi · Aktif sağlayıcı: Gemini REST API ({state['model']})"
         else:
-            state["message"] = "Bulut ayarları kaydedildi; henüz aktif bir API anahtarı veya kurulu CLI bulunamadı."
+            state["message"] = "Bulut ayarları kaydedildi; henüz aktif bir Gemini API anahtarı tanımlı değil."
         return state
-
-    def install_antigravity_cli(self, *, force_update: bool = False) -> dict[str, Any]:
-        """Antigravity CLI (`agy.exe`) ikilisini sunucuya kurar veya günceller."""
-        with self._cloud_config_lock:
-            existing = self._resolve_antigravity_cli()
-            if existing is not None and not force_update:
-                self.agy_cli_path = str(existing)
-                self._save_cloud_config()
-                probe = self.probe_antigravity_cli()
-                settings = self.get_cloud_settings(probe_cli=False)
-                settings["cli_probe"] = probe
-                msg = (
-                    f"Antigravity CLI zaten kurulu ve oturum açık ({existing})."
-                    if probe.get("authenticated")
-                    else (
-                        f"Antigravity CLI zaten kurulu ({existing}), ancak Google oturum doğrulaması gerekiyor. "
-                        "Sunucuda bu Windows kullanıcısıyla bir kez 'agy' çalıştırıp Google girişini tamamlayın veya API anahtarı girin."
-                    )
-                )
-                return {
-                    **settings,
-                    "installed": True,
-                    "already_installed": True,
-                    "updated": False,
-                    "agy_path": str(existing),
-                    "authenticated": bool(probe.get("authenticated")),
-                    "login_required": bool(probe.get("login_required", not probe.get("authenticated"))),
-                    "message": msg,
-                }
-
-            if existing is not None and force_update:
-                try:
-                    proc = subprocess.run(
-                        [str(existing), "update"],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=180.0,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    raise RuntimeError("Antigravity CLI güncellemesi zaman aşımına uğradı.") from exc
-                if proc.returncode != 0:
-                    err_line = (proc.stderr or proc.stdout or "").strip().splitlines()
-                    detail = err_line[0][:200] if err_line else f"çıkış={proc.returncode}"
-                    raise RuntimeError(f"Antigravity CLI güncellenemedi: {detail}")
-                probe = self.probe_antigravity_cli()
-                settings = self.get_cloud_settings(probe_cli=False)
-                settings["cli_probe"] = probe
-                return {
-                    **settings,
-                    "installed": True,
-                    "already_installed": True,
-                    "updated": True,
-                    "agy_path": str(existing),
-                    "authenticated": bool(probe.get("authenticated")),
-                    "login_required": bool(probe.get("login_required", not probe.get("authenticated"))),
-                    "message": f"Antigravity CLI güncellendi ({existing}).",
-                }
-
-            if os.name == "nt":
-                try:
-                    resp = httpx.get(ANTIGRAVITY_INSTALL_PS1_URL, timeout=30.0, follow_redirects=True)
-                except Exception as exc:
-                    raise RuntimeError(f"Antigravity CLI kurulum betiği indirilemedi: {type(exc).__name__}") from exc
-                if resp.status_code != 200 or not resp.text.strip():
-                    raise RuntimeError(f"Antigravity CLI kurulum betiği alınamadı (HTTP {resp.status_code}).")
-
-                ps_bin = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
-                if not ps_bin:
-                    raise RuntimeError("PowerShell yürütücüsü bulunamadı.")
-
-                custom_dir: Optional[Path] = None
-                local_app = os.environ.get("LOCALAPPDATA", "").strip()
-                if not local_app and self.cloud_settings_path is not None:
-                    custom_dir = self.cloud_settings_path.parent / "tools" / "agy"
-
-                with tempfile.TemporaryDirectory(prefix="iz_agy_install_") as tmpdir:
-                    script_file = Path(tmpdir) / "install_agy.ps1"
-                    script_file.write_text(resp.text, encoding="utf-8")
-                    cmd = [
-                        ps_bin,
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        str(script_file),
-                    ]
-                    if custom_dir is not None:
-                        custom_dir.mkdir(parents=True, exist_ok=True)
-                        cmd.extend(["-d", str(custom_dir)])
-                    try:
-                        proc = subprocess.run(
-                            cmd,
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            timeout=240.0,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                        )
-                    except subprocess.TimeoutExpired as exc:
-                        raise RuntimeError("Antigravity CLI kurulumu zaman aşımına uğradı (240 sn).") from exc
-                if proc.returncode != 0:
-                    err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
-                    detail = err_lines[-1][:220] if err_lines else f"çıkış={proc.returncode}"
-                    raise RuntimeError(f"Antigravity CLI kurulamadı: {detail}")
-                if custom_dir is not None and (custom_dir / "agy.exe").is_file():
-                    self.agy_cli_path = str(custom_dir / "agy.exe")
-            else:
-                try:
-                    resp = httpx.get(ANTIGRAVITY_INSTALL_SH_URL, timeout=30.0, follow_redirects=True)
-                except Exception as exc:
-                    raise RuntimeError(f"Antigravity CLI kurulum betiği indirilemedi: {type(exc).__name__}") from exc
-                if resp.status_code != 200 or not resp.text.strip():
-                    raise RuntimeError(f"Antigravity CLI kurulum betiği alınamadı (HTTP {resp.status_code}).")
-                sh_bin = shutil.which("bash") or shutil.which("sh")
-                if not sh_bin:
-                    raise RuntimeError("Kabuk (bash/sh) bulunamadı.")
-                try:
-                    proc = subprocess.run(
-                        [sh_bin, "-s"],
-                        input=resp.text,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=240.0,
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    raise RuntimeError("Antigravity CLI kurulumu zaman aşımına uğradı.") from exc
-                if proc.returncode != 0:
-                    err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
-                    detail = err_lines[-1][:220] if err_lines else f"çıkış={proc.returncode}"
-                    raise RuntimeError(f"Antigravity CLI kurulamadı: {detail}")
-
-            resolved = self._resolve_antigravity_cli()
-            if resolved is None:
-                raise RuntimeError("Kurulum tamamlandı ancak agy ikilisi diskte bulunamadı.")
-            self.agy_cli_path = str(resolved)
-            self.last_cloud_error = None
-            self._save_cloud_config()
-
-        probe = self.probe_antigravity_cli()
-        settings = self.get_cloud_settings(probe_cli=False)
-        settings["cli_probe"] = probe
-        if probe.get("authenticated"):
-            msg = f"Antigravity CLI kuruldu ve Google oturumu hazır ({resolved})."
-        else:
-            msg = (
-                f"Antigravity CLI kuruldu ({resolved}). İlk kullanım için sunucuda bu Windows hesabı altında "
-                "bir kez 'agy' komutunu çalıştırıp Google OAuth girişini tamamlamanız gerekir."
-            )
-        return {
-            **settings,
-            "installed": True,
-            "already_installed": False,
-            "updated": False,
-            "agy_path": str(resolved),
-            "authenticated": bool(probe.get("authenticated")),
-            "login_required": bool(probe.get("login_required", not probe.get("authenticated"))),
-            "message": msg,
-        }
 
     @staticmethod
     def _extract_gemini_rest_error(resp: httpx.Response, target_model: str, *, prefix: str = "REST") -> str:
@@ -992,85 +639,51 @@ class ProviderModel:
         self,
         *,
         gemini_api_key: Optional[str] = None,
-        gemini_backend: Optional[str] = None,
         gemini_model: Optional[str] = None,
-        agy_model: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Etkin Bulut Gemini arka ucuna kısa bir doğrulama isteği göndererek çalışmasını test eder."""
-        import time
-
-        has_override = any(
-            v is not None and str(v).strip() != ""
-            for v in (gemini_api_key, gemini_backend, gemini_model, agy_model)
-        )
+        """Etkin Bulut Gemini REST API bağlantısına kısa bir doğrulama isteği göndererek çalışmasını test eder."""
         readiness = self.cloud_readiness()
-        if not has_override:
-            if not readiness.get("ready"):
-                return {
-                    "ok": False,
-                    "active_backend": "none",
-                    "latency_ms": 0,
-                    "error": "Etkin bulut sağlayıcısı yapılandırılmamış (API anahtarı veya agy.exe gerekli).",
-                    "cloud_provider": readiness,
-                    "message": "Önce Gemini API anahtarı girin veya Antigravity CLI kurun.",
-                }
-            started = time.perf_counter()
-            out = self._dispatch_gemini("Bağlantı doğrulaması: yalnızca tek kelime olarak OK yaz.")
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            updated = self.cloud_readiness()
-            tested_model = updated["model"]
-        else:
-            eff_backend = (gemini_backend or self.gemini_backend).strip().lower()
-            if eff_backend not in _VALID_GEMINI_BACKENDS:
-                raise ValueError("Geçersiz Gemini arka ucu. İzin verilen değerler: auto, rest, antigravity_cli")
-            eff_key = str(gemini_api_key or "").strip() or str(self.gemini_api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip()
-            eff_rest_model = _normalize_gemini_rest_model(gemini_model or self.gemini_model)
-            eff_agy_model = str(agy_model or self.agy_model).strip() or self.agy_model
-            agy_path = self._resolve_antigravity_cli()
-            if eff_backend == "rest":
-                eff_active = "gemini_rest_api" if eff_key else "none"
-            elif eff_backend == "antigravity_cli":
-                eff_active = "antigravity_cli" if agy_path else "none"
-            else:
-                eff_active = "gemini_rest_api" if eff_key else ("antigravity_cli" if agy_path else "none")
-            if eff_active == "none":
-                return {
-                    "ok": False,
-                    "active_backend": "none",
-                    "latency_ms": 0,
-                    "error": "Etkin bulut sağlayıcısı yapılandırılmamış (API anahtarı veya agy.exe gerekli).",
-                    "cloud_provider": readiness,
-                    "message": "Önce Gemini API anahtarı girin veya Antigravity CLI kurun.",
-                }
-            started = time.perf_counter()
-            self.last_cloud_backend = None
-            if eff_active == "gemini_rest_api":
-                out = self._call_gemini_rest("Bağlantı doğrulaması: yalnızca tek kelime olarak OK yaz.", key=eff_key, model=eff_rest_model)
-                tested_model = eff_rest_model
-            else:
-                out = self._call_antigravity_cli("Bağlantı doğrulaması: yalnızca tek kelime olarak OK yaz.", model=eff_agy_model)
-                tested_model = eff_agy_model
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            updated = self.cloud_readiness()
-            updated["active_backend"] = eff_active
-            updated["model"] = tested_model
+        eff_key = (
+            str(gemini_api_key or "").strip()
+            or str(self.gemini_api_key or "").strip()
+            or os.getenv("GEMINI_API_KEY", "").strip()
+        )
+        eff_rest_model = _normalize_gemini_rest_model(gemini_model or self.gemini_model, default=self.gemini_model)
+        if not eff_key:
+            return {
+                "ok": False,
+                "active_backend": "none",
+                "latency_ms": 0,
+                "error": "Etkin bulut sağlayıcısı yapılandırılmamış (Gemini API anahtarı gerekli).",
+                "cloud_provider": readiness,
+                "message": "Önce Gemini API anahtarı girin.",
+            }
+        started = time.perf_counter()
+        self.last_cloud_backend = None
+        out = self._call_gemini_rest(
+            "Bağlantı doğrulaması: yalnızca tek kelime olarak OK yaz.",
+            key=eff_key,
+            model=eff_rest_model,
+        )
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        updated = self.cloud_readiness()
+        updated["active_backend"] = "gemini_rest_api"
+        updated["model"] = eff_rest_model
 
         if out:
-            backend = self.last_cloud_backend or updated["active_backend"]
-            backend_lbl = "Gemini REST API" if backend == "gemini_rest_api" else "Antigravity CLI"
             return {
                 "ok": True,
-                "active_backend": backend,
+                "active_backend": "gemini_rest_api",
                 "latency_ms": latency_ms,
                 "response_preview": out[:120],
                 "error": None,
                 "cloud_provider": updated,
-                "message": f"Bağlantı başarılı ({backend_lbl} · {tested_model} · {latency_ms} ms).",
+                "message": f"Bağlantı başarılı (Gemini REST API · {eff_rest_model} · {latency_ms} ms).",
             }
         err = self.last_cloud_error or "Bulut sağlayıcısı yanıt vermedi."
         return {
             "ok": False,
-            "active_backend": updated["active_backend"],
+            "active_backend": "gemini_rest_api",
             "latency_ms": latency_ms,
             "error": err,
             "cloud_provider": updated,
@@ -1079,7 +692,7 @@ class ProviderModel:
 
     def _call_gemini_rest(self, prompt: str, key: str, model: Optional[str] = None) -> Optional[str]:
         """Google Gemini API üzerinden (v1beta REST) cevap üretir."""
-        target_model = _normalize_gemini_rest_model(model or self.gemini_model)
+        target_model = _normalize_gemini_rest_model(model or self.gemini_model, default=self.gemini_model)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={key}"
         try:
             resp = httpx.post(
@@ -1109,129 +722,20 @@ class ProviderModel:
             self.last_cloud_error = f"REST hatası: {type(exc).__name__}"
         return None
 
-    def _call_antigravity_cli(
-        self, prompt: str, model: Optional[str] = None, deadline: Optional[float] = None,
-    ) -> Optional[str]:
-        """Yerel oturum açmış Antigravity CLI (`agy.exe`) üzerinden Gemini cevabı üretir."""
-        agy_path = self._resolve_antigravity_cli()
-        if agy_path is None:
-            self.last_cloud_error = "Antigravity CLI (agy.exe) bulunamadı."
-            return None
-
-        target_model = model or self.agy_model
-        guarded_prompt = (
-            "YALNIZCA bu istem içindeki verilere dayanarak doğrudan metin yanıtı üret; "
-            "CLI ortamında dosya okuma, komut çalıştırma veya ağ erişimi yapma. İstemde uygulamanın araç çağrısı protokolü tarif edilmişse istenen çağrıyı metin olarak döndür; yürütmeyi uygulama yapar.\n\n"
-            f"{prompt}"
-        )
-        payload = json.dumps({"event": "user", "message": {"content": guarded_prompt}}, ensure_ascii=False)
-        timeout_sec = max(5, int(self.agy_timeout_sec))
-        process_timeout = float(timeout_sec) + 10.0
-        if deadline is not None:
-            process_timeout = min(process_timeout, max(0.1, deadline - time.monotonic()))
-            timeout_sec = max(1, min(timeout_sec, int(process_timeout)))
-        cmd = [
-            str(agy_path),
-            "--disable-slash-commands",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--model",
-            target_model,
-            "--print-timeout",
-            f"{timeout_sec}s",
-            "--print=",
-        ]
-        try:
-            with tempfile.TemporaryDirectory(prefix="iz_agy_") as sandbox_dir:
-                proc = subprocess.run(
-                    cmd,
-                    input=payload + "\n",
-                    text=True,
-                    capture_output=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    cwd=sandbox_dir,
-                    timeout=process_timeout,
-                )
-        except subprocess.TimeoutExpired:
-            self.last_cloud_error = f"Antigravity CLI zaman aşımı ({timeout_sec}s)"
-            return None
-        except Exception as exc:
-            self.last_cloud_error = f"Antigravity CLI hatası: {type(exc).__name__}"
-            return None
-
-        final_result: Optional[dict[str, Any]] = None
-        for line in (proc.stdout or "").splitlines():
-            line = line.strip()
-            if not line or not line.startswith("{"):
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
-                final_result = obj["result"]
-
-        if proc.returncode != 0 or not final_result:
-            stderr = (proc.stderr or "").strip()
-            if "invalid model selection" in stderr.lower():
-                self.last_cloud_error = f"Antigravity CLI seçili modeli desteklemiyor: {target_model}."
-            elif "database is locked" in stderr.lower():
-                self.last_cloud_error = "Antigravity CLI veritabanı şu anda meşgul. Biraz sonra yeniden deneyin."
-            else:
-                reason = stderr.splitlines()[0][:180] if stderr else ""
-                self.last_cloud_error = f"Antigravity CLI çıkış={proc.returncode}" + (f" ({reason})" if reason else "")
-            return None
-        if final_result.get("status") != "SUCCESS":
-            self.last_cloud_error = str(final_result.get("error") or final_result.get("status"))
-            return None
-        if final_result.get("finished_reason") in {"error", "length"}:
-            self.last_cloud_error = f"Antigravity CLI kesildi ({final_result.get('finished_reason')})"
-            return None
-
-        text = str(final_result.get("response") or "").strip()
-        if text:
-            self.last_cloud_backend = "antigravity_cli"
-            self.last_cloud_error = None
-            return text
-        self.last_cloud_error = "Antigravity CLI boş yanıt döndü."
-        return None
-
     def _dispatch_gemini(
         self,
         prompt: str,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
     ) -> Optional[str]:
-        """Yapılandırılan arka uca göre Gemini REST API veya Antigravity CLI çağrısını yönlendirir."""
+        """Gemini REST API çağrısını yönlendirir."""
         self.last_cloud_backend = None
         key = api_key or self.gemini_api_key or os.getenv("GEMINI_API_KEY")
-        clean_model = str(model or "").strip() or None
-
-        if clean_model:
-            low_m = clean_model.lower()
-            if low_m.startswith(("gemini-", "gemma-", "models/gemini-", "models/gemma-")) and "(" not in clean_model:
-                norm_model = _normalize_gemini_rest_model(clean_model)
-                if key and self.gemini_backend != "antigravity_cli":
-                    return self._call_gemini_rest(prompt, key=key, model=norm_model)
-            if (low_m.startswith("gemini ") or "(" in clean_model) and self.gemini_backend != "rest":
-                return self._call_antigravity_cli(prompt, model=clean_model)
-
-        if self.gemini_backend == "rest":
-            if not key:
-                self.last_cloud_error = "GEMINI_API_KEY tanımlı değil."
-                return None
-            return self._call_gemini_rest(prompt, key=key, model=clean_model)
-
-        if self.gemini_backend == "antigravity_cli":
-            return self._call_antigravity_cli(prompt, model=clean_model)
-
-        # auto: REST API anahtarı varsa önce REST API; yoksa Antigravity CLI
-        if key:
-            return self._call_gemini_rest(prompt, key=key, model=clean_model)
-        return self._call_antigravity_cli(prompt, model=clean_model)
+        if not key:
+            self.last_cloud_error = "GEMINI_API_KEY tanımlı değil."
+            return None
+        target_model = _normalize_gemini_rest_model(model, default=self.gemini_model)
+        return self._call_gemini_rest(prompt, key=key, model=target_model)
 
     def call_gemini_api(
         self,
@@ -1239,7 +743,7 @@ class ProviderModel:
         api_key: Optional[str] = None,
         model: Optional[str] = None,
     ) -> Optional[str]:
-        """Google Gemini cevabı üretir (GEMINI_API_KEY REST API veya Antigravity CLI `agy.exe`)."""
+        """Bulut API üzerinden (harici sağlayıcı veya Google Gemini REST API) cevap üretir."""
         choice = model if model is not None else self.default_api_model
         if choice and choice.startswith("api:"):
             self.last_cloud_error = None
@@ -1599,9 +1103,8 @@ class ProviderModel:
         cancel_event: Optional[threading.Event] = None,
         deadline: Optional[float] = None,
         model: Optional[str] = None,
-        backend_override: Optional[str] = None,
     ) -> Iterator[dict[str, Any]]:
-        """Bulut Gemini yanıtını desteklenen arka uç üzerinden akışla (veya CLI fallback ile) üretir."""
+        """Bulut yanıtını doğrudan API (harici sağlayıcı veya Gemini REST API SSE) üzerinden akışla üretir."""
         if cancel_event is not None and cancel_event.is_set():
             yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
             return
@@ -1609,169 +1112,161 @@ class ProviderModel:
         if choice and choice.startswith("api:"):
             yield from self._stream_external_api(choice, prompt, cancel_event=cancel_event, deadline=deadline)
             return
-        eff_backend = str(backend_override or self.gemini_backend or "auto").strip().lower()
         self.last_cloud_backend = None
         key = api_key or self.gemini_api_key or os.getenv("GEMINI_API_KEY")
-        rest_attempted = False
+        if not key:
+            self.last_cloud_error = "GEMINI_API_KEY tanımlı değil."
+            yield {
+                "type": "error",
+                "truncated": False,
+                "retryable": False,
+                "message": "GEMINI_API_KEY tanımlı değil.",
+            }
+            return
+
         emitted_delta = False
-        if eff_backend in {"auto", "rest"} and key:
-            rest_attempted = True
-            target_model = _normalize_gemini_rest_model(model or self.gemini_model)
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{target_model}:streamGenerateContent?alt=sse&key={key}"
-            )
-            num_ctx = 262144 if target_model.lower().startswith("gemma-4-") else 1000000
-            yield {"type": "meta", "model": target_model, "num_ctx": num_ctx}
+        target_model = _normalize_gemini_rest_model(model, default=self.gemini_model)
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{target_model}:streamGenerateContent?alt=sse&key={key}"
+        )
+        num_ctx = 262144 if target_model.lower().startswith("gemma-4-") else 1000000
+        yield {"type": "meta", "model": target_model, "num_ctx": num_ctx}
 
-            def _can_retry_transient() -> bool:
-                if cancel_event is not None and cancel_event.is_set():
-                    return False
-                if deadline is not None and (deadline - time.monotonic()) <= 4.0:
-                    return False
-                return True
+        def _can_retry_transient() -> bool:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            if deadline is not None and (deadline - time.monotonic()) <= 4.0:
+                return False
+            return True
 
-            def _wait_before_retry() -> bool:
-                delay = 0.35
-                if deadline is not None:
-                    delay = min(delay, max(0.05, deadline - time.monotonic() - 3.5))
-                if cancel_event is not None:
-                    return not cancel_event.wait(delay)
-                time.sleep(delay)
-                return True
+        def _wait_before_retry() -> bool:
+            delay = 0.35
+            if deadline is not None:
+                delay = min(delay, max(0.05, deadline - time.monotonic() - 3.5))
+            if cancel_event is not None:
+                return not cancel_event.wait(delay)
+            time.sleep(delay)
+            return True
 
-            for attempt in range(2):
-                timeout = min(60.0, max(0.1, deadline - time.monotonic())) if deadline is not None else 60.0
-                emitted_delta = False
-                should_retry = False
-                try:
-                    with httpx.stream(
-                        "POST",
-                        url,
-                        json={"contents": [{"parts": [{"text": prompt}]}]},
-                        timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
-                        trust_env=False,
-                    ) as resp:
-                        if resp.status_code == 200:
-                            self.last_cloud_backend = "gemini_rest_api"
-                            self.last_cloud_error = None
-                            saw_bad_finish: Optional[str] = None
-                            for raw_line in resp.iter_lines():
-                                if cancel_event is not None and cancel_event.is_set():
-                                    yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
-                                    return
-                                if deadline is not None and time.monotonic() >= deadline:
-                                    yield {"type": "error", "message": "Bulut model süre bütçesi doldu."}
-                                    return
-                                line = (raw_line or "").strip()
-                                if not line.startswith("data:"):
-                                    continue
-                                payload_str = line[5:].strip()
-                                if not payload_str or payload_str == "[DONE]":
-                                    continue
-                                try:
-                                    data = json.loads(payload_str)
-                                except ValueError:
-                                    continue
-                                if isinstance(data, dict) and data.get("error"):
-                                    err_obj = data["error"]
-                                    msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-                                    is_len = self._is_length_truncation_message(msg)
-                                    is_transient = self._is_transient_cloud_error(msg)
-                                    if attempt == 0 and not emitted_delta and is_transient and _can_retry_transient():
-                                        self.last_cloud_error = f"Bulut akış hatası: {msg}"
-                                        should_retry = True
-                                        break
-                                    yield {
-                                        "type": "error",
-                                        "truncated": is_len,
-                                        "retryable": is_transient,
-                                        "message": f"Bulut akış hatası: {msg}",
-                                    }
-                                    return
-                                cands = data.get("candidates") or []
-                                if cands:
-                                    parts = (cands[0].get("content") or {}).get("parts") or []
-                                    for p in parts:
-                                        txt = str(p.get("text") or "")
-                                        if not txt:
-                                            continue
-                                        emitted_delta = True
-                                        if p.get("thought"):
-                                            yield {"type": "thinking", "delta": txt}
-                                        else:
-                                            yield {"type": "token", "delta": txt}
-                                    fr = str(cands[0].get("finishReason") or "").strip().upper()
-                                    if fr and fr not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
-                                        saw_bad_finish = fr
-                            if should_retry:
-                                if not _wait_before_retry():
-                                    yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
-                                    return
+        for attempt in range(2):
+            timeout = min(60.0, max(0.1, deadline - time.monotonic())) if deadline is not None else 60.0
+            emitted_delta = False
+            should_retry = False
+            try:
+                with httpx.stream(
+                    "POST",
+                    url,
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                    timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
+                    trust_env=False,
+                ) as resp:
+                    if resp.status_code == 200:
+                        self.last_cloud_backend = "gemini_rest_api"
+                        self.last_cloud_error = None
+                        saw_bad_finish: Optional[str] = None
+                        for raw_line in resp.iter_lines():
+                            if cancel_event is not None and cancel_event.is_set():
+                                yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                                return
+                            if deadline is not None and time.monotonic() >= deadline:
+                                yield {"type": "error", "message": "Bulut model süre bütçesi doldu."}
+                                return
+                            line = (raw_line or "").strip()
+                            if not line.startswith("data:"):
                                 continue
-                            if saw_bad_finish:
+                            payload_str = line[5:].strip()
+                            if not payload_str or payload_str == "[DONE]":
+                                continue
+                            try:
+                                data = json.loads(payload_str)
+                            except ValueError:
+                                continue
+                            if isinstance(data, dict) and data.get("error"):
+                                err_obj = data["error"]
+                                msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                                is_len = self._is_length_truncation_message(msg)
+                                is_transient = self._is_transient_cloud_error(msg)
+                                if attempt == 0 and not emitted_delta and is_transient and _can_retry_transient():
+                                    self.last_cloud_error = f"Bulut akış hatası: {msg}"
+                                    should_retry = True
+                                    break
                                 yield {
                                     "type": "error",
-                                    "truncated": saw_bad_finish == "MAX_TOKENS",
-                                    "retryable": saw_bad_finish in {"MAX_TOKENS", "OTHER", "RECITATION"},
-                                    "finish_reason": saw_bad_finish,
-                                    "message": f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish}).",
+                                    "truncated": is_len,
+                                    "retryable": is_transient,
+                                    "message": f"Bulut akış hatası: {msg}",
                                 }
-                            return
-                        try:
-                            resp.read()
-                        except Exception:
-                            pass
-                        self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
-                        if (
-                            attempt == 0
-                            and self._is_transient_cloud_error(self.last_cloud_error or "", status_code=resp.status_code)
-                            and _can_retry_transient()
-                        ):
-                            should_retry = True
-                except Exception as exc:
-                    if cancel_event is not None and cancel_event.is_set():
-                        yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                                return
+                            cands = data.get("candidates") or []
+                            if cands:
+                                parts = (cands[0].get("content") or {}).get("parts") or []
+                                for p in parts:
+                                    txt = str(p.get("text") or "")
+                                    if not txt:
+                                        continue
+                                    emitted_delta = True
+                                    if p.get("thought"):
+                                        yield {"type": "thinking", "delta": txt}
+                                    else:
+                                        yield {"type": "token", "delta": txt}
+                                fr = str(cands[0].get("finishReason") or "").strip().upper()
+                                if fr and fr not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
+                                    saw_bad_finish = fr
+                        if should_retry:
+                            if not _wait_before_retry():
+                                yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                                return
+                            continue
+                        if saw_bad_finish:
+                            yield {
+                                "type": "error",
+                                "truncated": saw_bad_finish == "MAX_TOKENS",
+                                "retryable": saw_bad_finish in {"MAX_TOKENS", "OTHER", "RECITATION"},
+                                "finish_reason": saw_bad_finish,
+                                "message": f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish}).",
+                            }
                         return
-                    self.last_cloud_error = f"REST akış hatası: {type(exc).__name__}"
+                    try:
+                        resp.read()
+                    except Exception:
+                        pass
+                    self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
                     if (
                         attempt == 0
-                        and not emitted_delta
-                        and self._is_transient_cloud_error(f"{type(exc).__name__} {exc}")
+                        and self._is_transient_cloud_error(self.last_cloud_error or "", status_code=resp.status_code)
                         and _can_retry_transient()
                     ):
                         should_retry = True
-                if should_retry:
-                    if not _wait_before_retry():
-                        yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
-                        return
-                    continue
-                break
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                    return
+                self.last_cloud_error = f"REST akış hatası: {type(exc).__name__}"
+                if (
+                    attempt == 0
+                    and not emitted_delta
+                    and self._is_transient_cloud_error(f"{type(exc).__name__} {exc}")
+                    and _can_retry_transient()
+                ):
+                    should_retry = True
+            if should_retry:
+                if not _wait_before_retry():
+                    yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                    return
+                continue
+            break
 
         if cancel_event is not None and cancel_event.is_set():
             yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
             return
-        # Antigravity CLI fallback (REST zaten denendi ve başarısız olduysa yalnızca agy.exe mevcutsa CLI'ya düş)
-        if eff_backend == "rest" or (rest_attempted and (deadline is not None or self._resolve_antigravity_cli() is None)):
-            is_transient_err = self._is_transient_cloud_error(self.last_cloud_error or "")
-            yield {
-                "type": "error",
-                "truncated": False,
-                "retryable": bool(is_transient_err or emitted_delta),
-                "message": self.last_cloud_error or "Bulut akışı tamamlanamadı.",
-            }
-            return
-        yield {"type": "meta", "model": self.agy_model, "num_ctx": 200000}
-        if deadline is not None and eff_backend != "rest":
-            text = self._call_antigravity_cli(prompt, deadline=deadline)
-        elif rest_attempted:
-            text = self._call_antigravity_cli(prompt)
-        else:
-            text = self._dispatch_gemini(prompt, api_key=api_key)
-        if text:
-            yield {"type": "token", "delta": text}
-        else:
-            yield {"type": "error", "message": self.last_cloud_error or "Bulut sağlayıcı yanıt vermedi."}
+        is_transient_err = self._is_transient_cloud_error(self.last_cloud_error or "")
+        yield {
+            "type": "error",
+            "truncated": False,
+            "retryable": bool(is_transient_err or emitted_delta),
+            "message": self.last_cloud_error or "Bulut akışı tamamlanamadı.",
+        }
 
     def _select_provider(
         self,

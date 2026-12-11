@@ -448,7 +448,7 @@ class QueryViewModel:
                     except Exception:
                         pass
         shared_title_model = title_model or model_name
-        cloud_title_model = title_cloud_model if provider_used in {"cloud_gemini", "cloud_api", "cloud_antigravity_cli"} else None
+        cloud_title_model = title_cloud_model if provider_used in {"cloud_gemini", "cloud_api"} else None
         has_title_model = bool(shared_title_model and shared_title_model.startswith("shared:")) or cloud_title_model is not None
         if (
             (status == "completed" and not interactive_cards and not payload.get("session_title"))
@@ -495,7 +495,6 @@ class QueryViewModel:
             "local_qwen3": "Yerel model",
             "cloud_gemini": "Bulut modeli (Gemini)",
             "cloud_api": "Bulut modeli (API)",
-            "cloud_antigravity_cli": "Antigravity CLI",
             "python_analytics": "Kaynak hücrelerle hesaplama",
             "research_agent": "Kaynak araştırması",
             "deterministic_analytics": "Kesin tablo analizi",

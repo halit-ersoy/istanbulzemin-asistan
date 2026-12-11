@@ -374,10 +374,7 @@ class CloudModelConfigRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     gemini_api_key: Optional[str] = Field(default=None, max_length=512)
     clear_api_key: bool = False
-    gemini_backend: Optional[str] = Field(default=None, max_length=32)
     gemini_model: Optional[str] = Field(default=None, max_length=120)
-    agy_model: Optional[str] = Field(default=None, max_length=120)
-    agy_cli_path: Optional[str] = Field(default=None, max_length=512)
 
 
 class CloudApiConfigRequest(BaseModel):
@@ -396,13 +393,7 @@ class CloudApiTestRequest(BaseModel):
 class CloudModelTestRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     gemini_api_key: Optional[str] = Field(default=None, max_length=512)
-    gemini_backend: Optional[str] = Field(default=None, max_length=32)
     gemini_model: Optional[str] = Field(default=None, max_length=120)
-    agy_model: Optional[str] = Field(default=None, max_length=120)
-
-
-class CloudCliInstallRequest(BaseModel):
-    force_update: bool = False
 
 
 class ChatCreateRequest(BaseModel):
@@ -1439,7 +1430,6 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         }
         if isinstance(sanitized.get("cloud_provider"), dict):
             cp = dict(sanitized["cloud_provider"])
-            cp.pop("agy_cli_path", None)
             cp.pop("cli_path", None)
             sanitized["cloud_provider"] = cp
         return sanitized
@@ -1684,13 +1674,13 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         return local_model_sharing.stop()
 
     @app.get("/api/models/cloud")
-    def get_cloud_models(request: Request, probe: bool = False) -> dict[str, Any]:
+    def get_cloud_models(request: Request) -> dict[str, Any]:
         if not auth_enforced:
-            return main_vm.get_cloud_model_settings(probe_cli=probe)
+            return main_vm.get_cloud_model_settings()
         user, _, _ = _resolve_auth_context(request)
         if user is not None:
-            return main_vm.get_cloud_model_settings(probe_cli=probe)
-        data = dict(main_vm.get_cloud_model_settings(probe_cli=False) or {})
+            return main_vm.get_cloud_model_settings()
+        data = dict(main_vm.get_cloud_model_settings() or {})
         for secret_key in ("gemini_api_key", "gemini_api_key_masked", "agy_cli_path", "agy_cli_command"):
             if secret_key in data:
                 data[secret_key] = ""
@@ -1718,24 +1708,10 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             return main_vm.update_cloud_model_settings(
                 gemini_api_key=req.gemini_api_key,
                 clear_api_key=req.clear_api_key,
-                gemini_backend=req.gemini_backend,
                 gemini_model=req.gemini_model,
-                agy_model=req.agy_model,
-                agy_cli_path=req.agy_cli_path,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/models/cloud/install-cli")
-    def install_cloud_antigravity_cli(
-        request: Request,
-        req: CloudCliInstallRequest = Body(default_factory=CloudCliInstallRequest),
-    ) -> dict[str, Any]:
-        _require_user(request)
-        try:
-            return main_vm.install_antigravity_cli(force_update=req.force_update)
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/models/cloud/test")
     def test_cloud_connection(
@@ -1748,9 +1724,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 return main_vm.test_cloud_connection()
             return main_vm.test_cloud_connection(
                 gemini_api_key=req.gemini_api_key,
-                gemini_backend=req.gemini_backend,
                 gemini_model=req.gemini_model,
-                agy_model=req.agy_model,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3047,6 +3021,38 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             return FileResponse(path,filename=path.name,media_type='application/octet-stream')
         except LookupError as exc:
             raise HTTPException(404,str(exc))
+
+    @app.get("/api/archive/live/{kind}/{candidate_id}")
+    def live_archive_location(
+        kind: str, candidate_id: int, request: Request, size: int, mtime_ns: int,
+        sheet: Optional[str] = None, cell: Optional[str] = None,
+    ):
+        from html import escape
+        from services.live_archive_search import read_cell_preview, resolve_candidate
+
+        _require_user(request)
+        candidate = main_vm.engine.catalog.get_live_file_candidate(kind, candidate_id)
+        if not candidate:
+            raise HTTPException(404, "Arşiv dosyası bulunamadı.")
+        try:
+            path, identity = resolve_candidate(main_vm.engine.security_policy, candidate)
+            if identity != (size, mtime_ns):
+                raise HTTPException(409, "Dosya incelendikten sonra değişti.")
+            if path.suffix.lower() == ".pdf":
+                return FileResponse(path, filename=path.name, media_type="application/pdf",
+                                    content_disposition_type="inline", headers={"Cache-Control": "no-store"})
+            if sheet is None or cell is None:
+                raise LookupError("Sayfa ve hücre gerekli.")
+            value = read_cell_preview(path, sheet, cell)
+            if resolve_candidate(main_vm.engine.security_policy, candidate) != (path, identity):
+                raise HTTPException(409, "Dosya incelendikten sonra değişti.")
+        except (LookupError, OSError, ValueError) as exc:
+            raise HTTPException(404, "Arşiv konumu açılamadı.") from exc
+        return HTMLResponse(
+            f'<!doctype html><html lang="tr"><meta charset="utf-8"><title>{escape(path.name)}</title>'
+            f'<h1>{escape(path.name)}</h1><p>{escape(sheet)}!{escape(cell)}</p><pre>{escape(value)}</pre></html>',
+            headers={"Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'"},
+        )
 
     @app.get("/api/archive/problematic")
     def list_problematic_documents(request: Request) -> list[dict[str, Any]]:

@@ -881,47 +881,20 @@
       </div>
       <p id="cloud-mgr-error" class="muted small cloud-mgr-error" hidden></p>
       <form id="cloud-settings-form" class="cloud-settings-form">
-        <div class="cloud-form-grid">
-          <div>
-            <label for="cloud-backend-select">Sağlayıcı önceliği</label>
-            <select id="cloud-backend-select">
-              <option value="auto">Otomatik (API → komut satırı)</option>
-              <option value="rest">Yalnız Doğrudan API</option>
-              <option value="antigravity_cli">Yalnız Komut Satırı (agy.exe)</option>
-            </select>
-          </div>
-          <div>
-            <label for="cloud-gemini-model-input">Doğrudan API modeli</label>
-            <input id="cloud-gemini-model-input" type="text" list="cloud-gemini-models-list" maxlength="120" placeholder="gemini-3.5-flash-lite">
-            <datalist id="cloud-gemini-models-list">
-              <option value="gemini-3.5-flash-lite">15 dk / 500 gün · Varsayılan sohbet ve e-posta taslakları</option>
-              <option value="gemini-3.1-flash-lite">15 dk / 500 gün · Günlük işler için alternatif</option>
-              <option value="gemini-3.8-flash">5 dk / 20 gün · Zor belge karşılaştırmaları ve çok adımlı analiz</option>
-              <option value="gemini-4-hydrogen">5 dk / 20 gün · Az sayıdaki karmaşık araştırma sorusu</option>
-              <option value="gemini-3.6-flash">5 dk / 20 gün · Ayrıntılı analiz için alternatif</option>
-              <option value="gemini-3-flash-preview">5 dk / 20 gün · Önizleme modeli olarak deneme</option>
-              <option value="gemini-2.5-flash-lite">10 dk / 20 gün · Eski seçenek (önceki Gemini 2.5 erişimi)</option>
-              <option value="gemma-4-26b-a4b-it">16K giriş tokenı/dk · Kısa sınıflandırma ve özetler</option>
-              <option value="gemma-4-31b-it">16K giriş tokenı/dk · Kısa sınıflandırma ve özetler</option>
-            </datalist>
-          </div>
-          <div>
-            <label for="cloud-agy-model-input">Komut satırı modeli</label>
-            <input id="cloud-agy-model-input" type="text" list="cloud-agy-models-list" maxlength="120" placeholder="Gemini 4 Hydrogen (Low)">
-            <datalist id="cloud-agy-models-list">
-              <option value="Gemini 4 Hydrogen (Low)"></option>
-              <option value="Gemini 4 Hydrogen (Medium)"></option>
-              <option value="Gemini 4 Hydrogen (High)"></option>
-              <option value="Gemini 4 Hydrogen (XHigh)"></option>
-              <option value="Gemini 4 Neon (Low)"></option>
-              <option value="Gemini 4 Neon (Medium)"></option>
-              <option value="Gemini 4 Neon (High)"></option>
-              <option value="Gemini 4 Neon (XHigh)"></option>
-              <option value="Gemini 4 Carbon (Low)"></option>
-              <option value="Gemini 4 Carbon (Medium)"></option>
-              <option value="Gemini 4 Carbon (High)"></option>
-            </datalist>
-          </div>
+        <div class="cloud-key-row">
+          <label for="cloud-gemini-model-input">Gemini API modeli</label>
+          <input id="cloud-gemini-model-input" type="text" list="cloud-gemini-models-list" maxlength="120" placeholder="gemini-3.5-flash-lite">
+          <datalist id="cloud-gemini-models-list">
+            <option value="gemini-3.5-flash-lite">15 dk / 500 gün · Varsayılan sohbet ve e-posta taslakları</option>
+            <option value="gemini-3.1-flash-lite">15 dk / 500 gün · Günlük işler için alternatif</option>
+            <option value="gemini-3.8-flash">5 dk / 20 gün · Zor belge karşılaştırmaları ve çok adımlı analiz</option>
+            <option value="gemini-4-hydrogen">5 dk / 20 gün · Az sayıdaki karmaşık araştırma sorusu</option>
+            <option value="gemini-3.6-flash">5 dk / 20 gün · Ayrıntılı analiz için alternatif</option>
+            <option value="gemini-3-flash-preview">5 dk / 20 gün · Önizleme modeli olarak deneme</option>
+            <option value="gemini-2.5-flash-lite">10 dk / 20 gün · Eski seçenek (önceki Gemini 2.5 erişimi)</option>
+            <option value="gemma-4-26b-a4b-it">16K giriş tokenı/dk · Kısa sınıflandırma ve özetler</option>
+            <option value="gemma-4-31b-it">16K giriş tokenı/dk · Kısa sınıflandırma ve özetler</option>
+          </datalist>
         </div>
         <div class="cloud-key-row">
           <label for="cloud-api-key-input">Gemini API anahtarı</label>
@@ -933,7 +906,6 @@
         <p class="muted small">Öneri: Ücretsiz kotada başlangıç için <code>gemini-3.5-flash-lite</code> (15/dk · 500/gün) kullanın. Gemma 4 modelleri 16K giriş tokenı/dk sınırı nedeniyle kısa metin işlerinde uygundur; gizli şirket belgelerinin bulut aktarımı gizlilik ayarlarına bağlıdır.</p>
         <div class="cloud-manager-actions">
           <button id="cloud-save-btn" class="button" type="submit">Bulut Ayarlarını Kaydet</button>
-          <button id="cloud-install-cli-btn" class="button secondary" type="button">Komut Satırı Aracını Kur</button>
           <button id="cloud-test-btn" class="button secondary" type="button">Bağlantıyı Test Et</button>
         </div>
         <p id="cloud-mgr-feedback" class="muted small cloud-mgr-feedback" role="status" aria-live="polite" hidden></p>

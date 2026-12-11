@@ -28,10 +28,8 @@ class _TimeoutThenFallbackProvider(_DummyProvider):
         self._fallback_error = fallback_error
         self.primary_calls: list[str] = []
         self.fallback_calls: list[tuple[str, str]] = []
-        self.last_cloud_backend: str | None = "antigravity_cli"
-        self.gemini_backend: str = "antigravity_cli"
-        self.gemini_api_key: str | None = None
-        self.agy_model: str = "Gemini 4 Hydrogen (Low)"
+        self.last_cloud_backend: str | None = "gemini_rest_api"
+        self.gemini_api_key: str | None = "dummy-key"
 
     def api_model_settings(self) -> dict[str, Any]:
         return {"providers": {}, "models": list(self._external_models), "default_model": ""}
@@ -52,8 +50,8 @@ class _TimeoutThenFallbackProvider(_DummyProvider):
 
     def stream_gemini_api(self, prompt: str, **kwargs: Any):
         model_arg = str(kwargs.get("model") or "")
-        if model_arg.startswith("api:") or kwargs.get("backend_override") == "rest":
-            self.fallback_calls.append((model_arg or str(kwargs.get("backend_override")), prompt))
+        if model_arg.startswith("api:"):
+            self.fallback_calls.append((model_arg, prompt))
             if self._fallback_error:
                 yield {"type": "error", "message": self._fallback_error}
                 return
@@ -77,7 +75,7 @@ class _TimeoutThenFallbackProvider(_DummyProvider):
                 ),
             }
             return
-        yield {"type": "error", "message": "Antigravity CLI zaman aşımı (73s)"}
+        yield {"type": "error", "message": "Gemini API zaman aşımı (73s)"}
 
     stream_ollama_api = stream_gemini_api
 
@@ -94,7 +92,7 @@ class _Step1FailProvider(_DummyProvider):
 
     def stream_gemini_api(self, prompt: str, **kwargs: Any):
         self.calls.append(prompt)
-        yield {"type": "error", "message": "Antigravity CLI zaman aşımı (73s)"}
+        yield {"type": "error", "message": "Gemini API zaman aşımı (73s)"}
 
     stream_ollama_api = stream_gemini_api
 
@@ -429,7 +427,6 @@ def _attach_real_gemini_provider(vm: Any, tmp_path: Path, name: str) -> Any:
     real_provider = ProviderModel(
         SecurityPolicy(allow_cloud_for_internal=True),
         gemini_api_key="dummy-key",
-        gemini_backend="rest",
         cloud_settings_path=tmp_path / f"{name}_cloud.json",
     )
     vm.engine.provider = real_provider

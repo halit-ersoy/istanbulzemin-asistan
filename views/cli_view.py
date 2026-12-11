@@ -30,7 +30,6 @@ def get_default_vm(
     db_path: Optional[str] = None,
     allow_cloud: Optional[bool] = None,
     allow_confidential_cloud: Optional[bool] = None,
-    gemini_backend: Optional[str] = None,
     profile: Optional[str] = None,
     allow_unrestricted_paths: Optional[bool] = None,
 ) -> MainViewModel:
@@ -74,8 +73,6 @@ def get_default_vm(
         allow_cloud_for_confidential=confidential_cloud_enabled,
         allow_unrestricted_paths=unrestricted_paths_enabled,
     )
-    if gemini_backend:
-        vm.engine.provider.gemini_backend = gemini_backend
     return vm
 
 
@@ -86,14 +83,12 @@ def cli_ask(
     db_path: Optional[str] = None,
     allow_cloud: Optional[bool] = None,
     allow_confidential_cloud: Optional[bool] = None,
-    gemini_backend: Optional[str] = None,
     profile: Optional[str] = None,
 ) -> None:
     vm = get_default_vm(
         db_path=db_path,
         allow_cloud=allow_cloud,
         allow_confidential_cloud=allow_confidential_cloud,
-        gemini_backend=gemini_backend,
         profile=profile,
     )
     prefer_cloud = (provider.lower() != "local")
@@ -150,14 +145,12 @@ def cli_research(
     db_path: Optional[str] = None,
     allow_cloud: Optional[bool] = None,
     allow_confidential_cloud: Optional[bool] = None,
-    gemini_backend: Optional[str] = None,
     profile: Optional[str] = None,
 ) -> None:
     vm = get_default_vm(
         db_path=db_path,
         allow_cloud=allow_cloud,
         allow_confidential_cloud=allow_confidential_cloud,
-        gemini_backend=gemini_backend,
         profile=profile,
     )
     prefer_cloud = (provider.lower() != "local")
@@ -325,7 +318,7 @@ def cli_status(db_path: Optional[str] = None, profile: Optional[str] = None) -> 
         if cloud.get("ready"):
             print(f"  Gemini Bulut      : ✅ Hazır ({cloud.get('active_backend')} · {cloud.get('model')})")
         else:
-            print("  Gemini Bulut      : ❌ Yapılandırılmamış (GEMINI_API_KEY veya agy.exe yok)")
+            print("  Gemini Bulut      : ❌ Yapılandırılmamış (GEMINI_API_KEY tanımlı değil)")
         print(f"  Kurum İçi Bulut   : {'Açık' if status.get('allow_cloud_for_internal') else 'Kapalı (varsayılan)'}")
         print(f"  Gizli Veri Bulut  : {'Açık' if status.get('allow_cloud_for_confidential') else 'Kapalı (varsayılan)'}")
         cat = status.get("catalog", {})
@@ -429,7 +422,6 @@ def main() -> None:
     ask_p.add_argument("--profile", type=str, default=None, help="Çalışma profili adı (embedding-profile.json)")
     ask_p.add_argument("--allow-cloud", action="store_true", help="Kurum içi (INTERNAL) belgeler için bulut aktarımını aç")
     ask_p.add_argument("--allow-confidential-cloud", action="store_true", help="Özel/gizli (CONFIDENTIAL) ve PII içeren veriler için de bulut aktarımını aç")
-    ask_p.add_argument("--gemini-backend", type=str, default=None, choices=["auto", "rest", "antigravity_cli"], help="Gemini arka ucu seçimi")
 
     # research
     res_p = subparsers.add_parser("research", help="Faz 5 Research Agent ile planlı çok adımlı araştırma yapar")
@@ -440,7 +432,6 @@ def main() -> None:
     res_p.add_argument("--profile", type=str, default=None, help="Çalışma profili adı (embedding-profile.json)")
     res_p.add_argument("--allow-cloud", action="store_true", help="Kurum içi (INTERNAL) belgeler için bulut aktarımını aç")
     res_p.add_argument("--allow-confidential-cloud", action="store_true", help="Özel/gizli (CONFIDENTIAL) ve PII içeren veriler için de bulut aktarımını aç")
-    res_p.add_argument("--gemini-backend", type=str, default=None, choices=["auto", "rest", "antigravity_cli"], help="Gemini arka ucu seçimi")
 
     # relations
     rel_p = subparsers.add_parser("relations", help="Faz 7 bilgi grafı ilişkilerini kurar ve çapraz tutarsızlıkları denetler")
@@ -488,7 +479,6 @@ def main() -> None:
             db_path=args.db,
             allow_cloud=True if args.allow_cloud else None,
             allow_confidential_cloud=True if args.allow_confidential_cloud else None,
-            gemini_backend=args.gemini_backend,
             profile=args.profile,
         )
     elif args.command == "research":
@@ -499,7 +489,6 @@ def main() -> None:
             db_path=args.db,
             allow_cloud=True if args.allow_cloud else None,
             allow_confidential_cloud=True if args.allow_confidential_cloud else None,
-            gemini_backend=args.gemini_backend,
             profile=args.profile,
         )
     elif args.command == "relations":
