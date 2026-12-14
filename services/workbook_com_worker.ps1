@@ -5,6 +5,42 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Initialize-ExcelOptions($application) {
+    $transientCodes = @('800AC472', '80010001', '8001010A')
+    $retryDelaysMs = @(250, 500, 1000, 2000, 3000, 3000, 0)
+    foreach ($delayMs in $retryDelaysMs) {
+        try {
+            # No workbook may open until Excel confirms forced macro disabling.
+            $application.AutomationSecurity = 3
+            if ([int]$application.AutomationSecurity -ne 3) {
+                throw 'Excel makro guvenligi dogrulanamadi. Calisma kitabi acilmadi.'
+            }
+            $application.Visible = $false
+            $application.DisplayAlerts = $false
+            $application.EnableEvents = $false
+            $application.AskToUpdateLinks = $false
+            return
+        }
+        catch {
+            $current = $_.Exception
+            $busyCode = $null
+            while ($null -ne $current) {
+                $code = '{0:X8}' -f [int]$current.HResult
+                if ($code -in $transientCodes) {
+                    $busyCode = $code
+                    break
+                }
+                $current = $current.InnerException
+            }
+            if ($null -eq $busyCode) { throw }
+            if ($delayMs -eq 0) {
+                throw "Excel baslatma sirasinda mesgul kaldi (0x$busyCode). Calisma kitabi acilmadi. Lutfen tekrar deneyin."
+            }
+            Start-Sleep -Milliseconds $delayMs
+        }
+    }
+}
+
 function Get-ColLetter([int]$colNum) {
     $dividend = $colNum
     $name = ''
@@ -225,11 +261,7 @@ $wbVerify = $null
 
 try {
     $excel = New-Object -ComObject Excel.Application
-    $excel.Visible = $false
-    $excel.DisplayAlerts = $false
-    $excel.EnableEvents = $false
-    $excel.AskToUpdateLinks = $false
-    $excel.AutomationSecurity = 3
+    Initialize-ExcelOptions $excel
 
     if ($action -eq 'probe') {
         $resp.ok = $true
