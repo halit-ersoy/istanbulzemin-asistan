@@ -64,6 +64,7 @@ from services.partial_followup import is_project_question, project_folder_choice
 from services.phase_timings import PhaseTimings
 from services.pdf_export_service import (
     PdfExportService,
+    apply_pdf_price_fields,
     derive_clean_pdf_title,
     detect_pdf_layout_preferences,
     sanitize_pdf_filename,
@@ -1215,7 +1216,7 @@ class GeneralAssistantService:
         if low.startswith("<tool_call") or low.startswith("<run_python"):
             return True
         if (s.lstrip().startswith("{") or s.lstrip().startswith("[")) and re.search(
-            r'"(?:tool|name)"\s*:\s*"(?:run_python|search_archive|read_archive_document|web_search|'
+            r'"(?:tool|name)"\s*:\s*"(?:run_python|render_pdf|search_archive|read_archive_document|web_search|'
             r'open_web_page|read_web_page|fetch_web_page|browse_url|get_current_time|'
             r'list_inbox_emails|search_emails|manage_mail_style|'
             r'research_person_profiles|run_bulk_archive_research|prepare_official_document|'
@@ -1678,6 +1679,72 @@ class GeneralAssistantService:
                 merged[-1][1] = max(merged[-1][1], end)
         return merged
 
+    @staticmethod
+    def _build_independent_pdf_prompt(
+        question: str,
+        history: list[dict[str, str]],
+        *,
+        delivered_file: str = "",
+        final_turn: bool = False,
+        current_date: str = "",
+    ) -> str:
+        if delivered_file:
+            return (
+                "Bir özgün PDF araç tarafından oluşturuldu ve doğrulandı. "
+                "Kullanıcının dilinde kısa bir teslim mesajı yaz. İndirme bağlantısını arayüz ekler. "
+                "Dosyaya ilişkin yeni iddia veya araç çağrısı yazma.\n\n"
+                f"Dosya: {delivered_file}\nKULLANICI İSTEĞİ: {question}"
+            )
+        if final_turn:
+            return (
+                "Doğrulamadan geçen bir PDF yok ve üretim süresi doldu. "
+                "Kullanıcının dilinde kısa bir açıklama yaz; dosyanın hazır olduğunu söyleme.\n\n"
+                f"KULLANICI İSTEĞİ: {question}"
+            )
+
+        instruction = (
+            "İstenen özgün bir PDF belgesi tasarla ve ilk yanıtta yalnızca bir render_pdf araç çağrısı yap. "
+            "İçeriği sohbet mesajına değil, aracın html alanına yaz."
+        )
+        prior_call = next(
+            (entry["content"] for entry in reversed(history) if entry["role"] == "ASİSTAN ARAÇ ÇAĞRISI"), "",
+        )
+        prior_result = next(
+            (entry["content"] for entry in reversed(history) if entry["role"].startswith("ARAÇ SONUCU")), "",
+        )
+        feedback = ""
+        if prior_result:
+            instruction = (
+                "Özgün bir PDF üretmeyi tamamla. Önceki araç sonucunu oku. Hata varsa yalnız ilgili içeriği "
+                "veya yerleşimi düzelt; iyi çalışan bölümleri ve kullanıcı tercihlerini koru. "
+                "Düzeltilmiş belgenin tamamını tek render_pdf çağrısıyla gönder."
+            )
+            feedback = f"\n\nÖNCEKİ ÇAĞRI:\n{prior_call}\n\nARAÇ SONUCU:\n{prior_result[:6000]}"
+
+        return (
+            f"{instruction}\n\n"
+            "1. Kullanıcının diline, kapsamına ve sayfa yönü tercihine uy. Başlık belgeyi adlandırsın. "
+            "Örnek istendiyse senaryo ve örnek fiyat kullanabilirsin; PDF'de örnek olduğunu belirt. "
+            "Gerçek firma, iletişim bilgisi, tarih veya onay uydurma. Tarih istenmediyse çıkar; "
+            "bugünün tarihi istenirse aşağıda verilen sistem tarihini kullan.\n"
+            "2. Kullanıcının istediği düzene göre başlıklar, paragraflar ve tabloları normal belge akışında yerleştir. "
+            "Etiket ve değerleri yeterli genişlikte iki tablo hücresine koy; sabit satır yüksekliği veya mutlak konum kullanma. "
+            "Uzun metinler satıra sarsın, sayfalamayı araç yapsın. CSS ile renk ve tipografiyi isteğe göre seç.\n"
+            "3. Teklifte istenen kapsam, bedel, koşullar ve uygunsa imza alanı yer alsın. "
+            "Miktar ve birim fiyat tablosu varsa price_lines alanına her satır için quantity ve unit_price değerlerini "
+            "noktalı ondalık biçiminde gönder. HTML'de sıraya göre {{quantity_1}}, {{unit_price_1}}, {{line_total_1}} "
+            "ve sonraki satırlarda 2, 3 gibi numaraları kullan. {{subtotal}} ara toplamdır. "
+            "Vergi oranı verilmişse tax_rate_percent ile birlikte {{tax_total}} ve {{total}} kullan. "
+            "Uygulama bu değerleri hesaplar. Para birimini HTML'de yaz; İngilizce sayı biçimi için number_locale=en gönder.\n"
+            "4. Araç çıktısını bekle. Gerçek dosya oluşmadan hazır olduğunu söyleme. Arşiv ve web araması yapma. "
+            "Kullanıcı özel çizim istiyorsa run_python kullanılabilir; HTML için Python sayfalama kodu yazma.\n\n"
+            'JSON çağrısı: {"tool":"render_pdf","args":{"title":"Belge başlığı","html":"<h1>Başlık</h1>...",'
+            '"landscape":false}}\n'
+            '"price_lines":[{"quantity":"2","unit_price":"125.50"}] biçimini args içine ekle. '
+            "Fiyat tablosu yoksa price_lines gönderme.\n"
+            f"Sistem tarihi (Europe/Istanbul): {current_date}\n\nKULLANICI İSTEĞİ: {question}{feedback}"
+        )
+
     def _build_agent_prompt(
         self,
         question: str,
@@ -1694,7 +1761,8 @@ class GeneralAssistantService:
         wide_review: bool = False,
         allow_mail_search: bool = False,
         allow_vault_search: bool = False,
-        independent_pdf: bool = False,
+        allow_independent_pdf: bool = False,
+        current_date: str = "",
     ) -> str:
         """Seçili modele kullanıcının özgün mesajını, sohbet bağlamını ve yalnızca izin/uygunluk temelli araç sözleşmelerini iletir."""
         today_str = time.strftime("%d/%m/%Y")
@@ -1765,15 +1833,19 @@ class GeneralAssistantService:
                 'veya belirli bir siteyi/alt sayfalarını (`/kurumsal`, `/iletisim`, `/projeler`) okumak için '
                 '`{"tool": "web_search", "args": {"url": "https://ornek.com", "crawl_subpages": true, "max_pages": 4}}`'
             )
-        if independent_pdf:
+        if allow_independent_pdf:
             tools_doc.append(
-                '- `render_pdf` — Bu belge için yazdığın HTML ve CSS ile özgün bir PDF oluşturur; sayfalamayı araç yapar. '
-                'Metin ve tablolar için bu aracı kullan. `html` alanı metin ve isteğe özel `<style>` içerebilir. '
-                'Çağrı: `{"tool":"render_pdf","args":{"title":"Belge başlığı","html":"<h1>Başlık</h1>...",'
+                '- `render_pdf` — Özgün bir PDF üretir. HTML/CSS ile yerleşimi isteğe göre tasarla; '
+                "sayfalamayı araç yapar. Açık bir örnek belge isteğinde biçim belirtilmemişse PDF seç. "
+                "Malzeme ve tutar tablosunda miktarı ve fiyatı yapılandırılmış olarak gönder; toplamı araç hesaplar. "
+                'Çağrı: `{"tool":"render_pdf","args":{"title":"Belge başlığı","html":"<h1>Başlık</h1>",'
                 '"landscape":false}}`. '
-                'Özel çizim için `run_python` kullanabilirsin. HTML render etmek için Python sayfalama kodu yazma.'
+                'Fiyat tablosu için `price_lines` içinde `quantity` ve `unit_price` alanlarını ondalık sayı olarak ver; '
+                'HTML’de her kalem için `{{quantity_1}}`, `{{unit_price_1}}`, `{{line_total_1}}` ve toplam için '
+                '`{{subtotal}}` kullan. Vergi istendiyse `tax_rate_percent`, `{{tax_total}}` ve `{{total}}` ekle. '
+                "Örnek bilgileri kurgusal olarak işaretle."
             )
-        elif getattr(self, "python_executor", None) is not None:
+        if getattr(self, "python_executor", None) is not None:
             tools_doc.append(
                 '- `run_python` — Matematiksel hesaplama veya `.xlsx`, `.pdf`, `.docx`, `.csv` dosyası üretimi için Python çalıştırır (`IZ_TASK_DIR`, `IZ_DESKTOP_DIR`, `IZ_EXPORT_DIR`). '
                 f"PDF üretirken `services.pdf_export_service.PdfExportService().export_markdown_to_pdf(title=..., markdown_text=..., layout_mode='plain')` kullan "
@@ -1781,29 +1853,28 @@ class GeneralAssistantService:
                 "Excel'de kimlik/sicil alanlarını metin, tutarları sayı tut ve `services.excel_formatter.style_worksheet` ile biçimlendir. "
                 'Çağrı: `{"tool": "run_python", "args": {"code": "..."}}` veya `<run_python>...</run_python>`'
             )
-        if allow_official_documents and not independent_pdf:
+        if allow_official_documents:
             tools_doc.append(
                 '- `prepare_official_document` — Resmî atama/görevlendirme dilekçesi (`kind="official_letter"`) veya etkileşimli genel PDF tercih kartı (`kind="general_pdf"`) akışını başlatır '
                 '(yalnız tam resmî görevlendirme yazısı/PDF belgesi istendiğinde kullan; verilen tek bir cümleyi/metni düzeltme veya yeniden yazma isteklerinde araç çağırma). '
                 'Çağrı: `{"tool": "prepare_official_document", "args": {"kind": "official_letter", "question": "..."}}`'
             )
-        elif not independent_pdf:
+        else:
             tools_doc.append(
                 '- `prepare_official_document` — Etkileşimli genel PDF tercih kartı (`kind="general_pdf"`) akışını başlatır '
                 '(kurum arşivi ve resmî belge şablonu bu oturumda kapalı). '
                 'Çağrı: `{"tool": "prepare_official_document", "args": {"kind": "general_pdf", "question": "..."}}`'
             )
-        if not independent_pdf:
-            tools_doc.extend(
-                [
-                    '- `recall_session_history` — Oturumun önceki kullanıcı mesajlarını, güncel/ilk firma veya proje adını, önceki asistan yanıtını ya da önceki iddianın arşivden yeniden doğrulamasını SQLite kaydından getirir (`target`: `first_user_message` | `current_company` | `prior_assistant` | `reverify_claim`). '
-                    'Çağrı: `{"tool": "recall_session_history", "args": {"target": "reverify_claim"}}`',
-                    '- `edit_session_draft` — Oturumdaki mevcut taslak veya yazıyı (paragraf kısaltma/genişletme, firma adı güncelleme, T.C. ekleme/çıkarma, tarihi kaldırma, güncel taslağı PDF yapma) düzenler. '
-                    'Çağrı: `{"tool": "edit_session_draft", "args": {"instruction": "..."}}`',
-                    '- `ask_clarification` — Referans belirsizse (`"diğer belge"`, önceki atıf eksikliği) veya birden fazla aday çıktıysa kullanıcıya soru/seçenek kartı sunar; açık bir netleştirme kartında kullanıcı seçim yaptıysa `selected_choice` ile devam ettirir. '
-                    'Çağrı: `{"tool": "ask_clarification", "args": {"prompt": "...", "options": []}}`',
-                ]
-            )
+        tools_doc.extend(
+            [
+                '- `recall_session_history` — Oturumun önceki kullanıcı mesajlarını, güncel/ilk firma veya proje adını, önceki asistan yanıtını ya da önceki iddianın arşivden yeniden doğrulamasını SQLite kaydından getirir (`target`: `first_user_message` | `current_company` | `prior_assistant` | `reverify_claim`). '
+                'Çağrı: `{"tool": "recall_session_history", "args": {"target": "reverify_claim"}}`',
+                '- `edit_session_draft` — Oturumdaki mevcut taslak veya yazıyı (paragraf kısaltma/genişletme, firma adı güncelleme, T.C. ekleme/çıkarma, tarihi kaldırma, güncel taslağı PDF yapma) düzenler. '
+                'Çağrı: `{"tool": "edit_session_draft", "args": {"instruction": "..."}}`',
+                '- `ask_clarification` — Referans belirsizse (`"diğer belge"`, önceki atıf eksikliği) veya birden fazla aday çıktıysa kullanıcıya soru/seçenek kartı sunar; açık bir netleştirme kartında kullanıcı seçim yaptıysa `selected_choice` ile devam ettirir. '
+                'Çağrı: `{"tool": "ask_clarification", "args": {"prompt": "...", "options": []}}`',
+            ]
+        )
 
         rules_lines = [
             '- İlk adımda sorunun arşivdeki bir bilgiye ihtiyaç duyup duymadığına sen karar ver. '
@@ -1831,31 +1902,31 @@ class GeneralAssistantService:
             '- Bağlamda `Hedef belgeler:` (`doc_id=...`) verilmişse veya ilk `search_archive` sonucunda istenen proje/klasör adı çıkmadıysa hemen kapsamı genişlet: `find_archive_documents` ile klasör yollarında (`file_path`) proje/ada-parsel araması yap ve bulunan ya da bağlamda verilen `doc_id` belgelerini doğrudan `read_archive_document` (`query` veya `offset`/`next_cursor` ile) okuyup doğrula.',
             '- Kişi, kurum veya kayıt sorularında tek bir aramayla yetinme: ilk sonuçlarda istenen alan (ör. T.C. Kimlik No, telefon, görev, ücret, tarih) eksikse `search_archive` (`offset`, daha geniş `top_k`/`per_doc`, farklı/tamamlayıcı sorgular), `find_archive_documents`, `search_archive_tables` ve aday belgelerde `read_archive_document` kullanarak ek kaynak talep et ve çapraz doğrula.',
             '- İstek birden fazla bağımsız alt soru/hedef içeriyorsa (ör. saat + arşiv/web sorusu, kurumsal kod + kamusal bilgi, veya iki farklı müze) ilk adımda her hedef için gereken araçları aynı JSON dizisinde çağır veya araç sonucu geldikten sonra henüz sorgulanmamış hedef için sıradaki aracı çağır; aracı çalıştırmadan hiçbir hedef için "bulunamadı/bilinmiyor" deme.',
-            '- Kullanıcı açıkça "yalnız arşivden bak" veya "internete çıkma" dediyse asla `web_search` çağırma. Bunun dışında internetten veya kamusal web sitelerinden bilgi gerektiğinde ya da kullanıcı web/internet araştırması istediğinde `web_search` aracını herhangi bir konu/kelime sınırı olmadan çağırabilir, doğrudan `url` ile site ve alt sayfalarını okuyabilirsin. Kurumsal iç belgeler (teklif, bordro, sözleşme, iç kodlar) istendiğinde ise arşiv araçlarını da kullan.',
+            '- Kullanıcı açıkça "yalnız arşivden bak" veya "internete çıkma" dediyse asla `web_search` çağırma. Bunun dışında internetten veya kamusal web sitelerinden bilgi gerektiğinde ya da kullanıcı web/internet araştırması istediğinde `web_search` aracını herhangi bir konu/kelime sınırı olmadan çağırabilir, doğrudan `url` ile site ve alt sayfalarını okuyabilirsin. Kullanıcı mevcut bir kurumsal belgeyi veya kaydı arıyorsa yetkili arşiv araçlarını kullan.',
             '- Araç sonuçları gelmeden veya araç çalıştırmadan kesin bilgi/dosya üretildi/kurumsal kayıt iddia etme. Farklı kişilerin veya farklı belgelerin kimlik/numara/tutar verilerini asla birbirine karıştırma. Kanıt eksikse uydurma; ek aramaya rağmen bulunamayan alanı açıkça "belgelerde bulunamadı" olarak belirt.',
             '- Belgede `has_more=True` ve `next_cursor` varsa tamamını okumuş gibi davranma.',
             '- Belgede sorulan niceliğin doğrudan değeri veya açık karşılığı (ör. X = değer) varsa ek türetme katsayısı arayıp "bulunamadı" deme.',
             '- Araştırma tamamlandığında nihai yanıtı açık, düzenli Türkçe Markdown olarak yaz ve Markdown kod bloğuna alma. Arayüz kullanılan belgeleri Kanıtlar bölümünde gösterir. Kullanıcı özellikle bir kaynak listesi isterse "İstenen kaynaklar" başlığıyla yanıtla. Belge adı, sürüm veya sayfa bilgisi sonucu anlamak ya da çelişkiyi açıklamak için gerekliyse ilgili cümlede kısaca belirt.',
         ]
+        rules_lines.insert(
+            0,
+            "- Son kullanıcının amacını yazım hatalarına takılmadan belirle. "
+            "Bilgi isteğinde doğrudan cevapla veya doğrulama için yetkili bir aracı çağır. "
+            "Mevcut belgeye dayanılması istendiyse önce ilgili kaynağı bul ve istenen alanları oku; "
+            "kaynak alıntılarını tek başına belge yerine teslim etme. Önceki taslağı düzenleme isteğinde hedef taslağı seç. "
+            "Yalnız 'belge hazırla' denmiş ve konu bağlamdan bilinmiyorsa ask_clarification ile tek kısa soru sor.",
+        )
+        if allow_independent_pdf:
+            rules_lines.insert(
+                1,
+                "- Özgün örnek belge açıkça isteniyorsa ilk adım olarak render_pdf ile üret; PDF sözcüğü şart değil. "
+                "Excel veya Word gibi açıkça istenen biçimi koru. Özgün örnekte önceki belgeleri kaynak alma. "
+                f"Bugünün tarihi gerekiyorsa sistem tarihi (Europe/Istanbul): {current_date}.",
+            )
         if attachments:
             rules_lines.append(
                 '- Kullanıcı bu mesaja dışarıdan dosya eklediyse öncelikle "EKLİ KULLANICI DOSYALARI" bölümündeki çıkarılmış içeriği incele ve kaynak olarak dosya adını an; tablo hesaplaması, veri dönüştürme veya ikili dosya analizi gerekirse `run_python` içinde verilen tam dosya yolunu okuyabilirsin.'
             )
-
-        if independent_pdf:
-            rules_lines = [
-                "- Bu istek özgün bir PDF teslimidir. Kullanıcının tarif ettiği içerik ve sayfa düzenini her seferinde yeniden tasarla. "
-                "Başlık, okunur yazı, boşluklar, sayfa kırılımı ve gerekiyorsa tablo/görsel dengesini kur. "
-                "Teklif isteniyorsa iş kapsamı, bedel, koşullar ve gereken imza alanını belgeye dahil et. "
-                "Fiyat kalemleri varsa tutarları ve toplamı kodla hesapla. "
-                "Eksik gerçek bilgileri uydurma; kurgusal örnek alanlarını örnek olarak işaretle. "
-                "Türkçe karakterleri destekleyen yazı tipi kullan. Etiket ile değeri ayrı, ölçülü sütunlara yerleştir; "
-                "metin sarıldığında blok yüksekliğini ölç ve bir sonraki satırı ona göre yerleştir. "
-                "PDF denetimi bir çakışma bildirirse belirtilen blokları düzeltmeden yeniden üretme. "
-                "Teslim metnini PDF içine koy; "
-                "sohbette dosyanın hazır olduğunu yalnız araç başarılı olduysa söyle.",
-                "Araç çağrısını geçerli JSON olarak yaz. Arşiv veya web araması yapma.",
-            ]
 
         tools_section = (
             "ARAÇLAR: Bu son sentez adımında yeni araç çağrısı devre dışıdır; yalnızca toplanan araç sonuçlarına dayanarak nihai Türkçe Markdown yanıtını yaz."
@@ -1878,15 +1949,10 @@ class GeneralAssistantService:
 
         extra = ""
         if nudge_python_pdf:
-            nudge_message = (
-                "Henüz PDF üretilmedi. HTML içeriğini render_pdf aracına gönder. "
-                if independent_pdf else
-                "Kullanıcı dosya (Excel/PDF/Word/CSV) istedi ancak henüz run_python ile dosya üretmedin. "
-            )
             extra = (
                 "\n\n[SİSTEM HATIRLATMASI]\n"
-                + nudge_message
-                + "Veri yeterliyse istenen dosyayı üret; eksikse kullanıcıya sor."
+                "Kullanıcı dosya (Excel/PDF/Word/CSV) istedi ancak henüz run_python ile dosya üretmedin. "
+                "Veri yeterliyse istenen dosyayı üret; eksikse kullanıcıya sor."
             )
         elif final_synthesis_only:
             extra = (
@@ -2720,20 +2786,26 @@ class GeneralAssistantService:
         return matches[0] if len(matches) == 1 else None
 
     @staticmethod
-    def _is_independent_pdf_request(question: str) -> bool:
+    def _pdf_uses_existing_source(question: str) -> bool:
         norm = normalize_turkish(question.lower())
-        source_request = re.sub(r"\barsiv(?:den\s+bagimsiz|\s+kullanmadan)\b", "", norm)
-        # Sample documents should start with their own content unless the user refers to a source.
+        norm = re.sub(r"\barsiv(?:den\s+bagimsiz|\s+kullanmadan)\b", "", norm)
+        return bool(re.search(
+            r"\b(?:arsivden|arsivdeki|arsivde|ekte\w*|ekli|yukledigim|gonderdigim|onceki|yukaridaki|"
+            r"dayanarak|esas\s+al\w*|baz\s+al\w*|ornek\s+al\w*|sablon(?:u|unu|undaki)|"
+            r"(?:bu|su|o|mevcut)\s+(?:belge|dosya|pdf|teklif)\w*)\b",
+            norm,
+        ))
+
+    @staticmethod
+    def _is_independent_pdf_request(question: str) -> bool:
+        """Keep legacy fallback from turning an explicitly standalone example into archive excerpts."""
+        norm = normalize_turkish(question.lower())
         return (
             GeneralAssistantService._infer_expected_output_type(question) == "pdf"
             and bool(re.search(r"\b(?:ornek|temsili|kurgusal|hayali|ozgun|sifirdan|sablonsuz|tasarla\w*)\b", norm))
             and bool(re.search(r"\b(?:hazirla|uret|olustur|tasarla|yap|yaz|ver)\w*\b", norm))
-            and not re.search(
-                r"\b(?:arsiv\w*|ekte\w*|ekli|mevcut|yukledigim|gonderdigim|onceki|yukaridaki|"
-                r"dayanarak|esas\s+al\w*|baz\s+al\w*|ornek\s+al\w*|sablon(?:u|unu|undaki)|"
-                r"once\s+(?:bana\s+)?sor|(?:bu|su|o)\s+(?:belge|dosya|pdf)\w*)\b",
-                source_request,
-            )
+            and not re.search(r"\bonce\s+(?:bana\s+)?sor\b", norm)
+            and not GeneralAssistantService._pdf_uses_existing_source(question)
         )
 
     def _run_tool(
@@ -4255,10 +4327,12 @@ class GeneralAssistantService:
         """Seçili modelin sohbeti ve araç seçimini yönettiği otonom asistan akışını yürütür."""
         run_started_t = time.perf_counter()
         timings = PhaseTimings()
-        independent_pdf = not (attachments or continuation_reads or resume_task_id) and self._is_independent_pdf_request(question)
-        if independent_pdf:
-            allow_archive_search = allow_web_search = allow_official_documents = False
-            allow_mail_search = allow_vault_search = False
+        can_start_independent_pdf = not (
+            attachments or continuation_reads or resume_task_id or self._pdf_uses_existing_source(question)
+        )
+        explicit_example_pdf = can_start_independent_pdf and self._is_independent_pdf_request(question)
+        independent_pdf = False
+        rejected_pdf_requests = 0
         _raw_mail_owner = mail_owner_user_id if mail_owner_user_id is not None else owner_user_id
         resolved_mail_owner_id = (str(_raw_mail_owner).strip() if _raw_mail_owner is not None else "") or None
         effective_allow_mail = bool(allow_mail_search and resolved_mail_owner_id)
@@ -4556,7 +4630,7 @@ class GeneralAssistantService:
         selected_doc_type = str(selected_doc_prefs["document_type"])
         norm_q = normalize_turkish((question or "").lower())
         explicit_ui_file_request = bool(export_pdf or save_to_desktop)
-        structured_expected_output: Optional[str] = "pdf" if explicit_ui_file_request or independent_pdf else None
+        structured_expected_output: Optional[str] = "pdf" if explicit_ui_file_request or explicit_example_pdf else None
         nudged_for_file = False
         emitted_sources = False
         last_step_was_tool = False
@@ -5055,6 +5129,7 @@ class GeneralAssistantService:
 
         turn_error: Optional[str] = None
         last_prompt_chars = 0
+        pdf_current_date = get_current_time_info(DEFAULT_TIMEZONE)["date_dd_mm_yyyy"] if can_start_independent_pdf else ""
         step = 0
         while step < max_steps:
             if _is_cancelled():
@@ -5087,23 +5162,37 @@ class GeneralAssistantService:
             if (final_archive_turn or review_coverage is not None) and synthesis_deadline is None:
                 synthesis_deadline = time.monotonic() + SYNTHESIS_SECONDS
             final_model_turn = bool(final_archive_turn or (step == max_steps and (last_step_was_tool or evidence_entries)))
-            prompt = self._build_agent_prompt(
-                question=question,
-                history=history,
-                allow_web_search=allow_web_search,
-                allow_archive_search=allow_archive_search,
-                nudge_python_pdf=nudge_now,
-                conversation_history=conversation_history,
-                prepared_context=prepared_context,
-                pending_disambiguation=pending_disambiguation,
-                final_synthesis_only=final_model_turn,
-                attachments=clean_attachments,
-                allow_official_documents=allow_official_documents,
-                wide_review=scope is not None and review_coverage is None,
-                independent_pdf=independent_pdf,
-                allow_mail_search=effective_allow_mail,
-                allow_vault_search=effective_allow_vault,
-            )
+            if independent_pdf:
+                prompt = self._build_independent_pdf_prompt(
+                    question,
+                    history,
+                    delivered_file=str(created_pdfs[-1]["file_name"]) if created_pdfs else "",
+                    final_turn=final_model_turn,
+                    current_date=pdf_current_date,
+                )
+            else:
+                prompt = self._build_agent_prompt(
+                    question=question,
+                    history=history,
+                    allow_web_search=allow_web_search,
+                    allow_archive_search=allow_archive_search,
+                    nudge_python_pdf=nudge_now,
+                    conversation_history=conversation_history,
+                    prepared_context=prepared_context,
+                    pending_disambiguation=pending_disambiguation,
+                    final_synthesis_only=final_model_turn,
+                    attachments=clean_attachments,
+                    allow_official_documents=allow_official_documents,
+                    wide_review=scope is not None and review_coverage is None,
+                    allow_mail_search=effective_allow_mail,
+                    allow_vault_search=effective_allow_vault,
+                    allow_independent_pdf=can_start_independent_pdf and not (
+                        sources or delegated_results or any(
+                            entry.get("source_type") != "clock" for entry in evidence_entries
+                        )
+                    ),
+                    current_date=pdf_current_date,
+                )
             last_prompt_chars = len(prompt)
 
             yield {
@@ -5329,7 +5418,7 @@ class GeneralAssistantService:
                 scope is not None and review_coverage is None and not delegated_results
                 and not planned_tools.intersection({
                     "review_archive_scope", "ask_clarification", "run_bulk_archive_research",
-                    "prepare_official_document", "research_person_profiles",
+                    "prepare_official_document", "research_person_profiles", "render_pdf",
                 })
             ):
                 parsed_calls.append(("review_archive_scope", {}))
@@ -5344,13 +5433,44 @@ class GeneralAssistantService:
                     norm_tool = tool_name.strip().lower()
                     if norm_tool in {"open_web_page", "read_web_page", "fetch_web_page", "browse_url"}:
                         norm_tool = "web_search"
-                    if independent_pdf and norm_tool == "render_pdf":
-                        html_source = args.get("html")
-                        if not isinstance(html_source, str) or not html_source.strip():
+                    if norm_tool == "render_pdf" and not independent_pdf:
+                        if (
+                            not can_start_independent_pdf or any(
+                                entry.get("source_type") != "clock" for entry in evidence_entries
+                            ) or sources or delegated_results
+                            or self._infer_expected_output_type(question) not in {None, "pdf"}
+                            or planned_tools - {"render_pdf", "get_current_time"}
+                        ):
                             history.append({
                                 "role": "ARAÇ SONUCU (render_pdf)",
-                                "content": "PDF için belge içeriğini html alanında metin olarak gönder.",
+                                "content": "Bu adım bağımsız PDF üretimine uygun değil. Kaynak, önceki belge veya farklı biçim için ilgili aracı seç.",
                             })
+                            continue
+                        independent_pdf = True
+                        structured_expected_output = "pdf"
+                        scope = None
+                    elif explicit_example_pdf and norm_tool in {"run_python", "prepare_official_document"} and not sources and not delegated_results:
+                        # Existing callers may still use Python or try the older general PDF workflow.
+                        independent_pdf = True
+                        structured_expected_output = "pdf"
+                        scope = None
+                    if independent_pdf and norm_tool == "render_pdf":
+                        html_source = args.get("html")
+                        try:
+                            if not isinstance(html_source, str) or not html_source.strip():
+                                raise ValueError("PDF için belge içeriğini html alanında metin olarak gönder.")
+                            html_source = apply_pdf_price_fields(
+                                html_source, args.get("price_lines"), args.get("tax_rate_percent"),
+                                number_locale=str(args.get("number_locale") or "tr"),
+                            )
+                        except ValueError as exc:
+                            history.append({"role": "ARAÇ SONUCU (render_pdf)", "content": str(exc)})
+                            rejected_pdf_requests += 1
+                            if rejected_pdf_requests + len(executed_scripts) >= _INDEPENDENT_PDF_MAX_ATTEMPTS:
+                                final_answer_text = "Doğrulanabilir içerik alınamadığı için PDF oluşturulamadı."
+                                stream_warnings.append(str(exc))
+                                should_break_loop = True
+                                break
                             continue
                         filename = sanitize_pdf_filename(str(args.get("title") or "Belge")) + ".pdf"
                         # Use the normal isolated execution, validation and publication path.
@@ -5774,6 +5894,10 @@ class GeneralAssistantService:
                                 "content": f"Durum: needs_clarification\n{prompt_txt}\n[KULLANICIYA NETLEŞTİRME SORUSU HAZIRLANDI]",
                             }
                         )
+                        if len(parsed_calls) == 1 and not evidence_entries and not created_outputs:
+                            final_answer_text = prompt_txt
+                            should_break_loop = True
+                            break
                         continue
 
                     # 5. Standart ve oturum araçları (`_run_tool`)
@@ -6193,7 +6317,7 @@ class GeneralAssistantService:
                     history.append({"role": f"ARAÇ SONUCU ({tool_name})", "content": result_text})
                     if (
                         independent_pdf and norm_tool == "run_python" and not created_pdfs
-                        and len(executed_scripts) >= _INDEPENDENT_PDF_MAX_ATTEMPTS
+                        and rejected_pdf_requests + len(executed_scripts) >= _INDEPENDENT_PDF_MAX_ATTEMPTS
                     ):
                         stream_warnings.append(
                             f"PDF, {_INDEPENDENT_PDF_MAX_ATTEMPTS} üretim denemesinde doğrulamadan geçemedi."
@@ -7663,7 +7787,7 @@ class GeneralAssistantService:
         )
         if (
             pdf_info is None
-            and not independent_pdf
+            and not (independent_pdf or explicit_example_pdf)
             and not is_cancelled
             and not had_failed_python
             and not model_failed
@@ -7733,7 +7857,7 @@ class GeneralAssistantService:
                 is_fallback = True
                 stream_error = True
                 pdf_info = None
-                if independent_pdf and self._claims_file_created(final_answer_text):
+                if (independent_pdf or explicit_example_pdf) and self._claims_file_created(final_answer_text):
                     final_answer_text = "Örnek belge için doğrulanmış bir PDF üretilemedi."
                 missing_pdf_warn = "Beklenen PDF dosyası üretilemedi veya yapısal doğrulamadan geçemedi."
                 if missing_pdf_warn not in warnings:

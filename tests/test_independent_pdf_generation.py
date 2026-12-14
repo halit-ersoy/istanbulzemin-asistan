@@ -108,10 +108,10 @@ def test_independent_pdf_reports_overlap_and_limits_repairs(tmp_path, can_repair
     service.python_executor.work_root = tmp_path / "runs"
 
     def reply(prompt, call):
-        if call > 1:
-            assert "metin çakışması" in prompt and "Tarih:" in prompt and "14.12.2026" in prompt
         if can_repair and call == 3:
             return "Örnek teklif PDF olarak hazır."
+        if call > 1:
+            assert "metin çakışması" in prompt and "Tarih:" in prompt and "14.12.2026" in prompt
         value_x = 150 if can_repair and call == 2 else 44 + call
         code = (
             "from pathlib import Path\n"
@@ -182,5 +182,110 @@ def test_pdf_html_tool_paginates_without_model_supplied_python(tmp_path, after_l
             assert all(page.rect.width > page.rect.height for page in doc)
             assert "İhale Teklifi" in doc[0].get_text()
             assert any("Son Bölüm" in page.get_text() for page in doc)
+    finally:
+        vm.close()
+
+
+def test_tender_prompt_calculates_price_fields_before_rendering(tmp_path):
+    _, vm, _ = _build_temp_app(tmp_path)
+    service = vm.query_vm.assistant_service
+    service.python_executor.work_root = tmp_path / "runs"
+
+    def reply(prompt, call):
+        if call == 1:
+            assert "PDF sözcüğü şart değil" in prompt
+            assert "Bna ornek bi ihale teklifi hazrla" in prompt
+            return json.dumps({
+                "tool": "render_pdf",
+                "args": {
+                    "title": "İhale Teklifi",
+                    "html": (
+                        "<h1>Örnek Teklif</h1><table><tr><td>{{quantity_1}}</td>"
+                        "<td>{{unit_price_1}}</td><td>{{line_total_1}}</td></tr></table>"
+                        "<p>Ara toplam {{subtotal}}</p><p>Vergi {{tax_total}}</p><p>Genel toplam {{total}}</p>"
+                    ),
+                    "price_lines": [{"quantity": "3", "unit_price": "1234.55"}],
+                    "tax_rate_percent": "20",
+                },
+            }, ensure_ascii=False)
+        assert "araç tarafından oluşturuldu ve doğrulandı" in prompt
+        assert "ilk yanıtta yalnızca bir render_pdf" not in prompt
+        return "Örnek ihale teklifi hazır."
+
+    vm.engine.provider = _ScriptedAssistantProvider(reply)
+    try:
+        payload = next(e["payload"] for e in service.stream_run(
+            "Bna ornek bi ihale teklifi hazrla",
+        ) if e["type"] == "done")
+        assert payload["status"] == "completed", payload["warnings"]
+        with pymupdf.open(payload["pdf_export"]["file_path"]) as doc:
+            text = doc[0].get_text()
+        assert "3.703,65" in text and "740,73" in text and "4.444,38" in text
+        assert "{{" not in text
+    finally:
+        vm.close()
+
+
+def test_pdf_price_fields_reject_missing_input_and_deliver_locale_formats():
+    from services.pdf_export_service import apply_pdf_price_fields
+
+    rows = [{"quantity": "2", "unit_price": "500.005"}]
+    html = "{{quantity_1}} / {{unit_price_1}} / {{line_total_1}} / {{total}}"
+    assert apply_pdf_price_fields(html, rows, number_locale="en") == "2 / 500.005 / 1,000.01 / 1,000.01"
+    with pytest.raises(ValueError, match="line_total_1"):
+        apply_pdf_price_fields(html.replace("{{line_total_1}}", "0.00"), rows)
+    with pytest.raises(ValueError, match="price_lines"):
+        apply_pdf_price_fields(html)
+
+
+@pytest.mark.parametrize(
+    ("question", "model_output", "expected_status", "answer"),
+    [
+        ("Ne işe yarıyorsun?", "Arşivde arama yapabilir ve belgeleri özetleyebilirim.", "completed", "belgeleri özetleyebilirim"),
+        (
+            "Bana belge hazırla",
+            json.dumps({"tool": "ask_clarification", "args": {"prompt": "Ne tür bir belge hazırlayayım?"}}),
+            "needs_clarification",
+            "Ne tür bir belge hazırlayayım?",
+        ),
+    ],
+)
+def test_first_model_turn_can_answer_or_ask_without_producing_file(tmp_path, question, model_output, expected_status, answer):
+    _, vm, _ = _build_temp_app(tmp_path)
+    provider = _ScriptedAssistantProvider(lambda *_: model_output)
+    vm.engine.provider = provider
+    try:
+        service = vm.query_vm.assistant_service
+        payload = next(e["payload"] for e in service.stream_run(question) if e["type"] == "done")
+        assert payload["status"] == expected_status, payload
+        assert answer in payload["answer_text"]
+        assert not payload["file_exports"]
+        assert len(provider.prompts) == 1
+    finally:
+        vm.close()
+
+
+def test_model_cannot_replace_an_explicit_archive_request_with_an_independent_pdf(tmp_path, monkeypatch):
+    _, vm, _ = _build_temp_app(tmp_path)
+    service = vm.query_vm.assistant_service
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An archive-based request was sent to the standalone renderer")
+
+    monkeypatch.setattr(service.python_executor, "execute", unexpected)
+
+    def reply(prompt, call):
+        if call == 1:
+            assert "Özgün bir PDF üretir" not in prompt
+            return json.dumps({"tool": "render_pdf", "args": {"html": "<h1>Kaynak kullanılmadı</h1>"}})
+        assert "bağımsız PDF üretimine uygun değil" in prompt
+        return "Talepte adı geçen arşiv belgesini belirtir misiniz?"
+
+    vm.engine.provider = _ScriptedAssistantProvider(reply)
+    try:
+        payload = next(e["payload"] for e in service.stream_run(
+            "Arşivdeki teklif mektubunu esas al; belge hazırla."
+        ) if e["type"] == "done")
+        assert not payload["file_exports"]
     finally:
         vm.close()

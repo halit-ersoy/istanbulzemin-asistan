@@ -18,6 +18,7 @@ import shutil
 import sys
 import uuid
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -420,6 +421,70 @@ def _draw_story_pages(
         finally:
             writer.end_page()
         pages += 1
+
+
+_PDF_PRICE_FIELD = re.compile(r"\{\{(quantity_\d+|unit_price_\d+|line_total_\d+|subtotal|tax_total|total)\}\}")
+
+
+def apply_pdf_price_fields(
+    html_source: str, price_lines: Any = None, tax_rate_percent: Any = None, *, number_locale: str = "tr",
+) -> str:
+    """Calculate display values while leaving the content and layout of the HTML intact."""
+    if price_lines is None and tax_rate_percent is None and not _PDF_PRICE_FIELD.search(html_source):
+        return html_source
+    if not isinstance(price_lines, list) or not 1 <= len(price_lines) <= 200:
+        raise ValueError("Fiyat alanları için price_lines dizisinde 1–200 geçerli kalem gönder.")
+
+    def number(raw: Any, field: str) -> Decimal:
+        value = str(raw).strip()
+        if not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,6})?", value):
+            raise ValueError(f"{field} alanında noktalı ondalık sayı kullan (ör. 1200.50).")
+        return Decimal(value)
+
+    cent = Decimal("0.01")
+
+    def format_number(value: Decimal, places: Optional[int] = None) -> str:
+        formatted = f"{value:,.{places}f}" if places is not None else f"{value:,f}"
+        return formatted.translate(str.maketrans(",.", ".,")) if number_locale != "en" else formatted
+
+    values: dict[str, str] = {}
+    subtotal = Decimal(0)
+    for idx, row in enumerate(price_lines, start=1):
+        if not isinstance(row, dict):
+            raise ValueError(f"Fiyat tablosunun {idx}. kalemi bir JSON nesnesi olmalı.")
+        quantity = number(row.get("quantity"), f"{idx}. kalemin miktar")
+        price = number(row.get("unit_price"), f"{idx}. kalemin birim fiyat")
+        total = (quantity * price).quantize(cent, rounding=ROUND_HALF_UP)
+        subtotal += total
+        values.update({
+            f"quantity_{idx}": format_number(quantity),
+            f"unit_price_{idx}": format_number(price, max(2, -price.as_tuple().exponent)),
+            f"line_total_{idx}": format_number(total, 2),
+        })
+
+    values["subtotal"] = format_number(subtotal, 2)
+    required = set(values)
+    if tax_rate_percent is not None:
+        rate = number(tax_rate_percent, "Vergi oranı")
+        if rate > 100:
+            raise ValueError("Vergi oranını yüzde olarak 0 ile 100 arasında gönder.")
+        tax = (subtotal * rate / 100).quantize(cent, rounding=ROUND_HALF_UP)
+        values["tax_total"] = format_number(tax, 2)
+        values["total"] = format_number(subtotal + tax, 2)
+        required.update(("tax_total", "total"))
+    else:
+        values["total"] = values["subtotal"]
+
+    used = set(_PDF_PRICE_FIELD.findall(html_source))
+    unknown = sorted(used - values.keys())
+    if unknown:
+        raise ValueError("HTML'deki hesap alanları fiyat verisiyle eşleşmiyor: " + ", ".join(unknown[:8]))
+    if tax_rate_percent is None and "total" in used:
+        required.remove("subtotal")
+    missing = sorted(required - used)
+    if missing:
+        raise ValueError("HTML'de eksik hesap alanları: " + ", ".join(missing[:8]))
+    return _PDF_PRICE_FIELD.sub(lambda match: values[match[1]], html_source)
 
 
 def render_pdf_html(html_source: str, output_path: Path | str, *, landscape: bool = False) -> None:
