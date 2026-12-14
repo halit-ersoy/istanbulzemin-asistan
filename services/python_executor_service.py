@@ -1003,6 +1003,7 @@ class PythonExecutorService:
         save_to_desktop: Optional[bool] = None,
         source_manifest: Optional[list[dict[str, Any]]] = None,
         cancel_event: Optional[threading.Event] = None,
+        validate_pdf_layout: bool = False,
     ) -> dict[str, Any]:
         """Verilen Python kodunu izole görev klasöründe çalıştırır, hata türüne göre kurtarır, çıktıları doğrular ve yayımlar."""
         clean_code = (code or "").strip()
@@ -1459,8 +1460,18 @@ class PythonExecutorService:
             val_res = validate_output_file(
                 staged_file,
                 spec=matched_spec,
-                expected_type=effective_expected_type,
+                expected_type="pdf" if validate_pdf_layout else effective_expected_type,
             )
+            if validate_pdf_layout and staged_file.suffix.lower() == ".pdf" and val_res["valid"]:
+                from services.pdf_export_service import inspect_pdf_visual_layout
+
+                try:
+                    layout = inspect_pdf_visual_layout(staged_file, require_page_numbers=False)
+                    layout_errors = layout["issues"]
+                except Exception as exc:
+                    layout_errors = [f"PDF sayfa düzeni denetlenemedi: {exc}"]
+                val_res["errors"].extend(layout_errors)
+                val_res["valid"] = not val_res["errors"]
             if excel_rep is not None and excel_rep.get("formula_errors"):
                 val_res["valid"] = False
                 err_txt = "; ".join(
