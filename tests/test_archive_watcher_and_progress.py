@@ -56,6 +56,71 @@ def _wait_until(predicate, timeout: float = 10.0, step: float = 0.05) -> bool:
     return bool(predicate())
 
 
+def test_ingestion_worker_prioritizes_latest_creation_or_modification(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    engine = EngineModel(security_policy=SecurityPolicy(allowed_roots=[archive]), db_path=tmp_path / "queue.db")
+    vm = MainViewModel(engine=engine)
+    watcher = vm.archive_ops_vm.watcher
+    catalog = engine.catalog
+
+    def enqueue(name, modified, created=-1, status="pending", run_id=None):
+        return catalog.enqueue_ingestion_item(
+            source_id="default", file_path=str(archive / name), status=status,
+            observed_mtime_ns=modified, observed_created_ns=created, run_id=run_id,
+        )
+
+    try:
+        old = enqueue("01-old.pdf", 100)
+        modified = enqueue("02-modified.pdf", 300, 110)
+        created = enqueue("03-created.pdf", 50, 350)
+        enqueue("04-still-copying.pdf", 600, status="waiting_stable")
+        retry = enqueue("05-retry.pdf", 500, status="retry_wait")
+        paused_run = catalog.create_archive_run(run_kind="initial_scan", status="paused")
+        paused = enqueue("06-paused.pdf", 700, run_id=paused_run["run_id"])
+        now = datetime.now(timezone.utc)
+        future = (now + timedelta(minutes=5)).isoformat()
+        catalog._conn.execute("UPDATE archive_ingestion_queue SET next_retry_at=? WHERE id=?", (future, retry["id"]))
+
+        assert created["observed_mtime_ns"] == 50
+        assert created["observed_created_ns"] == 350
+        assert watcher._next_ready_queue_item(catalog)["id"] == created["id"]
+        assert [row["id"] for row in catalog.list_ingestion_queue() if row["status"] == "pending"] == [
+            paused["id"], created["id"], modified["id"], old["id"],
+        ]
+
+        past = (now - timedelta(seconds=1)).isoformat()
+        catalog._conn.execute("UPDATE archive_ingestion_queue SET next_retry_at=? WHERE id=?", (past, retry["id"]))
+        assert watcher._next_ready_queue_item(catalog)["id"] == retry["id"]
+    finally:
+        vm.close()
+
+
+def test_ingestion_priority_migration_preserves_existing_pending_dates(tmp_path):
+    db_path = tmp_path / "legacy.db"
+    catalog = CatalogModel(db_path)
+    try:
+        row = catalog.enqueue_ingestion_item(
+            source_id="default", file_path=str(tmp_path / "already-queued.pdf"),
+            status="pending", observed_mtime_ns=4200,
+        )
+        catalog._conn.execute("DROP INDEX idx_ingest_queue_file_recency")
+        catalog._conn.execute("ALTER TABLE archive_ingestion_queue DROP COLUMN observed_created_ns")
+    finally:
+        catalog.close()
+
+    migrated = CatalogModel(db_path)
+    try:
+        pending, = migrated.list_ingestion_queue(statuses=["pending"])
+        assert pending["id"] == row["id"]
+        assert pending["observed_mtime_ns"] == 4200
+        assert pending["observed_created_ns"] == -1
+    finally:
+        migrated.close()
+
+
 def test_deney1_isolated_10_doc_scan_with_corrupted_and_unsupported_counters(tmp_path: Path):
     """Deney 1: İzole 10 belgeli ilk tarama (1 bozuk + 1 desteklenmeyen), API & arayüz sayaç mutabakatı."""
     archive = tmp_path / "arsiv_deney1"

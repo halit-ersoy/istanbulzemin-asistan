@@ -1166,6 +1166,7 @@ class CatalogModel:
                 stable_since TEXT,
                 observed_size INTEGER NOT NULL DEFAULT -1,
                 observed_mtime_ns INTEGER NOT NULL DEFAULT -1,
+                observed_created_ns INTEGER NOT NULL DEFAULT -1,
                 last_sha256 TEXT,
                 last_error TEXT,
                 run_id TEXT,
@@ -1398,6 +1399,17 @@ class CatalogModel:
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_email_draft_fb_acc ON email_draft_feedback(account_id, created_at DESC);
+        """)
+        ingest_queue_columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(archive_ingestion_queue)")
+        }
+        if "observed_created_ns" not in ingest_queue_columns:
+            self._conn.execute(
+                "ALTER TABLE archive_ingestion_queue ADD COLUMN observed_created_ns INTEGER NOT NULL DEFAULT -1"
+            )
+        self._conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_ingest_queue_file_recency
+            ON archive_ingestion_queue(status, MAX(observed_mtime_ns, observed_created_ns) DESC, id)
         """)
         vc_cols = {
             r[1]
@@ -9796,6 +9808,7 @@ class CatalogModel:
         stage: str = "stability_wait",
         observed_size: int = -1,
         observed_mtime_ns: int = -1,
+        observed_created_ns: int = -1,
         run_id: Optional[str] = None,
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc).isoformat()
@@ -9823,6 +9836,7 @@ class CatalogModel:
                         stage = ?,
                         observed_size = ?,
                         observed_mtime_ns = ?,
+                        observed_created_ns = ?,
                         stable_since = ?,
                         next_retry_at = NULL,
                         last_error = NULL,
@@ -9840,6 +9854,7 @@ class CatalogModel:
                         stage,
                         int(observed_size),
                         int(observed_mtime_ns),
+                        int(observed_created_ns),
                         now,
                         run_id,
                         enqueued_at,
@@ -9853,9 +9868,9 @@ class CatalogModel:
                     """
                     INSERT INTO archive_ingestion_queue (
                         source_id, file_path, file_name, event_type, reason, wait_reason,
-                        status, stage, observed_size, observed_mtime_ns, stable_since,
+                        status, stage, observed_size, observed_mtime_ns, observed_created_ns, stable_since,
                         run_id, first_seen_at, enqueued_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         source_id,
@@ -9868,6 +9883,7 @@ class CatalogModel:
                         stage,
                         int(observed_size),
                         int(observed_mtime_ns),
+                        int(observed_created_ns),
                         now,
                         run_id,
                         now,
@@ -9931,6 +9947,9 @@ class CatalogModel:
                     WHEN 'retry_wait' THEN 3
                     WHEN 'failed' THEN 4
                     ELSE 5 END,
+                    CASE WHEN status IN ('pending', 'retry_wait')
+                         THEN MAX(observed_mtime_ns, observed_created_ns) END DESC,
+                    CASE WHEN status IN ('pending', 'retry_wait') THEN id END,
                     updated_at DESC, id DESC
                 LIMIT ?
                 """,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import threading
 import time
@@ -225,6 +226,9 @@ def test_pause_mid_vectorization_preserves_state_allows_search_and_resumes_clean
         engine.scan_and_index([archive])
         second_doc.write_text(second_tmp.read_text(encoding="utf-8"), encoding="utf-8")
         third_doc.write_text(third_tmp.read_text(encoding="utf-8"), encoding="utf-8")
+        # The long file must have priority over the third file so it is the one paused mid-vectorization.
+        stamp = time.time_ns()
+        os.utime(second_doc, ns=(stamp, stamp + 1_000_000_000))
 
         scan_resp = client.post("/api/archive/scans", json={"directories": [str(archive)], "run_kind": "initial_scan"})
         assert scan_resp.status_code == 200

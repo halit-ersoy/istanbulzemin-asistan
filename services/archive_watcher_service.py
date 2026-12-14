@@ -24,7 +24,7 @@ import re
 import shutil
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 from services.clock_service import resolve_timezone
 
@@ -53,6 +53,22 @@ _TEMP_SUFFIXES = (
 _IGNORED_FILENAMES = {"thumbs.db", "desktop.ini", ".ds_store"}
 _WORD_HEX_TMP_RE = re.compile(r"^[0-9a-f]{8}\.tmp$", re.IGNORECASE)
 _BACKOFF_SECONDS = (2.0, 5.0, 15.0, 30.0, 60.0)
+
+
+class _FileObservation(NamedTuple):
+    size: int
+    modified_ns: int
+    created_ns: int
+
+
+def _observe_file(path: Path) -> _FileObservation:
+    stat = path.stat()
+    # Birth time is available on Windows and some other platforms. ctime is not portable as a creation date.
+    created_ns = getattr(stat, "st_birthtime_ns", -1)
+    return _FileObservation(stat.st_size, stat.st_mtime_ns, created_ns)
+
+
+_UNKNOWN_FILE = _FileObservation(-1, -1, -1)
 
 
 def is_ignored_archive_path(
@@ -527,7 +543,7 @@ class ArchiveWatcherService:
         self._native_watchers: dict[str, _WindowsReadDirWatcher] = {}
         self._scan_threads: dict[str, threading.Thread] = {}
         self._active_file_run_id: dict[str, str] = {}
-        self._poll_snapshots: dict[str, dict[str, tuple[int, int]]] = {}
+        self._poll_snapshots: dict[str, dict[str, _FileObservation]] = {}
         self._last_poll_at: dict[str, float] = {}
         self._last_reconcile_at: float = 0.0
         self._os_lock_handle: Any = None
@@ -758,7 +774,7 @@ class ArchiveWatcherService:
         protected: Optional[dict[str, Path]] = None,
         on_progress: Optional[Callable[[int, str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
-    ) -> tuple[dict[str, tuple[int, int]], list[dict[str, str]], bool]:
+    ) -> tuple[dict[str, _FileObservation], list[dict[str, str]], bool]:
         """Alt klasör listeleme (`onerror`) ve dosya `stat()` hatalarını kaydetmeye devam ederek güvenle yürür."""
         walk_errors: list[dict[str, str]] = []
         root_p = Path(root)
@@ -808,7 +824,7 @@ class ArchiveWatcherService:
                     return False
             return False
 
-        files_map: dict[str, tuple[int, int]] = {}
+        files_map: dict[str, _FileObservation] = {}
         try:
             for dp, dns, fns in os.walk(root_p, onerror=_on_walk_error):
                 if _cancelled():
@@ -845,8 +861,7 @@ class ArchiveWatcherService:
                         continue
                     try:
                         res_fp = str(fp.resolve())
-                        st = fp.stat()
-                        files_map[res_fp] = (int(st.st_size), int(st.st_mtime_ns))
+                        files_map[res_fp] = _observe_file(fp)
                         if on_progress is not None:
                             try:
                                 on_progress(len(files_map), res_fp)
@@ -1334,13 +1349,11 @@ class ArchiveWatcherService:
                 if not self.engine.security_policy.is_path_allowed(resolved_str):
                     continue
                 try:
-                    st = p.stat()
-                    obs_size = int(st.st_size)
-                    obs_mtime = int(st.st_mtime_ns)
+                    obs = _observe_file(p)
                 except OSError:
-                    obs_size, obs_mtime = -1, -1
+                    obs = _UNKNOWN_FILE
 
-                self._poll_snapshots.setdefault(source_id, {})[resolved_str] = (obs_size, obs_mtime)
+                self._poll_snapshots.setdefault(source_id, {})[resolved_str] = obs
                 ev_name = {1: "created", 3: "modified", 5: "renamed"}.get(action, "modified")
                 run_id = self._ensure_run_for_watcher_file(cat, source_id, resolved_str)
                 cat.enqueue_ingestion_item(
@@ -1351,8 +1364,9 @@ class ArchiveWatcherService:
                     wait_reason="Dosya yazım kararlılığı bekleniyor.",
                     status="waiting_stable",
                     stage="stability_wait",
-                    observed_size=obs_size,
-                    observed_mtime_ns=obs_mtime,
+                    observed_size=obs.size,
+                    observed_mtime_ns=obs.modified_ns,
+                    observed_created_ns=obs.created_ns,
                     run_id=run_id,
                 )
                 any_enqueued = True
@@ -1533,8 +1547,9 @@ class ArchiveWatcherService:
                     wait_reason="Dosya yazım kararlılığı bekleniyor.",
                     status="waiting_stable",
                     stage="stability_wait",
-                    observed_size=sig[0],
-                    observed_mtime_ns=sig[1],
+                    observed_size=sig.size,
+                    observed_mtime_ns=sig.modified_ns,
+                    observed_created_ns=sig.created_ns,
                     run_id=rid,
                 )
                 any_new = True
@@ -1641,9 +1656,7 @@ class ArchiveWatcherService:
                 continue
 
             try:
-                st = fpath.stat()
-                cur_size = int(st.st_size)
-                cur_mtime = int(st.st_mtime_ns)
+                cur_size, cur_mtime, cur_created = _observe_file(fpath)
             except OSError as exc:
                 cat._conn.execute(
                     "UPDATE archive_ingestion_queue SET wait_reason = ?, updated_at = ? WHERE id = ?",
@@ -1652,16 +1665,20 @@ class ArchiveWatcherService:
                 cat._conn.commit()
                 continue
 
-            if cur_size != int(row["observed_size"]) or cur_mtime != int(row["observed_mtime_ns"]):
+            if (
+                cur_size != int(row["observed_size"])
+                or cur_mtime != int(row["observed_mtime_ns"])
+                or (row["observed_created_ns"] >= 0 and cur_created != row["observed_created_ns"])
+            ):
                 cat._conn.execute(
                     """
                     UPDATE archive_ingestion_queue
-                    SET observed_size = ?, observed_mtime_ns = ?, stable_since = ?,
+                    SET observed_size = ?, observed_mtime_ns = ?, observed_created_ns = ?, stable_since = ?,
                         wait_reason = 'Dosya halen yazılıyor; kararlılık penceresi sıfırlandı.',
                         updated_at = ?
                     WHERE id = ? AND status = 'waiting_stable'
                     """,
-                    (cur_size, cur_mtime, now_iso, now_iso, qid),
+                    (cur_size, cur_mtime, cur_created, now_iso, now_iso, qid),
                 )
                 cat._conn.commit()
                 continue
@@ -1699,10 +1716,10 @@ class ArchiveWatcherService:
                 SET status = 'pending', stage = 'queued',
                     wait_reason = 'Kararlı ve okunabilir; tek ağır işçide sıra bekliyor.',
                     enqueued_at = COALESCE(enqueued_at, ?),
-                    updated_at = ?
+                    observed_created_ns = ?, updated_at = ?
                 WHERE id = ? AND status = 'waiting_stable'
                 """,
-                (now_iso, now_iso, qid),
+                (now_iso, cur_created, now_iso, qid),
             )
             cat._conn.commit()
             promoted += 1
@@ -1712,21 +1729,28 @@ class ArchiveWatcherService:
         if self._is_pause_requested() or self._pausing:
             return None
         now_iso = datetime.now(timezone.utc).isoformat()
-        row = cat._conn.execute(
-            """
-            SELECT q.* FROM archive_ingestion_queue q
-            LEFT JOIN archive_runs r ON r.run_id = q.run_id
-            WHERE (
-                q.status = 'pending'
-                OR (q.status = 'retry_wait' AND (q.next_retry_at IS NULL OR q.next_retry_at <= ?))
-            )
-              AND (r.status IS NULL OR r.status != 'paused')
-            ORDER BY CASE q.status WHEN 'pending' THEN 0 ELSE 1 END, q.id
-            LIMIT 1
-            """,
-            (now_iso,),
-        ).fetchone()
-        return dict(row) if row else None
+        # Compare the newest eligible item of each status without sorting the full queue.
+        candidates = []
+        for status in ("pending", "retry_wait"):
+            row = cat._conn.execute(
+                """
+                SELECT q.* FROM archive_ingestion_queue q
+                LEFT JOIN archive_runs r ON r.run_id = q.run_id
+                WHERE q.status = ?
+                  AND (? = 'pending' OR q.next_retry_at IS NULL OR q.next_retry_at <= ?)
+                  AND (r.status IS NULL OR r.status != 'paused')
+                ORDER BY MAX(q.observed_mtime_ns, q.observed_created_ns) DESC, q.id
+                LIMIT 1
+                """,
+                (status, status, now_iso),
+            ).fetchone()
+            if row:
+                candidates.append(dict(row))
+        return max(
+            candidates,
+            key=lambda row: (max(row["observed_mtime_ns"], row["observed_created_ns"]), -row["id"]),
+            default=None,
+        )
 
     def _build_worker_ingestion(self, cat: CatalogModel) -> IngestionService:
         vs = self.engine.vector_store
@@ -1829,10 +1853,9 @@ class ArchiveWatcherService:
 
         # Başlangıç stat kaydet (işlem sırasında değişim tespiti için)
         try:
-            st0 = Path(fpath).stat()
-            start_sig = (int(st0.st_size), int(st0.st_mtime_ns))
+            start_sig = _observe_file(Path(fpath))
         except OSError:
-            start_sig = (-1, -1)
+            start_sig = _UNKNOWN_FILE
 
         with self._state_lock:
             self._active_job_info = {
@@ -1969,23 +1992,22 @@ class ArchiveWatcherService:
             # Eşzamanlı dosya değişimi kontrolü
             cur_row = cat._conn.execute("SELECT status FROM archive_ingestion_queue WHERE id = ?", (qid,)).fetchone()
             try:
-                st1 = Path(fpath).stat()
-                end_sig = (int(st1.st_size), int(st1.st_mtime_ns))
+                end_sig = _observe_file(Path(fpath))
             except OSError:
                 end_sig = start_sig
 
             done_iso = datetime.now(timezone.utc).isoformat()
-            if (cur_row and cur_row["status"] == "waiting_stable") or (start_sig != (-1, -1) and end_sig != start_sig):
+            if (cur_row and cur_row["status"] == "waiting_stable") or (start_sig != _UNKNOWN_FILE and end_sig != start_sig):
                 cat._conn.execute(
                     """
                     UPDATE archive_ingestion_queue
                     SET status = 'waiting_stable', stage = 'stability_wait',
-                        observed_size = ?, observed_mtime_ns = ?, stable_since = ?,
+                        observed_size = ?, observed_mtime_ns = ?, observed_created_ns = ?, stable_since = ?,
                         wait_reason = 'İşlem sırasında dosya yeniden değişti; tekrar doğrulama bekliyor.',
                         updated_at = ?
                     WHERE id = ?
                     """,
-                    (end_sig[0], end_sig[1], done_iso, done_iso, qid),
+                    (*end_sig, done_iso, done_iso, qid),
                 )
                 cat._conn.commit()
                 if run_id:
@@ -2470,7 +2492,7 @@ class ArchiveWatcherService:
         def _discover() -> None:
             cat, should_close = self._new_catalog()
             protected = self._protected_paths()
-            discovered_paths: list[tuple[str, str, int, int]] = []
+            discovered_paths: list[tuple[str, str, _FileObservation]] = []
             all_walk_errors: list[dict[str, str]] = []
             offline_errors: list[dict[str, str]] = []
             seen: set[str] = set()
@@ -2533,11 +2555,11 @@ class ArchiveWatcherService:
                     else:
                         cat.update_archive_source_state(sid, status="online", last_error=None)
 
-                    for res_fp, (fsize, fmtime) in files_map.items():
+                    for res_fp, observation in files_map.items():
                         if res_fp in seen:
                             continue
                         seen.add(res_fp)
-                        discovered_paths.append((sid, res_fp, fsize, fmtime))
+                        discovered_paths.append((sid, res_fp, observation))
                         if len(discovered_paths) % 10 == 0:
                             cat.update_archive_run(run_id, discovered_files=len(discovered_paths))
                             self._bump_progress()
@@ -2590,8 +2612,10 @@ class ArchiveWatcherService:
                         current_stage="queuing",
                     )
                     self._bump_progress()
+                # The worker can start while discovery is still inserting the queue rows.
+                discovered_paths.sort(key=lambda row: max(row[2].modified_ns, row[2].created_ns), reverse=True)
                 last_q_emit = [time.monotonic()]
-                for idx, (sid, fpath, fsize, fmtime) in enumerate(discovered_paths, start=1):
+                for idx, (sid, fpath, observation) in enumerate(discovered_paths, start=1):
                     if self._is_cancelled():
                         break
                     cat.upsert_archive_run_file(
@@ -2609,8 +2633,9 @@ class ArchiveWatcherService:
                         wait_reason="Tarama kuyruğunda bekliyor.",
                         status="pending",
                         stage="queued",
-                        observed_size=fsize,
-                        observed_mtime_ns=fmtime,
+                        observed_size=observation.size,
+                        observed_mtime_ns=observation.modified_ns,
+                        observed_created_ns=observation.created_ns,
                         run_id=run_id,
                     )
                     now_m = time.monotonic()
@@ -2967,10 +2992,9 @@ class ArchiveWatcherService:
                         ).fetchone()
                         if existing_q is None:
                             try:
-                                st = Path(fpath).stat()
-                                fsize, fmtime = int(st.st_size), int(st.st_mtime_ns)
+                                observation = _observe_file(Path(fpath))
                             except OSError:
-                                fsize, fmtime = -1, -1
+                                observation = _UNKNOWN_FILE
                             cat.enqueue_ingestion_item(
                                 source_id=sid,
                                 file_path=fpath,
@@ -2979,8 +3003,9 @@ class ArchiveWatcherService:
                                 wait_reason="Kaldığı yerden devam etmek üzere kuyruğa alındı.",
                                 status="pending",
                                 stage="queued",
-                                observed_size=fsize,
-                                observed_mtime_ns=fmtime,
+                                observed_size=observation.size,
+                                observed_mtime_ns=observation.modified_ns,
+                                observed_created_ns=observation.created_ns,
                                 run_id=rid,
                             )
                         cat.upsert_archive_run_file(
@@ -3275,7 +3300,7 @@ class ArchiveWatcherService:
                 source_docs_norm = {os.path.normcase(k): v for k, v in source_docs.items()}
                 disk_files_norm = {os.path.normcase(k) for k in disk_files}
 
-                for fpath, (fsize, fmtime) in disk_files.items():
+                for fpath, (fsize, fmtime, fcreated) in disk_files.items():
                     if defer_reconcile():
                         return defer_report()
                     doc = source_docs.get(fpath) or source_docs_norm.get(os.path.normcase(fpath))
@@ -3327,6 +3352,7 @@ class ArchiveWatcherService:
                             stage="queued",
                             observed_size=fsize,
                             observed_mtime_ns=fmtime,
+                            observed_created_ns=fcreated,
                             run_id=run_id,
                         )
                         if run_id:
