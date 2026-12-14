@@ -635,6 +635,7 @@ class MailDraftUpdateRequest(BaseModel):
     cc_emails: Optional[list[str]] = None
     subject: Optional[str] = Field(default=None, max_length=400)
     body_text: Optional[str] = Field(default=None, max_length=24000)
+    include_signature: Optional[bool] = None
 
 
 class MailDraftApproveRequest(BaseModel):
@@ -643,6 +644,29 @@ class MailDraftApproveRequest(BaseModel):
     cc_emails: Optional[list[str]] = None
     subject: Optional[str] = Field(default=None, max_length=400)
     body_text: Optional[str] = Field(default=None, max_length=24000)
+    include_signature: Optional[bool] = None
+
+
+class MailDraftAttachArchiveRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    doc_id: int = Field(gt=0)
+    external_filename: Optional[str] = Field(default=None, max_length=180)
+    reason: str = Field(default="", max_length=300)
+
+
+class MailDraftGenerateFileRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    file_type: Literal["pdf", "docx", "xlsx"] = "pdf"
+    title: str = Field(default="", max_length=160)
+    filename: Optional[str] = Field(default=None, max_length=160)
+    content_markdown: str = Field(default="", max_length=80000)
+    headers: Optional[list[str]] = None
+    rows: Optional[list[list[Any]]] = None
+    reason: str = Field(default="", max_length=300)
+
+
+class MailMessageInspectRequest(BaseModel):
+    force: bool = True
 
 
 class MailSearchMemoryRequest(BaseModel):
@@ -3682,6 +3706,98 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    async def _parse_mail_upload_request(request: Request) -> tuple[str, Optional[str], bytes, str]:
+        ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        file_name = ""
+        mime_type: Optional[str] = (
+            request.query_params.get("mime_type")
+            or request.headers.get("x-mime-type")
+            or None
+        )
+        reason = ""
+        raw_bytes = b""
+        if ctype == "application/json":
+            try:
+                body = await request.json()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Geçersiz JSON yükleme gövdesi.") from exc
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=400, detail="Geçersiz JSON yükleme biçimi.")
+            file_name = str(body.get("file_name") or "").strip()
+            mime_type = str(body.get("mime_type") or mime_type or "").strip() or None
+            reason = str(body.get("reason") or "").strip()[:300]
+            if body.get("content_base64") is not None:
+                try:
+                    raw_bytes = base64.b64decode(str(body.get("content_base64") or ""), validate=True)
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail="Geçersiz base64 dosya içeriği.") from exc
+        else:
+            raw_name = (
+                request.query_params.get("file_name")
+                or request.headers.get("x-file-name")
+                or ""
+            )
+            file_name = unquote(raw_name).strip()
+            if not mime_type and ctype and ctype != "application/octet-stream":
+                mime_type = ctype
+            raw_bytes = await request.body()
+        if not file_name:
+            raise HTTPException(status_code=400, detail="Dosya adı (file_name) gereklidir.")
+        return file_name, mime_type, raw_bytes, reason
+
+    @app.post("/api/mail/accounts/{account_id}/signature-image")
+    async def upload_mail_account_signature_image(account_id: str, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        file_name, _, raw_bytes, _ = await _parse_mail_upload_request(request)
+        try:
+            return _get_mail_vm().save_signature_image(
+                account_id,
+                owner_id,
+                file_name=file_name,
+                raw_bytes=raw_bytes,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mail/accounts/{account_id}/signature-image")
+    def get_mail_account_signature_image(account_id: str, request: Request) -> FileResponse:
+        owner_id = _mail_owner_id(request)
+        try:
+            img_path, mime_type, fname = _get_mail_vm().get_signature_image_file(
+                account_id,
+                owner_id,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(
+            path=str(img_path),
+            media_type=mime_type,
+            filename=fname,
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+
+    @app.delete("/api/mail/accounts/{account_id}/signature-image")
+    def delete_mail_account_signature_image(account_id: str, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().delete_signature_image(
+                account_id,
+                owner_id,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/api/mail/messages")
     def list_mail_messages(
         request: Request,
@@ -3697,6 +3813,28 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             limit=limit,
             is_admin=_is_mail_admin(request),
         )
+
+    @app.post("/api/mail/messages/{message_id}/inspect")
+    def inspect_mail_message_resources(
+        message_id: int,
+        request: Request,
+        req: Optional[MailMessageInspectRequest] = Body(default=None),
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        body = req or MailMessageInspectRequest()
+        try:
+            return _get_mail_vm().inspect_message_resources(
+                int(message_id),
+                owner_id,
+                force=bool(body.force),
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/mail/messages/{message_id}/draft")
     def generate_mail_message_draft(
@@ -3737,6 +3875,19 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             is_admin=_is_mail_admin(request),
         )
 
+    @app.get("/api/mail/archive-search")
+    def search_mail_archive_candidates(
+        request: Request,
+        q: str = "",
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        owner_id = _mail_owner_id(request)
+        return _get_mail_vm().search_archive_documents_for_draft(
+            owner_id,
+            q,
+            limit=limit,
+        )
+
     @app.get("/api/mail/drafts")
     def list_mail_drafts(
         request: Request,
@@ -3764,6 +3915,200 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 cc_emails=req.cc_emails,
                 subject=req.subject,
                 body_text=req.body_text,
+                include_signature=req.include_signature,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mail/drafts/{draft_id}/eml")
+    def download_mail_draft_eml(draft_id: str, request: Request) -> Response:
+        owner_id = _mail_owner_id(request)
+        try:
+            eml_bytes, eml_name = _get_mail_vm().build_draft_eml(
+                draft_id,
+                owner_id,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        from urllib.parse import quote
+        ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", eml_name).strip("_") or "taslak.eml"
+        utf8_name = quote(eml_name)
+        return Response(
+            content=eml_bytes,
+            media_type="message/rfc822",
+            headers={
+                "Content-Disposition": f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}',
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+            },
+        )
+
+    @app.post("/api/mail/drafts/{draft_id}/open-client")
+    def open_mail_draft_in_default_client(draft_id: str, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            eml_bytes, eml_name = _get_mail_vm().build_draft_eml(
+                draft_id,
+                owner_id,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        eml_url = f"/api/mail/drafts/{draft_id}/eml"
+        client_host = request.client.host if request.client else ""
+        is_local_workstation = (
+            (request.url.hostname or "") in _LOOPBACK_HOSTS
+            and client_host in _LOOPBACK_HOSTS
+            and os.name == "nt"
+            and hasattr(os, "startfile")
+        )
+        if not is_local_workstation:
+            return {
+                "opened": False,
+                "mode": "download_fallback",
+                "filename": eml_name,
+                "eml_url": eml_url,
+            }
+
+        ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", eml_name).strip("_") or "taslak.eml"
+        tmp_dir = Path(tempfile.gettempdir()) / "istanbulzemin_mail_eml"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = tmp_dir / f"{secrets.token_hex(4)}_{ascii_name}"
+        tmp_path.write_bytes(eml_bytes)
+        try:
+            os.startfile(str(tmp_path))  # type: ignore[attr-defined]
+            return {
+                "opened": True,
+                "mode": "os_startfile",
+                "filename": eml_name,
+                "eml_url": eml_url,
+            }
+        except OSError:
+            return {
+                "opened": False,
+                "mode": "download_fallback",
+                "filename": eml_name,
+                "eml_url": eml_url,
+            }
+
+    @app.post("/api/mail/drafts/{draft_id}/attachments/upload")
+    async def upload_mail_draft_attachment(draft_id: str, request: Request) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        file_name, mime_type, raw_bytes, reason = await _parse_mail_upload_request(request)
+        try:
+            return _get_mail_vm().add_draft_upload_attachment(
+                draft_id,
+                owner_id,
+                file_name=file_name,
+                raw_bytes=raw_bytes,
+                mime_type=mime_type,
+                reason=reason,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mail/drafts/{draft_id}/attachments/archive")
+    def attach_archive_to_mail_draft(
+        draft_id: str,
+        req: MailDraftAttachArchiveRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().attach_archive_document_to_draft(
+                draft_id,
+                owner_id,
+                doc_id=req.doc_id,
+                external_filename=req.external_filename,
+                reason=req.reason,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mail/drafts/{draft_id}/attachments/generate")
+    def generate_file_for_mail_draft(
+        draft_id: str,
+        req: MailDraftGenerateFileRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().generate_draft_attachment(
+                draft_id,
+                owner_id,
+                file_type=req.file_type,
+                title=req.title,
+                filename=req.filename,
+                content_markdown=req.content_markdown,
+                headers=req.headers,
+                rows=req.rows,
+                reason=req.reason,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mail/drafts/{draft_id}/attachments/{attachment_id}")
+    def download_mail_draft_attachment(
+        draft_id: str,
+        attachment_id: str,
+        request: Request,
+    ) -> FileResponse:
+        owner_id = _mail_owner_id(request)
+        try:
+            att_path, mime_type, fname = _get_mail_vm().get_draft_attachment_file(
+                draft_id,
+                attachment_id,
+                owner_id,
+                is_admin=_is_mail_admin(request),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(
+            path=str(att_path),
+            media_type=mime_type,
+            filename=fname,
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+
+    @app.delete("/api/mail/drafts/{draft_id}/attachments/{attachment_id}")
+    def delete_mail_draft_attachment(
+        draft_id: str,
+        attachment_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        owner_id = _mail_owner_id(request)
+        try:
+            return _get_mail_vm().remove_draft_attachment(
+                draft_id,
+                attachment_id,
+                owner_id,
                 is_admin=_is_mail_admin(request),
             )
         except PermissionError as exc:
@@ -3789,6 +4134,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
                 cc_emails=body.cc_emails,
                 subject=body.subject,
                 body_text=body.body_text,
+                include_signature=body.include_signature,
                 is_admin=_is_mail_admin(request),
             )
         except PermissionError as exc:

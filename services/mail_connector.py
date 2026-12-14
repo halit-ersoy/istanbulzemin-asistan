@@ -53,11 +53,18 @@ class _HTMLTextExtractor(HTMLParser):
         super().__init__()
         self._skip_depth = 0
         self._parts: list[str] = []
+        self.links: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
         low = tag.lower()
         if low in {"script", "style", "head"}:
             self._skip_depth += 1
+        elif low == "a":
+            for k, v in attrs:
+                if str(k or "").lower() == "href" and v:
+                    href = str(v).strip()
+                    if href.lower().startswith(("http://", "https://")):
+                        self.links.append(href)
         elif low in {"br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4"}:
             self._parts.append("\n")
 
@@ -78,6 +85,33 @@ class _HTMLTextExtractor(HTMLParser):
         raw = re.sub(r"[ \t]+\n", "\n", raw)
         raw = re.sub(r"\n{3,}", "\n\n", raw)
         return raw.strip()
+
+
+def extract_urls_from_email_content(plain_text: str = "", raw_html: str = "", *, limit: int = 30) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_url: str) -> None:
+        clean = html.unescape(str(raw_url or "").strip()).rstrip(").,;]>'\"")
+        if not clean.lower().startswith(("http://", "https://")):
+            return
+        if clean not in seen and len(urls) < limit:
+            seen.add(clean)
+            urls.append(clean)
+
+    if raw_html:
+        parser = _HTMLTextExtractor()
+        try:
+            parser.feed(raw_html)
+            parser.close()
+            for href in parser.links:
+                _add(href)
+        except Exception:
+            pass
+    for src in (plain_text or "", raw_html or ""):
+        for match in re.findall(r"https?://[^\s<>\"'\]\)]+", src, flags=re.IGNORECASE):
+            _add(match)
+    return urls
 
 
 def html_to_plain_text(raw_html: str) -> str:
@@ -320,6 +354,9 @@ def parse_raw_email(
     }
     if gmail_thread_id:
         header_subset["gmail_thread_id"] = gmail_thread_id
+    extracted_urls = extract_urls_from_email_content(body_text, "\n".join(html_parts))
+    if extracted_urls:
+        header_subset["extracted_urls"] = extracted_urls
 
     is_noreply, noreply_reason = detect_noreply_signal(
         sender_email=sender_email,
@@ -520,6 +557,17 @@ def _extract_google_http_error(resp: httpx.Response) -> str:
     return txt[:220] if txt else ""
 
 
+def _split_mime_type(mime_type: str, default: tuple[str, str] = ("application", "octet-stream")) -> tuple[str, str]:
+    raw = str(mime_type or "").split(";", 1)[0].strip().lower()
+    if "/" in raw:
+        maintype, subtype = raw.split("/", 1)
+        maintype = re.sub(r"[^a-z0-9.+-]", "", maintype)
+        subtype = re.sub(r"[^a-z0-9.+-]", "", subtype)
+        if maintype and subtype:
+            return maintype, subtype
+    return default
+
+
 def build_reply_mime_message(
     *,
     sender_email: str,
@@ -530,16 +578,22 @@ def build_reply_mime_message(
     cc_emails: Sequence[str] = (),
     in_reply_to: str = "",
     references_header: str = "",
+    body_html: str = "",
+    inline_images: Sequence[dict[str, Any]] = (),
+    attachments: Sequence[dict[str, Any]] = (),
+    unsent: bool = False,
 ) -> EmailMessage:
     msg = EmailMessage()
     clean_sender = _sanitize_header_value(sender_email)
     clean_disp = _sanitize_header_value(sender_display_name)
-    msg["From"] = email.utils.formataddr((clean_disp, clean_sender)) if clean_disp else clean_sender
+    if clean_sender:
+        msg["From"] = email.utils.formataddr((clean_disp, clean_sender)) if clean_disp else clean_sender
     clean_to = [_sanitize_header_value(email.utils.parseaddr(str(addr))[1] or addr) for addr in to_emails if str(addr or "").strip()]
     clean_to = [addr for addr in clean_to if addr]
-    if not clean_to:
+    if not clean_to and not unsent:
         raise ValueError("En az bir alıcı e-posta adresi gereklidir.")
-    msg["To"] = ", ".join(clean_to)
+    if clean_to:
+        msg["To"] = ", ".join(clean_to)
     clean_cc = [_sanitize_header_value(email.utils.parseaddr(str(addr))[1] or addr) for addr in cc_emails if str(addr or "").strip()]
     clean_cc = [addr for addr in clean_cc if addr]
     if clean_cc:
@@ -548,6 +602,8 @@ def build_reply_mime_message(
     msg["Date"] = email.utils.format_datetime(datetime.now(timezone.utc))
     domain = clean_sender.split("@", 1)[1] if "@" in clean_sender else "istanbulzemin.local"
     msg["Message-ID"] = email.utils.make_msgid(domain=domain)
+    if unsent:
+        msg["X-Unsent"] = "1"
     clean_irt = _sanitize_header_value(in_reply_to)
     clean_refs = _sanitize_header_value(references_header)
     if clean_irt:
@@ -557,7 +613,65 @@ def build_reply_mime_message(
             msg["References"] = refs
     elif clean_refs:
         msg["References"] = clean_refs
+
     msg.set_content(body_text or "")
+
+    eff_html = str(body_html or "").strip()
+    valid_inlines = [
+        img for img in (inline_images or ())
+        if isinstance(img, dict) and img.get("content")
+    ]
+    if eff_html:
+        msg.add_alternative(eff_html, subtype="html")
+        if valid_inlines:
+            payloads = msg.get_payload()
+            html_part = payloads[-1] if isinstance(payloads, list) and payloads else None
+            if html_part is not None and hasattr(html_part, "add_related"):
+                for idx, img in enumerate(valid_inlines):
+                    img_bytes = img["content"]
+                    if isinstance(img_bytes, (bytearray, memoryview)):
+                        img_bytes = bytes(img_bytes)
+                    if not isinstance(img_bytes, bytes) or not img_bytes:
+                        continue
+                    cid_raw = str(img.get("cid") or f"inline-{idx}").strip("<> ")
+                    maintype, subtype = _split_mime_type(
+                        str(img.get("mime_type") or "image/png"),
+                        default=("image", "png"),
+                    )
+                    fname = _sanitize_header_value(str(img.get("filename") or f"image_{idx}.{subtype}")) or f"image_{idx}.png"
+                    html_part.add_related(
+                        img_bytes,
+                        maintype=maintype,
+                        subtype=subtype,
+                        cid=f"<{cid_raw}>",
+                        filename=fname,
+                        disposition="inline",
+                    )
+
+    for idx, att in enumerate(attachments or ()):
+        if not isinstance(att, dict):
+            continue
+        raw_bytes = att.get("content")
+        if raw_bytes is None and att.get("path"):
+            from pathlib import Path
+            p = Path(str(att["path"]))
+            if p.is_file():
+                raw_bytes = p.read_bytes()
+        if isinstance(raw_bytes, (bytearray, memoryview)):
+            raw_bytes = bytes(raw_bytes)
+        if not isinstance(raw_bytes, bytes) or not raw_bytes:
+            continue
+        maintype, subtype = _split_mime_type(
+            str(att.get("mime_type") or att.get("content_type") or "application/octet-stream")
+        )
+        fname = _sanitize_header_value(str(att.get("filename") or f"ek_{idx + 1}.bin")) or f"ek_{idx + 1}.bin"
+        msg.add_attachment(
+            raw_bytes,
+            maintype=maintype,
+            subtype=subtype,
+            filename=fname,
+        )
+
     return msg
 
 
@@ -943,6 +1057,9 @@ class MailConnector:
         in_reply_to: str = "",
         references_header: str = "",
         gmail_thread_id: str = "",
+        body_html: str = "",
+        inline_images: Sequence[dict[str, Any]] = (),
+        attachments: Sequence[dict[str, Any]] = (),
     ) -> dict[str, Any]:
         ptype = str(provider_type or "imap_smtp").strip().lower()
         cfg, creds = resolve_effective_settings(ptype, email_address, config, credentials)
@@ -956,6 +1073,9 @@ class MailConnector:
             body_text=body_text,
             in_reply_to=in_reply_to,
             references_header=references_header,
+            body_html=body_html,
+            inline_images=inline_images,
+            attachments=attachments,
         )
         msg_id_hdr = str(mime_msg.get("Message-ID") or "")
 

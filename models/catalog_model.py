@@ -1260,6 +1260,8 @@ class CatalogModel:
                 body_text TEXT NOT NULL DEFAULT '',
                 snippet TEXT NOT NULL DEFAULT '',
                 attachments_json TEXT NOT NULL DEFAULT '[]',
+                attachment_insights_json TEXT NOT NULL DEFAULT '[]',
+                link_insights_json TEXT NOT NULL DEFAULT '[]',
                 headers_json TEXT NOT NULL DEFAULT '{}',
                 sent_at TEXT NOT NULL DEFAULT '',
                 sent_at_ts REAL NOT NULL DEFAULT 0.0,
@@ -1294,6 +1296,8 @@ class CatalogModel:
                 confidence REAL NOT NULL DEFAULT 0.0,
                 urgency TEXT NOT NULL DEFAULT 'normal',
                 sources_json TEXT NOT NULL DEFAULT '[]',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                include_signature INTEGER NOT NULL DEFAULT 1,
                 model_used TEXT NOT NULL DEFAULT '',
                 provider_used TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending_approval',
@@ -1343,6 +1347,9 @@ class CatalogModel:
                 greeting_style TEXT NOT NULL DEFAULT '',
                 closing_style TEXT NOT NULL DEFAULT '',
                 signature_block TEXT NOT NULL DEFAULT '',
+                signature_image_path TEXT NOT NULL DEFAULT '',
+                signature_image_mime TEXT NOT NULL DEFAULT '',
+                signature_image_name TEXT NOT NULL DEFAULT '',
                 formality_level TEXT NOT NULL DEFAULT 'yarı-resmi',
                 length_preference TEXT NOT NULL DEFAULT 'orta',
                 tone_notes TEXT NOT NULL DEFAULT '',
@@ -1410,8 +1417,13 @@ class CatalogModel:
             r[1]
             for r in self._conn.execute("PRAGMA table_info(email_messages)").fetchall()
         }
-        if "tender_scanned" not in mail_msg_cols:
-            self._conn.execute("ALTER TABLE email_messages ADD COLUMN tender_scanned INTEGER NOT NULL DEFAULT 0")
+        for col_name, col_def in (
+            ("tender_scanned", "INTEGER NOT NULL DEFAULT 0"),
+            ("attachment_insights_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("link_insights_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if col_name not in mail_msg_cols:
+                self._conn.execute(f"ALTER TABLE email_messages ADD COLUMN {col_name} {col_def}")
         mail_draft_cols = {
             r[1]
             for r in self._conn.execute("PRAGMA table_info(email_drafts)").fetchall()
@@ -1419,6 +1431,8 @@ class CatalogModel:
         for col_name, col_def in (
             ("initial_subject", "TEXT NOT NULL DEFAULT ''"),
             ("initial_body_text", "TEXT NOT NULL DEFAULT ''"),
+            ("attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("include_signature", "INTEGER NOT NULL DEFAULT 1"),
         ):
             if col_name not in mail_draft_cols:
                 self._conn.execute(f"ALTER TABLE email_drafts ADD COLUMN {col_name} {col_def}")
@@ -1426,8 +1440,14 @@ class CatalogModel:
             r[1]
             for r in self._conn.execute("PRAGMA table_info(email_account_profiles)").fetchall()
         }
-        if "learned_rules_json" not in mail_prof_cols:
-            self._conn.execute("ALTER TABLE email_account_profiles ADD COLUMN learned_rules_json TEXT NOT NULL DEFAULT '[]'")
+        for col_name, col_def in (
+            ("learned_rules_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("signature_image_path", "TEXT NOT NULL DEFAULT ''"),
+            ("signature_image_mime", "TEXT NOT NULL DEFAULT ''"),
+            ("signature_image_name", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in mail_prof_cols:
+                self._conn.execute(f"ALTER TABLE email_account_profiles ADD COLUMN {col_name} {col_def}")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_accounts_shared ON email_accounts(is_shared, enabled)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_msgs_message_id ON email_messages(message_id_header)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_msgs_tender_scan ON email_messages(account_id, folder_role, tender_scanned, sent_at_ts DESC)")

@@ -300,6 +300,7 @@ class MailViewModel:
         cc_emails: Optional[Sequence[str]] = None,
         subject: Optional[str] = None,
         body_text: Optional[str] = None,
+        include_signature: Optional[bool] = None,
         is_admin: bool = False,
     ) -> dict[str, Any]:
         return self.service.update_draft(
@@ -309,6 +310,7 @@ class MailViewModel:
             cc_emails=cc_emails,
             subject=subject,
             body_text=body_text,
+            include_signature=include_signature,
             is_admin=is_admin,
         )
 
@@ -321,6 +323,7 @@ class MailViewModel:
         cc_emails: Optional[Sequence[str]] = None,
         subject: Optional[str] = None,
         body_text: Optional[str] = None,
+        include_signature: Optional[bool] = None,
         is_admin: bool = False,
     ) -> dict[str, Any]:
         with self._op_lock:
@@ -331,6 +334,7 @@ class MailViewModel:
                 cc_emails=cc_emails,
                 subject=subject,
                 body_text=body_text,
+                include_signature=include_signature,
                 is_admin=is_admin,
             )
 
@@ -521,6 +525,187 @@ class MailViewModel:
             account_id,
             owner_user_id,
             limit=limit,
+            is_admin=is_admin,
+        )
+
+    def save_signature_image(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        file_name: str,
+        raw_bytes: bytes,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.save_account_signature_image(
+            account_id,
+            owner_user_id,
+            file_name=file_name,
+            raw_bytes=raw_bytes,
+            is_admin=is_admin,
+        )
+
+    def get_signature_image_file(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        is_admin: bool = False,
+    ):
+        return self.service.get_account_signature_image_file(
+            account_id,
+            owner_user_id,
+            is_admin=is_admin,
+        )
+
+    def delete_signature_image(
+        self,
+        account_id: str,
+        owner_user_id: str,
+        *,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.delete_account_signature_image(
+            account_id,
+            owner_user_id,
+            is_admin=is_admin,
+        )
+
+    def inspect_message_resources(
+        self,
+        message_id: int,
+        owner_user_id: str,
+        *,
+        force: bool = True,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.inspect_message_resources(
+            message_id,
+            owner_user_id,
+            force=force,
+            is_admin=is_admin,
+        )
+
+    def search_archive_documents_for_draft(
+        self,
+        owner_user_id: str,
+        query: str = "",
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        return self.service.search_archive_documents_for_draft(
+            owner_user_id,
+            query=query,
+            limit=limit,
+        )
+
+    def add_draft_upload_attachment(
+        self,
+        draft_id: str,
+        owner_user_id: str,
+        *,
+        file_name: str,
+        raw_bytes: bytes,
+        mime_type: Optional[str] = None,
+        reason: str = "",
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.add_draft_upload_attachment(
+            draft_id,
+            owner_user_id,
+            file_name=file_name,
+            raw_bytes=raw_bytes,
+            mime_type=mime_type,
+            reason=reason,
+            is_admin=is_admin,
+        )
+
+    def attach_archive_document_to_draft(
+        self,
+        draft_id: str,
+        owner_user_id: str,
+        *,
+        doc_id: int,
+        external_filename: Optional[str] = None,
+        reason: str = "",
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.attach_archive_document_to_draft(
+            draft_id,
+            owner_user_id,
+            doc_id=doc_id,
+            external_filename=external_filename,
+            reason=reason,
+            is_admin=is_admin,
+        )
+
+    def generate_draft_attachment(
+        self,
+        draft_id: str,
+        owner_user_id: str,
+        *,
+        file_type: str = "pdf",
+        title: str = "",
+        filename: Optional[str] = None,
+        content_markdown: str = "",
+        headers: Optional[Sequence[str]] = None,
+        rows: Optional[Sequence[Sequence[Any]]] = None,
+        reason: str = "",
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.generate_draft_attachment(
+            draft_id,
+            owner_user_id,
+            file_type=file_type,
+            title=title,
+            filename=filename,
+            content_markdown=content_markdown,
+            headers=headers,
+            rows=rows,
+            reason=reason,
+            is_admin=is_admin,
+        )
+
+    def remove_draft_attachment(
+        self,
+        draft_id: str,
+        attachment_id: str,
+        owner_user_id: str,
+        *,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.remove_draft_attachment(
+            draft_id,
+            attachment_id,
+            owner_user_id,
+            is_admin=is_admin,
+        )
+
+    def get_draft_attachment_file(
+        self,
+        draft_id: str,
+        attachment_id: str,
+        owner_user_id: str,
+        *,
+        is_admin: bool = False,
+    ):
+        return self.service.get_draft_attachment_file(
+            draft_id,
+            attachment_id,
+            owner_user_id,
+            is_admin=is_admin,
+        )
+
+    def build_draft_eml(
+        self,
+        draft_id: str,
+        owner_user_id: str,
+        *,
+        is_admin: bool = False,
+    ) -> tuple[bytes, str]:
+        return self.service.build_draft_eml(
+            draft_id,
+            owner_user_id,
             is_admin=is_admin,
         )
 

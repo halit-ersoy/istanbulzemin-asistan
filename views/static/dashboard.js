@@ -6806,6 +6806,7 @@ const mailState = {
  defaultDraftModel: '',
  activeOAuthFlow: null,
  autoRefreshTimer: null,
+ sigVersions: {},
  busy: false
 };
 
@@ -7265,6 +7266,158 @@ function goToMailTab(tab) {
  $('mail-tab-' + tab + '-btn')?.focus();
 }
 
+function readFileAsBase64(file) {
+ return new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => {
+   const res = String(reader.result || '');
+   const idx = res.indexOf(',');
+   resolve(idx >= 0 ? res.slice(idx + 1) : res);
+  };
+  reader.onerror = () => reject(new Error('Dosya okunamadı.'));
+  reader.readAsDataURL(file);
+ });
+}
+
+const mailAttachmentSourceLabels = {
+ archive: 'Arşiv',
+ ai_generated: 'Yapay Zeka Üretti',
+ user_generated: 'Üretilen Dosya',
+ upload: 'Kullanıcı Ekledi'
+};
+
+function mailResourceStatusMeta(status) {
+ const st = String(status || '').toLowerCase();
+ if (st === 'ok') return { text: 'İncelendi', cls: 'is-sent' };
+ if (st === 'requires_auth') return { text: 'Yetki / Paylaşım Gerekli', cls: 'is-danger' };
+ if (st === 'requires_review') return { text: 'Gizli / Onay Gerekli', cls: 'is-pending' };
+ if (st === 'skipped') return { text: 'Atlandı', cls: '' };
+ if (st === 'error') return { text: 'Okunamadı', cls: 'is-danger' };
+ return { text: st || 'Bekliyor', cls: '' };
+}
+
+function buildMailResourceInsightsNode(item, { onInspect = null } = {}) {
+ const rawAtts = Array.isArray(item?.attachments) ? item.attachments : [];
+ const attInsights = Array.isArray(item?.attachment_insights) ? item.attachment_insights : [];
+ const linkInsights = Array.isArray(item?.link_insights) ? item.link_insights : [];
+ const detectedLinks = Array.isArray(item?.detected_links) ? item.detected_links : [];
+ if (!rawAtts.length && !attInsights.length && !linkInsights.length && !detectedLinks.length && !onInspect) {
+  return null;
+ }
+
+ const box = document.createElement('div');
+ box.className = 'mail-resources-box';
+
+ const hdr = document.createElement('div');
+ hdr.className = 'mail-resources-head';
+ const title = document.createElement('span');
+ title.className = 'mail-tender-col-label';
+ title.textContent = 'Gelen Ekler ve Bağlantılar';
+ hdr.append(title);
+
+ if (onInspect && item?.id) {
+  const inspectBtn = document.createElement('button');
+  inspectBtn.type = 'button';
+  inspectBtn.className = 'button secondary small-cta mail-inspect-btn';
+  inspectBtn.textContent = (attInsights.length || linkInsights.length) ? 'Ek ve Bağlantıları Yeniden İncele' : 'Ek ve Bağlantıları İncele';
+  inspectBtn.addEventListener('click', () => onInspect(inspectBtn));
+  hdr.append(inspectBtn);
+ }
+ box.append(hdr);
+
+ if (attInsights.length || rawAtts.length) {
+  const list = document.createElement('div');
+  list.className = 'mail-resources-list';
+  const rows = attInsights.length
+   ? attInsights
+   : rawAtts.map(a => ({
+      filename: a.filename || 'ek',
+      size_bytes: a.size_bytes || a.size || 0,
+      status: a.truncated ? 'skipped' : 'pending'
+     }));
+  rows.forEach(a => {
+   const row = document.createElement('div');
+   row.className = 'mail-resource-item';
+   const top = document.createElement('div');
+   top.className = 'mail-resource-top';
+   const nm = document.createElement('strong');
+   nm.textContent = a.filename || 'ek';
+   const metaRow = document.createElement('div');
+   metaRow.className = 'mail-badges-row';
+   if (a.size_bytes) metaRow.append(makeMailBadge(formatFileSizeTr(a.size_bytes)));
+   if (a.status && a.status !== 'pending') {
+    const st = mailResourceStatusMeta(a.status);
+    metaRow.append(makeMailBadge(st.text, st.cls));
+   }
+   top.append(nm, metaRow);
+   row.append(top);
+   if (a.summary || a.excerpt || a.error) {
+    const sum = document.createElement('p');
+    sum.className = 'mail-resource-summary';
+    sum.textContent = a.summary || a.error || a.excerpt || '';
+    row.append(sum);
+   }
+   list.append(row);
+  });
+  box.append(list);
+ }
+
+ const mergedLinks = linkInsights.length
+  ? linkInsights
+  : detectedLinks.map(u => ({ url: u, provider_label: 'Bağlantı', status: 'pending' }));
+ if (mergedLinks.length) {
+  const list = document.createElement('div');
+  list.className = 'mail-resources-list';
+  mergedLinks.forEach(lk => {
+   const url = String(lk.url || '').trim();
+   if (!url) return;
+   const row = document.createElement('div');
+   row.className = 'mail-resource-item';
+   const top = document.createElement('div');
+   top.className = 'mail-resource-top';
+   if (/^https?:\/\//i.test(url)) {
+    const a = document.createElement('a');
+    a.className = 'mail-resource-link';
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = lk.title || url;
+    top.append(a);
+   } else {
+    const sp = document.createElement('span');
+    sp.textContent = lk.title || url;
+    top.append(sp);
+   }
+   const metaRow = document.createElement('div');
+   metaRow.className = 'mail-badges-row';
+   if (lk.provider_label || lk.provider) metaRow.append(makeMailBadge(lk.provider_label || lk.provider, 'is-auto'));
+   if (lk.status && lk.status !== 'pending') {
+    const st = mailResourceStatusMeta(lk.status);
+    metaRow.append(makeMailBadge(st.text, st.cls));
+   }
+   top.append(metaRow);
+   row.append(top);
+   if (lk.summary || lk.error || lk.excerpt) {
+    const sum = document.createElement('p');
+    sum.className = 'mail-resource-summary';
+    sum.textContent = lk.summary || lk.error || lk.excerpt || '';
+    row.append(sum);
+   }
+   list.append(row);
+  });
+  box.append(list);
+ }
+
+ if (!rawAtts.length && !attInsights.length && !mergedLinks.length) {
+  const emptyNote = document.createElement('p');
+  emptyNote.className = 'mail-style-empty-note';
+  emptyNote.textContent = 'Bu iletide dosya eki veya harici bağlantı bulunmuyor.';
+  box.append(emptyNote);
+ }
+
+ return box;
+}
+
 function renderMailDrafts(drafts) {
  const host = $('mail-drafts-list');
  if (!host) return;
@@ -7305,11 +7458,17 @@ function renderMailDrafts(drafts) {
   subMeta.textContent = [accLbl, `Alıcı: ${d.recipient_email}`, mdlLbl, timeLbl].filter(Boolean).join(' · ');
   titleGroup.append(titleRow, subMeta);
 
+  const draftAtts = Array.isArray(d.attachments) ? d.attachments : [];
+  const hasReviewAtt = draftAtts.some(a => Boolean(a.requires_review) || a.confidentiality === 'CONFIDENTIAL');
+
   const badges = document.createElement('div');
   badges.className = 'mail-badges-row';
   const stClass = d.status === 'pending_approval' ? 'is-pending' : (d.status === 'auto_sent' ? 'is-auto' : (d.status === 'failed' ? 'is-danger' : 'is-sent'));
   const statusBadge = makeMailBadge(mailDraftStatusLabels[d.status] || d.status, stClass);
   badges.append(statusBadge);
+  if (draftAtts.length) {
+   badges.append(makeMailBadge(`${number(draftAtts.length)} ek`, hasReviewAtt ? 'is-danger' : 'is-auto'));
+  }
   if (d.account_is_shared) badges.append(makeMailBadge('Ortak Hesap', 'is-auto'));
   if (d.urgency === 'high') badges.append(makeMailBadge(mailUrgencyLabels.high, 'is-pending'));
   const preview = document.createElement('span');
@@ -7343,6 +7502,11 @@ function renderMailDrafts(drafts) {
    origBody.textContent = d.source_message.body_text || d.source_message.snippet || '';
    origBox.append(origMeta, origBody);
    context.append(origBox);
+  }
+
+  if (d.source_message) {
+   const srcResources = buildMailResourceInsightsNode(d.source_message);
+   if (srcResources) context.append(srcResources);
   }
 
   if (d.reasoning) {
@@ -7467,6 +7631,345 @@ function renderMailDrafts(drafts) {
    cardFeedback.setAttribute('role', 'status');
    cardFeedback.setAttribute('aria-live', 'polite');
    cardFeedback.hidden = true;
+
+   // Eklenecek Dosyalar (Taslak Ekleri)
+   const attBox = document.createElement('div');
+   attBox.className = 'mail-draft-attachments-box';
+
+   const attHdr = document.createElement('div');
+   attHdr.className = 'mail-draft-att-head';
+   const attTitle = document.createElement('span');
+   attTitle.className = 'mail-tender-col-label';
+   attTitle.textContent = `Eklenecek Dosyalar (${number(draftAtts.length)})`;
+   attHdr.append(attTitle);
+   if (hasReviewAtt) {
+    attHdr.append(makeMailBadge('Gizli belge içeriyor — göndermeden önce kontrol edin', 'is-danger'));
+   }
+   attBox.append(attHdr);
+
+   if (draftAtts.length) {
+    const attList = document.createElement('div');
+    attList.className = 'mail-draft-att-list';
+    draftAtts.forEach(att => {
+     const item = document.createElement('div');
+     item.className = 'mail-draft-att-item' + ((att.requires_review || att.confidentiality === 'CONFIDENTIAL') ? ' is-review' : '');
+
+     const left = document.createElement('div');
+     left.className = 'mail-draft-att-info';
+     const topLine = document.createElement('div');
+     topLine.className = 'mail-badges-row';
+     const extB = makeMailBadge(formatFileExtBadge(att.filename), 'is-auto');
+     const fnStrong = document.createElement('strong');
+     fnStrong.textContent = att.filename || 'dosya';
+     topLine.append(extB, fnStrong);
+     if (att.size_bytes) topLine.append(makeMailBadge(formatFileSizeTr(att.size_bytes)));
+     if (att.source) topLine.append(makeMailBadge(mailAttachmentSourceLabels[att.source] || att.source));
+     if (att.requires_review || att.confidentiality === 'CONFIDENTIAL') {
+      topLine.append(makeMailBadge('Gizli / Onay Gerekli', 'is-danger'));
+     }
+     left.append(topLine);
+     if (att.reason) {
+      const rsn = document.createElement('p');
+      rsn.className = 'mail-style-empty-note';
+      rsn.textContent = att.reason;
+      left.append(rsn);
+     }
+
+     const right = document.createElement('div');
+     right.className = 'mail-draft-att-actions';
+     if (att.download_url) {
+      const dlLink = document.createElement('a');
+      dlLink.className = 'button secondary small-cta';
+      dlLink.href = att.download_url;
+      dlLink.target = '_blank';
+      dlLink.rel = 'noopener';
+      dlLink.textContent = 'İndir';
+      right.append(dlLink);
+     }
+     const rmAttBtn = document.createElement('button');
+     rmAttBtn.type = 'button';
+     rmAttBtn.className = 'button secondary danger-ghost small-cta';
+     rmAttBtn.textContent = 'Kaldır';
+     rmAttBtn.addEventListener('click', async () => {
+      rmAttBtn.disabled = true;
+      try {
+       await api(`/api/mail/drafts/${encodeURIComponent(d.id)}/attachments/${encodeURIComponent(att.id)}`, undefined, 'DELETE');
+       setInlineFeedback($('mail-global-feedback'), `${att.filename} taslaktan kaldırıldı.`, 'ok');
+       await refreshMailAssistant();
+      } catch (err) {
+       setInlineFeedback(cardFeedback, err.message || 'Ek kaldırılamadı.', 'error');
+       rmAttBtn.disabled = false;
+      }
+     });
+     right.append(rmAttBtn);
+
+     item.append(left, right);
+     attList.append(item);
+    });
+    attBox.append(attList);
+   } else {
+    const noAtt = document.createElement('p');
+    noAtt.className = 'mail-style-empty-note';
+    noAtt.textContent = 'Bu taslağa henüz ek dosya eklenmedi.';
+    attBox.append(noAtt);
+   }
+
+   const attToolbar = document.createElement('div');
+   attToolbar.className = 'mail-draft-att-toolbar';
+
+   const fileIn = document.createElement('input');
+   fileIn.type = 'file';
+   fileIn.hidden = true;
+   fileIn.multiple = true;
+   const uploadBtn = document.createElement('button');
+   uploadBtn.type = 'button';
+   uploadBtn.className = 'button secondary small-cta mail-draft-upload-btn';
+   uploadBtn.textContent = 'Bilgisayardan Dosya Ekle';
+   uploadBtn.addEventListener('click', () => fileIn.click());
+   fileIn.addEventListener('change', async () => {
+    const picked = Array.from(fileIn.files || []);
+    fileIn.value = '';
+    if (!picked.length) return;
+    uploadBtn.disabled = true;
+    uploadBtn.textContent = 'Yükleniyor…';
+    setInlineFeedback(cardFeedback, '');
+    try {
+     for (const f of picked) {
+      const b64 = await readFileAsBase64(f);
+      await api(`/api/mail/drafts/${encodeURIComponent(d.id)}/attachments/upload`, {
+       file_name: f.name || 'ek',
+       content_base64: b64,
+       mime_type: f.type || ''
+      });
+     }
+     setInlineFeedback($('mail-global-feedback'), `${number(picked.length)} dosya taslağa eklendi.`, 'ok');
+     await refreshMailAssistant();
+    } catch (err) {
+     setInlineFeedback(cardFeedback, err.message || 'Dosya taslağa eklenemedi.', 'error');
+    } finally {
+     uploadBtn.disabled = false;
+     uploadBtn.textContent = 'Bilgisayardan Dosya Ekle';
+    }
+   });
+
+   const archToggleBtn = document.createElement('button');
+   archToggleBtn.type = 'button';
+   archToggleBtn.className = 'button secondary small-cta mail-draft-arch-toggle';
+   archToggleBtn.textContent = 'Arşivden Belge Ekle';
+
+   const genToggleBtn = document.createElement('button');
+   genToggleBtn.type = 'button';
+   genToggleBtn.className = 'button secondary small-cta mail-draft-gen-toggle';
+   genToggleBtn.textContent = 'Yeni Dosya Oluştur';
+
+   attToolbar.append(fileIn, uploadBtn, archToggleBtn, genToggleBtn);
+   attBox.append(attToolbar);
+
+   // Arşivden Belge Seçici
+   const archPicker = document.createElement('div');
+   archPicker.className = 'mail-draft-subpanel';
+   archPicker.hidden = true;
+   const archRow = document.createElement('div');
+   archRow.className = 'mail-style-ai-row';
+   const archQ = document.createElement('input');
+   archQ.type = 'text';
+   archQ.className = 'mail-style-ai-input';
+   archQ.placeholder = 'Belge adı, proje kodu veya anahtar kelime yazın…';
+   const archSearchBtn = document.createElement('button');
+   archSearchBtn.type = 'button';
+   archSearchBtn.className = 'button secondary small-cta';
+   archSearchBtn.textContent = 'Ara';
+   archRow.append(archQ, archSearchBtn);
+   const archResultsHost = document.createElement('div');
+   archResultsHost.className = 'mail-draft-att-list';
+
+   const runArchiveSearch = async () => {
+    archSearchBtn.disabled = true;
+    archSearchBtn.textContent = 'Aranıyor…';
+    archResultsHost.replaceChildren();
+    try {
+     const qs = new URLSearchParams({ q: archQ.value.trim(), limit: '15' });
+     const hits = await api(`/api/mail/archive-search?${qs.toString()}`);
+     const items = Array.isArray(hits) ? hits : [];
+     if (!items.length) {
+      const empty = document.createElement('p');
+      empty.className = 'mail-style-empty-note';
+      empty.textContent = 'Eşleşen arşiv belgesi bulunamadı.';
+      archResultsHost.append(empty);
+      return;
+     }
+     items.forEach(h => {
+      const row = document.createElement('div');
+      row.className = 'mail-draft-att-item';
+      const info = document.createElement('div');
+      info.className = 'mail-draft-att-info';
+      const ttl = document.createElement('strong');
+      ttl.textContent = h.file_name || h.title || `Belge #${h.doc_id}`;
+      const sub = document.createElement('span');
+      sub.className = 'admin-row-sub';
+      sub.textContent = [h.relative_path, h.category, h.confidentiality === 'CONFIDENTIAL' ? 'Gizli' : ''].filter(Boolean).join(' · ');
+      info.append(ttl, sub);
+
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'button mail-primary small-cta';
+      addBtn.textContent = 'Taslağa Ekle';
+      addBtn.addEventListener('click', async () => {
+       addBtn.disabled = true;
+       try {
+        await api(`/api/mail/drafts/${encodeURIComponent(d.id)}/attachments/archive`, {
+         doc_id: h.doc_id,
+         external_filename: h.file_name || ''
+        });
+        setInlineFeedback($('mail-global-feedback'), `${h.file_name || 'Arşiv belgesi'} taslağa eklendi.`, 'ok');
+        await refreshMailAssistant();
+       } catch (err) {
+        setInlineFeedback(cardFeedback, err.message || 'Arşiv belgesi eklenemedi.', 'error');
+        addBtn.disabled = false;
+       }
+      });
+      row.append(info, addBtn);
+      archResultsHost.append(row);
+     });
+    } catch (err) {
+     setInlineFeedback(cardFeedback, err.message || 'Arşiv araması başarısız.', 'error');
+    } finally {
+     archSearchBtn.disabled = false;
+     archSearchBtn.textContent = 'Ara';
+    }
+   };
+   archSearchBtn.addEventListener('click', runArchiveSearch);
+   archQ.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') {
+     ev.preventDefault();
+     runArchiveSearch();
+    }
+   });
+   archPicker.append(archRow, archResultsHost);
+   attBox.append(archPicker);
+
+   // Yeni Dosya Oluşturucu (PDF / DOCX / XLSX)
+   const genBox = document.createElement('div');
+   genBox.className = 'mail-draft-subpanel';
+   genBox.hidden = true;
+   const genGrid = document.createElement('div');
+   genGrid.className = 'mail-draft-gen-grid';
+   const genFmt = document.createElement('select');
+   [
+    { val: 'pdf', txt: 'PDF Belgesi (.pdf)' },
+    { val: 'docx', txt: 'Word Belgesi (.docx)' },
+    { val: 'xlsx', txt: 'Excel Tablosu (.xlsx)' }
+   ].forEach(o => {
+    const opt = document.createElement('option');
+    opt.value = o.val;
+    opt.textContent = o.txt;
+    genFmt.append(opt);
+   });
+   const genTitle = document.createElement('input');
+   genTitle.type = 'text';
+   genTitle.placeholder = 'Belge başlığı (ör. Zemin Etüt Teklif Özeti)';
+   genTitle.value = d.subject ? String(d.subject).replace(/^(Re|Fw|Fwd):\s*/i, '').slice(0, 80) : '';
+   genGrid.append(genFmt, genTitle);
+
+   const genContent = document.createElement('textarea');
+   genContent.rows = 4;
+   genContent.placeholder = 'Belge içeriğini veya Markdown tablosunu yazın (| Kalem | Birim | Tutar | …)';
+   const genActions = document.createElement('div');
+   genActions.className = 'mail-style-item-actions';
+   const genSubmitBtn = document.createElement('button');
+   genSubmitBtn.type = 'button';
+   genSubmitBtn.className = 'button mail-primary small-cta';
+   genSubmitBtn.textContent = 'Oluştur ve Ekle';
+   genSubmitBtn.addEventListener('click', async () => {
+    const ttl = genTitle.value.trim();
+    const md = genContent.value.trim();
+    if (!ttl || !md) {
+     setInlineFeedback(cardFeedback, 'Yeni dosya oluşturmak için başlık ve içerik gereklidir.', 'error');
+     return;
+    }
+    genSubmitBtn.disabled = true;
+    genSubmitBtn.textContent = 'Oluşturuluyor…';
+    setInlineFeedback(cardFeedback, '');
+    try {
+     await api(`/api/mail/drafts/${encodeURIComponent(d.id)}/attachments/generate`, {
+      file_type: genFmt.value,
+      title: ttl,
+      content_markdown: md
+     });
+     setInlineFeedback($('mail-global-feedback'), `${genFmt.value.toUpperCase()} dosyası oluşturuldu ve taslağa eklendi.`, 'ok');
+     await refreshMailAssistant();
+    } catch (err) {
+     setInlineFeedback(cardFeedback, err.message || 'Dosya oluşturulamadı.', 'error');
+    } finally {
+     genSubmitBtn.disabled = false;
+     genSubmitBtn.textContent = 'Oluştur ve Ekle';
+    }
+   });
+   genActions.append(genSubmitBtn);
+   genBox.append(genGrid, genContent, genActions);
+   attBox.append(genBox);
+
+   archToggleBtn.addEventListener('click', () => {
+    const willOpen = archPicker.hidden;
+    archPicker.hidden = !willOpen;
+    if (willOpen) {
+     genBox.hidden = true;
+     if (!archResultsHost.childNodes.length) runArchiveSearch();
+    }
+   });
+   genToggleBtn.addEventListener('click', () => {
+    const willOpen = genBox.hidden;
+    genBox.hidden = !willOpen;
+    if (willOpen) archPicker.hidden = true;
+   });
+
+   editor.append(attBox);
+
+   // İmza ve İmza Görseli Bölümü
+   const accObj = mailState.accounts.find(a => String(a.id) === String(d.account_id));
+   const accStyle = accObj?.style_profile || {};
+   const sigBox = document.createElement('div');
+   sigBox.className = 'mail-draft-signature-box';
+
+   const sigCheckLbl = document.createElement('label');
+   sigCheckLbl.className = 'check';
+   const includeSigCheck = document.createElement('input');
+   includeSigCheck.type = 'checkbox';
+   includeSigCheck.checked = d.include_signature !== false;
+   const sigCheckTxt = document.createElement('span');
+   sigCheckTxt.textContent = 'Gönderimde hesap imzasını ve imza görselini ekle';
+   sigCheckLbl.append(includeSigCheck, sigCheckTxt);
+   sigBox.append(sigCheckLbl);
+
+   const sigPreviewWrap = document.createElement('div');
+   sigPreviewWrap.className = 'mail-sig-preview-wrap';
+   sigPreviewWrap.hidden = !includeSigCheck.checked;
+   if (accStyle.signature_block) {
+    const sigTxtEl = document.createElement('pre');
+    sigTxtEl.className = 'mail-sig-preview-text';
+    sigTxtEl.textContent = accStyle.signature_block;
+    sigPreviewWrap.append(sigTxtEl);
+   }
+   if (accStyle.has_signature_image && accStyle.signature_image_url) {
+    const sigImg = document.createElement('img');
+    sigImg.className = 'mail-sig-preview-img';
+    const sigVer = (mailState.sigVersions && mailState.sigVersions[d.account_id]) || accStyle.signature_image_name || '1';
+    sigImg.src = accStyle.signature_image_url + (accStyle.signature_image_url.includes('?') ? '&' : '?') + 'v=' + encodeURIComponent(sigVer);
+    sigImg.alt = accStyle.signature_image_name || 'E-posta imza görseli';
+    sigPreviewWrap.append(sigImg);
+   }
+   if (!accStyle.signature_block && !accStyle.has_signature_image) {
+    const noSig = document.createElement('p');
+    noSig.className = 'mail-style-empty-note';
+    noSig.textContent = 'Bu hesap için henüz imza metni veya imza görseli eklenmemiş (Hesaplar → Yazım Karakteri & Hitap Profili bölümünden yükleyebilirsiniz).';
+    sigPreviewWrap.append(noSig);
+   }
+   includeSigCheck.addEventListener('change', () => {
+    sigPreviewWrap.hidden = !includeSigCheck.checked;
+   });
+   sigBox.append(sigPreviewWrap);
+   editor.append(sigBox);
+
    editor.append(cardFeedback);
 
    const actionsRow = document.createElement('div');
@@ -7478,6 +7981,15 @@ function renderMailDrafts(drafts) {
    approveBtn.type = 'button';
    approveBtn.className = 'button mail-primary';
    approveBtn.textContent = d.status === 'failed' ? 'Yeniden gönder' : 'Onayla ve gönder';
+   const openClientBtn = document.createElement('button');
+   openClientBtn.type = 'button';
+   openClientBtn.className = 'button secondary small-cta mail-draft-open-client-btn';
+   openClientBtn.textContent = 'Varsayılan Mailde Aç';
+   const emlLink = document.createElement('a');
+   emlLink.className = 'button secondary small-cta mail-draft-eml-link';
+   emlLink.href = `/api/mail/drafts/${encodeURIComponent(d.id)}/eml`;
+   emlLink.setAttribute('download', '');
+   emlLink.textContent = '.eml İndir';
    const saveBtn = document.createElement('button');
    saveBtn.type = 'button';
    saveBtn.className = 'button secondary small-cta';
@@ -7486,7 +7998,7 @@ function renderMailDrafts(drafts) {
    regenBtn.type = 'button';
    regenBtn.className = 'button secondary small-cta';
    regenBtn.textContent = 'Taslağı yeniden üret';
-   leftActs.append(approveBtn, saveBtn);
+   leftActs.append(approveBtn, openClientBtn, emlLink, saveBtn);
    if (d.source_message_id) leftActs.append(regenBtn);
 
    const rightActs = document.createElement('div');
@@ -7503,21 +8015,51 @@ function renderMailDrafts(drafts) {
    const parseCc = () => String(ccInput.value || '').split(/[,;]+/).map(x => x.trim()).filter(Boolean);
    const setCardBusy = busy => {
     approveBtn.disabled = busy;
+    openClientBtn.disabled = busy;
     saveBtn.disabled = busy;
     rejectBtn.disabled = busy;
     regenBtn.disabled = busy;
    };
 
+   const saveCurrentDraftState = () => api(`/api/mail/drafts/${encodeURIComponent(d.id)}`, {
+    recipient_email: toInput.value.trim(),
+    cc_emails: parseCc(),
+    subject: subjInput.value.trim(),
+    body_text: bodyArea.value,
+    include_signature: Boolean(includeSigCheck.checked)
+   }, 'PUT');
+
+   openClientBtn.addEventListener('click', async () => {
+    setInlineFeedback(cardFeedback, '');
+    setCardBusy(true);
+    openClientBtn.textContent = 'Açılıyor…';
+    try {
+     await saveCurrentDraftState();
+     const res = await api(`/api/mail/drafts/${encodeURIComponent(d.id)}/open-client`, {});
+     if (res.opened) {
+      setInlineFeedback(cardFeedback, 'Taslak ekleri ve imzasıyla varsayılan e-posta uygulamanızda açıldı.', 'ok');
+     } else if (res.eml_url) {
+      const a = document.createElement('a');
+      a.href = res.eml_url;
+      a.download = res.filename || 'taslak.eml';
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setInlineFeedback(cardFeedback, 'Taslak .eml dosyası indirildi; çift tıklayarak varsayılan e-posta programınızda açabilirsiniz.', 'ok');
+     }
+    } catch (err) {
+     setInlineFeedback(cardFeedback, err.message || 'Varsayılan mail uygulaması açılamadı.', 'error');
+    } finally {
+     setCardBusy(false);
+     openClientBtn.textContent = 'Varsayılan Mailde Aç';
+    }
+   });
+
    saveBtn.addEventListener('click', async () => {
     setInlineFeedback(cardFeedback, '');
     setCardBusy(true);
     try {
-     await api(`/api/mail/drafts/${encodeURIComponent(d.id)}`, {
-      recipient_email: toInput.value.trim(),
-      cc_emails: parseCc(),
-      subject: subjInput.value.trim(),
-      body_text: bodyArea.value
-     }, 'PUT');
+     await saveCurrentDraftState();
      notice('');
      setInlineFeedback($('mail-global-feedback'), 'Taslak güncellendi.', 'ok');
      await refreshMailAssistant();
@@ -7572,7 +8114,8 @@ function renderMailDrafts(drafts) {
       recipient_email: toInput.value.trim(),
       cc_emails: parseCc(),
       subject: subjInput.value.trim(),
-      body_text: bodyArea.value
+      body_text: bodyArea.value,
+      include_signature: Boolean(includeSigCheck.checked)
      });
      notice('');
      const globalFb = $('mail-global-feedback');
@@ -7599,7 +8142,7 @@ function renderMailDrafts(drafts) {
     setInlineFeedback(cardFeedback, '');
     setCardBusy(true);
     try {
-     await api(`/api/mail/drafts/${encodeURIComponent(d.id)}`, null, 'DELETE');
+     await api(`/api/mail/drafts/${encodeURIComponent(d.id)}`, undefined, 'DELETE');
      notice('');
      setInlineFeedback($('mail-global-feedback'), 'Taslak reddedildi ve silindi.', 'ok');
      await refreshMailAssistant();
@@ -7618,6 +8161,28 @@ function renderMailDrafts(drafts) {
    sentBody.className = 'mail-orig-body';
    sentBody.textContent = d.body_text || '';
    content.append(sentBody);
+
+   if (draftAtts.length) {
+    const sentAttRow = document.createElement('div');
+    sentAttRow.className = 'mail-sources-row';
+    draftAtts.forEach(att => {
+     if (att.download_url) {
+      const a = document.createElement('a');
+      a.className = 'mail-source-chip';
+      a.href = att.download_url;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = `Ek: ${att.filename || 'dosya'}`;
+      sentAttRow.append(a);
+     } else {
+      const sp = document.createElement('span');
+      sp.className = 'mail-source-chip';
+      sp.textContent = `Ek: ${att.filename || 'dosya'}`;
+      sentAttRow.append(sp);
+     }
+    });
+    content.append(sentAttRow);
+   }
   }
 
   content.append(context);
@@ -7628,6 +8193,7 @@ function renderMailDrafts(drafts) {
 function renderMailMessages(messages, isSearchMode = false) {
  const host = $('mail-messages-list');
  if (!host) return;
+ const expandedMsgs = new Set(Array.from(host.querySelectorAll('details[open][data-msg-id]'), row => row.dataset.msgId));
  host.replaceChildren();
  if (!Array.isArray(messages) || !messages.length) {
   if (isSearchMode) {
@@ -7643,6 +8209,10 @@ function renderMailMessages(messages, isSearchMode = false) {
  messages.forEach(m => {
   const card = document.createElement('details');
   card.className = 'mail-item mail-message-card';
+  if (m.id) {
+   card.dataset.msgId = String(m.id);
+   card.open = expandedMsgs.has(String(m.id));
+  }
 
   const head = document.createElement('summary');
   head.className = 'mail-card-head';
@@ -7663,10 +8233,15 @@ function renderMailMessages(messages, isSearchMode = false) {
   sub.textContent = [who, m.account_email, when].filter(Boolean).join(' · ');
   tg.append(tr, sub);
 
+  const rawAtts = Array.isArray(m.attachments) ? m.attachments : [];
+  const rawLinks = Array.isArray(m.detected_links) ? m.detected_links : [];
+
   const badges = document.createElement('div');
   badges.className = 'mail-badges-row';
   if (m.account_is_shared) badges.append(makeMailBadge('Ortak Hesap'));
   badges.append(makeMailBadge(m.folder_role === 'sent' ? 'Gönderilen' : 'Gelen', m.folder_role === 'sent' ? 'is-auto' : ''));
+  if (rawAtts.length) badges.append(makeMailBadge(`${number(rawAtts.length)} ek`, 'is-auto'));
+  if (rawLinks.length) badges.append(makeMailBadge(`${number(rawLinks.length)} link`, 'is-auto'));
   if (m.triage_status) {
    const pending = ['draft_created','awaiting_attachment_review','model_unavailable','draft_needs_review','queued_for_approval'];
    const stCls = pending.includes(m.triage_status) ? 'is-pending' : (['replied', 'auto_replied'].includes(m.triage_status) ? 'is-sent' : '');
@@ -7690,6 +8265,31 @@ function renderMailMessages(messages, isSearchMode = false) {
    body.className = 'mail-orig-body';
    body.textContent = m.body_text || m.snippet || '';
    content.append(body);
+  }
+
+  const hasResources = rawAtts.length || rawLinks.length
+   || (Array.isArray(m.attachment_insights) && m.attachment_insights.length)
+   || (Array.isArray(m.link_insights) && m.link_insights.length);
+  if (hasResources && m.id) {
+   const resNode = buildMailResourceInsightsNode(m, {
+    onInspect: async btn => {
+     btn.disabled = true;
+     const prevTxt = btn.textContent;
+     btn.textContent = 'İnceleniyor…';
+     try {
+      const res = await api(`/api/mail/messages/${encodeURIComponent(m.id)}/inspect`, { force: true });
+      const attCnt = Array.isArray(res.attachment_insights) ? res.attachment_insights.length : 0;
+      const lnkCnt = Array.isArray(res.link_insights) ? res.link_insights.length : 0;
+      setInlineFeedback($('mail-global-feedback'), `İnceleme tamamlandı: ${number(attCnt)} ek, ${number(lnkCnt)} bağlantı işlendi.`, 'ok');
+      await refreshMailAssistant();
+     } catch (err) {
+      setInlineFeedback($('mail-global-feedback'), err.message || 'Ek ve bağlantılar incelenemedi.', 'error');
+      btn.disabled = false;
+      btn.textContent = prevTxt;
+     }
+    }
+   });
+   if (resNode) content.append(resNode);
   }
 
   if (m.triage_reason) {
@@ -7775,6 +8375,7 @@ function buildMailAccountStylePanel(acc, canManage, expandedStyleAccIds) {
  chipRow.append(makeMailBadge(`Resmiyet: ${formLbl}`));
  chipRow.append(makeMailBadge(`Uzunluk: ${mailStyleLengthLabels[sp.length_preference] || sp.length_preference || 'Orta'}`));
  if (sp.closing_style) chipRow.append(makeMailBadge(`Kapanış: ${sp.closing_style}`));
+ if (sp.has_signature_image) chipRow.append(makeMailBadge('İmza görseli yüklü', 'is-sent'));
  if (Number(sp.analyzed_sent_count || 0) > 0) {
   chipRow.append(makeMailBadge(`${number(sp.analyzed_sent_count)} gönderilen incelendi`, 'is-sent'));
  }
@@ -8166,6 +8767,96 @@ function buildMailAccountStylePanel(acc, canManage, expandedStyleAccIds) {
   exWrap
  );
  disc.append(formGrid);
+
+ const sigImgSection = document.createElement('div');
+ sigImgSection.className = 'mail-style-items-section mail-style-signature-section';
+ const sigImgHdr = document.createElement('div');
+ sigImgHdr.className = 'mail-style-items-hdr';
+ const sigImgTitle = document.createElement('span');
+ sigImgTitle.className = 'mail-tender-col-label';
+ sigImgTitle.textContent = 'E-posta İmza Görseli (PNG / JPG / WEBP, en fazla 2 MB)';
+ sigImgHdr.append(sigImgTitle);
+ sigImgSection.append(sigImgHdr);
+
+ if (sp.has_signature_image && sp.signature_image_url) {
+  const curSigWrap = document.createElement('div');
+  curSigWrap.className = 'mail-sig-preview-wrap';
+  const curSigImg = document.createElement('img');
+  curSigImg.className = 'mail-sig-preview-img';
+  const sigVer = (mailState.sigVersions && mailState.sigVersions[acc.id]) || sp.signature_image_name || '1';
+  curSigImg.src = sp.signature_image_url + (sp.signature_image_url.includes('?') ? '&' : '?') + 'v=' + encodeURIComponent(sigVer);
+  curSigImg.alt = sp.signature_image_name || 'İmza görseli';
+  const curSigName = document.createElement('p');
+  curSigName.className = 'mail-style-empty-note';
+  curSigName.textContent = `Yüklü görsel: ${sp.signature_image_name || 'imza'}`;
+  curSigWrap.append(curSigImg, curSigName);
+  sigImgSection.append(curSigWrap);
+ } else {
+  const noSigImg = document.createElement('p');
+  noSigImg.className = 'mail-style-empty-note';
+  noSigImg.textContent = 'Henüz imza görseli yüklenmedi. Yüklediğiniz logo veya imza kartı otomatik olarak e-postaların altına gömülür.';
+  sigImgSection.append(noSigImg);
+ }
+
+ if (canManage) {
+  const sigImgActs = document.createElement('div');
+  sigImgActs.className = 'mail-account-actions';
+  const sigFileIn = document.createElement('input');
+  sigFileIn.type = 'file';
+  sigFileIn.accept = 'image/png,image/jpeg,image/webp,image/gif';
+  sigFileIn.hidden = true;
+  const sigUpBtn = document.createElement('button');
+  sigUpBtn.type = 'button';
+  sigUpBtn.className = 'button secondary small-cta mail-style-sig-upload-btn';
+  sigUpBtn.textContent = sp.has_signature_image ? 'İmza Görselini Değiştir' : 'İmza Görseli Yükle';
+  sigUpBtn.addEventListener('click', () => sigFileIn.click());
+  sigFileIn.addEventListener('change', async () => {
+   const f = sigFileIn.files && sigFileIn.files[0];
+   sigFileIn.value = '';
+   if (!f) return;
+   sigUpBtn.disabled = true;
+   sigUpBtn.textContent = 'Yükleniyor…';
+   try {
+    const b64 = await readFileAsBase64(f);
+    await api(`/api/mail/accounts/${encodeURIComponent(acc.id)}/signature-image`, {
+     file_name: f.name || 'imza.png',
+     content_base64: b64,
+     mime_type: f.type || ''
+    });
+    mailState.sigVersions[acc.id] = Date.now();
+    setInlineFeedback($('mail-global-feedback'), `${acc.email_address} için imza görseli kaydedildi.`, 'ok');
+    await refreshMailAssistant();
+   } catch (err) {
+    setInlineFeedback($('mail-global-feedback'), err.message || 'İmza görseli yüklenemedi.', 'error');
+   } finally {
+    sigUpBtn.disabled = false;
+    sigUpBtn.textContent = sp.has_signature_image ? 'İmza Görselini Değiştir' : 'İmza Görseli Yükle';
+   }
+  });
+  sigImgActs.append(sigFileIn, sigUpBtn);
+
+  if (sp.has_signature_image) {
+   const sigDelBtn = document.createElement('button');
+   sigDelBtn.type = 'button';
+   sigDelBtn.className = 'button secondary danger-ghost small-cta mail-style-sig-del-btn';
+   sigDelBtn.textContent = 'Görseli Kaldır';
+   sigDelBtn.addEventListener('click', async () => {
+    sigDelBtn.disabled = true;
+    try {
+     await api(`/api/mail/accounts/${encodeURIComponent(acc.id)}/signature-image`, undefined, 'DELETE');
+     mailState.sigVersions[acc.id] = Date.now();
+     setInlineFeedback($('mail-global-feedback'), `${acc.email_address} imza görseli kaldırıldı.`, 'ok');
+     await refreshMailAssistant();
+    } catch (err) {
+     setInlineFeedback($('mail-global-feedback'), err.message || 'İmza görseli kaldırılamadı.', 'error');
+     sigDelBtn.disabled = false;
+    }
+   });
+   sigImgActs.append(sigDelBtn);
+  }
+  sigImgSection.append(sigImgActs);
+ }
+ disc.append(sigImgSection);
 
  if (canManage) {
   const acts = document.createElement('div');
