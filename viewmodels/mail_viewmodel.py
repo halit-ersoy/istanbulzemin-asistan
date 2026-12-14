@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional, Sequence
 
 from services.mail_assistant_service import MailAssistantService
+from services.mail_connector import GmailRateLimitError
 
 
 class MailViewModel:
@@ -21,6 +22,8 @@ class MailViewModel:
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
         self._closed = False
+        self._rate_limit_until: dict[str, float] = {}
+        self._gmail_global_cooldown_until: float = 0.0
 
     def get_overview(self, owner_user_id: str, *, is_admin: bool = False) -> dict[str, Any]:
         ov = self.service.get_overview(owner_user_id, is_admin=is_admin)
@@ -153,14 +156,20 @@ class MailViewModel:
         is_admin: bool = False,
     ) -> dict[str, Any]:
         with self._op_lock:
-            return self.service.sync_account_history(
-                account_id,
-                owner_user_id,
-                limit_per_folder=limit_per_folder,
-                process_new=process_new,
-                lookback_days=lookback_days,
-                is_admin=is_admin,
-            )
+            try:
+                res = self.service.sync_account_history(
+                    account_id,
+                    owner_user_id,
+                    limit_per_folder=limit_per_folder,
+                    process_new=process_new,
+                    lookback_days=lookback_days,
+                    is_admin=is_admin,
+                )
+            except GmailRateLimitError as exc:
+                self._record_rate_limit_cooldown(account_id, "google_workspace_oauth", exc.retry_after_sec)
+                raise
+            self._rate_limit_until.pop(str(account_id), None)
+            return res
 
     def process_account(
         self,
@@ -713,21 +722,47 @@ class MailViewModel:
     # Arka Plan Otomatik Mail İzleme İşçisi
     # ------------------------------------------------------------------
 
-    def run_poll_cycle_once(self) -> int:
+    def _record_rate_limit_cooldown(
+        self,
+        account_id: str,
+        provider_type: str,
+        retry_after_sec: float = 60.0,
+    ) -> None:
+        now_ts = time.time()
+        acc_wait = min(max(float(retry_after_sec or 60.0), 120.0), 1800.0)
+        self._rate_limit_until[str(account_id)] = max(
+            self._rate_limit_until.get(str(account_id), 0.0),
+            now_ts + acc_wait,
+        )
+        if str(provider_type or "").strip().lower() == "google_workspace_oauth":
+            shared_wait = min(max(float(retry_after_sec or 60.0) * 0.5, 45.0), 600.0)
+            self._gmail_global_cooldown_until = max(
+                self._gmail_global_cooldown_until,
+                now_ts + shared_wait,
+            )
+
+    def run_poll_cycle_once(self, *, inter_account_delay_sec: float = 1.0) -> int:
         if self._closed or getattr(self.engine.catalog, "_is_closed", False):
             return 0
         try:
             rows = self.engine.catalog._conn.execute(
-                "SELECT id, owner_user_id, poll_interval_sec, last_sync_at FROM email_accounts WHERE enabled = 1 ORDER BY is_shared ASC, last_sync_at ASC"
+                "SELECT id, owner_user_id, provider_type, poll_interval_sec, last_sync_at FROM email_accounts WHERE enabled = 1 ORDER BY is_shared ASC, last_sync_at ASC"
             ).fetchall()
         except Exception:
             return 0
 
         synced = 0
-        now_ts = time.time()
+        gmail_synced_in_cycle = 0
         for r in rows:
             if self._stop_event.is_set() or self._closed or getattr(self.engine.catalog, "_is_closed", False):
                 break
+            now_ts = time.time()
+            acc_id = str(r["id"])
+            ptype = str(r["provider_type"] or "").strip().lower()
+            if now_ts < self._rate_limit_until.get(acc_id, 0.0):
+                continue
+            if ptype == "google_workspace_oauth" and now_ts < self._gmail_global_cooldown_until:
+                continue
             interval = max(30, int(r["poll_interval_sec"] or 120))
             last_sync_iso = r["last_sync_at"]
             due = True
@@ -741,17 +776,29 @@ class MailViewModel:
                     due = True
             if not due:
                 continue
+            if ptype == "google_workspace_oauth" and gmail_synced_in_cycle > 0 and inter_account_delay_sec > 0:
+                if self._stop_event.wait(timeout=inter_account_delay_sec):
+                    break
             try:
                 with self._op_lock:
                     if not self._closed and not getattr(self.engine.catalog, "_is_closed", False):
                         self.service.sync_account_history(
-                            str(r["id"]),
+                            acc_id,
                             str(r["owner_user_id"]),
                             limit_per_folder=120,
                             process_new=True,
                         )
+                        self._rate_limit_until.pop(acc_id, None)
                         synced += 1
-            except Exception:
+                        if ptype == "google_workspace_oauth":
+                            gmail_synced_in_cycle += 1
+            except GmailRateLimitError as exc:
+                self._record_rate_limit_cooldown(acc_id, ptype, exc.retry_after_sec)
+                continue
+            except Exception as exc:
+                msg_low = str(exc).lower()
+                if "429" in msg_low or "ratelimit" in msg_low or "quota" in msg_low:
+                    self._record_rate_limit_cooldown(acc_id, ptype, 120.0)
                 continue
         return synced
 

@@ -1268,6 +1268,10 @@ class CatalogModel:
                 is_noreply INTEGER NOT NULL DEFAULT 0,
                 is_read INTEGER NOT NULL DEFAULT 0,
                 is_replied INTEGER NOT NULL DEFAULT 0,
+                replied_by_account_id TEXT NOT NULL DEFAULT '',
+                replied_by_email TEXT NOT NULL DEFAULT '',
+                replied_by_name TEXT NOT NULL DEFAULT '',
+                replied_at TEXT NOT NULL DEFAULT '',
                 needs_reply INTEGER,
                 triage_status TEXT NOT NULL DEFAULT 'new',
                 triage_reason TEXT NOT NULL DEFAULT '',
@@ -1421,6 +1425,10 @@ class CatalogModel:
             ("tender_scanned", "INTEGER NOT NULL DEFAULT 0"),
             ("attachment_insights_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("link_insights_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("replied_by_account_id", "TEXT NOT NULL DEFAULT ''"),
+            ("replied_by_email", "TEXT NOT NULL DEFAULT ''"),
+            ("replied_by_name", "TEXT NOT NULL DEFAULT ''"),
+            ("replied_at", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col_name not in mail_msg_cols:
                 self._conn.execute(f"ALTER TABLE email_messages ADD COLUMN {col_name} {col_def}")
@@ -1450,6 +1458,8 @@ class CatalogModel:
                 self._conn.execute(f"ALTER TABLE email_account_profiles ADD COLUMN {col_name} {col_def}")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_accounts_shared ON email_accounts(is_shared, enabled)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_msgs_message_id ON email_messages(message_id_header)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_msgs_in_reply_to ON email_messages(folder_role, in_reply_to)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_msgs_folder_subj ON email_messages(folder_role, normalized_subject, sent_at_ts DESC)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_msgs_tender_scan ON email_messages(account_id, folder_role, tender_scanned, sent_at_ts DESC)")
         self._conn.commit()
 

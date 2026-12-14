@@ -3424,6 +3424,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
 
     @app.post("/api/mail/accounts/{account_id}/test")
     def test_mail_account(account_id: str, request: Request) -> dict[str, Any]:
+        from services.mail_connector import GmailRateLimitError
+
         owner_id = _mail_owner_id(request)
         try:
             return _get_mail_vm().test_account_connection(
@@ -3433,6 +3435,12 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GmailRateLimitError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": str(max(1, int(round(exc.retry_after_sec))))},
+            ) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -3442,6 +3450,8 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         request: Request,
         req: Optional[MailSyncRequest] = Body(default=None),
     ) -> dict[str, Any]:
+        from services.mail_connector import GmailRateLimitError
+
         owner_id = _mail_owner_id(request)
         body = req or MailSyncRequest()
         try:
@@ -3457,6 +3467,12 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GmailRateLimitError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": str(max(1, int(round(exc.retry_after_sec))))},
+            ) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

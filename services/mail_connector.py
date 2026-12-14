@@ -12,6 +12,7 @@ import email.header
 import email.utils
 import html
 import imaplib
+import random
 import re
 import smtplib
 import ssl
@@ -19,7 +20,7 @@ import time
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from html.parser import HTMLParser
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 from urllib.parse import urlencode
 
 import httpx
@@ -557,6 +558,133 @@ def _extract_google_http_error(resp: httpx.Response) -> str:
     return txt[:220] if txt else ""
 
 
+class GmailRateLimitError(RuntimeError):
+    """Gmail API hız veya kota sınırı (HTTP 429 / 403 rateLimitExceeded) hatası."""
+
+    def __init__(self, message: str, *, retry_after_sec: float = 60.0, status_code: int = 429) -> None:
+        super().__init__(message)
+        self.retry_after_sec = max(1.0, float(retry_after_sec))
+        self.status_code = int(status_code)
+
+
+def _parse_retry_after_seconds(resp: httpx.Response) -> Optional[float]:
+    hdrs = getattr(resp, "headers", None) or {}
+    raw = ""
+    for k, v in hdrs.items():
+        if str(k).lower() == "retry-after":
+            raw = str(v or "").strip()
+            break
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return max(0.0, dt.timestamp() - time.time())
+    except Exception:
+        pass
+    return None
+
+
+def _is_gmail_daily_limit(resp: httpx.Response) -> bool:
+    detail = _extract_google_http_error(resp).lower()
+    return "dailylimitexceeded" in detail or "daily limit exceeded" in detail
+
+
+def _is_gmail_rate_limit_response(resp: httpx.Response) -> bool:
+    code = int(getattr(resp, "status_code", 0) or 0)
+    if code == 429:
+        return True
+    if code == 403:
+        detail = _extract_google_http_error(resp).lower()
+        return any(
+            marker in detail
+            for marker in (
+                "ratelimitexceeded",
+                "userratelimitexceeded",
+                "quotaexceeded",
+                "rate limit",
+                "too many requests",
+                "concurrent",
+            )
+        )
+    return False
+
+
+def _gmail_http_call_with_retry(
+    client: Any,
+    method: str,
+    url: str,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_attempts: int = 4,
+    max_inline_wait_sec: float = 20.0,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Gmail API çağrısını 429/403 kota ve 5xx hatalarında artan bekleme ile yineler."""
+    call_fn = getattr(client, method.lower())
+    backoff_schedule = (1.5, 4.0, 9.0)
+    last_resp: Optional[httpx.Response] = None
+
+    for attempt in range(1, max(1, int(max_attempts)) + 1):
+        try:
+            resp = call_fn(url, **kwargs)
+        except httpx.TimeoutException:
+            if attempt >= max_attempts:
+                raise
+            wait_s = backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)]
+            sleep_fn(wait_s)
+            continue
+
+        last_resp = resp
+        code = int(getattr(resp, "status_code", 0) or 0)
+        is_rl = _is_gmail_rate_limit_response(resp)
+        is_transient = is_rl or code in {500, 502, 503, 504}
+        if not is_transient or attempt >= max_attempts:
+            return resp
+        if is_rl and _is_gmail_daily_limit(resp):
+            return resp
+
+        hdr_wait = _parse_retry_after_seconds(resp)
+        if hdr_wait is not None and hdr_wait > max_inline_wait_sec:
+            # Uzun Retry-After varsa istek iş parçacığını kilitlemeden hemen soğumaya al
+            return resp
+
+        base_wait = backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)]
+        jitter = random.uniform(0.0, 0.35)
+        wait_s = min(max_inline_wait_sec, max(base_wait + jitter, hdr_wait or 0.0))
+        sleep_fn(wait_s)
+
+    assert last_resp is not None
+    return last_resp
+
+
+def _raise_for_gmail_error(resp: httpx.Response, context_msg: str) -> None:
+    detail = _extract_google_http_error(resp)
+    code = int(getattr(resp, "status_code", 0) or 0)
+    suffix = f": {detail}" if detail else ""
+    msg = f"{context_msg} (HTTP {code}{suffix})."
+    if _is_gmail_rate_limit_response(resp):
+        hdr_wait = _parse_retry_after_seconds(resp)
+        if _is_gmail_daily_limit(resp):
+            raise GmailRateLimitError(
+                f"{msg} Günlük Gmail API kotası doldu.",
+                retry_after_sec=max(hdr_wait or 0.0, 600.0),
+                status_code=code,
+            )
+        raise GmailRateLimitError(
+            f"{msg} Gmail hız/kota sınırına takıldı; lütfen biraz bekleyip tekrar deneyin.",
+            retry_after_sec=max(hdr_wait or 0.0, 60.0),
+            status_code=code,
+        )
+    raise RuntimeError(msg)
+
+
 def _split_mime_type(mime_type: str, default: tuple[str, str] = ("application", "octet-stream")) -> tuple[str, str]:
     raw = str(mime_type or "").split(";", 1)[0].strip().lower()
     if "/" in raw:
@@ -816,18 +944,22 @@ class MailConnector:
         if ptype == "google_workspace_oauth":
             token, _, updated_creds = cls.refresh_google_oauth_token(creds)
             with httpx.Client(timeout=20.0) as client:
-                resp = client.get(
+                resp = _gmail_http_call_with_retry(
+                    client,
+                    "get",
                     f"{GMAIL_API_BASE}/profile",
+                    max_attempts=2,
                     headers={"Authorization": f"Bearer {token}"},
                 )
             if resp.status_code != 200:
-                raise RuntimeError(f"Gmail API profil doğrulaması başarısız (HTTP {resp.status_code}).")
+                _raise_for_gmail_error(resp, "Gmail API profil doğrulaması başarısız")
             prof = resp.json()
             return {
                 "ok": True,
                 "provider_type": ptype,
                 "email_address": prof.get("emailAddress") or email_address,
                 "messages_total": int(prof.get("messagesTotal") or 0),
+                "history_id": str(prof.get("historyId") or ""),
                 "inbox_folder": "INBOX",
                 "sent_folder": "SENT",
                 "updated_credentials": updated_creds,
@@ -864,6 +996,68 @@ class MailConnector:
         }
 
     @classmethod
+    def _fetch_gmail_history_ids(
+        cls,
+        client: Any,
+        *,
+        headers: dict[str, str],
+        start_history_id: str,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> Optional[tuple[list[tuple[str, str]], str]]:
+        """Geçerli historyId varsa yalnızca yeni eklenen SENT/INBOX ileti kimliklerini çeker."""
+        page_token: Optional[str] = None
+        latest_hid = str(start_history_id or "").strip()
+        items: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+
+        for _page in range(5):
+            params: dict[str, Any] = {
+                "startHistoryId": start_history_id,
+                "historyTypes": "messageAdded",
+                "maxResults": 500,
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            resp = _gmail_http_call_with_retry(
+                client,
+                "get",
+                f"{GMAIL_API_BASE}/history",
+                sleep_fn=sleep_fn,
+                headers=headers,
+                params=params,
+            )
+            if resp.status_code in {400, 404}:
+                return None
+            if _is_gmail_rate_limit_response(resp):
+                _raise_for_gmail_error(resp, "Gmail geçmiş listesi alınamadı")
+            if resp.status_code != 200:
+                return None
+
+            data = resp.json() or {}
+            if data.get("historyId"):
+                latest_hid = str(data["historyId"])
+            for rec in (data.get("history") or []):
+                for added in (rec.get("messagesAdded") or []):
+                    msg_obj = added.get("message") or {}
+                    mid = str(msg_obj.get("id") or "").strip()
+                    if not mid:
+                        continue
+                    labels = set(msg_obj.get("labelIds") or [])
+                    if "SENT" in labels and ("sent", mid) not in seen:
+                        seen.add(("sent", mid))
+                        items.append(("sent", mid))
+                    if "INBOX" in labels and ("inbox", mid) not in seen:
+                        seen.add(("inbox", mid))
+                        items.append(("inbox", mid))
+            page_token = str(data.get("nextPageToken") or "").strip() or None
+            if not page_token:
+                break
+
+        if page_token:
+            return None
+        return items, latest_hid
+
+    @classmethod
     def fetch_history(
         cls,
         *,
@@ -873,62 +1067,165 @@ class MailConnector:
         credentials: dict[str, Any],
         existing_uids: Optional[set[tuple[str, str]]] = None,
         limit_per_folder: int = 250,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        batch_callback: Optional[Callable[[list[dict[str, Any]]], None]] = None,
+        per_message_delay_sec: float = 0.06,
     ) -> dict[str, Any]:
         """Hem Gönderilenler (`sent`) hem Gelen Kutusu (`inbox`) geçmişini çeker."""
         ptype = str(provider_type or "imap_smtp").strip().lower()
         cfg, creds = resolve_effective_settings(ptype, email_address, config, credentials)
-        known = existing_uids or set()
+        known = set(existing_uids or set())
         fetched: list[dict[str, Any]] = []
+        pending_batch: list[dict[str, Any]] = []
         updated_creds: Optional[dict[str, Any]] = None
+        updated_config: Optional[dict[str, Any]] = None
+
+        def _flush_batch() -> None:
+            nonlocal pending_batch
+            if pending_batch and batch_callback is not None:
+                batch_callback(list(pending_batch))
+                pending_batch = []
 
         if ptype == "google_workspace_oauth":
             token, _, updated_creds = cls.refresh_google_oauth_token(creds)
             headers = {"Authorization": f"Bearer {token}"}
+            eff_limit = min(500, max(10, int(limit_per_folder)))
+            prev_hid = str(cfg.get("gmail_history_id") or "").strip()
+            try:
+                prev_sync_limit = int(cfg.get("gmail_last_sync_limit") or 0)
+            except (TypeError, ValueError):
+                prev_sync_limit = 0
+            can_use_history = bool(
+                prev_hid
+                and prev_hid.isdigit()
+                and known
+                and (prev_sync_limit == 0 or eff_limit <= prev_sync_limit)
+            )
+            max_seen_hid = int(prev_hid) if prev_hid.isdigit() else 0
+            downloaded_cnt = 0
+
+            def _download_gmail_item(client: Any, role: str, label_id: str, mid: str) -> None:
+                nonlocal max_seen_hid, downloaded_cnt
+                if downloaded_cnt >= 4 and per_message_delay_sec > 0:
+                    sleep_fn(per_message_delay_sec)
+                mresp = _gmail_http_call_with_retry(
+                    client,
+                    "get",
+                    f"{GMAIL_API_BASE}/messages/{mid}",
+                    sleep_fn=sleep_fn,
+                    headers=headers,
+                    params={"format": "raw"},
+                )
+                if _is_gmail_rate_limit_response(mresp):
+                    _flush_batch()
+                    _raise_for_gmail_error(mresp, "Gmail ileti içeriği alınamadı")
+                if mresp.status_code != 200:
+                    return
+                downloaded_cnt += 1
+                mdata = mresp.json()
+                hid_str = str(mdata.get("historyId") or "").strip()
+                if hid_str.isdigit():
+                    max_seen_hid = max(max_seen_hid, int(hid_str))
+                raw_b64 = str(mdata.get("raw") or "")
+                if not raw_b64:
+                    return
+                pad = "=" * (-len(raw_b64) % 4)
+                raw_bytes = base64.urlsafe_b64decode(raw_b64 + pad)
+                labels = set(mdata.get("labelIds") or [])
+                parsed = parse_raw_email(
+                    raw_bytes,
+                    external_uid=mid,
+                    folder_role=role,
+                    folder_name=label_id,
+                    account_email=email_address,
+                    is_read=("UNREAD" not in labels),
+                    gmail_thread_id=str(mdata.get("threadId") or ""),
+                )
+                known.add((role, mid))
+                fetched.append(parsed)
+                pending_batch.append(parsed)
+                if len(pending_batch) >= 20:
+                    _flush_batch()
+
             with httpx.Client(timeout=30.0) as client:
-                for role, label_id in (("sent", "SENT"), ("inbox", "INBOX")):
-                    resp = client.get(
-                        f"{GMAIL_API_BASE}/messages",
+                used_incremental = False
+                if can_use_history:
+                    inc_res = cls._fetch_gmail_history_ids(
+                        client,
                         headers=headers,
-                        params={"labelIds": label_id, "maxResults": min(500, max(10, int(limit_per_folder)))},
+                        start_history_id=prev_hid,
+                        sleep_fn=sleep_fn,
                     )
-                    if resp.status_code != 200:
-                        if role == "inbox":
-                            raise RuntimeError(f"Gmail mesaj listesi alınamadı (HTTP {resp.status_code}).")
-                        continue
-                    items = resp.json().get("messages") or []
-                    for item in items:
-                        mid = str(item.get("id") or "").strip()
-                        if not mid or (role, mid) in known:
-                            continue
-                        mresp = client.get(
-                            f"{GMAIL_API_BASE}/messages/{mid}",
+                    if inc_res is not None:
+                        used_incremental = True
+                        inc_items, latest_hid = inc_res
+                        if str(latest_hid).isdigit():
+                            max_seen_hid = max(max_seen_hid, int(latest_hid))
+                        # Önce sent, sonra inbox indir
+                        inc_items.sort(key=lambda pair: 0 if pair[0] == "sent" else 1)
+                        for role, mid in inc_items[: eff_limit * 2]:
+                            if (role, mid) in known:
+                                continue
+                            label_id = "SENT" if role == "sent" else "INBOX"
+                            _download_gmail_item(client, role, label_id, mid)
+
+                if not used_incremental:
+                    for role, label_id in (("sent", "SENT"), ("inbox", "INBOX")):
+                        resp = _gmail_http_call_with_retry(
+                            client,
+                            "get",
+                            f"{GMAIL_API_BASE}/messages",
+                            sleep_fn=sleep_fn,
                             headers=headers,
-                            params={"format": "raw"},
+                            params={"labelIds": label_id, "maxResults": eff_limit},
                         )
-                        if mresp.status_code != 200:
+                        if resp.status_code != 200:
+                            if _is_gmail_rate_limit_response(resp):
+                                _flush_batch()
+                                _raise_for_gmail_error(resp, "Gmail mesaj listesi alınamadı")
+                            if role == "inbox":
+                                _flush_batch()
+                                _raise_for_gmail_error(resp, "Gmail mesaj listesi alınamadı")
                             continue
-                        mdata = mresp.json()
-                        raw_b64 = str(mdata.get("raw") or "")
-                        if not raw_b64:
-                            continue
-                        pad = "=" * (-len(raw_b64) % 4)
-                        raw_bytes = base64.urlsafe_b64decode(raw_b64 + pad)
-                        labels = set(mdata.get("labelIds") or [])
-                        parsed = parse_raw_email(
-                            raw_bytes,
-                            external_uid=mid,
-                            folder_role=role,
-                            folder_name=label_id,
-                            account_email=email_address,
-                            is_read=("UNREAD" not in labels),
-                            gmail_thread_id=str(mdata.get("threadId") or ""),
-                        )
-                        fetched.append(parsed)
+                        items = resp.json().get("messages") or []
+                        for item in items:
+                            mid = str(item.get("id") or "").strip()
+                            if not mid or (role, mid) in known:
+                                continue
+                            _download_gmail_item(client, role, label_id, mid)
+                        _flush_batch()
+
+                    if max_seen_hid <= 0:
+                        try:
+                            prof_resp = _gmail_http_call_with_retry(
+                                client,
+                                "get",
+                                f"{GMAIL_API_BASE}/profile",
+                                sleep_fn=sleep_fn,
+                                max_attempts=1,
+                                headers=headers,
+                            )
+                            if prof_resp.status_code == 200:
+                                p_hid = str((prof_resp.json() or {}).get("historyId") or "").strip()
+                                if p_hid.isdigit():
+                                    max_seen_hid = max(max_seen_hid, int(p_hid))
+                        except Exception:
+                            pass
+
+            _flush_batch()
+            if (max_seen_hid > 0 and str(max_seen_hid) != prev_hid) or eff_limit != prev_sync_limit:
+                updated_config = {
+                    **cfg,
+                    "gmail_last_sync_limit": max(prev_sync_limit, eff_limit),
+                }
+                if max_seen_hid > 0:
+                    updated_config["gmail_history_id"] = str(max_seen_hid)
             return {
                 "messages": fetched,
                 "inbox_folder": "INBOX",
                 "sent_folder": "SENT",
                 "updated_credentials": updated_creds,
+                "updated_config": updated_config,
             }
 
         imap_conn = _connect_imap(cfg, creds, email_address)
@@ -1006,12 +1303,26 @@ class MailConnector:
             token, _, _ = cls.refresh_google_oauth_token(creds)
             url = f"{GMAIL_API_BASE}/messages/{external_uid}"
             with httpx.Client(timeout=25.0, headers={"Authorization": f"Bearer {token}"}) as client:
-                meta = client.get(url, params={"format": "minimal", "fields": "sizeEstimate"})
-                meta.raise_for_status()
+                meta = _gmail_http_call_with_retry(
+                    client,
+                    "get",
+                    url,
+                    max_attempts=3,
+                    params={"format": "minimal", "fields": "sizeEstimate"},
+                )
+                if meta.status_code != 200:
+                    _raise_for_gmail_error(meta, "Gmail ileti boyutu alınamadı")
                 if not 0 < int(meta.json().get("sizeEstimate") or 0) <= max_bytes:
                     raise ValueError("İleti boyutu ek inceleme sınırını aşıyor.")
-                response = client.get(url, params={"format": "raw", "fields": "raw"})
-                response.raise_for_status()
+                response = _gmail_http_call_with_retry(
+                    client,
+                    "get",
+                    url,
+                    max_attempts=3,
+                    params={"format": "raw", "fields": "raw"},
+                )
+                if response.status_code != 200:
+                    _raise_for_gmail_error(response, "Gmail ileti ham içeriği alınamadı")
                 raw = str(response.json().get("raw") or "")
                 if len(raw) > ((max_bytes + 2) // 3) * 4:
                     raise ValueError("İleti boyutu ek inceleme sınırını aşıyor.")
@@ -1086,24 +1397,27 @@ class MailConnector:
             if gmail_thread_id:
                 payload["threadId"] = str(gmail_thread_id).strip()
             with httpx.Client(timeout=25.0) as client:
-                resp = client.post(
+                resp = _gmail_http_call_with_retry(
+                    client,
+                    "post",
                     f"{GMAIL_API_BASE}/messages/send",
+                    max_attempts=3,
                     headers={"Authorization": f"Bearer {token}"},
                     json=payload,
                 )
                 if resp.status_code in {400, 404} and "threadId" in payload:
                     err_txt = _extract_google_http_error(resp).lower()
                     if "thread" in err_txt or "requested entity" in err_txt or "invalid" in err_txt:
-                        resp = client.post(
+                        resp = _gmail_http_call_with_retry(
+                            client,
+                            "post",
                             f"{GMAIL_API_BASE}/messages/send",
+                            max_attempts=3,
                             headers={"Authorization": f"Bearer {token}"},
                             json={"raw": raw_b64},
                         )
             if resp.status_code not in {200, 201}:
-                detail = _extract_google_http_error(resp)
-                raise RuntimeError(
-                    f"Gmail API ile yanıt gönderilemedi (HTTP {resp.status_code}{': ' + detail if detail else ''})."
-                )
+                _raise_for_gmail_error(resp, "Gmail API ile yanıt gönderilemedi")
             rdata = resp.json()
             return {
                 "sent": True,

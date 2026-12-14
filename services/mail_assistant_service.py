@@ -1404,6 +1404,299 @@ class MailAssistantService:
                 return str(hit["thread_key"])
         return str(parsed.get("thread_key") or (f"ref:{msg_id_hdr}" if msg_id_hdr else ""))
 
+    def _extract_external_party_emails(
+        self,
+        row: dict[str, Any],
+        team_emails: set[str],
+    ) -> set[str]:
+        """Gelen e-postadaki kurum dışı gönderen / Reply-To adreslerini çıkarır."""
+        out: set[str] = set()
+        s_mail = _clean_single_email(row.get("sender_email"))
+        if s_mail and s_mail not in team_emails:
+            out.add(s_mail)
+        try:
+            hdrs = json.loads(row.get("headers_json") or "{}")
+        except Exception:
+            hdrs = {}
+        if isinstance(hdrs, dict):
+            for addr in _normalize_email_list(hdrs.get("reply-to")):
+                if addr not in team_emails:
+                    out.add(addr)
+        if not out and row.get("body_text"):
+            body_head = str(row.get("body_text") or "")[:1800]
+            for m_addr in re.findall(
+                r"(?:from|kimden|g[oö]nderen|reply-to|yan[ıi]t)\s*:[^\n]*?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+                body_head,
+                flags=re.IGNORECASE,
+            ):
+                low = _clean_single_email(m_addr)
+                if low and low not in team_emails:
+                    out.add(low)
+        return out
+
+    def _canonical_subject_key(self, raw_subj: str) -> str:
+        norm = normalize_turkish(normalize_subject(str(raw_subj or "")).lower()).strip()
+        return re.sub(r"\s+", " ", norm)
+
+    def _external_domains(self, emails: Sequence[str] | set[str]) -> set[str]:
+        doms: set[str] = set()
+        for addr in emails:
+            if "@" in addr:
+                dom = addr.split("@", 1)[1].strip().lower()
+                if dom and dom not in self._GENERIC_EMAIL_DOMAINS:
+                    doms.add(dom)
+        return doms
+
+    def _propagate_team_replies(self) -> dict[str, int]:
+        """Herhangi bir kurumsal hesaptan gönderilen yanıtı tüm eşleşen hesap kopyalarına yayar."""
+        acc_rows = self.catalog._conn.execute(
+            """
+            SELECT ea.id, ea.email_address, ea.display_name,
+                   COALESCE(NULLIF(u.full_name, ''), u.email, '') AS owner_name
+            FROM email_accounts ea
+            LEFT JOIN users u ON u.id = ea.owner_user_id
+            """
+        ).fetchall()
+        if not acc_rows:
+            return {"updated_messages": 0, "closed_drafts": 0}
+
+        team_emails: set[str] = set()
+        acc_meta: dict[str, dict[str, str]] = {}
+        for r in acc_rows:
+            email_addr = str(r["email_address"] or "").strip().lower()
+            if email_addr:
+                team_emails.add(email_addr)
+            disp = str(r["display_name"] or "").strip() or str(r["owner_name"] or "").strip() or email_addr
+            acc_meta[str(r["id"])] = {"email": email_addr, "name": disp}
+
+        sent_rows = self.catalog._conn.execute(
+            """
+            SELECT id, account_id, message_id_header, in_reply_to, references_header,
+                   thread_key, subject, normalized_subject, recipient_emails_json,
+                   cc_emails_json, sent_at, sent_at_ts
+            FROM email_messages
+            WHERE folder_role = 'sent'
+            ORDER BY sent_at_ts ASC, id ASC
+            """
+        ).fetchall()
+
+        sent_by_ref: dict[str, list[dict[str, Any]]] = {}
+        sent_by_acc_thread: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        sent_by_ref_thread: dict[str, list[dict[str, Any]]] = {}
+        sent_by_subj: dict[str, list[dict[str, Any]]] = {}
+
+        for sr in sent_rows:
+            s_acc = str(sr["account_id"])
+            s_ts = float(sr["sent_at_ts"] or 0.0)
+            s_at = str(sr["sent_at"] or "")
+            s_tkey = str(sr["thread_key"] or "")
+            s_subj = self._canonical_subject_key(str(sr["normalized_subject"] or sr["subject"] or ""))
+            try:
+                recips = _normalize_email_list(json.loads(sr["recipient_emails_json"] or "[]"))
+            except Exception:
+                recips = []
+            try:
+                ccs = _normalize_email_list(json.loads(sr["cc_emails_json"] or "[]"))
+            except Exception:
+                ccs = []
+            ext_recips = {e for e in (*recips, *ccs) if e not in team_emails}
+            ext_domains = self._external_domains(ext_recips)
+
+            info = acc_meta.get(s_acc, {"email": "", "name": ""})
+            entry = {
+                "account_id": s_acc,
+                "email": info["email"],
+                "name": info["name"],
+                "sent_at": s_at,
+                "sent_at_ts": s_ts,
+                "ext_recips": ext_recips,
+                "ext_domains": ext_domains,
+            }
+
+            ref_tokens: set[str] = set()
+            irt = str(sr["in_reply_to"] or "").strip().lower()
+            if irt:
+                ref_tokens.add(irt)
+            for tok in re.findall(r"<[^>]+>", str(sr["references_header"] or "")):
+                ref_tokens.add(tok.strip().lower())
+            for rtok in ref_tokens:
+                sent_by_ref.setdefault(rtok, []).append(entry)
+
+            if s_tkey:
+                sent_by_acc_thread.setdefault((s_acc, s_tkey), []).append(entry)
+                if s_tkey.startswith("ref:"):
+                    sent_by_ref_thread.setdefault(s_tkey.lower(), []).append(entry)
+
+            if len(s_subj) >= 8 and len(s_subj.split()) >= 2:
+                sent_by_subj.setdefault(s_subj, []).append(entry)
+
+        replied_by_mid: dict[str, dict[str, str]] = {}
+        already_replied_rows = self.catalog._conn.execute(
+            """
+            SELECT account_id, message_id_header, replied_by_account_id,
+                   replied_by_email, replied_by_name, replied_at
+            FROM email_messages
+            WHERE folder_role = 'inbox' AND is_replied = 1 AND message_id_header != ''
+            """
+        ).fetchall()
+        for ar in already_replied_rows:
+            mid_key = str(ar["message_id_header"] or "").strip().lower()
+            if not mid_key or mid_key in replied_by_mid:
+                continue
+            r_acc = str(ar["replied_by_account_id"] or ar["account_id"] or "")
+            fallback_meta = acc_meta.get(r_acc, {"email": "", "name": ""})
+            replied_by_mid[mid_key] = {
+                "account_id": r_acc,
+                "email": str(ar["replied_by_email"] or fallback_meta["email"] or ""),
+                "name": str(ar["replied_by_name"] or fallback_meta["name"] or ""),
+                "sent_at": str(ar["replied_at"] or ""),
+            }
+
+        inbox_candidates = self.catalog._conn.execute(
+            """
+            SELECT id, account_id, message_id_header, thread_key, sender_email,
+                   subject, normalized_subject, headers_json, body_text, sent_at_ts,
+                   triage_status, triage_reason
+            FROM email_messages
+            WHERE folder_role = 'inbox' AND is_replied = 0 AND is_noreply = 0
+            ORDER BY sent_at_ts DESC
+            LIMIT 2000
+            """
+        ).fetchall()
+
+        now = _now_iso()
+        updates_msg: list[tuple[Any, ...]] = []
+        drafts_to_close: list[tuple[str, str, str, int]] = []
+
+        for mr in inbox_candidates:
+            m = dict(mr)
+            m_id = int(m["id"])
+            m_acc = str(m["account_id"])
+            m_mid = str(m["message_id_header"] or "").strip().lower()
+            m_tkey = str(m["thread_key"] or "")
+            m_ts = float(m["sent_at_ts"] or 0.0)
+            m_subj = self._canonical_subject_key(str(m.get("normalized_subject") or m.get("subject") or ""))
+            cur_status = str(m.get("triage_status") or "new")
+            cur_reason = str(m.get("triage_reason") or "")
+
+            ext_emails = self._extract_external_party_emails(m, team_emails)
+
+            def _valid_reply_target(cand: dict[str, Any]) -> bool:
+                if ext_emails and not cand.get("ext_recips"):
+                    # Kurum dışı alıcısı olmayan dahili ekip yazışması müşteri yanıtı sayılmaz
+                    return False
+                return True
+
+            winner: Optional[dict[str, Any]] = None
+
+            # 1) Aynı hesapta iş parçacığı üzerinden sonraki yanıt
+            if m_tkey:
+                for cand in sent_by_acc_thread.get((m_acc, m_tkey), ()):
+                    if cand["sent_at_ts"] > m_ts and _valid_reply_target(cand):
+                        winner = cand
+                        break
+
+            # 2) Herhangi bir ekip hesabında In-Reply-To / References eşleşmesi
+            if winner is None and m_mid:
+                for cand in sent_by_ref.get(m_mid, ()):
+                    if cand["sent_at_ts"] >= (m_ts - 3600.0) and _valid_reply_target(cand):
+                        winner = cand
+                        break
+
+            # 3) Aynı Message-ID'ye sahip başka kutudaki kopya zaten yanıtlanmışsa
+            if winner is None and m_mid and m_mid in replied_by_mid:
+                winner = replied_by_mid[m_mid]
+
+            # 4) Hesaplar arası ref:... iş parçacığı üzerinden sonraki yanıt
+            if winner is None and m_tkey.startswith("ref:"):
+                for cand in sent_by_ref_thread.get(m_tkey.lower(), ()):
+                    if cand["sent_at_ts"] > m_ts and _valid_reply_target(cand):
+                        winner = cand
+                        break
+
+            # 5) Yönlendirme / Message-ID değişiminde konu + harici muhatap eşleşmesi
+            if winner is None and len(m_subj) >= 8 and len(m_subj.split()) >= 2:
+                if ext_emails:
+                    ext_doms = self._external_domains(ext_emails)
+                    for cand in sent_by_subj.get(m_subj, ()):
+                        dt_diff = cand["sent_at_ts"] - m_ts
+                        if not (0.0 < dt_diff <= 45 * 86400.0):
+                            continue
+                        if (ext_emails & cand["ext_recips"]) or (ext_doms and (ext_doms & cand["ext_domains"])):
+                            winner = cand
+                            break
+
+            if winner is None:
+                continue
+
+            rep_acc = str(winner.get("account_id") or "")
+            rep_email = str(winner.get("email") or "")
+            rep_name = str(winner.get("name") or rep_email or "Ekip Üyesi")
+            rep_at = str(winner.get("sent_at") or now)
+            is_own_reply = bool(rep_acc and rep_acc == m_acc)
+
+            if m_mid and m_mid not in replied_by_mid:
+                replied_by_mid[m_mid] = {
+                    "account_id": rep_acc,
+                    "email": rep_email,
+                    "name": rep_name,
+                    "sent_at": rep_at,
+                }
+
+            if is_own_reply:
+                new_status = cur_status if cur_status in {"replied", "auto_replied"} else "replied"
+                new_reason = cur_reason or "Bu yazışma dizisinde daha sonra gönderilmiş yanıt mevcut."
+            else:
+                new_status = cur_status if cur_status in {"replied", "auto_replied"} else "colleague_replied"
+                who_lbl = f"{rep_name} ({rep_email})" if (rep_name and rep_email and rep_name != rep_email) else (rep_name or rep_email)
+                new_reason = f"Ekip üyesi yanıtladı: {who_lbl}"
+                drafts_to_close.append(
+                    (
+                        "superseded_colleague",
+                        f"Ekip üyesi ({who_lbl}) bu iletiyi yanıtladığı için taslak otomatik kapatıldı.",
+                        now,
+                        m_id,
+                    )
+                )
+
+            updates_msg.append(
+                (rep_acc, rep_email, rep_name, rep_at, new_status, new_reason, m_id)
+            )
+
+        if not updates_msg and not drafts_to_close:
+            return {"updated_messages": 0, "closed_drafts": 0}
+
+        closed_count = 0
+        with self.catalog.atomic("mail_propagate_team_replies"):
+            for row_params in updates_msg:
+                self.catalog._conn.execute(
+                    """
+                    UPDATE email_messages
+                    SET is_replied = 1,
+                        needs_reply = 0,
+                        replied_by_account_id = ?,
+                        replied_by_email = ?,
+                        replied_by_name = ?,
+                        replied_at = ?,
+                        triage_status = ?,
+                        triage_reason = ?
+                    WHERE id = ?
+                    """,
+                    row_params,
+                )
+            for st_val, err_msg, upd_at, src_mid in drafts_to_close:
+                cur_d = self.catalog._conn.execute(
+                    """
+                    UPDATE email_drafts
+                    SET status = ?, error_message = ?, updated_at = ?
+                    WHERE source_message_id = ? AND status IN ('pending_approval', 'failed')
+                    """,
+                    (st_val, err_msg, upd_at, src_mid),
+                )
+                closed_count += int(cur_d.rowcount or 0)
+
+        return {"updated_messages": len(updates_msg), "closed_drafts": closed_count}
+
     def sync_account_history(
         self,
         account_id: str,
@@ -1427,17 +1720,148 @@ class MailAssistantService:
         ).fetchall()
         existing_uids = {(str(r["folder_role"]), str(r["external_uid"])) for r in existing_rows}
 
+        cutoff_ts = time.time() - (max(1, int(lookback_days)) * 86400.0)
         now = _now_iso()
-        try:
-            pull = conn_impl.fetch_history(
-                provider_type=row["provider_type"],
-                email_address=row["email_address"],
-                config=cfg,
-                credentials=creds,
-                existing_uids=existing_uids,
-                limit_per_folder=eff_limit,
+        inserted_rows: list[dict[str, Any]] = []
+
+        def _persist_batch(raw_batch: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+            if not raw_batch:
+                return []
+            ordered = sorted(
+                raw_batch,
+                key=lambda m: (0 if m.get("folder_role") == "sent" else 1, float(m.get("sent_at_ts") or 0.0)),
             )
+            batch_inserted: list[dict[str, Any]] = []
+            with self.catalog.atomic("mail_insert_synced"):
+                for m in ordered:
+                    role = str(m.get("folder_role") or "inbox")
+                    ext_uid = str(m.get("external_uid") or "").strip()
+                    if not ext_uid or (role, ext_uid) in existing_uids:
+                        continue
+                    thread_key = self._resolve_thread_key_in_db(account_id, m)
+                    is_noreply = 1 if m.get("is_noreply") else 0
+                    sent_ts = float(m.get("sent_at_ts") or time.time())
+                    if role == "sent":
+                        triage_status = "sent_archive"
+                        triage_reason = "Kullanıcı tarafından gönderilen e-posta belleğe alındı."
+                        is_replied = 1
+                        needs_reply = 0
+                    elif is_noreply:
+                        triage_status = "skipped_noreply"
+                        triage_reason = str(m.get("noreply_reason") or "Otomatik/yanıtsız ileti.")
+                        is_replied = 0
+                        needs_reply = 0
+                    else:
+                        triage_status = "new" if sent_ts >= cutoff_ts else "historical"
+                        triage_reason = ""
+                        is_replied = 0
+                        needs_reply = None
+
+                    cur = self.catalog._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO email_messages (
+                            account_id, owner_user_id, folder_role, folder_name, external_uid,
+                            message_id_header, in_reply_to, references_header, thread_key,
+                            sender_name, sender_email, recipient_emails_json, cc_emails_json,
+                            subject, normalized_subject, body_text, snippet, attachments_json,
+                            headers_json, sent_at, sent_at_ts, is_noreply, is_read, is_replied,
+                            needs_reply, triage_status, triage_reason, vector_synced, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                        """,
+                        (
+                            account_id,
+                            str(row["owner_user_id"]),
+                            role,
+                            str(m.get("folder_name") or ""),
+                            ext_uid,
+                            str(m.get("message_id_header") or ""),
+                            str(m.get("in_reply_to") or ""),
+                            str(m.get("references_header") or ""),
+                            thread_key,
+                            str(m.get("sender_name") or ""),
+                            str(m.get("sender_email") or "").lower(),
+                            json.dumps(m.get("recipient_emails") or [], ensure_ascii=False),
+                            json.dumps(m.get("cc_emails") or [], ensure_ascii=False),
+                            str(m.get("subject") or "(Konusuz)"),
+                            str(m.get("normalized_subject") or ""),
+                            str(m.get("body_text") or ""),
+                            str(m.get("snippet") or ""),
+                            json.dumps(m.get("attachments") or [], ensure_ascii=False),
+                            json.dumps(m.get("headers") or {}, ensure_ascii=False),
+                            str(m.get("sent_at") or now),
+                            sent_ts,
+                            is_noreply,
+                            1 if m.get("is_read") else 0,
+                            is_replied,
+                            needs_reply,
+                            triage_status,
+                            triage_reason,
+                            now,
+                        ),
+                    )
+                    if cur.lastrowid:
+                        existing_uids.add((role, ext_uid))
+                        fetched_row = self.catalog._conn.execute(
+                            "SELECT * FROM email_messages WHERE id = ?",
+                            (int(cur.lastrowid),),
+                        ).fetchone()
+                        if fetched_row:
+                            batch_inserted.append(dict(fetched_row))
+            if batch_inserted:
+                inserted_rows.extend(batch_inserted)
+                self._upsert_fts_rows(batch_inserted)
+                try:
+                    self._propagate_team_replies()
+                except Exception:
+                    pass
+                try:
+                    inbox_part = [r for r in batch_inserted if str(r.get("folder_role") or "") == "inbox"]
+                    if inbox_part:
+                        self.scan_messages_for_tenders(rows=inbox_part)
+                except Exception:
+                    pass
+            return batch_inserted
+
+        fetch_kwargs: dict[str, Any] = {
+            "provider_type": row["provider_type"],
+            "email_address": row["email_address"],
+            "config": cfg,
+            "credentials": creds,
+            "existing_uids": existing_uids,
+            "limit_per_folder": eff_limit,
+        }
+        if self._accepts_kwarg(conn_impl.fetch_history, "batch_callback"):
+            fetch_kwargs["batch_callback"] = _persist_batch
+
+        try:
+            pull = conn_impl.fetch_history(**fetch_kwargs)
         except Exception as exc:
+            if inserted_rows:
+                try:
+                    sent_part = [r for r in inserted_rows if str(r.get("folder_role") or "") == "sent"]
+                    if sent_part:
+                        self.analyze_account_style_profile(
+                            account_id,
+                            str(row["owner_user_id"]),
+                            use_llm=False,
+                            preserve_manual=True,
+                        )
+                except Exception:
+                    pass
+                try:
+                    pending_partial = [
+                        dict(r)
+                        for r in self.catalog._conn.execute(
+                            "SELECT * FROM email_messages WHERE account_id = ? AND vector_synced = 0 ORDER BY sent_at_ts DESC LIMIT 1000",
+                            (account_id,),
+                        ).fetchall()
+                    ]
+                    self._vectorize_messages(pending_partial)
+                except Exception:
+                    pass
+                err_msg = f"Kısmi tarama ({len(inserted_rows)} yeni ileti kaydedildi): {exc}"
+            else:
+                err_msg = f"Tarama başarısız: {exc}"
             with self.catalog.atomic("mail_sync_error"):
                 self.catalog._conn.execute(
                     """
@@ -1446,7 +1870,7 @@ class MailAssistantService:
                         last_sync_message = ?, last_error = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (now, f"Tarama başarısız: {exc}", str(exc), now, account_id),
+                    (now, err_msg, str(exc), now, account_id),
                 )
             raise
 
@@ -1456,135 +1880,21 @@ class MailAssistantService:
                     "UPDATE email_accounts SET encrypted_credentials = ? WHERE id = ?",
                     (self._cipher.encrypt_dict(pull["updated_credentials"]), account_id),
                 )
+        if isinstance(pull.get("updated_config"), dict):
+            merged_cfg = {**cfg, **pull["updated_config"]}
+            with self.catalog.atomic("mail_save_cfg_sync"):
+                self.catalog._conn.execute(
+                    "UPDATE email_accounts SET config_json = ? WHERE id = ?",
+                    (json.dumps(merged_cfg, ensure_ascii=False), account_id),
+                )
 
         raw_messages: list[dict[str, Any]] = list(pull.get("messages") or [])
-        # Önce 'sent' iletileri kaydet ki 'inbox' iş parçacığı ve yanıtlandı bilgisi çözülebilsin
-        raw_messages.sort(key=lambda m: (0 if m.get("folder_role") == "sent" else 1, float(m.get("sent_at_ts") or 0.0)))
-
-        cutoff_ts = time.time() - (max(1, int(lookback_days)) * 86400.0)
-        inserted_rows: list[dict[str, Any]] = []
-
-        with self.catalog.atomic("mail_insert_synced"):
-            for m in raw_messages:
-                role = str(m.get("folder_role") or "inbox")
-                ext_uid = str(m.get("external_uid") or "").strip()
-                if not ext_uid or (role, ext_uid) in existing_uids:
-                    continue
-                thread_key = self._resolve_thread_key_in_db(account_id, m)
-                is_noreply = 1 if m.get("is_noreply") else 0
-                sent_ts = float(m.get("sent_at_ts") or time.time())
-                if role == "sent":
-                    triage_status = "sent_archive"
-                    triage_reason = "Kullanıcı tarafından gönderilen e-posta belleğe alındı."
-                    is_replied = 1
-                    needs_reply = 0
-                elif is_noreply:
-                    triage_status = "skipped_noreply"
-                    triage_reason = str(m.get("noreply_reason") or "Otomatik/yanıtsız ileti.")
-                    is_replied = 0
-                    needs_reply = 0
-                else:
-                    triage_status = "new" if sent_ts >= cutoff_ts else "historical"
-                    triage_reason = ""
-                    is_replied = 0
-                    needs_reply = None
-
-                cur = self.catalog._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO email_messages (
-                        account_id, owner_user_id, folder_role, folder_name, external_uid,
-                        message_id_header, in_reply_to, references_header, thread_key,
-                        sender_name, sender_email, recipient_emails_json, cc_emails_json,
-                        subject, normalized_subject, body_text, snippet, attachments_json,
-                        headers_json, sent_at, sent_at_ts, is_noreply, is_read, is_replied,
-                        needs_reply, triage_status, triage_reason, vector_synced, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                    """,
-                    (
-                        account_id,
-                        str(row["owner_user_id"]),
-                        role,
-                        str(m.get("folder_name") or ""),
-                        ext_uid,
-                        str(m.get("message_id_header") or ""),
-                        str(m.get("in_reply_to") or ""),
-                        str(m.get("references_header") or ""),
-                        thread_key,
-                        str(m.get("sender_name") or ""),
-                        str(m.get("sender_email") or "").lower(),
-                        json.dumps(m.get("recipient_emails") or [], ensure_ascii=False),
-                        json.dumps(m.get("cc_emails") or [], ensure_ascii=False),
-                        str(m.get("subject") or "(Konusuz)"),
-                        str(m.get("normalized_subject") or ""),
-                        str(m.get("body_text") or ""),
-                        str(m.get("snippet") or ""),
-                        json.dumps(m.get("attachments") or [], ensure_ascii=False),
-                        json.dumps(m.get("headers") or {}, ensure_ascii=False),
-                        str(m.get("sent_at") or now),
-                        sent_ts,
-                        is_noreply,
-                        1 if m.get("is_read") else 0,
-                        is_replied,
-                        needs_reply,
-                        triage_status,
-                        triage_reason,
-                        now,
-                    ),
-                )
-                if cur.lastrowid:
-                    existing_uids.add((role, ext_uid))
-                    fetched_row = self.catalog._conn.execute(
-                        "SELECT * FROM email_messages WHERE id = ?",
-                        (int(cur.lastrowid),),
-                    ).fetchone()
-                    if fetched_row:
-                        inserted_rows.append(dict(fetched_row))
-
-            # Gönderilmiş yanıtlardan hareketle daha eski gelen iletileri "yanıtlandı" olarak işaretle
-            self.catalog._conn.execute(
-                """
-                UPDATE email_messages
-                SET is_replied = 1,
-                    needs_reply = 0,
-                    triage_status = CASE
-                        WHEN triage_status IN ('new', 'historical') THEN 'replied'
-                        ELSE triage_status
-                    END,
-                    triage_reason = CASE
-                        WHEN triage_reason = '' THEN 'Bu yazışma dizisinde daha sonra gönderilmiş yanıt mevcut.'
-                        ELSE triage_reason
-                    END
-                WHERE account_id = ?
-                  AND folder_role = 'inbox'
-                  AND is_replied = 0
-                  AND (
-                      (message_id_header != '' AND EXISTS (
-                          SELECT 1 FROM email_messages s
-                          WHERE s.account_id = email_messages.account_id
-                            AND s.folder_role = 'sent'
-                            AND (s.in_reply_to = email_messages.message_id_header
-                                 OR INSTR(s.references_header, email_messages.message_id_header) > 0)
-                      ))
-                      OR (thread_key != '' AND EXISTS (
-                          SELECT 1 FROM email_messages s
-                          WHERE s.account_id = email_messages.account_id
-                            AND s.folder_role = 'sent'
-                            AND s.thread_key = email_messages.thread_key
-                            AND s.sent_at_ts > email_messages.sent_at_ts
-                      ))
-                  )
-                """,
-                (account_id,),
-            )
-
-        # FTS5 + Vektörleme (hem yeni eklenenler hem henüz vektörlenmemiş olanlar)
-        self._upsert_fts_rows(inserted_rows)
+        _persist_batch(raw_messages)
         try:
-            inbox_inserted = [r for r in inserted_rows if str(r.get("folder_role") or "") == "inbox"]
-            if inbox_inserted:
-                self.scan_messages_for_tenders(rows=inbox_inserted)
+            self._propagate_team_replies()
         except Exception:
             pass
+
         try:
             sent_inserted = [r for r in inserted_rows if str(r.get("folder_role") or "") == "sent"]
             if sent_inserted:
@@ -3556,6 +3866,8 @@ class MailAssistantService:
             draft = pre_draft
 
         if draft["status"] not in {"pending_approval", "failed"}:
+            if draft["status"] == "superseded_colleague":
+                raise ValueError("Bu ileti başka bir ekip üyesi tarafından zaten yanıtlandı; bekleyen taslak kapatıldı.")
             raise ValueError("Bu taslak zaten gönderilmiş.")
 
         account = self._get_account_row(draft["account_id"], owner_user_id, is_admin=is_admin)
@@ -3633,6 +3945,8 @@ class MailAssistantService:
         ]
 
         inserted_sent_row: Optional[dict[str, Any]] = None
+        sent_acc_name = str(account.get("display_name") or account["email_address"] or "")
+        sent_acc_email = str(account["email_address"]).lower()
         with self.catalog.atomic("mail_mark_sent"):
             self.catalog._conn.execute(
                 """
@@ -3645,10 +3959,15 @@ class MailAssistantService:
             self.catalog._conn.execute(
                 """
                 UPDATE email_messages
-                SET is_replied = 1, triage_status = ?
+                SET is_replied = 1,
+                    triage_status = ?,
+                    replied_by_account_id = ?,
+                    replied_by_email = ?,
+                    replied_by_name = ?,
+                    replied_at = ?
                 WHERE id = ?
                 """,
-                (new_msg_status, int(draft["source_message_id"])),
+                (new_msg_status, str(account["id"]), sent_acc_email, sent_acc_name, now, int(draft["source_message_id"])),
             )
             cur = self.catalog._conn.execute(
                 """
@@ -3704,6 +4023,11 @@ class MailAssistantService:
                 )
             except Exception:
                 pass
+
+        try:
+            self._propagate_team_replies()
+        except Exception:
+            pass
 
         learned_fb: Optional[dict[str, Any]] = None
         if not auto_mode:
@@ -3766,7 +4090,9 @@ class MailAssistantService:
                    m.body_text, m.attachments_json, m.attachment_insights_json,
                    m.link_insights_json, m.headers_json,
                    m.sent_at, m.sent_at_ts, m.is_noreply, m.is_read,
-                   m.is_replied, m.needs_reply, m.triage_status, m.triage_reason,
+                   m.is_replied, m.replied_by_account_id, m.replied_by_email,
+                   m.replied_by_name, m.replied_at,
+                   m.needs_reply, m.triage_status, m.triage_reason,
                    m.vector_synced, m.thread_key
             FROM email_messages m
             JOIN email_accounts a ON a.id = m.account_id
@@ -4636,6 +4962,127 @@ class MailAssistantService:
             return "upcoming", hours_rem, lbl
         return "scheduled", hours_rem, f"{max(1, int(round(diff_sec / 86400)))} gün kaldı"
 
+    def _build_tender_cluster_index(self) -> tuple[dict[int, str], dict[str, dict[str, Any]]]:
+        """Tüm ihale kayıtlarını kurum çapında aynı e-posta/konu kümelerine bağlar."""
+        acc_rows = self.catalog._conn.execute(
+            """
+            SELECT ea.id, ea.email_address, ea.display_name,
+                   COALESCE(NULLIF(u.full_name, ''), u.email, '') AS owner_name
+            FROM email_accounts ea
+            LEFT JOIN users u ON u.id = ea.owner_user_id
+            """
+        ).fetchall()
+        team_emails = {str(r["email_address"] or "").strip().lower() for r in acc_rows if r["email_address"]}
+        acc_meta = {
+            str(r["id"]): {
+                "email": str(r["email_address"] or "").strip().lower(),
+                "name": str(r["display_name"] or "").strip() or str(r["owner_name"] or "").strip() or str(r["email_address"] or ""),
+            }
+            for r in acc_rows
+        }
+
+        all_rows = self.catalog._conn.execute(
+            """
+            SELECT t.id, t.account_id, t.source_message_id, t.manual_status, t.updated_at,
+                   m.message_id_header, m.subject AS msg_subject, m.normalized_subject,
+                   m.sender_email AS msg_sender_email, m.headers_json, m.body_text,
+                   m.sent_at_ts AS msg_sent_at_ts, m.is_replied AS msg_is_replied,
+                   m.triage_status AS msg_triage_status,
+                   m.replied_by_account_id, m.replied_by_email, m.replied_by_name, m.replied_at
+            FROM email_tender_entries t
+            JOIN email_messages m ON m.id = t.source_message_id
+            ORDER BY t.id ASC
+            """
+        ).fetchall()
+        if not all_rows:
+            return {}, {}
+
+        sent_draft_msg_ids = {
+            int(r["source_message_id"]): str(r["account_id"])
+            for r in self.catalog._conn.execute(
+                "SELECT source_message_id, account_id FROM email_drafts WHERE status IN ('approved_sent', 'auto_sent')"
+            ).fetchall()
+        }
+
+        mid_to_cluster: dict[str, str] = {}
+        subj_buckets: dict[str, list[tuple[str, float, set[str], set[str]]]] = {}
+        tender_to_cluster: dict[int, str] = {}
+        cluster_meta: dict[str, dict[str, Any]] = {}
+
+        for row in all_rows:
+            d = dict(row)
+            tid = int(d["id"])
+            src_mid = int(d["source_message_id"])
+            acc_id = str(d["account_id"])
+            msg_mid = str(d.get("message_id_header") or "").strip().lower()
+            sent_ts = float(d.get("msg_sent_at_ts") or 0.0)
+            norm_subj = self._canonical_subject_key(str(d.get("normalized_subject") or d.get("msg_subject") or ""))
+            ext_emails = self._extract_external_party_emails(
+                {
+                    "sender_email": d.get("msg_sender_email") or "",
+                    "headers_json": d.get("headers_json") or "{}",
+                    "body_text": d.get("body_text") or "",
+                },
+                team_emails,
+            )
+            ext_doms = self._external_domains(ext_emails)
+
+            cluster_key: Optional[str] = None
+            if msg_mid and msg_mid in mid_to_cluster:
+                cluster_key = mid_to_cluster[msg_mid]
+            if cluster_key is None and len(norm_subj) >= 8 and len(norm_subj.split()) >= 2 and ext_emails:
+                for ck, c_ts, c_emails, c_doms in subj_buckets.get(norm_subj, ()):
+                    if abs(sent_ts - c_ts) <= 3 * 86400.0 and ((ext_emails & c_emails) or (ext_doms & c_doms)):
+                        cluster_key = ck
+                        break
+            if cluster_key is None:
+                cluster_key = f"mid:{msg_mid}" if msg_mid else f"tid:{tid}"
+
+            if msg_mid:
+                mid_to_cluster[msg_mid] = cluster_key
+            if len(norm_subj) >= 8 and len(norm_subj.split()) >= 2 and ext_emails:
+                subj_buckets.setdefault(norm_subj, []).append((cluster_key, sent_ts, ext_emails, ext_doms))
+
+            tender_to_cluster[tid] = cluster_key
+            cstate = cluster_meta.setdefault(
+                cluster_key,
+                {
+                    "tender_ids": [],
+                    "manual_submitted": False,
+                    "manual_dismissed": False,
+                    "is_replied": False,
+                    "replied_by_account_id": "",
+                    "replied_by_email": "",
+                    "replied_by_name": "",
+                    "replied_at": "",
+                },
+            )
+            cstate["tender_ids"].append(tid)
+
+            ms = str(d.get("manual_status") or "").strip().lower()
+            if ms == "submitted":
+                cstate["manual_submitted"] = True
+            elif ms == "dismissed":
+                cstate["manual_dismissed"] = True
+
+            draft_sent_acc = sent_draft_msg_ids.get(src_mid)
+            row_replied = (
+                bool(d.get("msg_is_replied"))
+                or str(d.get("msg_triage_status") or "") in {"replied", "auto_replied", "colleague_replied"}
+                or bool(draft_sent_acc)
+            )
+            if row_replied:
+                cstate["is_replied"] = True
+                if not cstate["replied_by_email"]:
+                    rep_acc = str(d.get("replied_by_account_id") or draft_sent_acc or acc_id)
+                    am = acc_meta.get(rep_acc, {"email": "", "name": ""})
+                    cstate["replied_by_account_id"] = rep_acc
+                    cstate["replied_by_email"] = str(d.get("replied_by_email") or am["email"] or "")
+                    cstate["replied_by_name"] = str(d.get("replied_by_name") or am["name"] or "")
+                    cstate["replied_at"] = str(d.get("replied_at") or d.get("updated_at") or "")
+
+        return tender_to_cluster, cluster_meta
+
     def list_tender_radar(
         self,
         owner_user_id: str,
@@ -4691,6 +5138,13 @@ class MailAssistantService:
                     is_admin=is_admin,
                 )
 
+        try:
+            self._propagate_team_replies()
+        except Exception:
+            pass
+
+        tender_to_cluster, cluster_meta = self._build_tender_cluster_index()
+
         ph = ",".join("?" for _ in acc_ids)
         rows = self.catalog._conn.execute(
             f"""
@@ -4703,6 +5157,10 @@ class MailAssistantService:
                 m.is_replied AS msg_is_replied,
                 m.triage_status AS msg_triage_status,
                 m.thread_key AS msg_thread_key,
+                m.replied_by_account_id AS msg_replied_by_account_id,
+                m.replied_by_email AS msg_replied_by_email,
+                m.replied_by_name AS msg_replied_by_name,
+                m.replied_at AS msg_replied_at,
                 a.email_address AS account_email,
                 a.is_shared AS account_is_shared
             FROM email_tender_entries t
@@ -4715,13 +5173,16 @@ class MailAssistantService:
         ).fetchall()
 
         eff_now = float(now_ts) if now_ts is not None else time.time()
-        all_items: list[dict[str, Any]] = []
+        raw_items: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)
+            tid = int(d["id"])
             mid = int(d["source_message_id"])
             acc_id = str(d["account_id"])
             t_key = str(d.get("msg_thread_key") or d.get("thread_key") or "")
             sent_ts = float(d.get("msg_sent_at_ts") or 0.0)
+            c_key = tender_to_cluster.get(tid, f"tid:{tid}")
+            c_info = cluster_meta.get(c_key, {})
 
             draft_row = self.catalog._conn.execute(
                 """
@@ -4741,27 +5202,25 @@ class MailAssistantService:
             draft_id = str(draft_row["id"]) if draft_row else None
             draft_status = str(draft_row["status"]) if draft_row else ""
 
-            thread_replied = False
-            if t_key:
-                sent_reply = self.catalog._conn.execute(
-                    """
-                    SELECT 1 FROM email_messages
-                    WHERE account_id = ? AND folder_role = 'sent'
-                      AND thread_key = ? AND sent_at_ts > ?
-                    LIMIT 1
-                    """,
-                    (acc_id, t_key, sent_ts),
-                ).fetchone()
-                thread_replied = bool(sent_reply)
-
             manual_status = str(d.get("manual_status") or "").strip().lower()
+            if not manual_status:
+                if c_info.get("manual_submitted"):
+                    manual_status = "submitted"
+                elif c_info.get("manual_dismissed"):
+                    manual_status = "dismissed"
+
             is_sent = (
                 manual_status == "submitted"
                 or bool(d.get("msg_is_replied"))
-                or str(d.get("msg_triage_status") or "") in {"replied", "auto_replied"}
+                or bool(c_info.get("is_replied"))
+                or str(d.get("msg_triage_status") or "") in {"replied", "auto_replied", "colleague_replied"}
                 or draft_status in {"approved_sent", "auto_sent"}
-                or thread_replied
             )
+
+            rep_by_acc = str(d.get("msg_replied_by_account_id") or c_info.get("replied_by_account_id") or "")
+            rep_by_email = str(d.get("msg_replied_by_email") or c_info.get("replied_by_email") or "")
+            rep_by_name = str(d.get("msg_replied_by_name") or c_info.get("replied_by_name") or "")
+            rep_at = str(d.get("msg_replied_at") or c_info.get("replied_at") or "")
 
             if is_sent:
                 reply_status = "sent"
@@ -4794,10 +5253,16 @@ class MailAssistantService:
             except Exception:
                 work_items = []
 
-            all_items.append({
-                "id": int(d["id"]),
+            acc_email_str = str(d.get("account_email") or "")
+            raw_items.append({
+                "id": tid,
+                "cluster_key": c_key,
                 "account_id": acc_id,
-                "account_email": str(d.get("account_email") or ""),
+                "account_email": acc_email_str,
+                "account_emails": [acc_email_str] if acc_email_str else [],
+                "account_ids": [acc_id],
+                "related_tender_ids": [tid],
+                "merged_count": 1,
                 "account_is_shared": bool(d.get("account_is_shared")),
                 "source_message_id": mid,
                 "subject": str(d.get("msg_subject") or ""),
@@ -4816,6 +5281,10 @@ class MailAssistantService:
                 "hours_remaining": hours_remaining,
                 "countdown_label": countdown_label,
                 "reply_status": reply_status,
+                "replied_by_account_id": rep_by_acc,
+                "replied_by_email": rep_by_email,
+                "replied_by_name": rep_by_name,
+                "replied_at": rep_at,
                 "draft_id": draft_id,
                 "draft_status": draft_status or None,
                 "manual_status": manual_status,
@@ -4826,6 +5295,70 @@ class MailAssistantService:
                 "detected_at": str(d.get("detected_at") or ""),
                 "updated_at": str(d.get("updated_at") or ""),
             })
+
+        # Tüm hesaplar görünümünde aynı ihale mailini hesaplar arası tek kartta birleştir (Seçenek A)
+        if not account_id:
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for item in raw_items:
+                grouped.setdefault(item["cluster_key"], []).append(item)
+
+            all_items: list[dict[str, Any]] = []
+            for grp in grouped.values():
+                if len(grp) == 1:
+                    single = dict(grp[0])
+                    single.pop("cluster_key", None)
+                    all_items.append(single)
+                    continue
+                grp.sort(
+                    key=lambda it: (
+                        0 if it["effective_bucket"] == "submitted" else (1 if it["draft_status"] in {"approved_sent", "auto_sent"} else 2),
+                        0 if it["draft_status"] == "pending_approval" else 1,
+                        0 if it["account_is_shared"] else 1,
+                        0 if it["deadline_source"] == "manual" else 1,
+                        it["id"],
+                    )
+                )
+                rep = dict(grp[0])
+                rep.pop("cluster_key", None)
+                rep["related_tender_ids"] = [x["id"] for x in grp]
+                rep["merged_count"] = len(grp)
+                seen_acc_emails: list[str] = []
+                seen_acc_ids: list[str] = []
+                for x in sorted(grp, key=lambda g: (0 if g["account_is_shared"] else 1, g["account_email"])):
+                    if x["account_email"] and x["account_email"] not in seen_acc_emails:
+                        seen_acc_emails.append(x["account_email"])
+                    if x["account_id"] and x["account_id"] not in seen_acc_ids:
+                        seen_acc_ids.append(x["account_id"])
+                rep["account_emails"] = seen_acc_emails
+                rep["account_ids"] = seen_acc_ids
+                rep["account_is_shared"] = any(x["account_is_shared"] for x in grp)
+                # İş kalemleri ve notları birleştir
+                merged_works: list[str] = []
+                for x in grp:
+                    for w in x["work_items"]:
+                        if w not in merged_works:
+                            merged_works.append(w)
+                rep["work_items"] = merged_works
+                notes_parts = [x["notes"] for x in grp if x["notes"]]
+                if notes_parts:
+                    rep["notes"] = notes_parts[0]
+                manual_dl = next((x for x in grp if x["deadline_source"] == "manual" and x["deadline_at"]), None)
+                if manual_dl:
+                    for k in ("deadline_at", "deadline_ts", "deadline_source", "deadline_state", "hours_remaining", "countdown_label"):
+                        rep[k] = manual_dl[k]
+                if not rep.get("replied_by_email"):
+                    with_rep = next((x for x in grp if x.get("replied_by_email")), None)
+                    if with_rep:
+                        for k in ("replied_by_account_id", "replied_by_email", "replied_by_name", "replied_at"):
+                            rep[k] = with_rep[k]
+                rep["is_urgent_alert"] = rep["effective_bucket"] == "active" and rep["deadline_state"] in {"overdue", "urgent"}
+                all_items.append(rep)
+        else:
+            all_items = []
+            for item in raw_items:
+                clean = dict(item)
+                clean.pop("cluster_key", None)
+                all_items.append(clean)
 
         active_items = [x for x in all_items if x["effective_bucket"] == "active"]
         urgent_items = [x for x in active_items if x["is_urgent_alert"]]
@@ -4936,16 +5469,23 @@ class MailAssistantService:
         if notes is not None:
             updates["notes"] = str(notes).strip()[:2000]
 
+        tender_to_cluster, cluster_meta = self._build_tender_cluster_index()
+        c_key = tender_to_cluster.get(int(tender_id))
+        target_ids = list((cluster_meta.get(c_key or "") or {}).get("tender_ids") or [int(tender_id)])
+        if int(tender_id) not in target_ids:
+            target_ids.append(int(tender_id))
+
         set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
-        params = list(updates.values()) + [int(tender_id)]
+        ph_tids = ",".join("?" for _ in target_ids)
+        params = list(updates.values()) + target_ids
         with self.catalog.atomic("mail_tender_update"):
             self.catalog._conn.execute(
-                f"UPDATE email_tender_entries SET {set_clause} WHERE id = ?",
+                f"UPDATE email_tender_entries SET {set_clause} WHERE id IN ({ph_tids})",
                 tuple(params),
             )
         radar = self.list_tender_radar(owner_user_id, status="all", auto_scan=False, limit=500, is_admin=is_admin)
         for item in radar["items"]:
-            if int(item["id"]) == int(tender_id):
+            if int(item["id"]) == int(tender_id) or int(tender_id) in (item.get("related_tender_ids") or []):
                 return {"item": item, "summary": radar["summary"]}
         raise LookupError("İhale kaydı güncellenemedi.")
 

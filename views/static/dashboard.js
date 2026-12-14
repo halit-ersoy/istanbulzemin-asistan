@@ -7050,6 +7050,7 @@ const mailTriageLabels = {
  queued_for_approval: 'Tekrar taranacak',
  draft_created: 'Taslak Hazır',
  replied: 'Yanıtlandı',
+ colleague_replied: 'Ekip Üyesi Yanıtladı',
  auto_replied: 'Otomatik Yanıtlandı',
  ignored: 'Reddedildi',
  error: 'Hata'
@@ -7059,6 +7060,7 @@ const mailDraftStatusLabels = {
  pending_approval: 'Onay Bekliyor',
  approved_sent: 'Onaylandı ve Gönderildi',
  auto_sent: 'Otomatik Gönderildi',
+ superseded_colleague: 'Ekip Üyesi Yanıtladı',
  failed: 'Gönderim Hatası'
 };
 
@@ -8244,8 +8246,14 @@ function renderMailMessages(messages, isSearchMode = false) {
   if (rawLinks.length) badges.append(makeMailBadge(`${number(rawLinks.length)} link`, 'is-auto'));
   if (m.triage_status) {
    const pending = ['draft_created','awaiting_attachment_review','model_unavailable','draft_needs_review','queued_for_approval'];
-   const stCls = pending.includes(m.triage_status) ? 'is-pending' : (['replied', 'auto_replied'].includes(m.triage_status) ? 'is-sent' : '');
-   badges.append(makeMailBadge(mailTriageLabels[m.triage_status] || m.triage_status, stCls));
+   const sentStates = ['replied', 'auto_replied', 'colleague_replied'];
+   const stCls = pending.includes(m.triage_status) ? 'is-pending' : (sentStates.includes(m.triage_status) ? 'is-sent' : '');
+   let stText = mailTriageLabels[m.triage_status] || m.triage_status;
+   if (m.folder_role === 'inbox' && m.is_replied && (m.replied_by_name || m.replied_by_email)) {
+    const whoRep = m.replied_by_name || m.replied_by_email;
+    stText = m.triage_status === 'colleague_replied' ? `Ekip Yanıtladı (${whoRep})` : `${stText} (${whoRep})`;
+   }
+   badges.append(makeMailBadge(stText, stCls));
   }
   head.append(tg, badges);
   card.append(head, content);
@@ -9018,6 +9026,7 @@ function renderMailAccounts(accounts) {
     await refreshMailAssistant();
    } catch (err) {
     setInlineFeedback($('mail-global-feedback'), err.message || 'Tarama başarısız.', 'error');
+    if (err.status === 429) await refreshMailAssistant().catch(() => {});
    } finally {
     syncBtn.disabled = false;
     syncBtn.textContent = 'Hesabı tara';
@@ -9367,7 +9376,10 @@ function renderMailTenders(tenders, summary) {
   const accLine = document.createElement('span');
   accLine.className = 'admin-row-sub';
   const recLbl = t.received_at ? `Geliş: ${formatShortTime(t.received_at)}` : '';
-  accLine.textContent = [t.account_email, recLbl].filter(Boolean).join(' · ');
+  const accListTxt = (Array.isArray(t.account_emails) && t.account_emails.length)
+   ? t.account_emails.join(', ')
+   : (t.account_email || '');
+  accLine.textContent = [accListTxt, recLbl].filter(Boolean).join(' · ');
   colProj.append(projTitle, compMeta, accLine);
 
   // 2) İş Kalemleri
@@ -9415,7 +9427,11 @@ function renderMailTenders(tenders, summary) {
   const rClass = t.reply_status === 'sent'
    ? 'is-sent'
    : (t.reply_status === 'draft_ready' ? 'is-auto' : (t.reply_status === 'draft_failed' ? 'is-danger' : 'is-pending'));
-  stBadges.append(makeMailBadge(mailTenderReplyLabels[t.reply_status] || t.reply_status, rClass));
+  let rLabel = mailTenderReplyLabels[t.reply_status] || t.reply_status;
+  if (t.reply_status === 'sent' && (t.replied_by_name || t.replied_by_email)) {
+   rLabel = `${rLabel} (${t.replied_by_name || t.replied_by_email})`;
+  }
+  stBadges.append(makeMailBadge(rLabel, rClass));
   if (t.is_urgent_alert) stBadges.append(makeMailBadge('Acil', 'is-danger'));
   if (t.effective_bucket === 'dismissed') stBadges.append(makeMailBadge('Takip Dışı', ''));
   if (t.account_is_shared) stBadges.append(makeMailBadge('Ortak Hesap', 'is-auto'));
