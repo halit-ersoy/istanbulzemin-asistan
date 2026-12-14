@@ -78,6 +78,7 @@ from services.task_registry_service import TaskRegistryService
 from services.web_search_service import WebSearchService
 
 logger = logging.getLogger(__name__)
+_INDEPENDENT_PDF_MAX_ATTEMPTS = 3
 
 
 def _clean_conflict_excerpt_text(raw_text: Any, limit: int = 220) -> str:
@@ -1847,7 +1848,10 @@ class GeneralAssistantService:
                 "Teklif isteniyorsa iş kapsamı, bedel, koşullar ve gereken imza alanını belgeye dahil et. "
                 "Fiyat kalemleri varsa tutarları ve toplamı kodla hesapla. "
                 "Eksik gerçek bilgileri uydurma; kurgusal örnek alanlarını örnek olarak işaretle. "
-                "Türkçe karakterleri destekleyen yazı tipi kullan. Teslim metnini PDF içine koy; "
+                "Türkçe karakterleri destekleyen yazı tipi kullan. Etiket ile değeri ayrı, ölçülü sütunlara yerleştir; "
+                "metin sarıldığında blok yüksekliğini ölç ve bir sonraki satırı ona göre yerleştir. "
+                "PDF denetimi bir çakışma bildirirse belirtilen blokları düzeltmeden yeniden üretme. "
+                "Teslim metnini PDF içine koy; "
                 "sohbette dosyanın hazır olduğunu yalnız araç başarılı olduysa söyle.",
                 "Araç çağrısını geçerli JSON olarak yaz. Arşiv veya web araması yapma.",
             ]
@@ -6127,7 +6131,15 @@ class GeneralAssistantService:
                         elif _py_ok:
                             _act_summary = "Python analiz kodu çalıştırıldı"
                         else:
-                            _act_summary = "Python çalıştırma başarısız"
+                            layout_issue = next(
+                                (
+                                    issue
+                                    for output in last_exec.get("rejected_outputs") or []
+                                    for issue in output.get("layout_issues", [])
+                                ),
+                                "",
+                            )
+                            _act_summary = layout_issue or "Python çalıştırma başarısız"
                     elif norm_tool == "get_current_time":
                         _act_summary = "Güncel tarih ve saat doğrulandı"
                     elif norm_tool == "recall_session_history":
@@ -6150,6 +6162,15 @@ class GeneralAssistantService:
                     }
 
                     history.append({"role": f"ARAÇ SONUCU ({tool_name})", "content": result_text})
+                    if (
+                        independent_pdf and norm_tool == "run_python" and not created_pdfs
+                        and len(executed_scripts) >= _INDEPENDENT_PDF_MAX_ATTEMPTS
+                    ):
+                        stream_warnings.append(
+                            f"PDF, {_INDEPENDENT_PDF_MAX_ATTEMPTS} üretim denemesinde doğrulamadan geçemedi."
+                        )
+                        should_break_loop = True
+                        break
 
                 if should_break_loop or is_cancelled or _is_cancelled():
                     break

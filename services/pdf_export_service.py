@@ -2219,6 +2219,41 @@ def render_pdf_pages_to_images(
     return images
 
 
+def _find_pdf_text_overlaps(page: pymupdf.Page, limit: int = 8) -> list[tuple[str, str]]:
+    spans: list[tuple[pymupdf.Rect, str]] = []
+    flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    for block in page.get_text("dict", flags=flags)["blocks"]:
+        for line in block.get("lines", ()):
+            direction = line.get("dir", (1, 0))
+            if abs(direction[1]) > 0.05:
+                continue
+            for span in line["spans"]:
+                text = " ".join(span["text"].split())
+                box = pymupdf.Rect(span["bbox"])
+                if text and box.width > 0 and box.height > 0:
+                    spans.append((box, text))
+
+    found: list[tuple[str, str]] = []
+    active: list[tuple[pymupdf.Rect, str]] = []
+    for box, text in sorted(spans, key=lambda item: (item[0].y0, item[0].x0)):
+        active = [(other, other_text) for other, other_text in active if other.y1 > box.y0]
+        for other, other_text in active:
+            overlap = box & other
+            if (
+                overlap.width < max(3, 0.25 * min(box.width, other.width))
+                or overlap.height < 0.65 * min(box.height, other.height)
+            ):
+                continue
+            # Identical overprinting at the same position can be used to simulate a bolder weight.
+            if text == other_text and abs(box.x0 - other.x0) < 1 and abs(box.y0 - other.y0) < 1:
+                continue
+            found.append((other_text[:55], text[:55]))
+            if len(found) == limit:
+                return found
+        active.append((box, text))
+    return found
+
+
 def inspect_pdf_visual_layout(
     pdf_path: Path | str,
     *,
@@ -2226,8 +2261,9 @@ def inspect_pdf_visual_layout(
     margin_x: float = 36.0,
     margin_y: float = 14.0,
     require_page_numbers: bool = True,
+    check_text_overlap: bool = False,
 ) -> dict[str, Any]:
-    """PDF sayfalarını açıp görsel sınır/taşma, boş taşma sayfası, sayfa no ve görüntü çıktısını kontrol eder."""
+    """PDF sayfalarını boşluk, taşma, sayfa numarası ve isteğe bağlı metin çakışması için denetler."""
     src = Path(pdf_path)
     doc = pymupdf.open(str(src))
     issues: list[str] = []
@@ -2248,6 +2284,9 @@ def inspect_pdf_visual_layout(
                 if x0 < -2 or x1 > rect.width + 2 or y0 < -2 or y1 > rect.height + 2:
                     overflow_blocks += 1
                     issues.append(f"Sayfa {idx}: içerik sayfa sınırının dışına taşıyor ({x1:.1f}>{rect.width:.1f}).")
+            if check_text_overlap:
+                for left, right in _find_pdf_text_overlaps(page):
+                    issues.append(f"Sayfa {idx}: metin çakışması: «{left}» ile «{right}» üst üste geliyor.")
             has_page_num = f"Sayfa {idx} / {len(doc)}" in text
             if require_page_numbers and not has_page_num:
                 issues.append(f"Sayfa {idx}: alt bilgi sayfa numarası eksik.")

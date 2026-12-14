@@ -1462,11 +1462,14 @@ class PythonExecutorService:
                 spec=matched_spec,
                 expected_type="pdf" if validate_pdf_layout else effective_expected_type,
             )
+            layout_errors: list[str] = []
             if validate_pdf_layout and staged_file.suffix.lower() == ".pdf" and val_res["valid"]:
                 from services.pdf_export_service import inspect_pdf_visual_layout
 
                 try:
-                    layout = inspect_pdf_visual_layout(staged_file, require_page_numbers=False)
+                    layout = inspect_pdf_visual_layout(
+                        staged_file, require_page_numbers=False, check_text_overlap=True,
+                    )
                     layout_errors = layout["issues"]
                 except Exception as exc:
                     layout_errors = [f"PDF sayfa düzeni denetlenemedi: {exc}"]
@@ -1492,6 +1495,7 @@ class PythonExecutorService:
                     "sha256": val_res["sha256"],
                     "errors": list(val_res["errors"]),
                     "reason": "; ".join(val_res["errors"]),
+                    **({"layout_issues": layout_errors} if layout_errors else {}),
                 })
 
         # Beklenen açık çıktı bildirimlerini veya beklenen dosya türünü kontrol et

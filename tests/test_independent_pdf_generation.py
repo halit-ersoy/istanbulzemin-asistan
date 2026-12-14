@@ -99,3 +99,47 @@ def test_independent_pdf_rejects_blank_overflow_page_before_publication(tmp_path
         assert any("Sayfa 2" in item["reason"] for item in result["rejected_outputs"])
     finally:
         vm.close()
+
+
+@pytest.mark.parametrize("can_repair", [True, False])
+def test_independent_pdf_reports_overlap_and_limits_repairs(tmp_path, can_repair):
+    _, vm, _ = _build_temp_app(tmp_path)
+    service = vm.query_vm.assistant_service
+    service.python_executor.work_root = tmp_path / "runs"
+
+    def reply(prompt, call):
+        if call > 1:
+            assert "metin çakışması" in prompt and "Tarih:" in prompt and "14.12.2026" in prompt
+        if can_repair and call == 3:
+            return "Örnek teklif PDF olarak hazır."
+        value_x = 150 if can_repair and call == 2 else 44 + call
+        code = (
+            "from pathlib import Path\n"
+            "import os, pymupdf\n"
+            "with pymupdf.open() as doc:\n"
+            "    page = doc.new_page()\n"
+            "    page.insert_text((42, 65), 'Tarih:', fontsize=12)\n"
+            f"    page.insert_text(({value_x}, 65), '14.12.2026', fontsize=12)\n"
+            "    doc.save(str(Path(os.environ['IZ_EXPORT_DIR']) / 'teklif.pdf'))\n"
+        )
+        return json.dumps({"tool": "run_python", "args": {"code": code}})
+
+    provider = _ScriptedAssistantProvider(reply)
+    vm.engine.provider = provider
+    try:
+        events = list(service.stream_run("Örnek ihale teklifi PDF hazırla."))
+        payload = next(event["payload"] for event in events if event["type"] == "done")
+        first_failure = next(event for event in events if event["type"] == "tool_result" and event["status"] == "error")
+        assert "metin çakışması" in first_failure["summary"]
+        failed_attempts = 1 if can_repair else 3
+        assert sum(not result["ok"] for result in payload["executed_scripts"]) == failed_attempts
+        assert len(provider.prompts) == 3
+        if can_repair:
+            assert payload["status"] == "completed"
+            assert len(payload["file_exports"]) == 1
+        else:
+            assert payload["status"] == "failed"
+            assert not payload["file_exports"]
+            assert any("3 üretim denemesinde" in warning for warning in payload["warnings"])
+    finally:
+        vm.close()
