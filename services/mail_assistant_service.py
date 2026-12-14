@@ -3033,7 +3033,8 @@ class MailAssistantService:
                             }
                         )
                     continue
-                if len(content) > 10000:
+                truncated = len(content) > 10000
+                if truncated:
                     incomplete = True
                     content = content[:10000]
                 source_type = "görsel OCR" if image else suffix
@@ -3046,8 +3047,11 @@ class MailAssistantService:
                             "mime_type": str(mime or "application/octet-stream"),
                             "size_bytes": len(payload),
                             "source_type": source_type,
-                            "status": "ok",
-                            "summary": f"{name} ({source_type}): {clean_snip}",
+                            "status": "partial" if truncated else "ok",
+                            "summary": (
+                                "Ek metni bağlam sınırını aştığı için kısmen aktarıldı."
+                                if truncated else f"{name} ({source_type}): {clean_snip}"
+                            ),
                             "excerpt": content[:6000],
                         }
                     )
@@ -3170,58 +3174,79 @@ class MailAssistantService:
                     (json.dumps(att_insights, ensure_ascii=False), int(message_id)),
                 )
         if attachment_required and incomplete:
-            return self._record_triage(
-                int(message_id), "awaiting_attachment_review",
-                "Yanıt e-posta ekine bağlı. Gerekli ekin tamamı okunamadığı için taslak hazırlanmadı.",
+            reason = "İhale eklerinin tamamı okunamadı."
+            problem = next((item for item in att_insights if item["status"] != "ok"), None)
+            if problem:
+                reason += f" {problem['filename']}: {problem['summary']}"
+            if not force or not self.extract_tender_candidate(incoming):
+                return self._record_triage(
+                    int(message_id), "awaiting_attachment_review",
+                    "Yanıt e-posta ekine bağlı. Gerekli ekin tamamı okunamadığı için taslak hazırlanmadı.",
+                )
+
+            link_insights = []
+            mail_memory_hits = []
+            archive_hits = []
+            has_confidential = False
+            model_used = provider_used = ""
+            parsed = {
+                "needs_reply": True,
+                "reason": reason + " İnceleme için yalnızca doküman talebi taslağı oluşturuldu.",
+                "reply_body": (
+                    "Merhaba,\n\n"
+                    "İhale davetiniz için teşekkür ederiz. Teklif talebinizi değerlendirebilmemiz için "
+                    "ihale dokümanlarını erişilebilir bir bağlantıyla veya PDF/Excel olarak paylaşabilir misiniz?\n\n"
+                    "İyi çalışmalar."
+                ),
+            }
+        else:
+            link_insights = self._inspect_message_links_and_cache(account, incoming, force=force)
+
+            mail_memory_hits = self.search_mail_memory(
+                owner_user_id,
+                f"{incoming.get('subject') or ''} {str(incoming.get('body_text') or '')[:500]}",
+                account_id=account_id,
+                thread_key=str(incoming.get("thread_key") or ""),
+                sender_email=str(incoming.get("sender_email") or ""),
+                exclude_msg_id=int(message_id),
+                top_k=6,
+                is_admin=is_admin,
             )
+            archive_hits, has_confidential = self._gather_archive_context(
+                str(incoming.get("subject") or ""),
+                str(incoming.get("body_text") or ""),
+                top_k=5,
+            )
+            sender_addr = str(incoming.get("sender_email") or "")
+            style_samples = self._get_sent_style_samples(
+                account_id,
+                limit=3,
+                recipient_email=sender_addr,
+                subject=str(incoming.get("subject") or ""),
+                body_text=str(incoming.get("body_text") or ""),
+            )
+            style_profile = self._read_account_style_profile_row(account_id, fallback_row=account)
+            recipient_style = self._get_recipient_style(account_id, sender_addr)
+            team_accounts = self._list_institutional_accounts()
 
-        link_insights = self._inspect_message_links_and_cache(account, incoming, force=force)
-
-        mail_memory_hits = self.search_mail_memory(
-            owner_user_id,
-            f"{incoming.get('subject') or ''} {str(incoming.get('body_text') or '')[:500]}",
-            account_id=account_id,
-            thread_key=str(incoming.get("thread_key") or ""),
-            sender_email=str(incoming.get("sender_email") or ""),
-            exclude_msg_id=int(message_id),
-            top_k=6,
-            is_admin=is_admin,
-        )
-        archive_hits, has_confidential = self._gather_archive_context(
-            str(incoming.get("subject") or ""),
-            str(incoming.get("body_text") or ""),
-            top_k=5,
-        )
-        sender_addr = str(incoming.get("sender_email") or "")
-        style_samples = self._get_sent_style_samples(
-            account_id,
-            limit=3,
-            recipient_email=sender_addr,
-            subject=str(incoming.get("subject") or ""),
-            body_text=str(incoming.get("body_text") or ""),
-        )
-        style_profile = self._read_account_style_profile_row(account_id, fallback_row=account)
-        recipient_style = self._get_recipient_style(account_id, sender_addr)
-        team_accounts = self._list_institutional_accounts()
-
-        prompt = self._build_drafting_prompt(
-            account=account,
-            incoming=incoming,
-            mail_memory_hits=mail_memory_hits,
-            archive_hits=archive_hits,
-            style_samples=style_samples,
-            attachment_context=attachments,
-            link_context=link_insights,
-            team_accounts=team_accounts,
-            style_profile=style_profile,
-            recipient_style=recipient_style,
-        )
-        raw_out, model_used, provider_used = self._invoke_model_for_draft(
-            prompt,
-            force_local=has_confidential or bool(attachments),
-            preferred_model=eff_pref,
-        )
-        parsed = ProviderModel._extract_json_object(raw_out) if raw_out else None
+            prompt = self._build_drafting_prompt(
+                account=account,
+                incoming=incoming,
+                mail_memory_hits=mail_memory_hits,
+                archive_hits=archive_hits,
+                style_samples=style_samples,
+                attachment_context=attachments,
+                link_context=link_insights,
+                team_accounts=team_accounts,
+                style_profile=style_profile,
+                recipient_style=recipient_style,
+            )
+            raw_out, model_used, provider_used = self._invoke_model_for_draft(
+                prompt,
+                force_local=has_confidential or bool(attachments),
+                preferred_model=eff_pref,
+            )
+            parsed = ProviderModel._extract_json_object(raw_out) if raw_out else None
 
         if not isinstance(parsed, dict) or type(parsed.get("needs_reply")) is not bool:
             return self._record_triage(

@@ -366,6 +366,49 @@ def test_mail_scan_requires_evidence_and_keeps_internal_sources_out(tmp_path: Pa
         vm.close()
 
 
+def test_manual_tender_draft_requests_unreadable_documents(tmp_path: Path, monkeypatch) -> None:
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "test.db", qdrant_path=tmp_path / "qdrant")
+    _install_fast_deterministic_embeddings(vm)
+    address = "yakup@example.com"
+    raw = _make_raw_mime(
+        sender="ihale@example.com", to=address, subject="Zemin İyileştirme ve Jet Grout İhalesi Teklif İstenmesi",
+        body_text="Teklif talebimize ilişkin ihale dokümanları ektedir.",
+        attachment_name="proje.dwg",
+    )
+    incoming = parse_raw_email(raw, external_uid="tender", folder_role="inbox", folder_name="INBOX", account_email=address)
+    connector = _FakeMailConnector({address: [incoming]})
+    monkeypatch.setattr(connector, "fetch_raw_message", lambda **kwargs: raw, raising=False)
+    svc = MailAssistantService(vm.engine, connector=connector)
+    try:
+        account = svc.save_account("owner", {
+            "provider_type": "gmail_app", "email_address": address, "password": "test",
+            "automation_mode": "auto_reply",
+        })
+        svc.sync_account_history(account["id"], "owner", process_new=False)
+        message_id = svc.list_messages("owner")[0]["id"]
+
+        def unexpected_model(*args, **kwargs):
+            raise AssertionError("Eksik ihale dokümanı için model çağrılmamalı")
+
+        monkeypatch.setattr(svc, "_invoke_model_for_draft", unexpected_model)
+        assert svc.evaluate_and_draft_message(account["id"], message_id, "owner")["action"] == "awaiting_attachment_review"
+        assert not svc.list_drafts("owner")
+
+        result = svc.evaluate_and_draft_message(account["id"], message_id, "owner", force=True)
+        assert result["action"] == "draft_created"
+        draft = result["draft"]
+        assert draft["status"] == "pending_approval"
+        assert draft["recipient_email"] == "ihale@example.com"
+        assert "ihale dokümanlarını" in draft["body_text"]
+        assert "proje.dwg" in draft["reasoning"]
+        assert not draft["attachments"]
+        assert not connector.sent_calls
+    finally:
+        vm.close()
+
+
 def test_credential_cipher_roundtrip_and_tamper(tmp_path: Path) -> None:
     db_file = tmp_path / "cipher_test.db"
     cipher = MailCredentialCipher(str(db_file))

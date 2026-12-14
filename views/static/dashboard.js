@@ -7291,6 +7291,7 @@ const mailAttachmentSourceLabels = {
 function mailResourceStatusMeta(status) {
  const st = String(status || '').toLowerCase();
  if (st === 'ok') return { text: 'İncelendi', cls: 'is-sent' };
+ if (st === 'partial') return { text: 'Kısmen Okundu', cls: 'is-pending' };
  if (st === 'requires_auth') return { text: 'Yetki / Paylaşım Gerekli', cls: 'is-danger' };
  if (st === 'requires_review') return { text: 'Gizli / Onay Gerekli', cls: 'is-pending' };
  if (st === 'skipped') return { text: 'Atlandı', cls: '' };
