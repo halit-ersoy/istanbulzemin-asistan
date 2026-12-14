@@ -4608,7 +4608,7 @@ function startNewChat({focus=true}={}){
    const name=String(files[0]?.file_name||files[0]?.download_url||'').toLowerCase();
    fileStatus.textContent=files.length>1?`${files.length} dosya hazır`:files.length===1?(name.endsWith('.pdf')?'PDF hazır':/\.(xlsx?|csv)$/.test(name)?'Excel dosyası hazır':'Dosya hazır'):'Dosya doğrulanamadı';
   };
-  showFileStatus(readyExports,rawExports.some(f=>f?.validation?.valid===false));
+  showFileStatus(readyExports,Boolean(effCoverage.validation_rejected)||normStatus==='failed'||rawExports.some(f=>f?.validation?.valid===false));
   badges.append(fileStatus);
   label.append(badges);
   frag.append(label);

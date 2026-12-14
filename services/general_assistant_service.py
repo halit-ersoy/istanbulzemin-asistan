@@ -20,11 +20,12 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 from models.catalog_model import normalize_turkish
 from models.engine_model import EngineModel
@@ -78,6 +79,14 @@ from services.python_executor_service import PythonExecutorService
 from services.response_contract import enrich_citations, finalize_contract_fields
 from services.task_registry_service import TaskRegistryService
 from services.web_search_service import WebSearchService
+from services.workbook_edit_service import (
+    SUPPORTED_WORKBOOK_EXTENSIONS,
+    WorkbookEditConflictError,
+    WorkbookEditService,
+    WorkbookEditorUnavailableError,
+    compute_file_sha256,
+    parse_explicit_workbook_edit_command,
+)
 
 logger = logging.getLogger(__name__)
 _INDEPENDENT_PDF_MAX_ATTEMPTS = 3
@@ -228,6 +237,9 @@ class GeneralAssistantService:
         )
         self.official_doc_service.set_person_field_table_handler(self.person_field_table_service.handle_card_answer)
         self.official_doc_service.set_entity_disambiguation_handler(self._handle_entity_disambiguation_answer)
+        self.workbook_editor = WorkbookEditService()
+        self._workbook_work_root = base_work / "wb_edits"
+        self._workbook_post_save_verifier: Optional[Callable[[dict[str, Any]], list[str]]] = None
 
     def _adapt_clock_provider(self, timezone_name: str) -> Optional[Callable[[], datetime]]:
         provider_fn = self.clock_provider
@@ -1220,7 +1232,7 @@ class GeneralAssistantService:
             r'open_web_page|read_web_page|fetch_web_page|browse_url|get_current_time|'
             r'list_inbox_emails|search_emails|manage_mail_style|'
             r'research_person_profiles|run_bulk_archive_research|prepare_official_document|'
-            r'recall_session_history|edit_session_draft|ask_clarification|final_answer)"',
+            r'recall_session_history|edit_session_draft|edit_uploaded_workbook|ask_clarification|final_answer)"',
             s,
             flags=re.IGNORECASE,
         ):
@@ -1763,6 +1775,7 @@ class GeneralAssistantService:
         allow_vault_search: bool = False,
         allow_independent_pdf: bool = False,
         current_date: str = "",
+        workbook_context_info: Optional[dict[str, Any]] = None,
     ) -> str:
         """Seçili modele kullanıcının özgün mesajını, sohbet bağlamını ve yalnızca izin/uygunluk temelli araç sözleşmelerini iletir."""
         today_str = time.strftime("%d/%m/%Y")
@@ -1875,6 +1888,21 @@ class GeneralAssistantService:
                 'Çağrı: `{"tool": "ask_clarification", "args": {"prompt": "...", "options": []}}`',
             ]
         )
+        has_wb_ctx = bool(
+            (workbook_context_info and (workbook_context_info.get("active_attachment") or workbook_context_info.get("ambiguous_files")))
+            or any(
+                str(a.get("extension") or Path(str(a.get("file_name") or "")).suffix).lower() in SUPPORTED_WORKBOOK_EXTENSIONS
+                for a in (attachments or [])
+                if isinstance(a, dict)
+            )
+        )
+        if has_wb_ctx:
+            tools_doc.append(
+                '- `edit_uploaded_workbook` — Kullanıcının sohbete yüklediği `.xls`/`.xlsx`/`.xlsm` dosyasını biçimi, sayfa düzeni, çizimleri ve VBA projesini koruyarak kopya üzerinde düzenler, yeniden açıp doğrular ve indirilebilir teslim eder '
+                '(`attachment_id`, `sheet_name`, `operation`: `"extend_formulas"` | `"set_formula"` | `"inspect"` | `"export_copy"`, `target_range` ör. `"J4180:J4188, M4180:M4188"`, `source_row`, `source_range`, `columns`, `end_row`, `operations`). '
+                'Birden fazla aday dosya veya belirsiz formül örüntüsü varsa kullanıcıya soru açar; ASLA sessizce `.xlsx` dönüşümü yapmaz ve arşivdeki aynı adlı dosyayı seçmez. '
+                'Çağrı: `{"tool": "edit_uploaded_workbook", "args": {"sheet_name": "Rapor", "operation": "extend_formulas", "target_range": "J4180:J4188", "source_row": 4179}}`'
+            )
 
         rules_lines = [
             '- İlk adımda sorunun arşivdeki bir bilgiye ihtiyaç duyup duymadığına sen karar ver. '
@@ -1923,9 +1951,10 @@ class GeneralAssistantService:
                 "Excel veya Word gibi açıkça istenen biçimi koru. Özgün örnekte önceki belgeleri kaynak alma. "
                 f"Bugünün tarihi gerekiyorsa sistem tarihi (Europe/Istanbul): {current_date}.",
             )
-        if attachments:
+        if attachments or has_wb_ctx:
             rules_lines.append(
-                '- Kullanıcı bu mesaja dışarıdan dosya eklediyse öncelikle "EKLİ KULLANICI DOSYALARI" bölümündeki çıkarılmış içeriği incele ve kaynak olarak dosya adını an; tablo hesaplaması, veri dönüştürme veya ikili dosya analizi gerekirse `run_python` içinde verilen tam dosya yolunu okuyabilirsin.'
+                '- Kullanıcı sohbete yüklenen `.xls`/`.xlsx`/`.xlsm` çalışma kitabını düzeltmek, formüllerini uzatmak, biçimini korumak veya dışarı aktarmak istediğinde SADECE `edit_uploaded_workbook` aracını yapılandırılmış değişiklik planıyla çağır (`run_python` ile yeni dosya veya `.xlsx` dönüşümü YAPMA). '
+                'Diğer ekli dosyalarda analiz gerekirse önce "EKLİ KULLANICI DOSYALARI" bölümünü incele.'
             )
 
         tools_section = (
@@ -2043,6 +2072,34 @@ class GeneralAssistantService:
                 f"BEKLEYEN VARLIK NETLEŞTİRME KARTI (core='{pending_disambiguation.get('core_entity')}'): "
                 f"Seçenekler=[{', '.join(cands)}]. Kullanıcı seçim yaptıysa `ask_clarification` (`selected_choice`) ile devam edebilirsin."
             )
+        if workbook_context_info:
+            act_wb = workbook_context_info.get("active_attachment")
+            amb_wbs = workbook_context_info.get("ambiguous_files") or []
+            wb_edit_ctx = workbook_context_info.get("edit_context") or {}
+            if act_wb:
+                ctx_lines.append(
+                    f"SABİT YÜKLÜ ÇALIŞMA KİTABI: attachment_id={act_wb.get('attachment_id')}, "
+                    f"dosya={act_wb.get('file_name')}, uzantı={act_wb.get('extension')}, "
+                    f"sha256={act_wb.get('sha256')}"
+                )
+                if wb_edit_ctx.get("pending_clarification"):
+                    ctx_lines.append(
+                        "BEKLEYEN ÇALIŞMA KİTABI NETLEŞTİRMESİ: "
+                        + json.dumps(wb_edit_ctx["pending_clarification"], ensure_ascii=False)[:1200]
+                    )
+                if wb_edit_ctx.get("plan"):
+                    ctx_lines.append(
+                        "KAYITLI DÜZENLEME PLANI: "
+                        + json.dumps(wb_edit_ctx["plan"], ensure_ascii=False)[:1200]
+                    )
+            elif amb_wbs:
+                cand_desc = ", ".join(
+                    f"{c.get('file_name')} (attachment_id={c.get('attachment_id')}, sha256={str(c.get('sha256') or '')[:8]})"
+                    for c in amb_wbs
+                )
+                ctx_lines.append(
+                    f"BİRDEN FAZLA YÜKLÜ ÇALIŞMA KİTABI ADAYI: [{cand_desc}] — Hangisinin düzenleneceğini kullanıcıya sormak için `edit_uploaded_workbook` veya `ask_clarification` kullan; kendiliğinden dosya seçme."
+                )
 
         att_block = ""
         if attachments:
@@ -2806,6 +2863,568 @@ class GeneralAssistantService:
             and bool(re.search(r"\b(?:hazirla|uret|olustur|tasarla|yap|yaz|ver)\w*\b", norm))
             and not re.search(r"\bonce\s+(?:bana\s+)?sor\b", norm)
             and not GeneralAssistantService._pdf_uses_existing_source(question)
+        )
+
+    @staticmethod
+    def _is_editable_workbook_attachment(att: Optional[dict[str, Any]]) -> bool:
+        if not isinstance(att, dict):
+            return False
+        ext = str(att.get("extension") or Path(str(att.get("file_name") or "")).suffix).strip().lower()
+        if ext and not ext.startswith("."):
+            ext = f".{ext}"
+        return ext in SUPPORTED_WORKBOOK_EXTENSIONS and bool(str(att.get("stored_path") or "").strip())
+
+    def _resolve_session_workbook_state(
+        self,
+        *,
+        session_id: Optional[str],
+        current_attachments: Optional[Sequence[dict[str, Any]]] = None,
+        prepared_context: Optional[Any] = None,
+        question: str = "",
+        requested_attachment_id: Optional[str] = None,
+        persist_new_pin: bool = True,
+    ) -> dict[str, Any]:
+        """Oturuma yüklenen çalışma kitabı ekini kimlik + SHA-256 ile sabitler; arşiv/hatalı çıktıyı asla seçmez."""
+        cat = getattr(self.engine, "catalog", None)
+        sid = (session_id or "").strip() or None
+        edit_ctx: dict[str, Any] = {}
+        if sid and cat is not None and hasattr(cat, "get_chat_edit_context"):
+            try:
+                edit_ctx = dict(cat.get_chat_edit_context(sid) or {})
+            except Exception:
+                edit_ctx = {}
+        elif prepared_context is not None and isinstance(getattr(prepared_context, "active_workbook_edit", None), dict):
+            edit_ctx = dict(prepared_context.active_workbook_edit)
+
+        curr_wbs = [dict(a) for a in (current_attachments or []) if self._is_editable_workbook_attachment(a)]
+        sess_wbs: list[dict[str, Any]] = []
+        if sid and cat is not None and hasattr(cat, "list_session_chat_attachments"):
+            try:
+                sess_wbs = [
+                    dict(a) for a in (cat.list_session_chat_attachments(sid) or [])
+                    if self._is_editable_workbook_attachment(a)
+                ]
+            except Exception:
+                sess_wbs = []
+        elif prepared_context is not None:
+            sess_wbs = [
+                dict(a) for a in (getattr(prepared_context, "session_attachments", None) or [])
+                if self._is_editable_workbook_attachment(a)
+            ]
+
+        by_id: dict[str, dict[str, Any]] = {}
+        for a in [*sess_wbs, *curr_wbs]:
+            aid = str(a.get("attachment_id") or a.get("id") or "").strip()
+            if aid:
+                a["attachment_id"] = aid
+                by_id[aid] = a
+
+        norm_q = normalize_turkish((question or "").lower())
+        req_aid = str(requested_attachment_id or "").strip()
+
+        def _match_candidate(pool: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+            if req_aid:
+                for cand in pool:
+                    if str(cand.get("attachment_id") or "") == req_aid:
+                        return cand
+            fname_matches = [
+                cand for cand in pool
+                if str(cand.get("file_name") or "").strip()
+                and normalize_turkish(str(cand["file_name"]).lower()) in norm_q
+            ]
+            if len(fname_matches) == 1:
+                return fname_matches[0]
+            return None
+
+        active_att: Optional[dict[str, Any]] = None
+        ambiguous_files: list[dict[str, Any]] = []
+        newly_pinned = False
+
+        if len(curr_wbs) == 1:
+            active_att = curr_wbs[0]
+            prev_aid = str(edit_ctx.get("active_attachment_id") or "")
+            prev_sha = str(edit_ctx.get("active_attachment_sha256") or "")
+            cur_aid = str(active_att.get("attachment_id") or "")
+            cur_sha = str(active_att.get("sha256") or "")
+            newly_pinned = (cur_aid != prev_aid) or (bool(cur_sha) and cur_sha != prev_sha)
+        elif len(curr_wbs) > 1:
+            picked = _match_candidate(curr_wbs)
+            if picked is not None:
+                active_att = picked
+                newly_pinned = True
+            else:
+                ambiguous_files = curr_wbs
+        else:
+            # Yeni dosya yok: yalnızca oturumdaki sabitlenmiş yüklemeyi kullan (arşivden veya başarısız çıktıdan asla seçme)
+            pinned_aid = str(edit_ctx.get("active_attachment_id") or "").strip()
+            pinned_sha = str(edit_ctx.get("active_attachment_sha256") or "").strip()
+            if req_aid and req_aid in by_id:
+                active_att = by_id[req_aid]
+                newly_pinned = (req_aid != pinned_aid)
+            elif pinned_aid and pinned_aid in by_id:
+                cand = by_id[pinned_aid]
+                if not pinned_sha or str(cand.get("sha256") or "") == pinned_sha:
+                    active_att = cand
+            elif pinned_aid and edit_ctx.get("stored_path") and Path(str(edit_ctx["stored_path"])).is_file():
+                active_att = {
+                    "attachment_id": pinned_aid,
+                    "id": pinned_aid,
+                    "file_name": edit_ctx.get("file_name") or Path(str(edit_ctx["stored_path"])).name,
+                    "stored_path": edit_ctx["stored_path"],
+                    "extension": edit_ctx.get("extension") or Path(str(edit_ctx["stored_path"])).suffix.lower(),
+                    "sha256": pinned_sha,
+                }
+            elif len(sess_wbs) == 1:
+                active_att = sess_wbs[0]
+                newly_pinned = True
+            elif len(sess_wbs) > 1:
+                picked = _match_candidate(sess_wbs)
+                if picked is not None:
+                    active_att = picked
+                    newly_pinned = True
+                else:
+                    ambiguous_files = sess_wbs
+
+        if persist_new_pin and active_att is not None and sid and cat is not None and hasattr(cat, "upsert_chat_edit_context"):
+            if newly_pinned:
+                try:
+                    edit_ctx = cat.upsert_chat_edit_context(
+                        sid,
+                        active_attachment_id=str(active_att.get("attachment_id") or ""),
+                        active_attachment_sha256=str(active_att.get("sha256") or ""),
+                        file_name=str(active_att.get("file_name") or ""),
+                        stored_path=str(active_att.get("stored_path") or ""),
+                        extension=str(active_att.get("extension") or Path(str(active_att.get("stored_path") or "")).suffix.lower()),
+                        plan={},
+                        pending_clarification={},
+                        last_verified_export={},
+                        last_error={},
+                    )
+                except Exception:
+                    pass
+
+        return {
+            "active_attachment": active_att,
+            "edit_context": edit_ctx,
+            "ambiguous_files": ambiguous_files,
+            "candidate_files": list(by_id.values()),
+            "newly_pinned": newly_pinned,
+        }
+
+    def _is_workbook_edit_turn(self, question: str, wb_state: Optional[dict[str, Any]]) -> bool:
+        if not wb_state:
+            return False
+        if not (wb_state.get("active_attachment") or wb_state.get("ambiguous_files")):
+            return False
+        norm = normalize_turkish((question or "").lower())
+        edit_ctx = wb_state.get("edit_context") or {}
+        if edit_ctx.get("pending_clarification") and (
+            any(k in norm for k in ("disari aktar", "aktar", "rapor", "satir", "sutun", "formul", "uzat", "duzelt", "sekli", "bicim", "gorunum", "onceki"))
+            or re.search(r"[a-z]{1,2}\d{1,6}\s*:\s*[a-z]{1,2}\d{1,6}", norm)
+        ):
+            return True
+        return bool(
+            re.search(
+                r"(?:duzelt|formul|uzat|bicim\w*|gorunum\w*|sekli\s*degis|onceki\s+gibi|"
+                r"disari\s*aktar|excele?\s*aktar|\.xls\b|\.xlsx\b|rapor\s+sayfa|sutun\w*)",
+                norm,
+            )
+        )
+
+    def _execute_edit_uploaded_workbook_tool(
+        self,
+        *,
+        args: dict[str, Any],
+        question: str,
+        session_id: Optional[str],
+        active_task_id: str,
+        current_attachments: Optional[Sequence[dict[str, Any]]],
+        prepared_context: Optional[Any],
+        sources: list[dict[str, Any]],
+        new_sources: list[dict[str, Any]],
+        seen_source_keys: set[str],
+        evidence_entries: Optional[list[dict[str, Any]]],
+        created_outputs: Optional[list[dict[str, Any]]],
+        tool_meta_out: Optional[dict[str, Any]],
+        workbook_state: Optional[dict[str, Any]] = None,
+    ) -> tuple[str, bool]:
+        """Yüklenen çalışma kitabını kopya üzerinde düzenler, doğrular veya netleştirme ister."""
+        req_aid = str(args.get("attachment_id") or "").strip() or None
+        wb_state = (
+            self._resolve_session_workbook_state(
+                session_id=session_id,
+                current_attachments=current_attachments,
+                prepared_context=prepared_context,
+                question=question,
+                requested_attachment_id=req_aid,
+                persist_new_pin=True,
+            )
+            if (workbook_state is None or req_aid)
+            else workbook_state
+        )
+        cat = getattr(self.engine, "catalog", None)
+        sid = (session_id or "").strip() or None
+        ambiguous_files = wb_state.get("ambiguous_files") or []
+        if ambiguous_files:
+            opts = [
+                f"{f.get('file_name')} (ek={f.get('attachment_id')}, sha256={str(f.get('sha256') or '')[:8]})"
+                for f in ambiguous_files
+            ]
+            prompt_txt = (
+                "Oturumda düzenlenebilecek birden fazla yüklü çalışma kitabı bulundu. "
+                "Arşivdeki benzer adlı bir dosya otomatik seçilmedi; lütfen hangisinin düzenleneceğini seçin:\n"
+                + "\n".join(f"- {o}" for o in opts)
+            )
+            if tool_meta_out is not None:
+                tool_meta_out["workbook_needs_clarification"] = {
+                    "prompt": prompt_txt,
+                    "options": opts,
+                    "candidates": ambiguous_files,
+                }
+            return prompt_txt, False
+
+        active_att = wb_state.get("active_attachment")
+        if not active_att:
+            msg = (
+                "Oturumda sabitlenmiş yüklü bir çalışma kitabı (.xls/.xlsx/.xlsm) bulunamadı. "
+                "Arşivdeki aynı adlı belgeler veya önceki başarısız çıktılar kendiliğinden düzenleme kaynağı yapılmaz; "
+                "lütfen düzenlemek istediğiniz çalışma kitabını sohbete yükleyin."
+            )
+            if tool_meta_out is not None:
+                tool_meta_out["workbook_edit_failed"] = True
+                tool_meta_out["workbook_failure_reason"] = msg
+            return f"HATA: {msg}", False
+
+        att_id = str(active_att.get("attachment_id") or active_att.get("id") or "")
+        file_name = str(active_att.get("file_name") or "duzenlenen.xls")
+        stored_path = Path(str(active_att.get("stored_path") or ""))
+        expected_sha = str(active_att.get("sha256") or "")
+        edit_ctx = dict(wb_state.get("edit_context") or {})
+
+        if not stored_path.is_file():
+            err_msg = f"Yüklenen kaynak çalışma kitabı diskte bulunamadı ({file_name}, id={att_id})."
+            if tool_meta_out is not None:
+                tool_meta_out["workbook_edit_failed"] = True
+                tool_meta_out["workbook_failure_reason"] = err_msg
+            return f"HATA: {err_msg}", False
+
+        actual_sha = compute_file_sha256(stored_path)
+        if expected_sha and actual_sha != expected_sha:
+            err_msg = (
+                f"Yüklenen kaynak dosyanın SHA-256 özeti beklenenle eşleşmedi "
+                f"(beklenen={expected_sha[:12]}..., mevcut={actual_sha[:12]}...)."
+            )
+            if tool_meta_out is not None:
+                tool_meta_out["workbook_edit_failed"] = True
+                tool_meta_out["workbook_failure_reason"] = err_msg
+            return f"HATA: {err_msg}", False
+        src_sha = expected_sha or actual_sha
+
+        def _record_att_source() -> None:
+            s_key = f"att:{att_id}"
+            src_entry = {
+                "source_type": "attached",
+                "attachment_id": att_id,
+                "file_name": file_name,
+                "file_path": str(stored_path),
+                "section_title": "Yüklenen çalışma kitabı (salt okunur kaynak)",
+                "sha256": src_sha,
+                "snippet": f"attachment_id={att_id} | sha256={src_sha[:12]}...",
+                "excerpt": f"Yüklenen çalışma kitabı: {file_name} (SHA-256: {src_sha})",
+            }
+            if s_key not in seen_source_keys:
+                seen_source_keys.add(s_key)
+                sources.append(src_entry)
+                new_sources.append(src_entry)
+            if evidence_entries is not None and not any(e.get("attachment_id") == att_id for e in evidence_entries):
+                evidence_entries.append({
+                    **src_entry,
+                    "text": f"Dosya: {file_name} | attachment_id={att_id} | sha256={src_sha}",
+                })
+
+        _record_att_source()
+
+        def _persist_ctx(**kw: Any) -> None:
+            if sid and cat is not None and hasattr(cat, "upsert_chat_edit_context"):
+                try:
+                    cat.upsert_chat_edit_context(
+                        sid,
+                        active_attachment_id=att_id,
+                        active_attachment_sha256=src_sha,
+                        file_name=file_name,
+                        stored_path=str(stored_path),
+                        extension=stored_path.suffix.lower(),
+                        **kw,
+                    )
+                except Exception:
+                    pass
+
+        # Düzenleyici uygunluk kontrolü (ör. .xls için Excel COM gerekli; asla .xlsx'e sessizce dönüştürme)
+        avail = self.workbook_editor.check_editor_availability(stored_path.suffix)
+        if not avail.get("available"):
+            reason = str(avail.get("reason") or "Uygun çalışma kitabı düzenleyicisi kullanılamıyor.")
+            _persist_ctx(last_verified_export={}, last_error={"type": "editor_unavailable", "reason": reason})
+            if tool_meta_out is not None:
+                tool_meta_out["workbook_edit_failed"] = True
+                tool_meta_out["workbook_editor_unavailable"] = True
+                tool_meta_out["workbook_failure_reason"] = reason
+            return (
+                f"HATA (Düzenleyici Kullanılamıyor): {reason} "
+                f"Kaynak dosya (`{file_name}`, id=`{att_id}`, sha256=`{src_sha[:12]}...`) "
+                f"sessizce `.xlsx` biçimine dönüştürülmedi ve yeni rapor üretilmedi.",
+                False,
+            )
+
+        op = str(args.get("operation") or "").strip().lower()
+        if op == "inspect":
+            sheet_req = str(args.get("sheet_name") or args.get("sheet") or "").strip() or None
+            row_hint = int(args.get("end_row") or args.get("source_row") or 30)
+            insp = self.workbook_editor.inspect_workbook(
+                stored_path,
+                expected_sha256=src_sha,
+                focus_sheet=sheet_req,
+                target_row_hint=row_hint,
+            )
+            snap = insp.get("snapshot") or {}
+            return json.dumps(
+                {
+                    "attachment_id": att_id,
+                    "file_name": file_name,
+                    "source_sha256": src_sha,
+                    "file_format": snap.get("file_format"),
+                    "has_vb_project": snap.get("has_vb_project"),
+                    "sheet_count": snap.get("sheet_count"),
+                    "sheets": snap.get("sheets"),
+                    "focus_sheet": snap.get("focus_sheet"),
+                },
+                ensure_ascii=False,
+            )[:12000], False
+
+        norm_q = normalize_turkish((question or "").lower())
+        parsed_cmd = parse_explicit_workbook_edit_command(question)
+        has_explicit_args = bool(args.get("operations") or args.get("target_range") or (args.get("columns") and args.get("end_row") and args.get("source_row")))
+        is_export_or_restore = (
+            op in {"export_copy", "export", "reexport"}
+            or (
+                not has_explicit_args
+                and not (parsed_cmd and parsed_cmd.get("explicit"))
+                and any(k in norm_q for k in ("disari aktar", "sekli degis", "onceki gibi yap", "yeniden aktar"))
+            )
+        )
+
+        pending_clar = dict(edit_ctx.get("pending_clarification") or {})
+        saved_plan = dict(edit_ctx.get("plan") or {})
+
+        if is_export_or_restore:
+            if saved_plan.get("operations"):
+                # Kayıtlı planı salt okunur orijinal kaynaktan yeniden uygula, doğrula ve teslim et
+                sheet_name = str(saved_plan.get("sheet_name") or "Rapor")
+                ops = list(saved_plan["operations"])
+                sentinels = list(saved_plan.get("sentinel_cells") or [])
+            elif pending_clar:
+                clar_q = str(pending_clar.get("clarification_question") or "Lütfen hedef hücre aralığını ve kaynak formül satırını belirtin.")
+                opts = list(pending_clar.get("clarification_options") or [])
+                msg = (
+                    f"Oturumdaki **`{file_name}`** (ek kimliği=`{att_id}`, sha256=`{src_sha[:12]}...`) dosyasına bağlı kalındı. "
+                    f"Düzenlemeyi uygulayıp dışarı aktarabilmem için henüz onaylanmamış netleştirme gerekiyor:\n\n{clar_q}"
+                )
+                if tool_meta_out is not None:
+                    tool_meta_out["workbook_needs_clarification"] = {
+                        "prompt": msg,
+                        "options": opts,
+                        "attachment_id": att_id,
+                        "sha256": src_sha,
+                        "file_name": file_name,
+                    }
+                return msg, False
+            else:
+                # Düzenleme yok, aynı biçimde doğrulanmış kopya teslim et
+                insp = self.workbook_editor.inspect_workbook(stored_path, expected_sha256=src_sha)
+                work_dir = self._workbook_work_root / (active_task_id or uuid.uuid4().hex[:10])
+                work_dir.mkdir(parents=True, exist_ok=True)
+                work_copy = work_dir / stored_path.name
+                shutil.copy2(stored_path, work_copy)
+                snap = insp.get("snapshot") or {}
+                delivered = self.workbook_editor.deliver_verified_workbook(
+                    work_copy=work_copy,
+                    export_dir=self.python_executor.export_dir,
+                    desired_name=file_name,
+                    validation_report={
+                        "valid": True,
+                        "warnings": [],
+                        "checks": {"source_unchanged": True, "output_extension_preserved": True},
+                        "before_snapshot": snap,
+                        "after_snapshot": snap,
+                        "applied_changes": [],
+                    },
+                    source_attachment_id=att_id,
+                    source_sha256=src_sha,
+                    sheet_name=str(((snap.get("sheets") or [{}])[0]).get("name") or ""),
+                    target_summary="Değişiklik olmadan kaynak biçimiyle doğrulandı",
+                    task_id=active_task_id or None,
+                )
+                if created_outputs is not None:
+                    created_outputs.append(delivered)
+                _persist_ctx(last_verified_export=delivered, last_error={})
+                if tool_meta_out is not None:
+                    tool_meta_out["workbook_edit_success"] = delivered
+                return (
+                    f"Bağlı çalışma kitabı **`{file_name}`** (attachment_id=`{att_id}`, sha256=`{src_sha[:12]}...`) "
+                    f"kaynak biçimiyle doğrulandı ve dışarı aktarıldı: [{delivered['file_name']}]({delivered['download_url']})"
+                ), True
+        else:
+            default_sheet = str(args.get("sheet_name") or args.get("sheet") or pending_clar.get("sheet_name") or (parsed_cmd or {}).get("sheet_name") or "Rapor").strip()
+            sheet_name = default_sheet
+            ops = []
+            sentinels: list[str] = []
+
+            if has_explicit_args:
+                ops = self.workbook_editor.build_operations_from_plan(
+                    sheet_name=sheet_name,
+                    operations=args.get("operations"),
+                    target_range=args.get("target_range"),
+                    columns=args.get("columns"),
+                    start_row=args.get("start_row"),
+                    end_row=args.get("end_row"),
+                    source_row=args.get("source_row"),
+                    source_range=args.get("source_range"),
+                    operation=op or "extend_formulas",
+                    allow_overwrite=bool(args.get("allow_overwrite", False)),
+                )
+            elif parsed_cmd and parsed_cmd.get("explicit") and parsed_cmd.get("operations"):
+                ops = list(parsed_cmd["operations"])
+                sheet_name = str(parsed_cmd.get("sheet_name") or sheet_name)
+            elif parsed_cmd and parsed_cmd.get("explicit") and parsed_cmd.get("columns"):
+                ops = self.workbook_editor.build_operations_from_plan(
+                    sheet_name=sheet_name,
+                    columns=parsed_cmd["columns"],
+                    start_row=pending_clar.get("inferred_start_row") or args.get("start_row"),
+                    end_row=parsed_cmd.get("end_row") or pending_clar.get("end_row") or args.get("end_row"),
+                    source_row=parsed_cmd.get("source_row") or pending_clar.get("last_populated_row") or args.get("source_row"),
+                    operation="extend_formulas",
+                )
+
+            if ops:
+                sheet_name = str(ops[0].get("sheet_name") or sheet_name)
+                sentinels = list(pending_clar.get("footer_sentinels") or [])
+            else:
+                end_row_hint = (
+                    args.get("end_row")
+                    or (parsed_cmd or {}).get("end_row")
+                    or pending_clar.get("end_row")
+                )
+                analysis = self.workbook_editor.analyze_extend_formulas_request(
+                    source_path=stored_path,
+                    expected_sha256=src_sha,
+                    sheet_name=sheet_name,
+                    start_row=args.get("start_row") or pending_clar.get("inferred_start_row"),
+                    end_row=end_row_hint,
+                    explicit_columns=args.get("columns") or (parsed_cmd or {}).get("columns"),
+                    source_row=args.get("source_row") or (parsed_cmd or {}).get("source_row"),
+                )
+                if analysis.get("ambiguous"):
+                    clar_state = {
+                        "sheet_name": analysis.get("sheet_name") or sheet_name,
+                        "inferred_start_row": analysis.get("inferred_start_row"),
+                        "end_row": analysis.get("end_row"),
+                        "last_populated_row": analysis.get("last_populated_row"),
+                        "clarification_question": analysis.get("clarification_question"),
+                        "clarification_options": list(analysis.get("clarification_options") or []),
+                        "footer_sentinels": list(analysis.get("footer_sentinels") or []),
+                    }
+                    _persist_ctx(pending_clarification=clar_state)
+                    prompt_txt = str(analysis["clarification_question"])
+                    if tool_meta_out is not None:
+                        tool_meta_out["workbook_needs_clarification"] = {
+                            "prompt": prompt_txt,
+                            "options": list(analysis.get("clarification_options") or []),
+                            "attachment_id": att_id,
+                            "sha256": src_sha,
+                            "file_name": file_name,
+                        }
+                    return prompt_txt, False
+                ops = list(analysis.get("operations") or [])
+                sentinels = list(analysis.get("sentinel_cells") or [])
+
+        # Düzenlemeyi çalışma kopyası üzerinde uygula, kaydet, yeniden aç ve doğrula
+        task_work_dir = self._workbook_work_root / (active_task_id or uuid.uuid4().hex[:10])
+        try:
+            edit_res = self.workbook_editor.apply_and_verify_edit(
+                source_path=stored_path,
+                expected_sha256=src_sha,
+                operations=ops,
+                work_dir=task_work_dir,
+                focus_sheet=sheet_name,
+                sentinel_cells=sentinels,
+                post_save_verifier=getattr(self, "_workbook_post_save_verifier", None),
+            )
+        except WorkbookEditorUnavailableError as exc:
+            _persist_ctx(last_verified_export={}, last_error={"type": "editor_unavailable", "reason": str(exc)})
+            if tool_meta_out is not None:
+                tool_meta_out["workbook_edit_failed"] = True
+                tool_meta_out["workbook_editor_unavailable"] = True
+                tool_meta_out["workbook_failure_reason"] = str(exc)
+            return f"HATA (Düzenleyici Kullanılamıyor): {exc}", False
+        except WorkbookEditConflictError as exc:
+            _persist_ctx(last_verified_export={}, last_error={"type": "conflict", "reason": str(exc)})
+            if tool_meta_out is not None:
+                tool_meta_out["workbook_edit_failed"] = True
+                tool_meta_out["workbook_failure_reason"] = str(exc)
+            return f"HATA (Hedef Hücre Çakışması): {exc}", False
+
+        if not edit_res.get("valid"):
+            errs = list(edit_res.get("errors") or ["Doğrulama başarısız."])
+            _persist_ctx(
+                last_verified_export={},
+                last_error={"type": "validation_failed", "errors": errs, "checks": edit_res.get("checks")},
+            )
+            if tool_meta_out is not None:
+                tool_meta_out["workbook_edit_failed"] = True
+                tool_meta_out["workbook_validation_errors"] = errs
+                tool_meta_out["workbook_failure_reason"] = "; ".join(errs)
+            return (
+                "HATA (Kayıt Sonrası Doğrulama Başarısız): Düzenlenen dosya doğrulanamadığı için yayımlanmadı.\n- "
+                + "\n- ".join(errs),
+                False,
+            )
+
+        changed_cells = [str(c.get("cell")) for c in (edit_res.get("applied_changes") or []) if c.get("cell")]
+        target_summary = f"{sheet_name}!{changed_cells[0]}..{changed_cells[-1]}" if changed_cells else sheet_name
+        delivered = self.workbook_editor.deliver_verified_workbook(
+            work_copy=Path(str(edit_res["work_copy_path"])),
+            export_dir=self.python_executor.export_dir,
+            desired_name=file_name,
+            validation_report=edit_res,
+            source_attachment_id=att_id,
+            source_sha256=src_sha,
+            sheet_name=sheet_name,
+            target_summary=target_summary,
+            task_id=active_task_id or None,
+        )
+        if created_outputs is not None:
+            created_outputs.append(delivered)
+        _persist_ctx(
+            plan={"sheet_name": sheet_name, "operations": ops, "sentinel_cells": sentinels},
+            pending_clarification={},
+            last_verified_export=delivered,
+            last_error={},
+        )
+        if tool_meta_out is not None:
+            tool_meta_out["workbook_edit_success"] = delivered
+
+        after_snap = edit_res.get("after_snapshot") or {}
+        sample_changes = [
+            f"`{c['sheet']}!{c['cell']}` = `{c['after_formula']}`"
+            for c in (edit_res.get("applied_changes") or [])[:4]
+        ]
+        return (
+            f"BAŞARILI: `{file_name}` çalışma kitabı (attachment_id=`{att_id}`, kaynak_sha256=`{src_sha[:12]}...`) "
+            f"kopya üzerinde düzenlendi, yeniden açılıp doğrulandı.\n"
+            f"- Değiştirilen sayfa ve hücre sayısı: `{sheet_name}` ({len(changed_cells)} hücre: {', '.join(sample_changes)})\n"
+            f"- Korunan yapı: {after_snap.get('sheet_count')} sekme, VBA={after_snap.get('has_vb_project')}, "
+            f"{sheet_name} şekil sayısı={after_snap.get('focus_shapes_count')}, biçim={delivered['extension']}\n"
+            f"- İndirme bağlantısı: [{delivered['file_name']}]({delivered['download_url']})",
+            True,
         )
 
     def _run_tool(
@@ -4154,7 +4773,38 @@ class GeneralAssistantService:
                 + (f"\n\n[PDF oluşturuldu: {c_pdf.get('file_name')}]" if pdf_made and isinstance(c_pdf, dict) else "")
             ), new_sources, pdf_made
 
+        if tname == "edit_uploaded_workbook":
+            wb_txt, wb_made = self._execute_edit_uploaded_workbook_tool(
+                args=args,
+                question=question,
+                session_id=session_id,
+                active_task_id=active_task_id,
+                current_attachments=getattr(prepared_context, "_current_attachments", None),
+                prepared_context=prepared_context,
+                sources=sources,
+                new_sources=new_sources,
+                seen_source_keys=seen_source_keys,
+                evidence_entries=evidence_entries,
+                created_outputs=created_outputs,
+                tool_meta_out=tool_meta_out,
+            )
+            return wb_txt, new_sources, wb_made
+
         if tname == "run_python":
+            if prepared_context is not None and getattr(prepared_context, "_workbook_state", None):
+                wb_st = getattr(prepared_context, "_workbook_state", None)
+                if self._is_workbook_edit_turn(question, wb_st):
+                    if tool_meta_out is not None:
+                        tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                            {"tool": "run_python", "reason": "workbook_in_place_edit_requires_edit_uploaded_workbook"}
+                        )
+                    return (
+                        "HATA: Yüklü çalışma kitabının biçimini, çizimlerini ve VBA projesini korumak için "
+                        "bu adımda `run_python` kullanılamaz. Bunun yerine yapılandırılmış değişiklik planıyla "
+                        "`edit_uploaded_workbook` aracını çağırın.",
+                        new_sources,
+                        False,
+                    )
             code = str(args.get("code") or args.get("script") or "").strip()
             if not code:
                 return "Hata: 'code' parametresi boş.", new_sources, False
@@ -4513,6 +5163,46 @@ class GeneralAssistantService:
         clean_attachments: list[dict[str, Any]] = [
             dict(a) for a in (attachments or []) if isinstance(a, dict)
         ]
+        wb_state = self._resolve_session_workbook_state(
+            session_id=session_id,
+            current_attachments=clean_attachments,
+            prepared_context=prepared_context,
+            question=question,
+            persist_new_pin=True,
+        )
+        if prepared_context is None and (clean_attachments or wb_state.get("active_attachment") or wb_state.get("ambiguous_files")):
+            from types import SimpleNamespace
+            prepared_context = SimpleNamespace(
+                session_id=session_id,
+                original_query=question,
+                resolved_query=question,
+                prior_doc_ids=[],
+                prior_files=[],
+                target_doc_ids=[],
+                target_file_names=[],
+                excluded_doc_ids=[],
+                resolved_entities=[],
+                resolved_years=[],
+                active_filters={},
+                context_used={},
+                needs_clarification=False,
+                clarification_question=None,
+                clarification_options=[],
+                sanitized_history=[],
+                session_summary={},
+                referenced_messages=[],
+                draft_versions=[],
+                target_draft=None,
+                active_workbook_edit=wb_state.get("edit_context"),
+                session_attachments=wb_state.get("candidate_files") or [],
+            )
+        if prepared_context is not None:
+            setattr(prepared_context, "_current_attachments", clean_attachments)
+            setattr(prepared_context, "_workbook_state", wb_state)
+        workbook_edit_failed = False
+        workbook_edit_succeeded = False
+        workbook_editor_unavailable = False
+        workbook_failure_reasons: list[str] = []
         if clean_attachments:
             notes.append(f"Kullanıcı tarafından eklenen {len(clean_attachments)} dosya bağlama eklendi.")
             for att in clean_attachments:
@@ -5192,6 +5882,7 @@ class GeneralAssistantService:
                         )
                     ),
                     current_date=pdf_current_date,
+                    workbook_context_info=wb_state,
                 )
             last_prompt_chars = len(prompt)
 
@@ -5915,6 +6606,7 @@ class GeneralAssistantService:
                         "read_archive_document": "read",
                         "recall_session_history": "read",
                         "edit_session_draft": "produce",
+                        "edit_uploaded_workbook": "produce",
                         "run_python": "produce",
                     }.get(norm_tool)
 
@@ -5936,6 +6628,7 @@ class GeneralAssistantService:
                         "read_archive_document": f"Arşiv belgesi okunuyor: {str(args.get('file_name') or args.get('doc_id') or '')[:50]}…",
                         "recall_session_history": "Oturum geçmişi ve kayıtları inceleniyor…",
                         "edit_session_draft": "Oturum taslağı / belgesi güncelleniyor…",
+                        "edit_uploaded_workbook": "Yüklü çalışma kitabı kopya üzerinde düzenleniyor ve doğrulanıyor…",
                         "run_python": "YZ'nin yazdığı Python kodu çalıştırılıyor…",
                     }
                     tool_phase = ("archive_search" if allow_archive_search and norm_tool in {
@@ -6043,6 +6736,75 @@ class GeneralAssistantService:
                         tool_meta_acc["web_error"] = turn_tool_meta.get("web_error") or ""
                     if turn_tool_meta.get("linked_document_id"):
                         linked_document_id = str(turn_tool_meta["linked_document_id"])
+                    if norm_tool == "edit_uploaded_workbook":
+                        wb_clar = turn_tool_meta.get("workbook_needs_clarification")
+                        if isinstance(wb_clar, dict):
+                            clarification_requested = True
+                            wb_opts = [
+                                {"option_id": f"wb_opt_{idx}", "label": str(o), "entity": str(o)}
+                                for idx, o in enumerate(wb_clar.get("options") or [], start=1)
+                                if str(o or "").strip()
+                            ]
+                            if len(wb_opts) >= 2:
+                                try:
+                                    wb_card = self.official_doc_service.create_entity_disambiguation_card(
+                                        task_id=active_task_id,
+                                        session_id=session_id,
+                                        question=question,
+                                        core_entity=str(wb_clar.get("file_name") or "Çalışma Kitabı"),
+                                        prompt_text=str(wb_clar.get("prompt") or ""),
+                                        candidates=wb_opts,
+                                        allow_web_search=False,
+                                        allow_archive_search=False,
+                                        provider=provider_name,
+                                        model=model_label,
+                                    )
+                                    if wb_card and wb_card not in delegated_interactive_cards:
+                                        delegated_interactive_cards.append(wb_card)
+                                except Exception:
+                                    pass
+                            _record_activity("action", "Çalışma kitabı düzenlemesi için netleştirme istendi", step_no=step, tool=norm_tool, status="ok")
+                            yield {
+                                "type": "tool_result",
+                                "task_id": active_task_id,
+                                "step": step,
+                                "tool": norm_tool,
+                                "status": "ok",
+                                "summary": "Netleştirme sorusu hazırlandı",
+                                "phase_timings_ms": timings.snapshot(),
+                            }
+                            history.append({"role": f"ARAÇ SONUCU ({tool_name})", "content": result_text})
+                            final_answer_text = str(wb_clar.get("prompt") or result_text)
+                            if final_answer_text and not streamed_raw_tokens:
+                                yield {"type": "token", "delta": final_answer_text}
+                                streamed_raw_tokens = True
+                            should_break_loop = True
+                            break
+                        if turn_tool_meta.get("workbook_edit_failed"):
+                            workbook_edit_failed = True
+                            if turn_tool_meta.get("workbook_editor_unavailable"):
+                                workbook_editor_unavailable = True
+                            fail_rsn = str(turn_tool_meta.get("workbook_failure_reason") or "Çalışma kitabı doğrulanamadı.")
+                            if fail_rsn not in workbook_failure_reasons:
+                                workbook_failure_reasons.append(fail_rsn)
+                            self.task_registry.fail_step(active_task_id, "produce", fail_rsn[:400])
+                        elif turn_tool_meta.get("workbook_edit_success"):
+                            workbook_edit_succeeded = True
+                            wb_state = self._resolve_session_workbook_state(
+                                session_id=session_id,
+                                current_attachments=clean_attachments,
+                                prepared_context=prepared_context,
+                                question=question,
+                                persist_new_pin=False,
+                            )
+                            if prepared_context is not None:
+                                setattr(prepared_context, "_workbook_state", wb_state)
+                            self.task_registry.complete_step(
+                                active_task_id,
+                                "produce",
+                                output_data={"created_outputs": list(created_outputs)},
+                            )
+                            completed_tool_steps.add("produce")
                     if norm_tool == "run_python" and not independent_pdf:
                         py_exp_t = self._normalize_structured_expect_file(
                             args.get("expected_type") if "expected_type" in args else args.get("output_format")
@@ -6153,7 +6915,7 @@ class GeneralAssistantService:
                         if isinstance(clk_meta, dict) and clk_meta:
                             independent_clock_infos.append(dict(clk_meta))
                         notes.append(f"Sistem saati okundu: {args.get('timezone') or DEFAULT_TIMEZONE}")
-                        if registry_step:
+                        if registry_step and not turn_tool_meta.get("workbook_edit_failed"):
                             self.task_registry.complete_step(
                                 active_task_id,
                                 registry_step,
@@ -6214,7 +6976,7 @@ class GeneralAssistantService:
                             if file_made:
                                 completed_tool_steps.add("produce")
                             notes.append("YZ oturum taslağını güncelledi.")
-                        if registry_step:
+                        if registry_step and not turn_tool_meta.get("workbook_edit_failed"):
                             self.task_registry.complete_step(
                                 active_task_id,
                                 registry_step,
@@ -6299,9 +7061,22 @@ class GeneralAssistantService:
                         _act_summary = "Oturum geçmişi incelendi"
                     elif norm_tool == "edit_session_draft":
                         _act_summary = "Oturum taslağı/belgesi güncellendi"
+                    elif norm_tool == "edit_uploaded_workbook":
+                        _act_summary = (
+                            "Çalışma kitabı doğrulaması başarısız"
+                            if turn_tool_meta.get("workbook_edit_failed")
+                            else "Yüklü çalışma kitabı düzenlendi ve doğrulandı"
+                        )
                     else:
                         _act_summary = f"Araç tamamlandı: {norm_tool}"
-                    _act_status = "rejected" if was_rejected else ("error" if norm_tool == "run_python" and not (executed_scripts and executed_scripts[-1].get("ok")) else "ok")
+                    _act_status = (
+                        "rejected" if was_rejected else (
+                            "error" if (
+                                (norm_tool == "run_python" and not (executed_scripts and executed_scripts[-1].get("ok")))
+                                or turn_tool_meta.get("workbook_edit_failed")
+                            ) else "ok"
+                        )
+                    )
                     _record_activity("action", _act_summary, step_no=step, tool=norm_tool, status=_act_status)
                     yield {
                         "type": "tool_result",
@@ -6429,6 +7204,8 @@ class GeneralAssistantService:
                 (self._claims_file_created(final_answer_text) or (final_expected_pending and not final_data_absent))
                 and not created_outputs
                 and not nudged_for_file
+                and not workbook_edit_failed
+                and not clarification_requested
                 and step < max_steps
             )
             if needs_nudge:
@@ -6937,6 +7714,30 @@ class GeneralAssistantService:
             if not final_answer_text:
                 final_answer_text = "Görev kullanıcı isteğiyle iptal edildi; tamamlanmamış kısmi çıktılar yayımlanmadı."
             self.task_registry.fail_step(active_task_id, "validate", "Görev iptal edildi.", cancelled=True)
+        elif workbook_edit_failed:
+            created_outputs.clear()
+            created_pdfs.clear()
+            verified = False
+            is_fallback = True
+            validation_rejected = True
+            stream_error = True
+            fail_rsn = "; ".join(workbook_failure_reasons) or "Çalışma kitabı düzenlenemedi veya doğrulamadan geçemedi."
+            for w in workbook_failure_reasons:
+                if w not in warnings:
+                    warnings.append(w)
+            err_kind_lbl = "Düzenleyici Kullanılamıyor" if workbook_editor_unavailable else "Doğrulama Başarısız"
+            failure_report_md = (
+                f"### Çalışma Kitabı Teslim Edilemedi — {err_kind_lbl}\n\n"
+                f"- **Durum:** Dosya yayımlanmadı ve indirme bağlantısı oluşturulmadı.\n"
+                f"- **Neden:** {fail_rsn}\n"
+            )
+            if not final_answer_text or self._claims_file_created(final_answer_text):
+                final_answer_text = failure_report_md
+                yield {"type": "token", "delta": final_answer_text}
+                streamed_raw_tokens = True
+            elif err_kind_lbl not in final_answer_text:
+                final_answer_text = f"{final_answer_text.rstrip()}\n\n{failure_report_md}"
+            self.task_registry.fail_step(active_task_id, "validate", fail_rsn[:400])
         elif had_failed_python and not created_outputs:
             verified = False
             is_fallback = True
@@ -6983,6 +7784,29 @@ class GeneralAssistantService:
             elif failed_step_name not in final_answer_text:
                 final_answer_text = f"{final_answer_text.rstrip()}\n\n{failure_report_md}"
             self.task_registry.fail_step(active_task_id, "validate", diag_summary)
+        elif workbook_edit_succeeded and not archive_tool_called:
+            verified = True
+            numeric_verified = True
+            semantic_verified = True
+            if not final_answer_text and created_outputs:
+                last_out = created_outputs[-1]
+                sheet_lbl = str(last_out.get("sheet_name") or "")
+                rng_lbl = str(last_out.get("target_summary") or "")
+                dl_url = str(last_out.get("download_url") or "")
+                fname_lbl = str(last_out.get("file_name") or "duzenlenen")
+                final_answer_text = (
+                    f"### Çalışma Kitabı Düzenlendi ve Doğrulandı\n\n"
+                    f"- **Dosya:** [{fname_lbl}]({dl_url})\n"
+                    + (f"- **Değiştirilen sayfa ve aralık:** `{rng_lbl}`\n" if rng_lbl else (f"- **Sayfa:** `{sheet_lbl}`\n" if sheet_lbl else ""))
+                    + "- **Doğrulama:** Kaynak dosya özeti korundu, kaydedilen kopya yeniden açılarak biçim, yapı ve formüller doğrulandı.\n"
+                )
+                yield {"type": "token", "delta": final_answer_text}
+                streamed_raw_tokens = True
+            self.task_registry.complete_step(
+                active_task_id,
+                "validate",
+                output_data={"verified": True, "workbook_edit_verified": True},
+            )
         elif not final_answer_text:
             if created_outputs:
                 last_out = created_outputs[-1]

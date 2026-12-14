@@ -500,6 +500,21 @@ class CatalogModel:
             );
             CREATE INDEX IF NOT EXISTS idx_chat_attachments_session ON chat_attachments(session_id);
 
+            CREATE TABLE IF NOT EXISTS chat_edit_contexts (
+                session_id TEXT PRIMARY KEY,
+                active_attachment_id TEXT,
+                active_attachment_sha256 TEXT,
+                file_name TEXT NOT NULL DEFAULT '',
+                stored_path TEXT NOT NULL DEFAULT '',
+                extension TEXT NOT NULL DEFAULT '',
+                plan_json TEXT NOT NULL DEFAULT '{}',
+                pending_clarification_json TEXT NOT NULL DEFAULT '{}',
+                last_verified_export_json TEXT NOT NULL DEFAULT '{}',
+                last_error_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS users (
                 id TEXT PRIMARY KEY,
                 email TEXT NOT NULL UNIQUE,
@@ -655,6 +670,21 @@ class CatalogModel:
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_chat_attachments_session ON chat_attachments(session_id);
+
+            CREATE TABLE IF NOT EXISTS chat_edit_contexts (
+                session_id TEXT PRIMARY KEY,
+                active_attachment_id TEXT,
+                active_attachment_sha256 TEXT,
+                file_name TEXT NOT NULL DEFAULT '',
+                stored_path TEXT NOT NULL DEFAULT '',
+                extension TEXT NOT NULL DEFAULT '',
+                plan_json TEXT NOT NULL DEFAULT '{}',
+                pending_clarification_json TEXT NOT NULL DEFAULT '{}',
+                last_verified_export_json TEXT NOT NULL DEFAULT '{}',
+                last_error_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+            );
         """)
         att_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(chat_attachments)")}
         for col_name, col_def in (
@@ -6796,6 +6826,153 @@ class CatalogModel:
                 is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
+
+    def list_session_chat_attachments(
+        self,
+        session_id: str,
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
+        allow_admin_read: bool = False,
+        enforce_scope: bool = False,
+    ) -> list[dict[str, Any]]:
+        sid = (session_id or "").strip()
+        if not sid:
+            return []
+        rows = self._conn.execute(
+            "SELECT * FROM chat_attachments WHERE session_id = ? ORDER BY created_at, id",
+            (sid,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = self._row_dict(r)
+            if enforce_scope and not self._chat_row_matches_scope(
+                d.get("owner_user_id"),
+                d.get("anon_token_hash"),
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
+                allow_admin_read=allow_admin_read or is_admin,
+                allow_admin_write=is_admin,
+                enforce_scope=True,
+            ):
+                continue
+            d.pop("anon_token_hash", None)
+            d["attachment_id"] = d["id"]
+            out.append(d)
+        return out
+
+    def get_chat_edit_context(self, session_id: str) -> Optional[dict[str, Any]]:
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+        row = self._conn.execute(
+            "SELECT * FROM chat_edit_contexts WHERE session_id = ?",
+            (sid,),
+        ).fetchone()
+        if not row:
+            return None
+        d = self._row_dict(row)
+        return {
+            "session_id": d["session_id"],
+            "active_attachment_id": d.get("active_attachment_id") or None,
+            "active_attachment_sha256": d.get("active_attachment_sha256") or None,
+            "file_name": d.get("file_name") or "",
+            "stored_path": d.get("stored_path") or "",
+            "extension": d.get("extension") or "",
+            "plan": self._json_loads_dict(d.get("plan_json")),
+            "pending_clarification": self._json_loads_dict(d.get("pending_clarification_json")),
+            "last_verified_export": self._json_loads_dict(d.get("last_verified_export_json")),
+            "last_error": self._json_loads_dict(d.get("last_error_json")),
+            "updated_at": d.get("updated_at") or "",
+        }
+
+    def upsert_chat_edit_context(
+        self,
+        session_id: str,
+        *,
+        active_attachment_id: Optional[str] = None,
+        active_attachment_sha256: Optional[str] = None,
+        file_name: Optional[str] = None,
+        stored_path: Optional[str] = None,
+        extension: Optional[str] = None,
+        plan: Optional[dict[str, Any]] = None,
+        pending_clarification: Optional[dict[str, Any]] = None,
+        last_verified_export: Optional[dict[str, Any]] = None,
+        last_error: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id boş olamaz.")
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.upsert_chat_edit_context(
+                sid,
+                active_attachment_id=active_attachment_id,
+                active_attachment_sha256=active_attachment_sha256,
+                file_name=file_name,
+                stored_path=stored_path,
+                extension=extension,
+                plan=plan,
+                pending_clarification=pending_clarification,
+                last_verified_export=last_verified_export,
+                last_error=last_error,
+            )
+        existing = self.get_chat_edit_context(sid) or {}
+        eff_att_id = active_attachment_id if active_attachment_id is not None else existing.get("active_attachment_id")
+        eff_sha = active_attachment_sha256 if active_attachment_sha256 is not None else existing.get("active_attachment_sha256")
+        eff_name = file_name if file_name is not None else existing.get("file_name", "")
+        eff_path = stored_path if stored_path is not None else existing.get("stored_path", "")
+        eff_ext = extension if extension is not None else existing.get("extension", "")
+        eff_plan = plan if plan is not None else (existing.get("plan") or {})
+        eff_clar = pending_clarification if pending_clarification is not None else (existing.get("pending_clarification") or {})
+        eff_exp = last_verified_export if last_verified_export is not None else (existing.get("last_verified_export") or {})
+        eff_err = last_error if last_error is not None else (existing.get("last_error") or {})
+        now = datetime.now(timezone.utc).isoformat()
+        with self.atomic(label="upsert_chat_edit_context"):
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                retarget_target = retarget
+            else:
+                retarget_target = None
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO chat_edit_contexts (
+                        session_id, active_attachment_id, active_attachment_sha256,
+                        file_name, stored_path, extension,
+                        plan_json, pending_clarification_json,
+                        last_verified_export_json, last_error_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        eff_att_id,
+                        eff_sha,
+                        eff_name,
+                        eff_path,
+                        eff_ext,
+                        json.dumps(eff_plan, ensure_ascii=False),
+                        json.dumps(eff_clar, ensure_ascii=False),
+                        json.dumps(eff_exp, ensure_ascii=False),
+                        json.dumps(eff_err, ensure_ascii=False),
+                        now,
+                    ),
+                )
+        if retarget_target is not None:
+            return retarget_target.upsert_chat_edit_context(
+                sid,
+                active_attachment_id=eff_att_id,
+                active_attachment_sha256=eff_sha,
+                file_name=eff_name,
+                stored_path=eff_path,
+                extension=eff_ext,
+                plan=eff_plan,
+                pending_clarification=eff_clar,
+                last_verified_export=eff_exp,
+                last_error=eff_err,
+            )
+        return self.get_chat_edit_context(sid) or {}
 
     def update_chat_message_cards(
         self,

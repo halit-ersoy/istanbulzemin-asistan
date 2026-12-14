@@ -343,14 +343,6 @@ class QueryViewModel:
         )
         if isinstance(created, dict) and created.get("deleted"):
             return None, [], None
-        prior_context_msgs = self.engine.catalog.get_session_context_messages(sid, limit_messages=None)
-        prior_history = self.engine.catalog.get_recent_chat_history(sid, limit_messages=8)
-        prepared_ctx = self.context_service.prepare(
-            session_id=sid,
-            current_query=question,
-            prior_messages=prior_context_msgs,
-            resolve_archive_names=mode not in {"assistant", "assistant_cloud"},
-        )
         clean_att_meta = [dict(a) for a in (attachments or []) if isinstance(a, dict)]
         if clean_att_meta:
             att_ids = [str(a.get("attachment_id") or a.get("id") or "") for a in clean_att_meta]
@@ -362,6 +354,14 @@ class QueryViewModel:
                 is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
+        prior_context_msgs = self.engine.catalog.get_session_context_messages(sid, limit_messages=None)
+        prior_history = self.engine.catalog.get_recent_chat_history(sid, limit_messages=8)
+        prepared_ctx = self.context_service.prepare(
+            session_id=sid,
+            current_query=question,
+            prior_messages=prior_context_msgs,
+            resolve_archive_names=mode not in {"assistant", "assistant_cloud"},
+        )
         msg_res = self.engine.catalog.append_chat_message(
             session_id=sid,
             role="user",

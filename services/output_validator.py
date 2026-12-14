@@ -197,6 +197,38 @@ def validate_output_file(
         except Exception as exc:
             errors.append(f"Excel (.xlsx) açılamadı / geçersiz yapı ({type(exc).__name__}): {exc}")
 
+    elif actual_ext in {"xls", "xlsm"}:
+        required_sheets = [str(x) for x in (spec.get("required_sheets") or []) if str(x).strip()]
+        try:
+            from services.workbook_edit_service import (
+                WorkbookEditService,
+                WorkbookEditorUnavailableError,
+                check_workbook_container_magic,
+            )
+
+            magic_ok, magic_err = check_workbook_container_magic(path)
+            if not magic_ok:
+                errors.append(magic_err)
+            else:
+                wb_service = WorkbookEditService()
+                inspected = wb_service.inspect_workbook(path)
+                snap = inspected.get("snapshot") or {}
+                sheet_names = [str(s.get("name") or "") for s in (snap.get("sheets") or [])]
+                details["sheet_count"] = snap.get("sheet_count") or len(sheet_names)
+                details["sheet_names"] = sheet_names
+                details["has_vb_project"] = snap.get("has_vb_project")
+                if not sheet_names:
+                    errors.append(f"Excel (.{actual_ext}) içinde hiç çalışma sayfası bulunamadı.")
+                if required_sheets:
+                    norm_sheets = {_norm(s) for s in sheet_names}
+                    missing_sheets = [s for s in required_sheets if _norm(s) not in norm_sheets]
+                    if missing_sheets:
+                        errors.append(f"Excel içinde beklenen sayfa eksik: {', '.join(missing_sheets)}")
+        except WorkbookEditorUnavailableError as exc:
+            errors.append(str(exc))
+        except Exception as exc:
+            errors.append(f"Excel (.{actual_ext}) açılamadı / geçersiz yapı ({type(exc).__name__}): {exc}")
+
     elif actual_ext == "docx":
         required_sections = [str(x) for x in (spec.get("required_sections") or []) if str(x).strip()]
         try:

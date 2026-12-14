@@ -483,6 +483,8 @@ class PreparedConversationContext:
     referenced_messages: list[dict[str, Any]] = field(default_factory=list)
     draft_versions: list[dict[str, Any]] = field(default_factory=list)
     target_draft: Optional[dict[str, Any]] = None
+    active_workbook_edit: Optional[dict[str, Any]] = None
+    session_attachments: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ConversationContextService:
@@ -859,6 +861,35 @@ class ConversationContextService:
         return out
 
     def prepare(
+        self,
+        *,
+        session_id: Optional[str],
+        current_query: str,
+        prior_messages: Optional[Sequence[dict[str, Any]]] = None,
+        explicit_filters: Optional[dict[str, Any]] = None,
+        resolve_archive_names: bool = True,
+    ) -> PreparedConversationContext:
+        res = self._prepare_inner(
+            session_id=session_id,
+            current_query=current_query,
+            prior_messages=prior_messages,
+            explicit_filters=explicit_filters,
+            resolve_archive_names=resolve_archive_names,
+        )
+        if self.catalog is not None and session_id:
+            if hasattr(self.catalog, "get_chat_edit_context"):
+                try:
+                    res.active_workbook_edit = self.catalog.get_chat_edit_context(session_id)
+                except Exception:
+                    res.active_workbook_edit = None
+            if hasattr(self.catalog, "list_session_chat_attachments"):
+                try:
+                    res.session_attachments = self.catalog.list_session_chat_attachments(session_id)
+                except Exception:
+                    res.session_attachments = []
+        return res
+
+    def _prepare_inner(
         self,
         *,
         session_id: Optional[str],
