@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -189,80 +190,116 @@ class WorkbookEditService:
         self._editor_available_override = editor_available
         self._probe_cache: Optional[dict[str, Any]] = None
 
-    def _run_worker(self, payload: dict[str, Any], *, timeout_sec: int = 120) -> dict[str, Any]:
+    def _run_worker(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout_sec: int = 120,
+        input_sha256: Optional[str] = None,
+    ) -> dict[str, Any]:
         if self._editor_available_override is False:
             raise WorkbookEditorUnavailableError(
                 "Bu sunucu ortamında .xls/.xlsm çalışma kitaplarının biçimini, çizimlerini ve VBA projesini "
                 "koruyabilen yerel Excel COM düzenleyicisi kullanılamıyor."
             )
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        if os.name == "nt":
+            from ctypes import windll
+
+            # Excel COM kendi oturumunda eşlenen sürücüleri göremeyebilir.
+            if windll.kernel32.GetDriveTypeW(str(temp_root.anchor)) != 3:  # DRIVE_FIXED
+                raise WorkbookEditorUnavailableError(
+                    "Excel çalışma kopyası için Windows'ta yerel diskte bir geçici dizin gerekiyor. "
+                    "Uygulamanın TEMP dizinini yerel diske ayarlayın."
+                )
+
+        with tempfile.TemporaryDirectory(prefix="iz_wb_com_", dir=temp_root) as tmpdir:
+            tdir = Path(tmpdir)
+            action = payload.get("action")
+            path_key = {"inspect": "source_path", "edit_and_verify": "work_path"}.get(action)
+            if path_key is None:
+                return self._invoke_worker(payload, tdir, timeout_sec)
+
+            original = Path(payload[path_key])
+            staged = tdir / f"workbook{original.suffix.lower()}"
+            shutil.copyfile(original, staged)
+            if input_sha256 is not None and compute_file_sha256(staged) != input_sha256:
+                raise ValueError("Excel çalışma kopyasının SHA-256 özeti kaynakla eşleşmedi.")
+
+            result = self._invoke_worker({**payload, path_key: str(staged)}, tdir, timeout_sec)
+            if action == "edit_and_verify":
+                shutil.copyfile(staged, original)
+            return result
+
+    def _invoke_worker(
+        self, payload: dict[str, Any], tdir: Path, timeout_sec: int
+    ) -> dict[str, Any]:
         if self._com_runner is not None:
             return self._com_runner(payload)
         if not self.worker_script.is_file():
             raise WorkbookEditorUnavailableError(
                 f"Çalışma kitabı COM işleyici betiği bulunamadı: {self.worker_script}"
             )
-        with tempfile.TemporaryDirectory(prefix="iz_wb_com_") as tmpdir:
-            tdir = Path(tmpdir)
-            req_path = tdir / "request.json"
-            resp_path = tdir / "response.json"
-            req_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            cmd = [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(self.worker_script),
-                "-RequestPath",
-                str(req_path),
-                "-ResponsePath",
-                str(resp_path),
-            ]
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_sec,
-                    check=False,
+        req_path = tdir / "request.json"
+        resp_path = tdir / "response.json"
+        req_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        cmd = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(self.worker_script),
+            "-RequestPath",
+            str(req_path),
+            "-ResponsePath",
+            str(resp_path),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise WorkbookEditorUnavailableError(
+                "Windows PowerShell / Excel COM çalışma kitabı düzenleyicisi bu sunucu ortamında bulunamadı."
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise WorkbookEditorUnavailableError(
+                f"Excel COM düzenleyicisi zaman aşımına uğradı ({timeout_sec} sn)."
+            ) from exc
+        if not resp_path.is_file():
+            err_txt = (proc.stderr or proc.stdout or "").strip()
+            if "80040154" in err_txt or "Excel.Application" in err_txt or "COMException" in err_txt:
+                raise WorkbookEditorUnavailableError(
+                    "Bu sunucu ortamında Microsoft Excel COM nesnesi (Excel.Application) başlatılamadı; "
+                    "dosya sessizce .xlsx biçimine dönüştürülmedi."
                 )
-            except FileNotFoundError as exc:
+            raise RuntimeError(f"Excel COM işçisi yanıt üretmedi (kod={proc.returncode}): {err_txt[:300]}")
+        data = json.loads(resp_path.read_text(encoding="utf-8"))
+        if not data.get("ok"):
+            err_msg = str(data.get("error") or "Bilinmeyen Excel COM hatası.")
+            lower_e = err_msg.lower()
+            if (
+                "80040154" in lower_e
+                or "excel.application" in lower_e
+                or "cannot create activex" in lower_e
+                or "comexception" in lower_e
+                or "sınıf kaydedilmemiş" in lower_e
+            ):
                 raise WorkbookEditorUnavailableError(
-                    "Windows PowerShell / Excel COM çalışma kitabı düzenleyicisi bu sunucu ortamında bulunamadı."
-                ) from exc
-            except subprocess.TimeoutExpired as exc:
-                raise WorkbookEditorUnavailableError(
-                    f"Excel COM düzenleyicisi zaman aşımına uğradı ({timeout_sec} sn)."
-                ) from exc
-            if not resp_path.is_file():
-                err_txt = (proc.stderr or proc.stdout or "").strip()
-                if "80040154" in err_txt or "Excel.Application" in err_txt or "COMException" in err_txt:
-                    raise WorkbookEditorUnavailableError(
-                        "Bu sunucu ortamında Microsoft Excel COM nesnesi (Excel.Application) başlatılamadı; "
-                        "dosya sessizce .xlsx biçimine dönüştürülmedi."
-                    )
-                raise RuntimeError(f"Excel COM işçisi yanıt üretmedi (kod={proc.returncode}): {err_txt[:300]}")
-            data = json.loads(resp_path.read_text(encoding="utf-8"))
-            if not data.get("ok"):
-                err_msg = str(data.get("error") or "Bilinmeyen Excel COM hatası.")
-                lower_e = err_msg.lower()
-                if (
-                    "80040154" in lower_e
-                    or "excel.application" in lower_e
-                    or "cannot create activex" in lower_e
-                    or "comexception" in lower_e
-                    or "sınıf kaydedilmemiş" in lower_e
-                ):
-                    raise WorkbookEditorUnavailableError(
-                        f"Microsoft Excel COM düzenleyicisi ortamda kullanılamıyor: {err_msg}"
-                    )
-                if err_msg.startswith("NON_EMPTY_TARGET_CELL:") or err_msg.startswith("SOURCE_CELL_NOT_FORMULA:"):
-                    raise WorkbookEditConflictError(err_msg)
-                raise RuntimeError(err_msg)
-            return data
+                    f"Microsoft Excel COM düzenleyicisi ortamda kullanılamıyor: {err_msg}"
+                )
+            if err_msg.startswith("NON_EMPTY_TARGET_CELL:") or err_msg.startswith("SOURCE_CELL_NOT_FORMULA:"):
+                raise WorkbookEditConflictError(err_msg)
+            raise RuntimeError(err_msg)
+        return data
 
     def check_editor_availability(self, extension: str = ".xls") -> dict[str, Any]:
         ext = f".{extension.lstrip('.').lower()}" if extension else ""
@@ -347,7 +384,8 @@ class WorkbookEditService:
                 "scan_end_row": s_end,
                 "max_cols": int(max_cols),
                 "sentinel_cells": list(sentinel_cells or []),
-            }
+            },
+            input_sha256=actual_sha,
         )
         return {
             "source_path": str(path),
@@ -760,7 +798,8 @@ class WorkbookEditService:
                 "max_cols": 24,
                 "sentinel_cells": sentinel_set,
                 "operations": list(operations),
-            }
+            },
+            input_sha256=sha_before,
         )
 
         # Kaynak dosya kesinlikle değişmemiş olmalı

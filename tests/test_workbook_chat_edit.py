@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -173,6 +174,43 @@ def test_shift_excel_formula_preserves_relative_absolute_and_mixed_refs():
     assert shift_excel_formula("=+$F$4087", row_delta=9) == "=+$F$4087"
     assert shift_excel_formula("=$E4179*F$4179", row_delta=5) == "=$E4184*F$4179"
     assert shift_excel_formula('=IF(H4179>0,"H4179",Rapor!I4179)', row_delta=2) == '=IF(H4181>0,"H4179",Rapor!I4181)'
+
+
+def test_excel_worker_only_receives_local_workbook_copies(tmp_path: Path):
+    upload_dir = tmp_path / "chat_uploads"
+    upload_dir.mkdir()
+    source = upload_dir / "orijinal.xls"
+    original = OLE2_MAGIC + b"source"
+    updated = OLE2_MAGIC + b"edited"
+    source.write_bytes(original)
+    work_dir = tmp_path / "wb_edits"
+    work_dir.mkdir()
+    work = work_dir / source.name
+    work.write_bytes(original)
+    inputs = []
+
+    def run(payload):
+        key = "source_path" if payload["action"] == "inspect" else "work_path"
+        staged = Path(payload[key])
+        inputs.append(staged)
+        assert staged.is_relative_to(Path(tempfile.gettempdir()).resolve())
+        assert staged not in (source, work)
+        assert staged.suffix == ".xls"
+        assert staged.read_bytes() == original
+        if payload["action"] == "edit_and_verify":
+            staged.write_bytes(updated)
+        return {"ok": True, "snapshot": {"file_format": 56}}
+
+    editor = WorkbookEditService(com_runner=run)
+    digest = compute_file_sha256(source)
+    inspected = editor.inspect_workbook(source, expected_sha256=digest)
+    assert inspected["source_path"] == str(source)
+    assert inspected["source_sha256"] == digest
+    editor._run_worker({"action": "edit_and_verify", "work_path": str(work)}, input_sha256=digest)
+    assert work.read_bytes() == updated
+    assert source.read_bytes() == original
+    assert len(inputs) == 2
+    assert not any(path.exists() for path in inputs)
 
 
 def test_validator_rejects_xlsx_disguised_as_xls(tmp_path: Path):
