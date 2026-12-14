@@ -66,6 +66,7 @@ from services.pdf_export_service import (
     PdfExportService,
     derive_clean_pdf_title,
     detect_pdf_layout_preferences,
+    sanitize_pdf_filename,
 )
 from services.person_field_table_service import (
     PersonFieldTableService,
@@ -1766,11 +1767,11 @@ class GeneralAssistantService:
             )
         if independent_pdf:
             tools_doc.append(
-                '- `run_python` ile bu isteğe özel bir PDF üret. '
-                'JSON çağrısına `expected_type="pdf"` ekle. '
-                'Yazdığın kod tek PDF dosyasını `IZ_EXPORT_DIR` içine kaydetsin. '
-                'Dinamik HTML/CSS için kurulu `pymupdf.Story` ve `DocumentWriter` kullanabilirsin. '
-                'Çağrı: `{"tool":"run_python","args":{"expected_type":"pdf","code":"..."}}`'
+                '- `render_pdf` — Bu belge için yazdığın HTML ve CSS ile özgün bir PDF oluşturur; sayfalamayı araç yapar. '
+                'Metin ve tablolar için bu aracı kullan. `html` alanı metin ve isteğe özel `<style>` içerebilir. '
+                'Çağrı: `{"tool":"render_pdf","args":{"title":"Belge başlığı","html":"<h1>Başlık</h1>...",'
+                '"landscape":false}}`. '
+                'Özel çizim için `run_python` kullanabilirsin. HTML render etmek için Python sayfalama kodu yazma.'
             )
         elif getattr(self, "python_executor", None) is not None:
             tools_doc.append(
@@ -1877,10 +1878,15 @@ class GeneralAssistantService:
 
         extra = ""
         if nudge_python_pdf:
+            nudge_message = (
+                "Henüz PDF üretilmedi. HTML içeriğini render_pdf aracına gönder. "
+                if independent_pdf else
+                "Kullanıcı dosya (Excel/PDF/Word/CSV) istedi ancak henüz run_python ile dosya üretmedin. "
+            )
             extra = (
                 "\n\n[SİSTEM HATIRLATMASI]\n"
-                "Kullanıcı dosya (Excel/PDF/Word/CSV) istedi ancak henüz `run_python` ile dosya üretmedin. "
-                "Veri yeterliyse istenen dosyayı üret; eksikse kullanıcıya sor."
+                + nudge_message
+                + "Veri yeterliyse istenen dosyayı üret; eksikse kullanıcıya sor."
             )
         elif final_synthesis_only:
             extra = (
@@ -4185,6 +4191,8 @@ class GeneralAssistantService:
                 summary_parts.append(f"stderr:\n{res['stderr']}")
             if exec_warnings:
                 summary_parts.append("Uyarılar:\n" + "\n".join(f"- {w}" for w in exec_warnings))
+            if independent_pdf and "STOR_DONE" in str(res.get("stderr") or ""):
+                summary_parts.append("PyMuPDF'de STOR_DONE yok. Python döngüsü yazmadan HTML içeriğini render_pdf aracına gönder.")
             if rejected:
                 rej_desc = "\n".join(
                     f"- {r.get('file_name')}: {r.get('reason') or 'reddedildi'}"
@@ -5336,10 +5344,31 @@ class GeneralAssistantService:
                     norm_tool = tool_name.strip().lower()
                     if norm_tool in {"open_web_page", "read_web_page", "fetch_web_page", "browse_url"}:
                         norm_tool = "web_search"
+                    if independent_pdf and norm_tool == "render_pdf":
+                        html_source = args.get("html")
+                        if not isinstance(html_source, str) or not html_source.strip():
+                            history.append({
+                                "role": "ARAÇ SONUCU (render_pdf)",
+                                "content": "PDF için belge içeriğini html alanında metin olarak gönder.",
+                            })
+                            continue
+                        filename = sanitize_pdf_filename(str(args.get("title") or "Belge")) + ".pdf"
+                        # Use the normal isolated execution, validation and publication path.
+                        args = {
+                            "code": (
+                                "import os\n"
+                                "from pathlib import Path\n"
+                                "from services.pdf_export_service import render_pdf_html\n"
+                                f"render_pdf_html({html_source!r}, Path(os.environ['IZ_EXPORT_DIR']) / {filename!r}, "
+                                f"landscape={args.get('landscape') is True!r})"
+                            ),
+                            "expected_type": "pdf",
+                        }
+                        tool_name = norm_tool = "run_python"
                     if independent_pdf and norm_tool not in {"run_python", "get_current_time"}:
                         history.append({
                             "role": f"ARAÇ SONUCU ({tool_name})",
-                            "content": "Bu istek özgün bir örnek PDF istiyor. Düzeni ve içeriği oluşturup run_python ile PDF üret.",
+                            "content": "Bu istek özgün bir örnek PDF istiyor. İçeriği ve düzeni HTML olarak render_pdf aracına gönder.",
                         })
                         continue
                     if norm_tool == "review_archive_scope":

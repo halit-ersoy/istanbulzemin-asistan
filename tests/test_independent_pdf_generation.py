@@ -143,3 +143,44 @@ def test_independent_pdf_reports_overlap_and_limits_repairs(tmp_path, can_repair
             assert any("3 üretim denemesinde" in warning for warning in payload["warnings"])
     finally:
         vm.close()
+
+
+@pytest.mark.parametrize("after_legacy_error", [False, True])
+def test_pdf_html_tool_paginates_without_model_supplied_python(tmp_path, after_legacy_error):
+    _, vm, _ = _build_temp_app(tmp_path)
+    service = vm.query_vm.assistant_service
+    service.python_executor.work_root = tmp_path / "runs"
+    questions_to_render = "".join(
+        f"<p>Ölçüm satırı {index} ve saha değerlendirmesi.</p>" for index in range(140)
+    )
+    content = (
+        "<style>h1 {color:#173B5A;} p {font-size:11pt;}</style>"
+        "<h1>İhale Teklifi</h1>" + questions_to_render + "<h2>Son Bölüm</h2>"
+    )
+
+    def reply(prompt, call):
+        if after_legacy_error and call == 1:
+            return json.dumps({"tool": "run_python", "args": {"code": "import pymupdf\nprint(pymupdf.STOR_DONE)"}})
+        if call == (2 if after_legacy_error else 1):
+            if after_legacy_error:
+                assert "STOR_DONE yok" in prompt
+            assert "render_pdf" in prompt
+            return json.dumps({"tool": "render_pdf", "args": {
+                "title": "İhale Teklifi", "html": content, "landscape": True,
+            }}, ensure_ascii=False)
+        return "Örnek teklif PDF olarak hazır."
+
+    vm.engine.provider = _ScriptedAssistantProvider(reply)
+    try:
+        payload = next(e["payload"] for e in service.stream_run(
+            "Bana örnek bir ihale teklifi PDF dosyası hazırla.",
+        ) if e["type"] == "done")
+        assert payload["status"] == "completed", payload["warnings"]
+        assert len(payload["file_exports"]) == 1
+        with pymupdf.open(payload["pdf_export"]["file_path"]) as doc:
+            assert len(doc) > 1
+            assert all(page.rect.width > page.rect.height for page in doc)
+            assert "İhale Teklifi" in doc[0].get_text()
+            assert any("Son Bölüm" in page.get_text() for page in doc)
+    finally:
+        vm.close()

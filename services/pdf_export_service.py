@@ -399,6 +399,45 @@ def _build_font_archive() -> tuple[Optional[pymupdf.Archive], str, str, Optional
     return None, "", "sans-serif", None
 
 
+def _draw_story_pages(
+    writer: pymupdf.DocumentWriter,
+    story: pymupdf.Story,
+    mediabox: pymupdf.Rect,
+    margin: float,
+    *,
+    max_pages: Optional[int] = None,
+) -> None:
+    where = mediabox + (margin, margin, -margin, -margin)
+    more = True
+    pages = 0
+    while more:
+        if max_pages is not None and pages >= max_pages:
+            raise ValueError(f"PDF içeriği {max_pages} sayfalık üretim sınırına sığmadı.")
+        more, _filled = story.place(where)
+        device = writer.begin_page(mediabox)
+        try:
+            story.draw(device)
+        finally:
+            writer.end_page()
+        pages += 1
+
+
+def render_pdf_html(html_source: str, output_path: Path | str, *, landscape: bool = False) -> None:
+    """İsteğe özel HTML/CSS'i, sabit bir belge şablonu uygulamadan sayfalara yerleştirir."""
+    font_archive, font_rules, font_family, _font_path = _build_font_archive()
+    story = pymupdf.Story(
+        html=html_source,
+        user_css=f"{font_rules}\nbody {{ font-family: {font_family}; }}",
+        archive=font_archive,
+    )
+    mediabox = pymupdf.paper_rect("a4-l" if landscape else "a4")
+    writer = pymupdf.DocumentWriter(str(output_path))
+    try:
+        _draw_story_pages(writer, story, mediabox, 36, max_pages=100)
+    finally:
+        writer.close()
+
+
 def _base_css(font_rules: str, font_family: str) -> str:
     return f"""
 {font_rules}
@@ -2961,18 +3000,12 @@ class PdfExportService:
             for job in render_jobs:
                 is_land = job["orientation"] == "landscape"
                 mediabox = pymupdf.paper_rect("a4-l") if is_land else pymupdf.paper_rect("a4")
-                where = mediabox + (margin_pt, margin_pt, -margin_pt, -margin_pt)
                 full_doc_html = (
                     f"<!doctype html><html lang='{html_lang}'><head><meta charset='utf-8'/>"
                     f"<style>{css_block}</style></head><body{body_cls_attr}>{job['html']}</body></html>"
                 )
                 story = pymupdf.Story(html=full_doc_html, archive=font_archive)
-                more = True
-                while more:
-                    device = writer.begin_page(mediabox)
-                    more, _filled = story.place(where)
-                    story.draw(device, None)
-                    writer.end_page()
+                _draw_story_pages(writer, story, mediabox, margin_pt)
         finally:
             writer.close()
 
