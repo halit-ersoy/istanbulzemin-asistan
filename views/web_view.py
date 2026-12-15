@@ -33,7 +33,9 @@ from typing import Literal
 from urllib.parse import unquote, urlsplit
 
 from services.answer_feedback_service import AnswerFeedbackService, FeedbackAlreadyReviewed
+from services.improvement_service import ImprovementSettings, save as save_improvement, settings as improvement_settings, storage as improvement_storage
 from services.chat_incident_service import ChatIncidentService
+from services.review_archive import ManualIssue, manual
 from services.partial_followup import continuation_question, find_partial_turn, partial_actions
 from viewmodels.main_viewmodel import MainViewModel
 
@@ -2675,6 +2677,40 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
         return _attach_anon_cookie(JSONResponse(report, status_code=201 if report["created"] else 200), request, new_anon)
+
+    def _nightly_db(request: Request):
+        if not auth_enforced:
+            raise HTTPException(status_code=403, detail="Geliştirme ayarları için oturum koruması gerekli.")
+        _require_admin(request)
+        return Path(main_vm.engine.catalog.db_path)
+
+    @app.get("/api/admin/nightly/issues")
+    def nightly_issues(request: Request):
+        return manual(_nightly_db(request))
+
+    @app.post("/api/admin/nightly/issues")
+    def nightly_issue(request: Request, payload: ManualIssue):
+        db = _nightly_db(request)
+        try:
+            return manual(db, payload, _require_admin(request)["id"])
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/admin/nightly")
+    def nightly_status(request: Request):
+        db = _nightly_db(request)
+        root = improvement_storage(db)
+        def read(name, default):
+            path = root / name
+            return json.loads(path.read_bytes()) if path.is_file() else default
+        return {"settings": improvement_settings(db), "models": read("models.json", []),
+                "report": read("latest.json", None), "worker": read("worker.json", None)}
+
+    @app.post("/api/admin/nightly")
+    def nightly_save(request: Request, payload: ImprovementSettings):
+        db = _nightly_db(request)
+        save_improvement(improvement_storage(db) / "settings.json", payload.model_dump())
+        return {"settings": payload}
 
     @app.get("/api/admin/chat-incidents")
     def list_chat_incidents(request: Request, state: Literal["open", "reviewed", "all"] = "open",

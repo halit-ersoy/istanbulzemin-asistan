@@ -39,7 +39,11 @@ def _numbered_labels(text: str) -> set[tuple[str, int]]:
 
 
 def _project_codes(text: str) -> set[str]:
-    return {code.replace('_', '-') for code in _PROJECT_CODE.findall(text)}
+    codes = {code.replace('_', '-') for code in _PROJECT_CODE.findall(text)}
+    # An underscore may also separate a filename prefix/suffix from a hyphenated code.
+    if "_" in text and "-" in text:
+        codes.update(_PROJECT_CODE.findall(text.replace("_", " ")))
+    return codes
 
 
 def document_reference_boosts(

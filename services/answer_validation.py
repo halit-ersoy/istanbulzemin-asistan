@@ -32,7 +32,7 @@ def _num_variants(token: str) -> set[str]:
         plain = token.replace(",", "")
         result.add(plain)
         return result
-    if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", token):
+    if re.fullmatch(r"[1-9]\d{0,2}(?:[.,]\d{3})+", token):
         result.add(token.replace(".", "").replace(",", ""))
     if "." in token and "," in token:
         decimal_mark = "." if token.rfind(".") > token.rfind(",") else ","
@@ -51,7 +51,7 @@ def _canonical_num(token: str) -> Optional[str]:
     cleaned = token.strip()
     if not cleaned:
         return None
-    if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", cleaned):
+    if re.fullmatch(r"[1-9]\d{0,2}(?:[.,]\d{3})+", cleaned):
         cleaned = cleaned.replace(".", "").replace(",", "")
     elif "." in cleaned and "," in cleaned:
         decimal_mark = "." if cleaned.rfind(".") > cleaned.rfind(",") else ","

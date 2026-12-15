@@ -49,3 +49,6 @@ py_runs/
 compute-settings.json
 cloud-settings.json
 
+
+# Yerel inceleme dosyaları ve raporları
+/nightly/

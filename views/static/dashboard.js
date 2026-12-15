@@ -1778,6 +1778,56 @@ const incidentLabels={
  validation_failed:'Doğrulama sorunu',answer_failed:'Yanıt tamamlanamadı',answer_partial:'Kısmi yanıt',
  tool_failed:'Araç çalışırken hata oluştu',stream_failed:'Yanıt akışında hata',stream_interrupted:'Yanıt akışı yarıda kaldı'
 };
+async function loadIssues(payload){
+ const status=$('review-status');
+ try{
+  const items=await api('/api/admin/nightly/issues',payload);
+  $('review-list').replaceChildren(...items.map(item=>{
+   const li=document.createElement('li');li.textContent='#'+item.id+' · '+item.description;return li;
+  }));
+  if(payload){$('review-form').reset();status.textContent='Gece sırasına eklendi.';}
+ }catch(e){status.textContent=e.message;}
+}
+async function loadNightly(){
+ const fields=$('nightly-fields'), model=$('nightly-model');
+ fields.disabled=true;
+ try{
+  const {settings,models,report,worker}=await api('/api/admin/nightly');
+  model.replaceChildren(new Option('CLI varsayılanı',''));
+  const fallback=$('nightly-fallback');
+  fallback.replaceChildren(new Option('Kullanma',''));
+  for(const name of new Set([...models,settings.model,settings.fallback].filter(Boolean))){
+   model.add(new Option(name,name));fallback.add(new Option(name,name));
+  }
+  for(const [key,value] of Object.entries(settings))$('nightly-'+key).value=value;
+  model.onchange=()=>{
+   const effort=$('nightly-effort'), match=model.value.match(/-(low|medium|high|xhigh)$/);
+   effort.disabled=Boolean(match);
+   if(match)effort.value=match[1]==='xhigh'?'high':match[1];
+  };
+  model.onchange();
+  fields.disabled=false;
+  $('nightly-result').textContent=worker?'Son görev kontrolü · '+worker.checked:'Zamanlayıcı henüz doğrulanmadı.';
+  const labels={planning:'Plan hazırlanıyor',testing:'Sınanıyor',complete:'Tamamlandı',failed:'Çalışma hatası',
+   no_incidents:'Kayıt yok',no_reproduction:'Hata yeniden üretilemedi',review:'Yama incelemeye hazır',
+   planned:'Plan hazır',rejected:'Yama reddedildi',not_reproduced:'Hata yeniden üretilemedi'};
+  Object.assign(labels,{queued:'Sırada',approved:'Şef onayladı',pending:'Tekrar denenecek',reviewing:'Şef inceliyor',working:'İşçi çalışıyor',planned:'Plan hazır',blocked:'İnceleme gerekiyor'});
+  const rows=report?[report.day+' · '+(labels[report.status]||report.status),...Object.entries(report.counts).map(([k,n])=>(incidentLabels[k]||issueLabels[k]||'Diğer')+' · '+n)]:['Henüz rapor yok.'];
+  for(const [i,job] of (report?.issues||[]).entries()){
+   rows.push((i+1)+'. '+job.title+' · '+(labels[job.state]||job.state),job.diagnosis||'',job.plan||'',job.worker_report||'',job.review||'');
+  }
+  if(report?.limitations?.length)rows.push('İnceleme sınırlamaları',...report.limitations);
+  if(report?.fallback_used)rows.push('Yedek model · '+report.fallback_used);
+  if(report?.error)rows.push(({ModelUnavailable:'Seçilen CLI modeline erişilemiyor.',LoginRequired:'CLI oturumu gerekiyor.'})[report.error]||report.error);
+  if(report?.diagnosis)rows.push(report.diagnosis);
+  if(worker?.error)rows.push('CLI model listesi alınamadı. Sunucu oturumunu kontrol edin.');
+  for(const [key,item] of Object.entries(report?.experiments||{})){
+   rows.push((key==='numbers'?'Sayısal doğrulama':'Belge kodu')+' · '+labels[item.state],
+     'Geçen testler '+item.passed+'/'+item.total+(item.after==null?'':' → '+item.after+'/'+item.total),item.plan||'');
+  }
+  $('nightly-report').textContent=rows.join('\n');
+ }catch(e){$('nightly-result').textContent=e.message;}
+}
 let incidentRequest=0, incidentBefore=null;
 function renderChatIncident(item){
  const card=document.createElement('article');card.className='admin-card';
@@ -5467,6 +5517,25 @@ async function runForm(event,action){event.preventDefault();const button=event.t
  if(adminTabUsers)adminTabUsers.addEventListener('click',()=>{switchAdminTab('users');loadAdminUsers().catch(()=>{});});
  if(adminTabChats)adminTabChats.addEventListener('click',()=>{switchAdminTab('chats');loadAdminChats().catch(()=>{});});
  $('admin-tab-feedback-btn').addEventListener('click',()=>{switchAdminTab('feedback');loadAdminFeedback();loadAdminIncidents();});
+ $('review-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const button=event.target.querySelector('button');
+  button.disabled=true;
+  try{await loadIssues({description:$('review-description').value,expected:$('review-expected').value,
+   message_id:Number($('review-message').value)||null});}finally{button.disabled=false;}
+ });
+ $('admin-tab-feedback-btn').addEventListener('click',()=>loadIssues());
+ $('nightly-panel').addEventListener('toggle',()=>{if($('nightly-panel').open)loadNightly();});
+ $('nightly-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const values={};
+  for(const key of ['mode','model','fallback','effort','hour','attempts','timeout']){
+   const input=$('nightly-'+key);
+   values[key]=input.type==='number'?input.valueAsNumber:input.value;
+  }
+  try{await api('/api/admin/nightly',values);$('nightly-result').textContent='Ayarlar kaydedildi.';}
+  catch(e){$('nightly-result').textContent=e.message;}
+ });
  $('admin-incidents-filter').addEventListener('change',()=>loadAdminIncidents());
  $('admin-incidents-refresh').addEventListener('click',()=>loadAdminIncidents());
  $('admin-incidents-more').addEventListener('click',()=>loadAdminIncidents({more:true}));

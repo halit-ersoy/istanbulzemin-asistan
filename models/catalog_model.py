@@ -563,6 +563,9 @@ class CatalogModel:
         )
         self._conn.commit()
         self._migrate_phase012()
+        from services.review_archive import install
+        with self._conn:
+            install(self._conn)
         self.ensure_default_index_version()
         self._ensure_profile_search_indexes()
         self._ensure_cells_search_index()
@@ -6610,6 +6613,9 @@ class CatalogModel:
                 is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
+        if file_exports or citations or attachments:
+            from services.review_archive import capture_safely
+            capture_safely(self.db_path, msg_id)
         return {
             "id": msg_id,
             "session_id": sid,

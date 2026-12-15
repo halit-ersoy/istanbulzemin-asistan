@@ -9743,3 +9743,21 @@ a.button.mail-draft-eml-link,
 .mail-draft-att-actions a.button {
   text-decoration: none;
 }
+
+#nightly-panel summary {cursor:pointer; padding:4px 0}
+#nightly-panel fieldset {border:0; min-width:0; margin:0; padding:0}
+#nightly-panel legend, #nightly-result {font-size:.88rem; opacity:.82; margin:10px 0}
+#nightly-panel .admin-feedback-actions {
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); gap:14px; align-items:end
+}
+#nightly-panel label {display:grid; gap:6px; font-size:.9rem; min-width:0}
+#nightly-panel :is(input,select) {width:100%;min-width:0;min-height:42px;border:1px solid #8887;
+  border-radius:10px; padding:8px; background:transparent; color:inherit; font:inherit}
+#nightly-panel option {background:Canvas;color:CanvasText}
+#nightly-report {line-height:1.55;font-size:.9rem;white-space:pre-wrap;overflow-wrap:anywhere}
+
+.review-notice {display:block;flex:none;line-height:1.35;text-align:center;max-width:780px;margin:4px auto;font-size:.74rem;opacity:.8}
+#review-manual label {display:grid;gap:5px;margin:8px 0;font-size:.9rem}
+#review-manual :is(textarea,input) {font:inherit;color:inherit;background:transparent;border:1px solid #8887;border-radius:10px;padding:10px;max-width:100%}
+#review-manual textarea {resize:vertical;width:100%}
+#review-list {max-height:280px;overflow:auto;overflow-wrap:anywhere}
