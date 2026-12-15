@@ -524,3 +524,15 @@ def test_expand_previous_draft_and_add_tc_targets_correct_draft_and_opens_tc_car
     assert len(cards_conflict) == 1
     assert cards_conflict[0]["field_id"] == "tc_source_conflict"
     assert cards_conflict[0].get("default_value") is None
+
+
+def test_parse_missing_optional_dependency_xlrd() -> None:
+    stderr_sample = (
+        "Traceback (most recent call last):\n"
+        "  File \"agent_script.py\", line 4, in <module>\n"
+        "ImportError: Missing optional dependency 'xlrd'. Install xlrd >= 2.0.1 for xls Excel support Use pip or conda to install xlrd.\n"
+    )
+    parsed = PythonExecutorService._parse_missing_import_error(stderr_sample)
+    assert parsed is not None
+    assert parsed["error_type"] == "ImportError"
+    assert parsed["missing_module"] == "xlrd"

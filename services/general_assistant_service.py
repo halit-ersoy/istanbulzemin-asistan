@@ -1880,7 +1880,8 @@ class GeneralAssistantService:
             )
         if getattr(self, "python_executor", None) is not None:
             tools_doc.append(
-                '- `run_python` — Matematiksel hesaplama veya `.xlsx`, `.pdf`, `.docx`, `.csv` dosyası üretimi/işlemesi için izole ortamda Python çalıştırır (`IZ_TASK_DIR`, `IZ_DESKTOP_DIR`, `IZ_EXPORT_DIR`, ekli dosyalar için salt-okunur `IZ_ATTACHMENTS_JSON`). '
+                '- `run_python` — Matematiksel hesaplama veya `.xlsx`, `.pdf`, `.docx`, `.csv` dosyası üretimi/işlemesi için izole ortamda Python çalıştırır (`IZ_TASK_DIR`, `IZ_DESKTOP_DIR`, `IZ_EXPORT_DIR`, ekli dosyalar için salt-okunur `IZ_ATTACHMENTS_JSON` — her öğede `file_name`, `stored_path`, `path`, `extension` alanları vardır). '
+                'Ekli dosya analizi + yeni özet dosya (`.xlsx`/`.pdf`) üretimi istendiğinde gereksiz keşif turları açmadan tek veya en fazla iki betikte özet istatistikleri `print(...)` ile yazdırıp çıktı dosyasını `IZ_TASK_DIR` içine kaydet (`.xls` için `pandas.read_excel(..., engine="xlrd")` veya HTML ise `pandas.read_html`). '
                 'Karmaşık OOXML/belge görevlerinde `zipfile`, `lxml.etree`, `copy.deepcopy`, `docx`, `openpyxl`, `pymupdf`, `services.word_edit_service` ve `services.excel_ooxml_service` kullanılabilir; orijinal ekli dosyanın üzerine asla yazma, çıktıyı `IZ_TASK_DIR` içine yeni dosya olarak üret. '
                 f"PDF üretirken `services.pdf_export_service.PdfExportService().export_markdown_to_pdf(title=..., markdown_text=..., layout_mode='plain')` kullan "
                 f"(sade/liste belgelerde istenmeyen `Sıra` sütunu ekleme; resmî yazışmada tarih verilmediyse `Tarih: {blank_date_str}`, 'bugünün tarihi' dendiyse `{today_str}`, 'tarihsiz/tarih ekleme' dendiyse tarih satırı basma). "
@@ -5358,6 +5359,7 @@ class GeneralAssistantService:
                         "file_name": str(a.get("file_name") or ""),
                         "extension": str(a.get("extension") or ""),
                         "stored_path": str(a.get("stored_path") or ""),
+                        "path": str(a.get("stored_path") or ""),
                         "sha256": str(a.get("sha256") or ""),
                         "size_bytes": int(a.get("size_bytes") or 0),
                     }
@@ -5459,7 +5461,10 @@ class GeneralAssistantService:
                     f"- Neden: {f_diag.get('reason')}"
                 )
             if res["stdout"]:
-                summary_parts.append(f"stdout:\n{res['stdout']}")
+                raw_stdout = str(res["stdout"])
+                if len(raw_stdout) > 14000:
+                    raw_stdout = raw_stdout[:10500] + "\n... [çıktı kırpıldı] ...\n" + raw_stdout[-3000:]
+                summary_parts.append(f"stdout:\n{raw_stdout}")
             if res["stderr"]:
                 summary_parts.append(f"stderr:\n{res['stderr']}")
             if exec_warnings:
@@ -8383,15 +8388,24 @@ class GeneralAssistantService:
             and not last_py.get("retry_blocked_on_partial")
             and not last_py.get("rejected_outputs")
         )
+        last_py_failed = bool(
+            last_py is not None
+            and (
+                (not last_py.get("ok"))
+                or last_py.get("retry_blocked_on_partial")
+                or last_py.get("rejected_outputs")
+            )
+        )
+        any_py_succeeded = any(
+            sc.get("ok") and not sc.get("retry_blocked_on_partial") and not sc.get("rejected_outputs")
+            for sc in executed_scripts
+        )
         if python_recovered_with_output:
             if transient_python_warnings:
                 warnings = [w for w in warnings if w not in transient_python_warnings]
             had_failed_python = False
         else:
-            had_failed_python = any(
-                (not sc.get("ok")) or sc.get("retry_blocked_on_partial") or sc.get("rejected_outputs")
-                for sc in executed_scripts
-            )
+            had_failed_python = bool(last_py_failed or (executed_scripts and not any_py_succeeded))
 
         has_arch_ev = any(e.get("source_type") in {"archive", "attached"} for e in evidence_entries)
         has_web_ev = any(e.get("source_type") == "web" for e in evidence_entries)
@@ -8506,7 +8520,7 @@ class GeneralAssistantService:
                 export_pdf
                 or save_to_desktop
                 or structured_expected_output == "pdf"
-                or self._claims_file_created(final_answer_text)
+                or (not created_outputs and self._claims_file_created(final_answer_text))
             )
             and not needs_clarification
             and not interactive_cards

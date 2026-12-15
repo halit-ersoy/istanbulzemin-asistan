@@ -160,6 +160,48 @@ class ChatAttachmentService:
         except Exception:
             return "", 0
 
+    @staticmethod
+    def _extract_xls_preview(saved_path: Path, raw_bytes: bytes) -> Optional[tuple[str, str, int]]:
+        head_low = raw_bytes[:2048].lstrip().lower()
+        # Bazı ERP/muhasebe sistemleri HTML tablo veya SpreadsheetML XML çıktısını .xls uzantısıyla kaydeder
+        if head_low.startswith((b"<html", b"<!doctype", b"<table", b"<?xml", b"<workbook")):
+            try:
+                from lxml import etree as _etree, html as _lxml_html
+
+                if b"<table" in raw_bytes[:65536].lower():
+                    doc_h = _lxml_html.fromstring(raw_bytes)
+                    rows_out: list[str] = []
+                    for tr in doc_h.xpath(".//tr")[:120]:
+                        cells = [" ".join(td.itertext()).strip() for td in tr.xpath("./th|./td")]
+                        if any(cells):
+                            rows_out.append(" | ".join(cells[:16]))
+                    if rows_out:
+                        return "healthy", "HTML/Tablo biçimli .xls önizlemesi:\n" + "\n".join(rows_out), 1
+                else:
+                    root_x = _etree.fromstring(raw_bytes)
+                    texts = [t.strip() for t in root_x.itertext() if t and t.strip()][:300]
+                    if texts:
+                        return "healthy", "XML biçimli .xls önizlemesi:\n" + " | ".join(texts), 1
+            except Exception:
+                pass
+        try:
+            import xlrd  # type: ignore
+
+            wb = xlrd.open_workbook(str(saved_path), on_demand=True)
+            sheet_names = wb.sheet_names()
+            lines = [f"Excel (.xls) — {len(sheet_names)} sayfa: {', '.join(sheet_names[:20])}"]
+            for sname in sheet_names[:4]:
+                sh = wb.sheet_by_name(sname)
+                lines.append(f"\n[Sayfa: {sname} | satır={sh.nrows}, sütun={sh.ncols}]")
+                for r_i in range(min(sh.nrows, 45)):
+                    vals = [str(sh.cell_value(r_i, c_i) or "").strip() for c_i in range(min(sh.ncols, 16))]
+                    if any(vals):
+                        lines.append(" | ".join(vals))
+            wb.release_resources()
+            return "healthy", "\n".join(lines), len(sheet_names)
+        except Exception:
+            return None
+
     def _extract_any_file(
         self,
         saved_path: Path,
@@ -226,6 +268,11 @@ class ChatAttachmentService:
         if ext == ".zip":
             summary, count = self._extract_zip_summary(saved_path)
             return "healthy", summary, count
+
+        if ext == ".xls":
+            xls_res = self._extract_xls_preview(saved_path, raw_bytes)
+            if xls_res is not None:
+                return xls_res
 
         decoded_text = self._decode_text_bytes(raw_bytes)
         if decoded_text is not None:

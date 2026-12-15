@@ -123,11 +123,18 @@ IMPORT_TO_PYPI_MAP: dict[str, str] = {
     "jinja2": "Jinja2",
     "lxml": "lxml",
     "openpyxl": "openpyxl",
+    "xlrd": "xlrd",
+    "odf": "odfpy",
+    "pyxlsb": "pyxlsb",
+    "html5lib": "html5lib",
 }
 
 _MODULE_NOT_FOUND_RE = re.compile(r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]")
 _IMPORT_SYMBOL_ERR_RE = re.compile(
     r"ImportError:\s*cannot import name ['\"]([^'\"]+)['\"] from ['\"]([^'\"]+)['\"]"
+)
+_OPTIONAL_DEP_ERR_RE = re.compile(
+    r"Missing optional dependency\s+['\"]([A-Za-z0-9_.\-]+)['\"]"
 )
 _SAFE_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
 
@@ -737,6 +744,14 @@ class PythonExecutorService:
                 "missing_module": None,
                 "missing_symbol": m_sym.group(1).strip(),
                 "symbol_from_module": m_sym.group(2).strip(),
+            }
+        m_opt = _OPTIONAL_DEP_ERR_RE.search(stderr_txt)
+        if m_opt:
+            return {
+                "error_type": "ImportError",
+                "missing_module": m_opt.group(1).strip(),
+                "missing_symbol": None,
+                "symbol_from_module": None,
             }
         return None
 

@@ -196,3 +196,71 @@ def test_ui_templates_and_js_attachment_and_model_header_contract() -> None:
 
     # Strict CSP / DOM safety: no .innerHTML anywhere in dashboard.js
     assert ".innerHTML" not in js
+
+
+def test_xls_attachment_html_preview_and_run_python_path_alias(tmp_path: Path) -> None:
+    from tests.test_multi_person_profile_010 import _build_temp_app
+    from tests.test_workbook_chat_edit import _WorkbookAwareScriptedProvider, _make_auth_headers, _parse_ndjson
+
+    html_xls = (
+        "<html><body><table>"
+        "<tr><th>Tarih</th><th>Stok</th><th>Miktar (Lt)</th><th>Tutar (TL)</th></tr>"
+        "<tr><td>01.11.2026</td><td>Mazot</td><td>1500</td><td>64500</td></tr>"
+        "<tr><td>02.11.2026</td><td>Mazot</td><td>500</td><td>22000</td></tr>"
+        "</table></body></html>"
+    ).encode("utf-8")
+
+    class _XlsSummaryProvider(_WorkbookAwareScriptedProvider):
+        def _next_reply(self, prompt: str) -> str:
+            if "[ARAÇ SONUCU (run_python)]" not in prompt and "ARAÇ SONUCU (run_python)" not in prompt:
+                assert "HTML/Tablo biçimli .xls önizlemesi" in prompt
+                code = (
+                    "import json, os\n"
+                    "from pathlib import Path\n"
+                    "import openpyxl\n"
+                    "atts = json.loads(os.environ['IZ_ATTACHMENTS_JSON'])\n"
+                    "p = Path(atts[0]['path'])\n"
+                    "assert p.is_file() and atts[0]['stored_path'] == atts[0]['path']\n"
+                    "wb = openpyxl.Workbook()\n"
+                    "ws = wb.active\n"
+                    "ws.title = 'Özet'\n"
+                    "ws.append(['Ürün', 'Toplam Miktar', 'Toplam Tutar'])\n"
+                    "ws.append(['Mazot', 2000, 86500])\n"
+                    "out = Path(os.environ['IZ_TASK_DIR']) / 'Mazot_Ozet.xlsx'\n"
+                    "wb.save(out)\n"
+                    "print('Toplam 2000 Lt, 86500 TL')\n"
+                )
+                return json.dumps({"tool": "run_python", "args": {"code": code, "expected_type": "xlsx"}}, ensure_ascii=False)
+            return "Mazot raporu analiz edildi: toplam 2.000 Lt ve 86.500 TL. Özet Excel dosyası oluşturuldu: [Mazot_Ozet.xlsx](/api/export/file/Mazot_Ozet.xlsx)"
+
+    client, vm, _ = _build_temp_app(tmp_path)
+    try:
+        vm.engine.provider = _XlsSummaryProvider()
+        _make_auth_headers(vm, client)
+        sid = "xls-summary-test"
+        up = client.post(
+            "/api/chats/attachments",
+            params={"session_id": sid, "file_name": "Mazot fifo MiktarliTutarliRapor.xls"},
+            content=html_xls,
+            headers={"Content-Type": "application/vnd.ms-excel"},
+        )
+        assert up.status_code == 200
+        att_id = up.json()["attachment_id"]
+
+        resp = client.post(
+            "/api/assistant/stream",
+            json={
+                "session_id": sid,
+                "question": "bu belgeyi analiz et ve ozetle, sonrasinda da bana bu belgeyi ozetleyen excel dosyasini olustur.",
+                "attachment_ids": [att_id],
+                "allow_archive_search": False,
+                "allow_web_search": False,
+            },
+        )
+        assert resp.status_code == 200
+        done = next(ev["payload"] for ev in _parse_ndjson(resp.text) if ev.get("type") == "done")
+        assert done["status"] == "completed", done
+        assert len(done["file_exports"]) == 1
+        assert done["file_exports"][0]["extension"] == ".xlsx"
+    finally:
+        vm.close()
