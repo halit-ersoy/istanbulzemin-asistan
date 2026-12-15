@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -16,6 +15,7 @@ from typing import Any, Callable, Optional, Sequence
 from openpyxl.utils import column_index_from_string, get_column_letter
 
 from services.atomic_file_delivery import atomic_deliver_file
+from services.office_desktop import office_desktop_user, office_work_root
 
 SUPPORTED_WORKBOOK_EXTENSIONS = {".xls", ".xlsx", ".xlsm"}
 
@@ -191,16 +191,7 @@ class WorkbookEditService:
         self._probe_cache: Optional[dict[str, Any]] = None
 
     def _desktop_user(self) -> str:
-        if os.name != "nt" or self._com_runner is not None:
-            return ""
-        import winreg
-
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Istanbulzemin") as key:
-                user, _ = winreg.QueryValueEx(key, "ExcelDesktopUser")
-        except FileNotFoundError:
-            return ""
-        return str(user).strip()
+        return "" if self._com_runner is not None else office_desktop_user()
 
     def _run_worker(
         self,
@@ -215,21 +206,10 @@ class WorkbookEditService:
                 "koruyabilen yerel Excel COM düzenleyicisi kullanılamıyor."
             )
         desktop_user = self._desktop_user()
-        if desktop_user:
-            temp_root = (Path(os.environ["ProgramData"]) / "IstanbulzeminExcelJobs").resolve()
-            if not temp_root.is_dir():
-                raise WorkbookEditorUnavailableError("Excel masaüstü işçisinin yerel çalışma dizini kurulmamış.")
-        else:
-            temp_root = Path(tempfile.gettempdir()).resolve()
-        if os.name == "nt":
-            from ctypes import windll
-
-            # Excel COM kendi oturumunda eşlenen sürücüleri göremeyebilir.
-            if windll.kernel32.GetDriveTypeW(str(temp_root.anchor)) != 3:  # DRIVE_FIXED
-                raise WorkbookEditorUnavailableError(
-                    "Excel çalışma kopyası için Windows'ta yerel diskte bir geçici dizin gerekiyor. "
-                    "Uygulamanın TEMP dizinini yerel diske ayarlayın."
-                )
+        try:
+            temp_root = office_work_root(desktop_user)
+        except RuntimeError as exc:
+            raise WorkbookEditorUnavailableError(str(exc)) from exc
 
         with tempfile.TemporaryDirectory(prefix="iz_wb_com_", dir=temp_root) as tmpdir:
             tdir = Path(tmpdir)
