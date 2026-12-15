@@ -1933,10 +1933,11 @@ class GeneralAssistantService:
         word_state = getattr(prepared_context, "_word_state", {}) or {}
         if word_state.get("candidates"):
             tools_doc.append(
-                '- `edit_uploaded_word` — Yüklü .docx kopyasını Doğrudan OOXML (`zipfile` + `lxml.etree` + `deepcopy`) ile görselleri, stilleri, tabloları, üst/alt bilgileri koruyarak düzenler ve `python-docx` + medya SHA-256 ile doğrular. '
-                'Önce `{"operation":"inspect","query":""}` ile tam OOXML gövde haritasını (`body_index`, `style`, `run_count`, görsellerin çevre bağlamı `images_with_context`, `tables_summary`) incele. '
-                'Düzenleme için `{"operation":"apply_plan","operations":[...]}` (veya `replace_text`, `replace_paragraph`, `insert_caption`, `insert_paragraph`, `update_heading`, `format_paragraph`, `update_table_cell`, `delete_paragraph`) kullan: '
-                'ör. tablo/görsel üstüne `keepNext` başlıklı başlık eklemek için `{"action":"insert_caption","body_index":12,"position":"before","text":"Tablo 1: ..."}`, '
+                '- `edit_uploaded_word` — Yüklü .docx kopyasını Doğrudan OOXML (`zipfile` + `lxml.etree` + `deepcopy`) ile görselleri, stilleri, tabloları, SDT içerik denetimlerini ve üst/alt bilgileri koruyarak düzenler ve `python-docx` + medya SHA-256 ile doğrular. '
+                'Önce `{"operation":"inspect","query":""}` ile tam OOXML gövde haritasını (`body_index`, `type`, `style`, `run_count`, `sdt_summary`, `images_with_context`, `tables_summary` ve `rows_preview`) incele. '
+                'Düzenleme için `{"operation":"apply_plan","operations":[...]}` (veya `replace_text`, `replace_paragraph`, `insert_caption`, `insert_paragraph`, `update_heading`, `format_paragraph`, `update_table_cell`, `delete_section`, `delete_element`, `delete_table_row`, `delete_paragraph`) kullan: '
+                'ör. bir bölümü (`Beceriler` gibi başlık + alt maddeleri veya `<w:sdt>` bloğunu) silmek için `{"action":"delete_section","heading_text":"Beceriler"}` veya `{"action":"delete_element","sdt_index":0}` / `{"action":"delete_element","body_indices":[5,6,7]}` / `{"action":"delete_table_row","table_index":0,"row":3}`, '
+                'tablo/görsel üstüne `keepNext` başlıklı başlık eklemek için `{"action":"insert_caption","body_index":12,"position":"before","text":"Tablo 1: ..."}`, '
                 'atıf/metin değiştirmek için `{"action":"replace_text","body_index":10,"old_text":"...","new_text":"..."}`, '
                 'başlık/paragraf stili için `{"action":"update_heading","body_index":5,"style":"Heading1","new_text":"..."}`, '
                 'tablo hücresi için `{"action":"update_table_cell","table_index":0,"row":1,"col":2,"new_text":"..."}`. '
@@ -3287,6 +3288,9 @@ class GeneralAssistantService:
                 "format_paragraph",
                 "update_table_cell",
                 "delete_paragraph",
+                "delete_element",
+                "delete_table_row",
+                "delete_section",
             }
             new_ops = args.get("operations")
             if operation == "export_copy":
@@ -5652,7 +5656,7 @@ class GeneralAssistantService:
             word_state.get("candidates")
             and (word_state.get("current") or word_state.get("context") or re.search(r"\b(?:word|docx)\b", norm_word_q))
             and re.search(
-                r"degistir|duzenle|duzelt|guncelle|kisalt|genislet|disari aktar|ekle|numaralandir|bicimlendir|baslik|tablo|gorsel|koru|hata.{0,20}gider",
+                r"degistir|duzenle|duzelt|guncelle|kisalt|genislet|disari aktar|ekle|numaralandir|bicimlendir|baslik|tablo|gorsel|koru|sil|kaldir|cikar|temizle|hata.{0,20}gider",
                 norm_word_q,
             )
             and not re.search(r"\b(?:excel|xls[xm]?)\b", norm_word_q)

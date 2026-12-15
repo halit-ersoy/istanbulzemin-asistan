@@ -1149,6 +1149,7 @@ class ProviderModel:
             time.sleep(delay)
             return True
 
+        effective_prompt = prompt
         for attempt in range(2):
             timeout = min(60.0, max(0.1, deadline - time.monotonic())) if deadline is not None else 60.0
             emitted_delta = False
@@ -1157,7 +1158,7 @@ class ProviderModel:
                 with httpx.stream(
                     "POST",
                     url,
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                    json={"contents": [{"parts": [{"text": effective_prompt}]}]},
                     timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
                     trust_env=False,
                 ) as resp:
@@ -1218,11 +1219,26 @@ class ProviderModel:
                                 yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
                                 return
                             continue
+                        if (
+                            saw_bad_finish == "MALFORMED_FUNCTION_CALL"
+                            and attempt == 0
+                            and not emitted_delta
+                            and _can_retry_transient()
+                        ):
+                            self.last_cloud_error = f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish})."
+                            effective_prompt = (
+                                prompt
+                                + "\n\n[SİSTEM NOTU: Yerleşik functionCall protokolü kullanma; araç çağrısı gerekiyorsa SADECE düz metin JSON (`{\"tool\":\"...\",\"args\":{...}}`) veya normal Türkçe yanıt yaz.]"
+                            )
+                            if not _wait_before_retry():
+                                yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                                return
+                            continue
                         if saw_bad_finish:
                             yield {
                                 "type": "error",
                                 "truncated": saw_bad_finish == "MAX_TOKENS",
-                                "retryable": saw_bad_finish in {"MAX_TOKENS", "OTHER", "RECITATION"},
+                                "retryable": saw_bad_finish in {"MAX_TOKENS", "OTHER", "RECITATION", "MALFORMED_FUNCTION_CALL"},
                                 "finish_reason": saw_bad_finish,
                                 "message": f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish}).",
                             }

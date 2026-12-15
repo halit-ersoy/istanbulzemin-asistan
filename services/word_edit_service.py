@@ -29,7 +29,7 @@ XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 NS = {"w": W_NS, "r": R_NS, "a": A_NS, "wp": WP_NS}
 
 STORY = re.compile(r"word/(?:document|header\d+|footer\d+)\.xml$")
-BLOCKED = {WORD + tag for tag in ("fldChar", "fldSimple", "instrText", "ins", "del", "moveFrom", "moveTo", "sdt")}
+BLOCKED = {WORD + tag for tag in ("fldChar", "fldSimple", "instrText", "ins", "del", "moveFrom", "moveTo")}
 
 _ALIGN_MAP = {"left", "center", "right", "both", "distribute", "start", "end"}
 
@@ -192,7 +192,7 @@ def analyze_word_structure(
         body_children = list(body)
         q_cf = str(query or "").strip().casefold()
 
-        # Ön geçiş: her gövde düğümü için kısa metin özeti çıkar (bağlam tabanlı görsel/tablo tanıma için)
+        # Ön geçiş: her gövde düğümü için kısa metin özeti çıkar (bağlam tabanlı görsel/tablo/SDT tanıma için)
         raw_texts: list[str] = []
         for child in body_children:
             tag = etree.QName(child).localname
@@ -201,6 +201,8 @@ def analyze_word_structure(
             elif tag == "tbl":
                 cells = [t.strip() for t in (_element_text(tc) for tc in child.findall(".//w:tc", NS)) if t.strip()]
                 raw_texts.append(" | ".join(cells[:8])[:240])
+            elif tag == "sdt":
+                raw_texts.append(_element_text(child).strip()[:320])
             else:
                 raw_texts.append("")
 
@@ -218,6 +220,9 @@ def analyze_word_structure(
         elements: list[dict[str, Any]] = []
         images_with_context: list[dict[str, Any]] = []
         tables_summary: list[dict[str, Any]] = []
+        sdt_summary: list[dict[str, Any]] = []
+        all_sdts = list(body.iter(_wtag("sdt")))
+        sdt_index_by_el = {el: i for i, el in enumerate(all_sdts)}
         p_counter = 0
         tbl_counter = 0
         headings_count = 0
@@ -293,11 +298,30 @@ def analyze_word_structure(
             elif tag == "tbl":
                 rows_el = child.findall("./w:tr", NS)
                 sample_rows: list[list[str]] = []
+                rows_preview: list[dict[str, Any]] = []
                 max_c = 0
-                for tr in rows_el[:6]:
-                    cells = [_element_text(tc).strip()[:120] for tc in tr.findall("./w:tc", NS)]
+                for r_i, tr in enumerate(rows_el[:16]):
+                    cells = [_element_text(tc).strip()[:160] for tc in tr.findall("./w:tc", NS)]
                     max_c = max(max_c, len(cells))
-                    sample_rows.append(cells[:8])
+                    if r_i < 6:
+                        sample_rows.append(cells[:8])
+                    rows_preview.append({"row": r_i, "cells": cells[:8]})
+                    for c_i, tc in enumerate(tr.findall("./w:tc", NS)):
+                        for nested_sdt in tc.iter(_wtag("sdt")):
+                            sdt_pr = nested_sdt.find("w:sdtPr", NS)
+                            alias_el = sdt_pr.find("w:alias", NS) if sdt_pr is not None else None
+                            tag_el = sdt_pr.find("w:tag", NS) if sdt_pr is not None else None
+                            sdt_summary.append({
+                                "sdt_index": sdt_index_by_el.get(nested_sdt),
+                                "body_index": idx,
+                                "in_table": True,
+                                "table_index": tbl_counter,
+                                "row": r_i,
+                                "col": c_i,
+                                "alias": str(alias_el.get(_wtag("val")) or "") if alias_el is not None else "",
+                                "tag": str(tag_el.get(_wtag("val")) or "") if tag_el is not None else "",
+                                "text": _element_text(nested_sdt).strip()[:280],
+                            })
                 if not max_c and rows_el:
                     max_c = len(rows_el[0].findall("./w:tc", NS))
                 ctx = _neighbor_context(idx)
@@ -307,6 +331,7 @@ def analyze_word_structure(
                     "rows": len(rows_el),
                     "cols": max_c,
                     "sample_rows": sample_rows,
+                    "rows_preview": rows_preview,
                     "context_before": ctx["before"],
                     "context_after": ctx["after"],
                 }
@@ -318,9 +343,41 @@ def analyze_word_structure(
                         "type": "tbl",
                         "rows": len(rows_el),
                         "cols": max_c,
-                        "sample_rows": sample_rows[:3],
+                        "sample_rows": sample_rows[:4],
                     })
                 tbl_counter += 1
+            elif tag == "sdt":
+                sdt_pr = child.find("w:sdtPr", NS)
+                alias_el = sdt_pr.find("w:alias", NS) if sdt_pr is not None else None
+                tag_el = sdt_pr.find("w:tag", NS) if sdt_pr is not None else None
+                alias_val = str(alias_el.get(_wtag("val")) or "") if alias_el is not None else ""
+                tag_val = str(tag_el.get(_wtag("val")) or "") if tag_el is not None else ""
+                sdt_txt = _element_text(child).strip()
+                sdt_items = [
+                    ln
+                    for ln in (_element_text(p).strip() for p in child.iter(_wtag("p")))
+                    if ln
+                ][:10]
+                s_idx = sdt_index_by_el.get(child)
+                sdt_summary.append({
+                    "sdt_index": s_idx,
+                    "body_index": idx,
+                    "in_table": False,
+                    "alias": alias_val,
+                    "tag": tag_val,
+                    "text": sdt_txt[:320],
+                    "items": sdt_items,
+                })
+                if (not q_cf or q_cf in sdt_txt.casefold() or q_cf in alias_val.casefold() or q_cf in tag_val.casefold()) and len(elements) < max_elements:
+                    elements.append({
+                        "body_index": idx,
+                        "sdt_index": s_idx,
+                        "type": "sdt",
+                        "alias": alias_val,
+                        "tag": tag_val,
+                        "text": sdt_txt[:400],
+                        "items": sdt_items,
+                    })
             else:
                 if not q_cf and len(elements) < max_elements:
                     elements.append({"body_index": idx, "type": tag, "text": raw_texts[idx][:200]})
@@ -330,12 +387,14 @@ def analyze_word_structure(
             "total_body_children": len(body_children),
             "paragraphs_count": p_counter,
             "tables_count": tbl_counter,
+            "sdt_count": len(all_sdts),
             "headings_count": headings_count,
             "media_count": len(media_files),
             "media_files": media_files[:60],
             "header_footer_parts": header_footer_parts,
             "images_with_context": images_with_context[:40],
             "tables_summary": tables_summary[:30],
+            "sdt_summary": sdt_summary[:40],
             "elements": elements,
             "truncated": len(elements) >= max_elements and len(body_children) > max_elements,
         }
@@ -578,9 +637,39 @@ def edit_word_document_detailed(
 
         before_media = _media_hashes(original)
         before_lines = _extract_plain_text_lines(original)
-        # İndeks kaymasını önlemek için başlangıç gövde ve tablo nesne referanslarını sakla.
+        # İndeks kaymasını önlemek için başlangıç gövde, tablo ve SDT nesne referanslarını sakla.
         body_refs = list(body)
         table_refs = [el for el in body_refs if el.tag == _wtag("tbl")]
+        sdt_refs = list(body.iter(_wtag("sdt")))
+
+        def _safe_remove_node(el: etree._Element) -> bool:
+            if el.tag == _wtag("sectPr"):
+                raise ValueError("Belgenin bölüm sonu özellikleri (<w:sectPr>) silinemez.")
+            parent = el.getparent()
+            if parent is None:
+                return False
+            parent.remove(el)
+            # Word OOXML gereği her tablo hücresi (<w:tc>) veya <w:sdtContent> boşsa en az bir <w:p> içermelidir.
+            if parent.tag == _wtag("tc") and parent.find(_wtag("p")) is None:
+                etree.SubElement(parent, _wtag("p"))
+            return True
+
+        def _heading_rank(el: etree._Element) -> Optional[int]:
+            if el.tag != _wtag("p"):
+                return None
+            p_pr = el.find("w:pPr", NS)
+            if p_pr is None:
+                return None
+            ol = p_pr.find("w:outlineLvl", NS)
+            if ol is not None and str(ol.get(_wtag("val")) or "").isdigit():
+                return int(ol.get(_wtag("val"))) + 1
+            ps = p_pr.find("w:pStyle", NS)
+            if ps is not None:
+                sv = str(ps.get(_wtag("val")) or "")
+                m = re.search(r"(\d+)$", sv)
+                if m and any(k in sv.lower() for k in ("heading", "baslik", "başlık", "title")):
+                    return int(m.group(1))
+            return None
 
         for raw_op in operations:
             if not isinstance(raw_op, dict):
@@ -823,25 +912,165 @@ def edit_word_document_detailed(
                 new_text = raw_op.get("new_text") if raw_op.get("new_text") is not None else raw_op.get("text")
                 if not isinstance(new_text, str) or any(c in new_text for c in "\r\n\t"):
                     raise ValueError("update_table_cell için geçerli tek satır metin ('new_text') belirtin.")
-                p_in_cell = tc_el.find("./w:p", NS)
-                if p_in_cell is None:
+                if raw_op.get("clear_cell") is True or new_text == "":
+                    for child_el in list(tc_el):
+                        if child_el.tag != _wtag("tcPr"):
+                            tc_el.remove(child_el)
                     p_in_cell = etree.SubElement(tc_el, _wtag("p"))
-                _replace_paragraph_preserving_style(p_in_cell, new_text)
+                    if new_text:
+                        _replace_paragraph_preserving_style(p_in_cell, new_text)
+                else:
+                    p_in_cell = tc_el.find("./w:p", NS)
+                    if p_in_cell is None:
+                        p_in_cell = etree.SubElement(tc_el, _wtag("p"))
+                    _replace_paragraph_preserving_style(p_in_cell, new_text)
                 changed_parts.add("word/document.xml")
                 changed += 1
                 applied_ops.append({"action": "update_table_cell", "row": r_idx, "col": c_idx})
 
-            elif action == "delete_paragraph":
-                body_idx = raw_op.get("body_index") if raw_op.get("body_index") is not None else raw_op.get("target_id")
-                target_el = _resolve_body_element(body_refs, body_idx)
-                if target_el.tag != _wtag("p"):
-                    raise ValueError("delete_paragraph yalnızca paragraf (<w:p>) öğelerini silebilir.")
-                parent = target_el.getparent()
-                if parent is not None:
-                    parent.remove(target_el)
+            elif action in {"delete_paragraph", "delete_element"}:
+                if raw_op.get("sdt_index") is not None:
+                    s_idx = int(raw_op["sdt_index"])
+                    if not (0 <= s_idx < len(sdt_refs)):
+                        raise ValueError(f"Geçersiz SDT indeksi: {s_idx}")
+                    if _safe_remove_node(sdt_refs[s_idx]):
+                        changed += 1
+                    changed_parts.add("word/document.xml")
+                    applied_ops.append({"action": action, "sdt_index": s_idx})
+                elif isinstance(raw_op.get("body_indices"), list) and raw_op["body_indices"]:
+                    removed_cnt = 0
+                    for bi in raw_op["body_indices"]:
+                        t_el = _resolve_body_element(body_refs, bi)
+                        if _safe_remove_node(t_el):
+                            removed_cnt += 1
+                    changed_parts.add("word/document.xml")
+                    changed += removed_cnt
+                    applied_ops.append({"action": action, "body_indices": list(raw_op["body_indices"])})
+                else:
+                    body_idx = raw_op.get("body_index") if raw_op.get("body_index") is not None else raw_op.get("target_id")
+                    target_el = _resolve_body_element(body_refs, body_idx)
+                    if _safe_remove_node(target_el):
+                        changed += 1
+                    changed_parts.add("word/document.xml")
+                    applied_ops.append({"action": action, "body_index": int(body_idx)})
+
+            elif action == "delete_table_row":
+                if raw_op.get("body_index") is not None:
+                    tbl_el = _resolve_body_element(body_refs, raw_op["body_index"])
+                elif raw_op.get("table_index") is not None:
+                    t_idx = int(raw_op["table_index"])
+                    if not (0 <= t_idx < len(table_refs)):
+                        raise ValueError(f"Geçersiz tablo indeksi: {t_idx}")
+                    tbl_el = table_refs[t_idx]
+                else:
+                    raise ValueError("delete_table_row için 'table_index' veya 'body_index' belirtin.")
+                if tbl_el.tag != _wtag("tbl"):
+                    raise ValueError("Hedef öğe bir Word tablosu (<w:tbl>) değil.")
+                rows_el = tbl_el.findall("./w:tr", NS)
+                if isinstance(raw_op.get("rows"), list):
+                    row_indices = sorted({int(r) for r in raw_op["rows"]}, reverse=True)
+                elif raw_op.get("row") is not None:
+                    row_indices = [int(raw_op["row"])]
+                else:
+                    raise ValueError("delete_table_row için 'row' veya 'rows' belirtin.")
+                for r_i in row_indices:
+                    if not (0 <= r_i < len(rows_el)):
+                        raise ValueError(f"Geçersiz tablo satır indeksi: {r_i}")
+                    _safe_remove_node(rows_el[r_i])
+                    changed += 1
+                if tbl_el.find("./w:tr", NS) is None:
+                    _safe_remove_node(tbl_el)
                 changed_parts.add("word/document.xml")
-                changed += 1
-                applied_ops.append({"action": "delete_paragraph", "body_index": int(body_idx)})
+                applied_ops.append({"action": "delete_table_row", "rows": row_indices})
+
+            elif action == "delete_section":
+                heading_q = str(raw_op.get("heading_text") or raw_op.get("section_title") or raw_op.get("query") or "").strip()
+                body_idx = raw_op.get("body_index") if raw_op.get("body_index") is not None else raw_op.get("target_id")
+                removed_cnt = 0
+
+                if body_idx is not None:
+                    start_el = _resolve_body_element(body_refs, body_idx)
+                    if start_el.tag == _wtag("sdt"):
+                        if _safe_remove_node(start_el):
+                            removed_cnt += 1
+                    elif start_el.tag == _wtag("p"):
+                        start_rank = _heading_rank(start_el)
+                        start_pos = body_refs.index(start_el)
+                        if _safe_remove_node(start_el):
+                            removed_cnt += 1
+                        for nxt in body_refs[start_pos + 1 :]:
+                            if nxt.tag == _wtag("sectPr"):
+                                break
+                            nxt_rank = _heading_rank(nxt)
+                            if nxt_rank is not None and (start_rank is None or nxt_rank <= start_rank):
+                                break
+                            if _safe_remove_node(nxt):
+                                removed_cnt += 1
+                    else:
+                        if _safe_remove_node(start_el):
+                            removed_cnt += 1
+                elif heading_q:
+                    q_cf = heading_q.casefold()
+                    # 1) Eşleşen <w:sdt> varsa doğrudan onu kaldır
+                    matched_sdt = None
+                    for sdt_el in sdt_refs:
+                        sdt_pr = sdt_el.find("w:sdtPr", NS)
+                        al = str(sdt_pr.find("w:alias", NS).get(_wtag("val")) or "") if sdt_pr is not None and sdt_pr.find("w:alias", NS) is not None else ""
+                        tg = str(sdt_pr.find("w:tag", NS).get(_wtag("val")) or "") if sdt_pr is not None and sdt_pr.find("w:tag", NS) is not None else ""
+                        first_p = next((_element_text(p).strip() for p in sdt_el.iter(_wtag("p")) if _element_text(p).strip()), "")
+                        if q_cf in al.casefold() or q_cf in tg.casefold() or (first_p and q_cf in first_p.casefold()):
+                            matched_sdt = sdt_el
+                            break
+                    if matched_sdt is not None:
+                        if _safe_remove_node(matched_sdt):
+                            removed_cnt += 1
+                    else:
+                        # 2) Gövdede başlık paragrafı ara
+                        matched_p = None
+                        for el in body_refs:
+                            if el.tag == _wtag("p") and q_cf in _element_text(el).strip().casefold():
+                                matched_p = el
+                                break
+                        if matched_p is not None:
+                            start_rank = _heading_rank(matched_p)
+                            start_pos = body_refs.index(matched_p)
+                            if _safe_remove_node(matched_p):
+                                removed_cnt += 1
+                            for nxt in body_refs[start_pos + 1 :]:
+                                if nxt.tag == _wtag("sectPr"):
+                                    break
+                                nxt_rank = _heading_rank(nxt)
+                                if nxt_rank is not None and (start_rank is None or nxt_rank <= start_rank):
+                                    break
+                                if _safe_remove_node(nxt):
+                                    removed_cnt += 1
+                        else:
+                            # 3) Tablo hücresi içinde başlık paragrafı ara (örn. iki sütunlu CV tablosu)
+                            for tc_el in body.iter(_wtag("tc")):
+                                children = list(tc_el)
+                                hit_i = next(
+                                    (i for i, ch in enumerate(children) if ch.tag == _wtag("p") and q_cf in _element_text(ch).strip().casefold()),
+                                    None,
+                                )
+                                if hit_i is not None:
+                                    hit_rank = _heading_rank(children[hit_i])
+                                    if _safe_remove_node(children[hit_i]):
+                                        removed_cnt += 1
+                                    for nxt in children[hit_i + 1 :]:
+                                        nxt_rank = _heading_rank(nxt)
+                                        if nxt_rank is not None and (hit_rank is None or nxt_rank <= hit_rank):
+                                            break
+                                        if _safe_remove_node(nxt):
+                                            removed_cnt += 1
+                                    break
+                else:
+                    raise ValueError("delete_section için 'body_index' veya 'heading_text' belirtin.")
+
+                if removed_cnt == 0:
+                    raise ValueError(f"Silinecek bölüm bulunamadı: {heading_q or body_idx}")
+                changed_parts.add("word/document.xml")
+                changed += removed_cnt
+                applied_ops.append({"action": "delete_section", "removed_elements": removed_cnt})
 
             else:
                 raise ValueError(f"Desteklenmeyen Word düzenleme işlemi: {action}")

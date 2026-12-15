@@ -323,3 +323,161 @@ def test_output_validator_checks_docx_ooxml_xml_and_media(tmp_path: Path) -> Non
     v_bad = validate_output_file(bad, expected_type="docx")
     assert v_bad["valid"] is False
     assert any("OOXML" in err or "açılamadı" in err for err in v_bad["errors"])
+
+
+def _build_cv_with_sdt_and_table(path: Path) -> Path:
+    base = path.with_suffix(".base.docx")
+    doc = Document()
+    doc.add_heading("Halit ERSOY", level=1)
+    doc.add_paragraph("İletişim: İstanbul/Türkiye")
+    tbl = doc.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "Deneyim"
+    tbl.cell(0, 1).text = "Mühendis (2020-2026)"
+    tbl.cell(1, 0).text = "Eğitim"
+    tbl.cell(1, 1).text = "İnşaat Mühendisliği"
+    doc.save(base)
+
+    W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    w = f"{{{W}}}"
+    sdt = etree.Element(f"{w}sdt")
+    sdt_pr = etree.SubElement(sdt, f"{w}sdtPr")
+    alias = etree.SubElement(sdt_pr, f"{w}alias")
+    alias.set(f"{w}val", "Beceriler")
+    sdt_content = etree.SubElement(sdt, f"{w}sdtContent")
+    for line in ("Beceriler", "Python, OOXML, Geoteknik"):
+        p = etree.SubElement(sdt_content, f"{w}p")
+        r = etree.SubElement(p, f"{w}r")
+        t = etree.SubElement(r, f"{w}t")
+        t.text = line
+
+    with ZipFile(base, "r") as zin, ZipFile(path, "w") as zout:
+        root = etree.fromstring(zin.read("word/document.xml"))
+        body = root.find(f"{w}body")
+        sect_pr = body.find(f"{w}sectPr")
+        sect_pr.addprevious(sdt)
+        for item in zin.infolist():
+            data = (
+                etree.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
+                if item.filename == "word/document.xml"
+                else zin.read(item.filename)
+            )
+            zout.writestr(item, data)
+    return path
+
+
+def test_word_sdt_inspection_delete_section_and_cv_chat_e2e(tmp_path: Path) -> None:
+    cv_path = _build_cv_with_sdt_and_table(tmp_path / "CV.docx")
+    struct = analyze_word_structure(cv_path)
+    assert struct["sdt_count"] == 1
+    assert struct["sdt_summary"][0]["alias"] == "Beceriler"
+    assert "Python, OOXML" in struct["sdt_summary"][0]["text"]
+
+    # Doğrudan delete_section + delete_table_row testi
+    out_direct = tmp_path / "CV_silindi.docx"
+    rep = edit_word_document_detailed(
+        cv_path,
+        out_direct,
+        [
+            {"action": "delete_section", "heading_text": "Beceriler"},
+            {"action": "delete_table_row", "table_index": 0, "row": 1},
+        ],
+    )
+    assert rep["valid"] is True
+    doc_direct = Document(out_direct)
+    assert len(doc_direct.tables[0].rows) == 1
+    with ZipFile(out_direct) as zf:
+        txt = "".join(t.text or "" for t in etree.fromstring(zf.read("word/document.xml")).findall(".//w:t", NS))
+        assert "Beceriler" not in txt
+        assert "Python, OOXML" not in txt
+        assert "Halit ERSOY" in txt
+
+    # Uçtan uca sohbet akışı: "bu belgemdeki beceriler kismini sil"
+    class CvDeleteProvider(_WorkbookAwareScriptedProvider):
+        def _next_reply(self, prompt: str) -> str:
+            if "[ARAÇ SONUCU (edit_uploaded_word)]" in prompt:
+                last = prompt.rsplit("[ARAÇ SONUCU (edit_uploaded_word)]", 1)[-1].strip()
+                if "document_structure" in last:
+                    payload = json.loads(last.splitlines()[0].strip())
+                    sdt_idx = payload["document_structure"]["sdt_summary"][0]["sdt_index"]
+                    return json.dumps(
+                        {"tool": "edit_uploaded_word", "args": {"operation": "delete_element", "sdt_index": sdt_idx}},
+                        ensure_ascii=False,
+                    )
+                return "Beceriler bölümü SDT bloğundan temizlendi ve belge doğrulandı.\n" + last
+            return json.dumps({"tool": "edit_uploaded_word", "args": {"operation": "inspect", "query": "Beceriler"}}, ensure_ascii=False)
+
+    client, vm, _ = _build_temp_app(tmp_path)
+    try:
+        vm.engine.provider = CvDeleteProvider()
+        _make_auth_headers(vm, client)
+        sid = "cv-sdt-delete"
+        up = client.post(
+            "/api/chats/attachments",
+            params={"session_id": sid, "file_name": "CV.docx"},
+            content=cv_path.read_bytes(),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert up.status_code == 200
+        aid = up.json()["attachment_id"]
+
+        resp = client.post(
+            "/api/assistant/stream",
+            json={
+                "session_id": sid,
+                "question": "bu belgemdeki beceriler kismini sil",
+                "attachment_ids": [aid],
+                "allow_archive_search": False,
+                "allow_web_search": False,
+            },
+        )
+        assert resp.status_code == 200
+        done = next(ev["payload"] for ev in _parse_ndjson(resp.text) if ev.get("type") == "done")
+        assert done["status"] == "completed", done
+        dl = client.get(done["file_exports"][0]["download_url"])
+        assert dl.status_code == 200
+        with ZipFile(BytesIO(dl.content)) as zf:
+            all_txt = "".join(t.text or "" for t in etree.fromstring(zf.read("word/document.xml")).findall(".//w:t", NS))
+            assert "Beceriler" not in all_txt
+            assert "Halit ERSOY" in all_txt
+    finally:
+        vm.close()
+
+
+def test_gemini_malformed_function_call_retries_and_recovers(monkeypatch) -> None:
+    from models.provider_model import ProviderModel
+    from models.schemas import SecurityPolicy
+
+    provider = ProviderModel(SecurityPolicy(allowed_roots=[]), gemini_api_key="test-key", gemini_model="gemini-3.8-flash")
+    calls: list[dict] = []
+
+    class FakeStream:
+        def __init__(self, lines: list[str]) -> None:
+            self.status_code = 200
+            self._lines = lines
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def iter_lines(self):
+            return iter(self._lines)
+
+    def fake_stream(method, url, json=None, **kwargs):
+        calls.append(json)
+        if len(calls) == 1:
+            return FakeStream([
+                'data: {"candidates":[{"content":{"parts":[]},"finishReason":"MALFORMED_FUNCTION_CALL"}]}',
+            ])
+        return FakeStream([
+            'data: {"candidates":[{"content":{"parts":[{"text":"{\\"tool\\":\\"edit_uploaded_word\\",\\"args\\":{\\"operation\\":\\"inspect\\"}}"}]},"finishReason":"STOP"}]}',
+        ])
+
+    monkeypatch.setattr("models.provider_model.httpx.stream", fake_stream)
+    events = list(provider.stream_gemini_api("Belgeyi incele"))
+    assert len(calls) == 2
+    assert "functionCall" in calls[1]["contents"][0]["parts"][0]["text"]
+    tokens = "".join(ev["delta"] for ev in events if ev.get("type") == "token")
+    assert '"edit_uploaded_word"' in tokens
+    assert not any(ev.get("type") == "error" for ev in events)
