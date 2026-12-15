@@ -1054,6 +1054,27 @@ def analyze_word_structure(
             "truncated": has_more,
             "elements": elements,
         }
+        if view_norm in {"headings", "toc"} and safe_offset == 0:
+            first_paras: list[dict[str, Any]] = []
+            for idx, child in enumerate(body_children):
+                if etree.QName(child).localname == "p" and raw_texts[idx]:
+                    p_pr_fp = child.find("w:pPr", NS)
+                    ps_fp = p_pr_fp.find("w:pStyle", NS) if p_pr_fp is not None else None
+                    first_paras.append({
+                        "body_index": idx,
+                        "style": str(ps_fp.get(_wtag("val")) or "") if ps_fp is not None else "",
+                        "text": raw_texts[idx][:120],
+                    })
+                    if len(first_paras) >= 8:
+                        break
+            result["first_paragraphs"] = first_paras
+            if static_toc_range is not None:
+                s_i, e_i = static_toc_range
+                result["static_toc_preview"] = [
+                    {"body_index": k, "text": raw_texts[k][:140]}
+                    for k in range(s_i, min(e_i + 1, s_i + 25))
+                    if raw_texts[k]
+                ]
         if include_heavy:
             if view_norm in {"", "all", "images"}:
                 result["media_files"] = media_files[:40]
@@ -1801,7 +1822,12 @@ def edit_word_document_detailed(
                 )
                 changed_parts.add("word/document.xml")
                 changed += 1
-                applied_ops.append({"action": action, "body_index": int(body_idx)})
+                op_rec: dict[str, Any] = {"action": action, "body_index": int(body_idx)}
+                if isinstance(new_text, str):
+                    op_rec["new_text"] = new_text[:100]
+                if resolved_style:
+                    op_rec["style"] = resolved_style
+                applied_ops.append(op_rec)
 
             elif action in {"renumber_headings", "normalize_headings"}:
                 has_explicit_key = any(k in raw_op for k in ("headings", "items", "entries"))
@@ -1842,6 +1868,7 @@ def edit_word_document_detailed(
 
                 counters = [0] * 6
                 renumbered_count = 0
+                sample_headings: list[str] = []
                 for b_idx in sorted(by_index):
                     item = by_index[b_idx]
                     t_el = body_refs[b_idx]
@@ -1912,10 +1939,16 @@ def edit_word_document_detailed(
                         color_hex=item.get("color_hex", raw_op.get("color_hex")),
                     )
                     renumbered_count += 1
+                    if len(sample_headings) < 8:
+                        sample_headings.append(final_text[:100])
 
                 changed_parts.add("word/document.xml")
                 changed += renumbered_count
-                applied_ops.append({"action": "renumber_headings", "count": renumbered_count})
+                applied_ops.append({
+                    "action": "renumber_headings",
+                    "count": renumbered_count,
+                    "sample_headings": sample_headings,
+                })
 
             elif action == "update_table_cell":
                 if raw_op.get("body_index") is not None:
@@ -2263,8 +2296,15 @@ def edit_word_document_detailed(
                 applied_ops.append({
                     "action": "rebuild_toc",
                     "mode": toc_mode,
+                    "title": toc_title,
+                    "font_name": font_name,
                     "entries_count": len(toc_entries),
                     "max_level": max_level,
+                    "include_toc_field": include_toc_field,
+                    "sample_entries": [
+                        str((e.get("text") or e.get("title")) if isinstance(e, dict) else e)[:90]
+                        for e in toc_entries[:5]
+                    ],
                 })
 
             else:

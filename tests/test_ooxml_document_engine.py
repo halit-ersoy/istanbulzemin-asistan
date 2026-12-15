@@ -833,6 +833,12 @@ def test_word_ooxml_renumber_headings_clears_numpr_preserves_bookmarks_and_build
         tool_meta={},
     )
     assert made is True, msg
+    assert "### Yapılan Düzenlemeler" in msg
+    assert "Başlık numaralandırma ve stiller:" in msg
+    assert "1. YÖNETİCİ ÖZETİ" in msg
+    assert "İçindekiler (`İÇİNDEKİLER`):" in msg
+    assert "### Doğrulama ve Korunan Öğeler" in msg
+    assert "F9" in msg
     exported_file = next((tmp_path / "exports").glob("*.docx"))
 
     d_out = Document(exported_file)
@@ -975,6 +981,7 @@ def test_word_ooxml_single_inspect_headings_and_outline_for_large_mixed_doc(tmp_
     st_h = analyze_word_structure(src, view="headings")
     assert st_h["paragraphs_count"] > 100
     assert st_h["elements"] == []
+    assert len(st_h.get("first_paragraphs") or []) >= 5
     outline_texts = [x["text"] for x in st_h["headings_outline"]]
     assert "1. GİRİŞ" in outline_texts
     assert "Alt Başlık - 1. GİRİŞ" in outline_texts

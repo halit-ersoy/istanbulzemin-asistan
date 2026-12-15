@@ -1934,8 +1934,8 @@ class GeneralAssistantService:
         if word_state.get("candidates"):
             tools_doc.append(
                 '- `edit_uploaded_word` — Yüklü .docx kopyasını Doğrudan OOXML (`zipfile` + `lxml.etree` + `deepcopy`) ile görselleri, stilleri, tabloları, SDT içerik denetimlerini ve üst/alt bilgileri koruyarak düzenler ve `python-docx` + medya SHA-256 ile doğrular. '
-                'Büyük belgelerde 60\'arlı sayfalama ile çoklu inceleme yapma! İlk adımda `{"operation":"inspect","query":"","view":"headings"}` çağır; yanıt stil verilmiş başlıkların yanı sıra kalın/büyük/numaralı başlık adaylarını da (`headings_outline`) ve `toc_summary` bilgisini tek seferde döndürür. '
-                'Tüm gövde akışını tek seferde görmek gerekirse `{"operation":"inspect","view":"outline"}` kullan (kompakt iskeletle yüzlerce paragrafı tek çağrıda döndürür; görseller/tablolar için `view:"images"` veya `view:"tables"`). '
+                'Büyük belgelerde çoklu inceleme yapma! İlk adımda `{"operation":"inspect","query":"","view":"headings"}` çağır; yanıt ilk paragrafları (`first_paragraphs`), mevcut içindekiler önizlemesini (`static_toc_preview` / `toc_summary`) ve tüm başlık/aday listesini (`headings_outline`) tek seferde döndürür — çoğu durumda ikinci bir `inspect` gerekmeden doğrudan `apply_plan` çağırabilirsin. '
+                'Sadece başlık olmayan gövde paragraflarını da görmek gerekirse tek seferde `{"operation":"inspect","view":"outline"}` kullan (60\'arlı sayfalama yapma; görseller/tablolar için `view:"images"` veya `view:"tables"`). '
                 'Düzenleme için `{"operation":"apply_plan","operations":[...]}` kullan: '
                 'toplu hiyerarşik başlık numaralandırma (`1.`, `1.1`, `2.`…) ve başlık stili atamak için tek tek `update_heading` yerine tek adımda `{"action":"renumber_headings","headings":[{"body_index":5,"level":1},{"body_index":12,"level":2}]}` (veya numarasız kalacak başlık için `"numbered":false`, mevcut stiller için `"headings"` olmadan doğrudan `{"action":"renumber_headings"}`), '
                 'içindekiler bölümünü mevcut veya güncellenmiş başlıklara göre oluşturmak/yenilemek ve `updateFields` etkinleştirmek için `{"action":"rebuild_toc","max_level":3,"title":"İÇİNDEKİLER"}` (isteğe bağlı `entries` veya `insert_before_body_index` ile); '
@@ -3234,6 +3234,80 @@ class GeneralAssistantService:
                 return None
         return [] if explicit else None
 
+    @staticmethod
+    def _format_word_edit_summary(file_name: str, download_url: str, report: dict[str, Any]) -> str:
+        """OOXML düzenleme raporundan kullanıcıya anlaşılır, yapılandırılmış Türkçe özet üretir."""
+        applied = [op for op in (report.get("applied_operations") or []) if isinstance(op, dict)]
+        lines: list[str] = ["Word belgeniz orijinal biçim, tablo ve görseller korunarak düzenlendi.", "", "### Yapılan Düzenlemeler"]
+        has_toc_field = False
+
+        renum_ops = [op for op in applied if op.get("action") == "renumber_headings"]
+        if renum_ops:
+            total_h = sum(int(op.get("count") or 0) for op in renum_ops)
+            samples: list[str] = []
+            for op in renum_ops:
+                for s in op.get("sample_headings") or []:
+                    if s and s not in samples:
+                        samples.append(str(s))
+            lines.append(f"- **Başlık numaralandırma ve stiller:** {total_h} başlık hiyerarşik olarak numaralandırıldı ve Word başlık stilleri uygulandı.")
+            for s in samples[:5]:
+                lines.append(f"  - `{s}`")
+            if total_h > len(samples[:5]):
+                lines.append(f"  - *(... ve {total_h - len(samples[:5])} başlık daha)*")
+
+        heading_ops = [op for op in applied if op.get("action") in {"update_heading", "format_paragraph"}]
+        if heading_ops:
+            h_samples = [str(op["new_text"]) for op in heading_ops if op.get("new_text")]
+            lines.append(f"- **Başlık / paragraf güncellemesi:** {len(heading_ops)} başlık veya paragraf güncellendi.")
+            for s in h_samples[:4]:
+                lines.append(f"  - `{s}`")
+
+        toc_ops = [op for op in applied if op.get("action") == "rebuild_toc"]
+        for op in toc_ops:
+            mode_label = {
+                "sdt": "mevcut İçindekiler alanı yenilendi",
+                "static_replaced": "mevcut İçindekiler tablosu güncellendi",
+                "inserted": "belgeye yeni İçindekiler bölümü eklendi",
+            }.get(str(op.get("mode") or ""), "İçindekiler bölümü güncellendi")
+            e_cnt = int(op.get("entries_count") or 0)
+            toc_title = str(op.get("title") or "İÇİNDEKİLER")
+            font_nm = str(op.get("font_name") or "").strip()
+            font_note = f", yazı tipi `{font_nm}`" if font_nm else ""
+            lines.append(f"- **İçindekiler (`{toc_title}`):** {e_cnt} başlık ile {mode_label}{font_note}.")
+            if op.get("include_toc_field") is not False:
+                has_toc_field = True
+
+        rep_ops = [op for op in applied if op.get("action") in {"replace_text", "replace_paragraph"}]
+        if rep_ops:
+            occ = sum(int(op.get("occurrences") or 1) for op in rep_ops)
+            lines.append(f"- **Metin düzenleme:** {occ} metin/paragraf değişikliği uygulandı.")
+
+        cap_ops = [op for op in applied if op.get("action") in {"insert_caption", "insert_paragraph"}]
+        if cap_ops:
+            lines.append(f"- **Eklenen başlık / paragraf:** {len(cap_ops)} yeni öğe eklendi.")
+
+        tbl_ops = [op for op in applied if op.get("action") == "update_table_cell"]
+        if tbl_ops:
+            lines.append(f"- **Tablo güncellemesi:** {len(tbl_ops)} tablo hücresi güncellendi.")
+
+        del_ops = [op for op in applied if op.get("action") in {"delete_section", "delete_paragraph", "delete_element", "delete_table_row"}]
+        if del_ops:
+            lines.append(f"- **Silinen öğeler:** {len(del_ops)} silme adımı uygulandı.")
+
+        if len(lines) == 3:
+            lines.append(f"- Toplam {int(report.get('changed_count') or 0)} OOXML düzenleme adımı uygulandı.")
+
+        lines.extend([
+            "",
+            "### Doğrulama ve Korunan Öğeler",
+            f"- **Görsel / Medya:** {int(report.get('media_count') or 0)} adet (SHA-256 bütünlüğü doğrulandı)",
+            f"- **Yapı:** {int(report.get('tables_count') or 0)} tablo, {int(report.get('paragraphs_count') or 0)} paragraf",
+        ])
+        if has_toc_field:
+            lines.append("- **Not:** Belgeyi Microsoft Word'de açtığınızda sayfa numaralarının yerleşmesi için çıkan alan güncelleme onayını kabul edin (veya **F9** / *Alanları Güncelle* kullanın).")
+        lines.extend(["", f"[{file_name}]({download_url})"])
+        return "\n".join(lines)
+
     def _run_word_edit(self, args, word_state, session_id, active_task_id, created_outputs, tool_meta):
         def failure(message):
             tool_meta["word_edit_error"] = message
@@ -3405,11 +3479,7 @@ class GeneralAssistantService:
                 word_state.update(active_id=requested, context=saved)
             if created_outputs is not None:
                 created_outputs.append(delivered)
-            text = (
-                f"Word dosyasında {count} OOXML düzenleme adımı uygulandı ve kopya doğrulandı "
-                f"(medya korundu={report.get('media_count', 0)}, tablo={report.get('tables_count', 0)}, "
-                f"paragraf={report.get('paragraphs_count', 0)}). [{name}]({delivered['download_url']})"
-            )
+            text = self._format_word_edit_summary(name, delivered["download_url"], report)
             tool_meta["word_edit_count"] = count
             tool_meta["word_edit_success"] = text
             return text, True
