@@ -190,6 +190,18 @@ class WorkbookEditService:
         self._editor_available_override = editor_available
         self._probe_cache: Optional[dict[str, Any]] = None
 
+    def _desktop_user(self) -> str:
+        if os.name != "nt" or self._com_runner is not None:
+            return ""
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Istanbulzemin") as key:
+                user, _ = winreg.QueryValueEx(key, "ExcelDesktopUser")
+        except FileNotFoundError:
+            return ""
+        return str(user).strip()
+
     def _run_worker(
         self,
         payload: dict[str, Any],
@@ -202,7 +214,13 @@ class WorkbookEditService:
                 "Bu sunucu ortamında .xls/.xlsm çalışma kitaplarının biçimini, çizimlerini ve VBA projesini "
                 "koruyabilen yerel Excel COM düzenleyicisi kullanılamıyor."
             )
-        temp_root = Path(tempfile.gettempdir()).resolve()
+        desktop_user = self._desktop_user()
+        if desktop_user:
+            temp_root = (Path(os.environ["ProgramData"]) / "IstanbulzeminExcelJobs").resolve()
+            if not temp_root.is_dir():
+                raise WorkbookEditorUnavailableError("Excel masaüstü işçisinin yerel çalışma dizini kurulmamış.")
+        else:
+            temp_root = Path(tempfile.gettempdir()).resolve()
         if os.name == "nt":
             from ctypes import windll
 
@@ -216,9 +234,9 @@ class WorkbookEditService:
         with tempfile.TemporaryDirectory(prefix="iz_wb_com_", dir=temp_root) as tmpdir:
             tdir = Path(tmpdir)
             action = payload.get("action")
-            path_key = {"inspect": "source_path", "edit_and_verify": "work_path"}.get(action)
+            path_key = {"inspect": "source_path", "verify": "target_path", "edit_and_verify": "work_path"}.get(action)
             if path_key is None:
-                return self._invoke_worker(payload, tdir, timeout_sec)
+                return self._invoke_worker(payload, tdir, timeout_sec, desktop_user=desktop_user)
 
             original = Path(payload[path_key])
             staged = tdir / f"workbook{original.suffix.lower()}"
@@ -226,13 +244,15 @@ class WorkbookEditService:
             if input_sha256 is not None and compute_file_sha256(staged) != input_sha256:
                 raise ValueError("Excel çalışma kopyasının SHA-256 özeti kaynakla eşleşmedi.")
 
-            result = self._invoke_worker({**payload, path_key: str(staged)}, tdir, timeout_sec)
+            result = self._invoke_worker(
+                {**payload, path_key: str(staged)}, tdir, timeout_sec, desktop_user=desktop_user
+            )
             if action == "edit_and_verify":
                 shutil.copyfile(staged, original)
             return result
 
     def _invoke_worker(
-        self, payload: dict[str, Any], tdir: Path, timeout_sec: int
+        self, payload: dict[str, Any], tdir: Path, timeout_sec: int, *, desktop_user: str = ""
     ) -> dict[str, Any]:
         if self._com_runner is not None:
             return self._com_runner(payload)
@@ -243,6 +263,16 @@ class WorkbookEditService:
         req_path = tdir / "request.json"
         resp_path = tdir / "response.json"
         req_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        script = self.worker_script
+        extra_args = []
+        if desktop_user:
+            script = self.worker_script.with_name("workbook_desktop_launcher.ps1")
+            if not script.is_file():
+                raise WorkbookEditorUnavailableError("Excel masaüstü işçisi başlatma betiği bulunamadı.")
+            extra_args = [
+                "-WorkerPath", str(self.worker_script), "-DesktopUser", desktop_user,
+                "-TimeoutSeconds", str(max(1, timeout_sec - 10)),
+            ]
         cmd = [
             "powershell.exe",
             "-NoProfile",
@@ -250,11 +280,12 @@ class WorkbookEditService:
             "-ExecutionPolicy",
             "Bypass",
             "-File",
-            str(self.worker_script),
+            str(script),
             "-RequestPath",
             str(req_path),
             "-ResponsePath",
             str(resp_path),
+            *extra_args,
         ]
         try:
             proc = subprocess.run(
@@ -285,6 +316,8 @@ class WorkbookEditService:
         data = json.loads(resp_path.read_text(encoding="utf-8"))
         if not data.get("ok"):
             err_msg = str(data.get("error") or "Bilinmeyen Excel COM hatası.")
+            if data.get("error_kind") == "desktop_worker":
+                raise WorkbookEditorUnavailableError(err_msg)
             lower_e = err_msg.lower()
             if (
                 "80040154" in lower_e
