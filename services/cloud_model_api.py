@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from dataclasses import dataclass
 
@@ -147,44 +148,73 @@ def stream_text(choice, prompt, key, *, workspace="", deadline=None, cancel_even
         should_retry = False
         try:
             with httpx.stream("POST", url, headers=headers, json=payload, timeout=httpx.Timeout(timeout, connect=min(timeout, 8)), follow_redirects=False) as response:
-                if not 200 <= response.status_code < 300:
-                    last_http_status = int(response.status_code)
-                    if response.status_code in {429, 500, 502, 503, 504} and _can_retry_pre_token(attempt, sent):
-                        should_retry = True
+                stream_done = threading.Event()
+                cancel_watcher: threading.Thread | None = None
+                if cancel_event is not None:
+                    def _watch_cancel() -> None:
+                        while not stream_done.is_set():
+                            if cancel_event.wait(0.1):
+                                close_fn = getattr(response, "close", None)
+                                if callable(close_fn):
+                                    try:
+                                        close_fn()
+                                    except Exception:
+                                        pass
+                                return
+
+                    cancel_watcher = threading.Thread(
+                        target=_watch_cancel,
+                        name="iz-cloud-cancel-watch",
+                        daemon=True,
+                    )
+                    cancel_watcher.start()
+                try:
+                    if not 200 <= response.status_code < 300:
+                        last_http_status = int(response.status_code)
+                        if response.status_code in {429, 500, 502, 503, 504} and _can_retry_pre_token(attempt, sent):
+                            should_retry = True
+                        else:
+                            yield {
+                                "type": "error",
+                                "truncated": False,
+                                "retryable": response.status_code in {429, 500, 502, 503, 504},
+                                "message": f"{title} API isteğini tamamlayamadı (HTTP {response.status_code}).",
+                            }
+                            return
                     else:
-                        yield {
-                            "type": "error",
-                            "truncated": False,
-                            "retryable": response.status_code in {429, 500, 502, 503, 504},
-                            "message": f"{title} API isteğini tamamlayamadı (HTTP {response.status_code}).",
-                        }
-                        return
-                else:
-                    for line in response.iter_lines():
+                        for line in response.iter_lines():
+                            stopped = stop_event()
+                            if stopped:
+                                yield stopped
+                                return
+                            if not line.startswith("data:"):
+                                continue
+                            raw = line[5:].strip()
+                            if raw == "[DONE]":
+                                if sent:
+                                    return
+                                break
+                            text, status, reason = _event(endpoint.protocol, json.loads(raw))
+                            if text:
+                                sent = True
+                                yield {"type": "token", "delta": text}
+                            if reason:
+                                termination_reason = reason
+                            if status == "error":
+                                break
+                            if status == "done" and sent:
+                                return
+                            if status == "done":
+                                break
                         stopped = stop_event()
                         if stopped:
                             yield stopped
                             return
-                        if not line.startswith("data:"):
-                            continue
-                        raw = line[5:].strip()
-                        if raw == "[DONE]":
-                            if sent:
-                                return
-                            break
-                        text, status, reason = _event(endpoint.protocol, json.loads(raw))
-                        if text:
-                            sent = True
-                            yield {"type": "token", "delta": text}
-                        if reason:
-                            termination_reason = reason
-                        if status == "error":
-                            break
-                        if status == "done" and sent:
-                            return
-                        if status == "done":
-                            break
-        except (httpx.HTTPError, ValueError, TypeError, AttributeError, IndexError):
+                finally:
+                    stream_done.set()
+                    if cancel_watcher is not None:
+                        cancel_watcher.join(timeout=0.5)
+        except (httpx.HTTPError, OSError, RuntimeError, ValueError, TypeError, AttributeError, IndexError):
             stopped = stop_event()
             if stopped:
                 yield stopped

@@ -37,6 +37,7 @@ class _Job:
     background: bool = False
     claimed: bool = False
     finished: bool = False
+    cancelled: bool = False
     size: int = 0
     events: deque[dict[str, Any]] = field(default_factory=deque)
 
@@ -192,7 +193,7 @@ class SharedModelService:
         with self._changed:
             self._check_worker(share_id, token)
             job = self._jobs.get(share_id)
-            if not job or job.id != job_id or not job.claimed or job.finished or job.deadline <= time.monotonic():
+            if not job or job.id != job_id or not job.claimed or job.finished or job.cancelled or job.deadline <= time.monotonic():
                 return False
             self._seen[share_id] = time.monotonic()
             for event in events:
@@ -231,7 +232,7 @@ class SharedModelService:
             current = self._jobs.get(share_id)
             if now - self._seen.get(share_id, float("-inf")) > HEARTBEAT_SECONDS:
                 failure = "Paylaşılan model çevrimdışı. Bilgisayardaki bağlantıyı açın veya başka model seçin."
-            elif current and not (current.background and not background):
+            elif current and not current.cancelled and not (current.background and not background):
                 failure = "Paylaşılan model başka bir yanıt hazırlıyor."
             else:
                 failure = None
@@ -243,6 +244,12 @@ class SharedModelService:
         try:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
+                    with self._changed:
+                        job.cancelled = True
+                        job.finished = True
+                        if self._jobs.get(share_id) is job:
+                            self._jobs.pop(share_id, None)
+                        self._changed.notify_all()
                     yield {"type": "cancelled", "message": "Paylaşılan model isteği durduruldu."}
                     return
                 with self._changed:
@@ -257,7 +264,7 @@ class SharedModelService:
                     elif time.monotonic() - self._seen.get(share_id, float("-inf")) > HEARTBEAT_SECONDS:
                         event = {"type": "error", "message": "Paylaşılan model bağlantısı kesildi.", "unavailable": True}
                     else:
-                        self._changed.wait(timeout=0.4)
+                        self._changed.wait(timeout=0.15)
                         continue
                 yield event
                 if event["type"] == "error":

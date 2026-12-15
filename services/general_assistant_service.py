@@ -1934,8 +1934,10 @@ class GeneralAssistantService:
         if word_state.get("candidates"):
             tools_doc.append(
                 '- `edit_uploaded_word` — Yüklü .docx kopyasını Doğrudan OOXML (`zipfile` + `lxml.etree` + `deepcopy`) ile görselleri, stilleri, tabloları, SDT içerik denetimlerini ve üst/alt bilgileri koruyarak düzenler ve `python-docx` + medya SHA-256 ile doğrular. '
-                'Büyük belgelerde 20 kez inceleme yapma! İlk adımda `{"operation":"inspect","query":"","view":"headings"}` (veya `view:"toc"`, sayfalama için `offset`/`limit`) çağır; yanıt ilk seferde tam `headings_outline`, `toc_summary`, `sdt_summary`, `tables_summary`, `images_with_context` ve sayfalı `elements` döndürür. '
+                'Büyük belgelerde 60\'arlı sayfalama ile çoklu inceleme yapma! İlk adımda `{"operation":"inspect","query":"","view":"headings"}` çağır; yanıt stil verilmiş başlıkların yanı sıra kalın/büyük/numaralı başlık adaylarını da (`headings_outline`) ve `toc_summary` bilgisini tek seferde döndürür. '
+                'Tüm gövde akışını tek seferde görmek gerekirse `{"operation":"inspect","view":"outline"}` kullan (kompakt iskeletle yüzlerce paragrafı tek çağrıda döndürür; görseller/tablolar için `view:"images"` veya `view:"tables"`). '
                 'Düzenleme için `{"operation":"apply_plan","operations":[...]}` kullan: '
+                'toplu hiyerarşik başlık numaralandırma (`1.`, `1.1`, `2.`…) ve başlık stili atamak için tek tek `update_heading` yerine tek adımda `{"action":"renumber_headings","headings":[{"body_index":5,"level":1},{"body_index":12,"level":2}]}` (veya numarasız kalacak başlık için `"numbered":false`, mevcut stiller için `"headings"` olmadan doğrudan `{"action":"renumber_headings"}`), '
                 'içindekiler bölümünü mevcut veya güncellenmiş başlıklara göre oluşturmak/yenilemek ve `updateFields` etkinleştirmek için `{"action":"rebuild_toc","max_level":3,"title":"İÇİNDEKİLER"}` (isteğe bağlı `entries` veya `insert_before_body_index` ile); '
                 'bölüm (`Beceriler` gibi başlık + alt maddeleri veya `<w:sdt>` bloğu) silmek için `{"action":"delete_section","heading_text":"Beceriler"}` veya `{"action":"delete_element","sdt_index":0}` / `{"action":"delete_element","body_indices":[5,6,7]}` / `{"action":"delete_table_row","table_index":0,"row":3}`, '
                 'tablo/görsel üstüne `keepNext` başlıklı başlık eklemek için `{"action":"insert_caption","body_index":12,"position":"before","text":"Tablo 1: ..."}`, '
@@ -3259,7 +3261,10 @@ class GeneralAssistantService:
                 offset_val = max(0, int(args.get("offset") or 0))
                 view_val = str(args.get("view") or "").strip().lower()
                 raw_limit = args.get("limit")
-                limit_val = max(1, min(120, int(raw_limit))) if raw_limit is not None else 60
+                is_outline_view = view_val in {"outline", "compact"}
+                max_lim = 500 if is_outline_view else 120
+                default_lim = 500 if is_outline_view else 60
+                limit_val = max(1, min(max_lim, int(raw_limit))) if raw_limit is not None else default_lim
                 structure = analyze_word_structure(
                     source,
                     query=q_str,
@@ -3269,7 +3274,7 @@ class GeneralAssistantService:
                 )
                 matches_res = (
                     inspect_word_document(source, q_str)[:15]
-                    if (q_str or (offset_val == 0 and view_val not in {"headings", "toc", "tables", "images", "elements"}))
+                    if (q_str or (offset_val == 0 and view_val not in {"headings", "toc", "tables", "images", "elements", "outline", "compact"}))
                     else []
                 )
                 if session_id and not same_source:
@@ -3321,6 +3326,8 @@ class GeneralAssistantService:
                 "insert_caption",
                 "insert_paragraph",
                 "update_heading",
+                "renumber_headings",
+                "normalize_headings",
                 "format_paragraph",
                 "update_table_cell",
                 "delete_paragraph",
@@ -3403,6 +3410,7 @@ class GeneralAssistantService:
                 f"(medya korundu={report.get('media_count', 0)}, tablo={report.get('tables_count', 0)}, "
                 f"paragraf={report.get('paragraphs_count', 0)}). [{name}]({delivered['download_url']})"
             )
+            tool_meta["word_edit_count"] = count
             tool_meta["word_edit_success"] = text
             return text, True
         except ValueError as exc:
@@ -5581,6 +5589,7 @@ class GeneralAssistantService:
                 task_type="assistant",
                 query=question,
                 task_id=task_id,
+                session_id=session_id,
                 model_name=model_label,
                 initial_status="running",
             )
@@ -7266,7 +7275,13 @@ class GeneralAssistantService:
                         "recall_session_history": "Oturum geçmişi ve kayıtları inceleniyor…",
                         "read_previous_output": "Önceki belge örneği inceleniyor…",
                         "edit_session_draft": "Oturum taslağı / belgesi güncelleniyor…",
-                        "edit_uploaded_word": "Yüklenen Word dosyası işleniyor…",
+                        "edit_uploaded_word": (
+                            "Word belgesinin başlık ve yapısı inceleniyor…"
+                            if str(args.get("operation") or "") == "inspect"
+                            else "Word belgesi OOXML üzerinden doğrulanıyor…"
+                            if str(args.get("operation") or "") in {"validate", "compare"}
+                            else "Yüklü Word belgesi OOXML ile düzenleniyor…"
+                        ),
                         "edit_uploaded_workbook": "Yüklü çalışma kitabı kopya üzerinde düzenleniyor ve doğrulanıyor…",
                         "run_python": "YZ'nin yazdığı Python kodu çalıştırılıyor…",
                     }
@@ -7388,6 +7403,23 @@ class GeneralAssistantService:
                             word_error = ""
                             word_success = str(turn_tool_meta["word_edit_success"])
                             final_answer_text = word_success
+                            _w_cnt = int(turn_tool_meta.get("word_edit_count") or 0)
+                            _w_sum = (
+                                f"Word belgesi düzenlendi ve doğrulandı ({_w_cnt} değişiklik)"
+                                if _w_cnt > 0
+                                else "Word belgesi düzenlendi ve doğrulandı"
+                            )
+                            _record_activity("action", _w_sum, step_no=step, tool=norm_tool, status="ok")
+                            yield {
+                                "type": "tool_result",
+                                "task_id": active_task_id,
+                                "step": step,
+                                "tool": norm_tool,
+                                "status": "ok",
+                                "summary": _w_sum,
+                                "elapsed_ms": round((time.perf_counter() - tool_started_t) * 1000.0, 1),
+                                "phase_timings_ms": timings.snapshot(),
+                            }
                             self.task_registry.complete_step(active_task_id, "produce", output_data={"created_outputs": list(created_outputs)})
                             should_break_loop = True
                             break
@@ -7716,6 +7748,38 @@ class GeneralAssistantService:
                         _act_summary = "Oturum geçmişi incelendi"
                     elif norm_tool == "edit_session_draft":
                         _act_summary = "Oturum taslağı/belgesi güncellendi"
+                    elif norm_tool == "edit_uploaded_word":
+                        _w_op = str(args.get("operation") or "").strip().lower()
+                        if turn_tool_meta.get("word_edit_error"):
+                            _act_summary = f"Word düzenlemesi başarısız: {str(turn_tool_meta['word_edit_error'])[:60]}"
+                        elif turn_tool_meta.get("word_edit_success"):
+                            _w_cnt = int(turn_tool_meta.get("word_edit_count") or 0)
+                            _act_summary = (
+                                f"Word belgesi düzenlendi ve doğrulandı ({_w_cnt} değişiklik)"
+                                if _w_cnt > 0
+                                else "Word belgesi düzenlendi ve doğrulandı"
+                            )
+                        elif _w_op == "inspect":
+                            _w_view = str(args.get("view") or "").strip().lower()
+                            _w_off = int(args.get("offset") or 0)
+                            if _w_view == "headings":
+                                _act_summary = "Word belgesinin başlık yapısı incelendi"
+                            elif _w_view in {"outline", "compact"}:
+                                _act_summary = "Word belgesinin tam iskeleti incelendi"
+                            elif _w_view == "toc":
+                                _act_summary = "Word belgesinin İçindekiler alanı incelendi"
+                            elif _w_view in {"tables", "images"}:
+                                _act_summary = f"Word belgesindeki {'tablolar' if _w_view == 'tables' else 'görseller'} incelendi"
+                            elif _w_off > 0:
+                                _act_summary = f"Word belgesi incelendi (bölüm {_w_off}+)"
+                            else:
+                                _act_summary = "Word belgesinin yapısı incelendi"
+                        elif _w_op in {"validate", "compare"}:
+                            _act_summary = "Word belgesi OOXML bütünlüğü doğrulandı"
+                        elif _w_op == "export_copy":
+                            _act_summary = "Düzenlenen Word kopyası hazırlandı"
+                        else:
+                            _act_summary = "Word belgesi işlendi"
                     elif norm_tool == "edit_uploaded_workbook":
                         _act_summary = (
                             "Çalışma kitabı doğrulaması başarısız"
@@ -7731,6 +7795,7 @@ class GeneralAssistantService:
                             "error" if (
                                 (norm_tool == "run_python" and not (executed_scripts and executed_scripts[-1].get("ok")))
                                 or turn_tool_meta.get("workbook_edit_failed")
+                                or bool(turn_tool_meta.get("word_edit_error"))
                             ) else "ok"
                         )
                     )

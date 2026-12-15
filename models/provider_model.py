@@ -1162,98 +1162,129 @@ class ProviderModel:
                     timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
                     trust_env=False,
                 ) as resp:
-                    if resp.status_code == 200:
-                        self.last_cloud_backend = "gemini_rest_api"
-                        self.last_cloud_error = None
-                        saw_bad_finish: Optional[str] = None
-                        for raw_line in resp.iter_lines():
+                    stream_done = threading.Event()
+                    cancel_watcher: Optional[threading.Thread] = None
+                    if cancel_event is not None:
+                        def _watch_gemini_cancel() -> None:
+                            while not stream_done.is_set():
+                                if cancel_event.wait(0.1):
+                                    close_fn = getattr(resp, "close", None)
+                                    if callable(close_fn):
+                                        try:
+                                            close_fn()
+                                        except Exception:
+                                            pass
+                                    return
+
+                        cancel_watcher = threading.Thread(
+                            target=_watch_gemini_cancel,
+                            name="iz-gemini-cancel-watch",
+                            daemon=True,
+                        )
+                        cancel_watcher.start()
+                    try:
+                        if resp.status_code == 200:
+                            self.last_cloud_backend = "gemini_rest_api"
+                            self.last_cloud_error = None
+                            saw_bad_finish: Optional[str] = None
+                            for raw_line in resp.iter_lines():
+                                if cancel_event is not None and cancel_event.is_set():
+                                    yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                                    return
+                                if deadline is not None and time.monotonic() >= deadline:
+                                    yield {"type": "error", "message": "Bulut model süre bütçesi doldu."}
+                                    return
+                                line = (raw_line or "").strip()
+                                if not line.startswith("data:"):
+                                    continue
+                                payload_str = line[5:].strip()
+                                if not payload_str or payload_str == "[DONE]":
+                                    continue
+                                try:
+                                    data = json.loads(payload_str)
+                                except ValueError:
+                                    continue
+                                if isinstance(data, dict) and data.get("error"):
+                                    err_obj = data["error"]
+                                    msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                                    is_len = self._is_length_truncation_message(msg)
+                                    is_transient = self._is_transient_cloud_error(msg)
+                                    if attempt == 0 and not emitted_delta and is_transient and _can_retry_transient():
+                                        self.last_cloud_error = f"Bulut akış hatası: {msg}"
+                                        should_retry = True
+                                        break
+                                    yield {
+                                        "type": "error",
+                                        "truncated": is_len,
+                                        "retryable": is_transient,
+                                        "message": f"Bulut akış hatası: {msg}",
+                                    }
+                                    return
+                                cands = data.get("candidates") or []
+                                if cands:
+                                    parts = (cands[0].get("content") or {}).get("parts") or []
+                                    for p in parts:
+                                        txt = str(p.get("text") or "")
+                                        if not txt:
+                                            continue
+                                        emitted_delta = True
+                                        if p.get("thought"):
+                                            yield {"type": "thinking", "delta": txt}
+                                        else:
+                                            yield {"type": "token", "delta": txt}
+                                    fr = str(cands[0].get("finishReason") or "").strip().upper()
+                                    if fr and fr not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
+                                        saw_bad_finish = fr
                             if cancel_event is not None and cancel_event.is_set():
                                 yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
                                 return
-                            if deadline is not None and time.monotonic() >= deadline:
-                                yield {"type": "error", "message": "Bulut model süre bütçesi doldu."}
-                                return
-                            line = (raw_line or "").strip()
-                            if not line.startswith("data:"):
+                            if should_retry:
+                                if not _wait_before_retry():
+                                    yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                                    return
                                 continue
-                            payload_str = line[5:].strip()
-                            if not payload_str or payload_str == "[DONE]":
+                            if (
+                                saw_bad_finish == "MALFORMED_FUNCTION_CALL"
+                                and attempt == 0
+                                and not emitted_delta
+                                and _can_retry_transient()
+                            ):
+                                self.last_cloud_error = f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish})."
+                                effective_prompt = (
+                                    prompt
+                                    + "\n\n[SİSTEM NOTU: Yerleşik functionCall protokolü kullanma; araç çağrısı gerekiyorsa SADECE düz metin JSON (`{\"tool\":\"...\",\"args\":{...}}`) veya normal Türkçe yanıt yaz.]"
+                                )
+                                if not _wait_before_retry():
+                                    yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                                    return
                                 continue
-                            try:
-                                data = json.loads(payload_str)
-                            except ValueError:
-                                continue
-                            if isinstance(data, dict) and data.get("error"):
-                                err_obj = data["error"]
-                                msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-                                is_len = self._is_length_truncation_message(msg)
-                                is_transient = self._is_transient_cloud_error(msg)
-                                if attempt == 0 and not emitted_delta and is_transient and _can_retry_transient():
-                                    self.last_cloud_error = f"Bulut akış hatası: {msg}"
-                                    should_retry = True
-                                    break
+                            if saw_bad_finish:
                                 yield {
                                     "type": "error",
-                                    "truncated": is_len,
-                                    "retryable": is_transient,
-                                    "message": f"Bulut akış hatası: {msg}",
+                                    "truncated": saw_bad_finish == "MAX_TOKENS",
+                                    "retryable": saw_bad_finish in {"MAX_TOKENS", "OTHER", "RECITATION", "MALFORMED_FUNCTION_CALL"},
+                                    "finish_reason": saw_bad_finish,
+                                    "message": f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish}).",
                                 }
-                                return
-                            cands = data.get("candidates") or []
-                            if cands:
-                                parts = (cands[0].get("content") or {}).get("parts") or []
-                                for p in parts:
-                                    txt = str(p.get("text") or "")
-                                    if not txt:
-                                        continue
-                                    emitted_delta = True
-                                    if p.get("thought"):
-                                        yield {"type": "thinking", "delta": txt}
-                                    else:
-                                        yield {"type": "token", "delta": txt}
-                                fr = str(cands[0].get("finishReason") or "").strip().upper()
-                                if fr and fr not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
-                                    saw_bad_finish = fr
-                        if should_retry:
-                            if not _wait_before_retry():
-                                yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
-                                return
-                            continue
+                            return
+                        try:
+                            resp.read()
+                        except Exception:
+                            pass
+                        if cancel_event is not None and cancel_event.is_set():
+                            yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
+                            return
+                        self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
                         if (
-                            saw_bad_finish == "MALFORMED_FUNCTION_CALL"
-                            and attempt == 0
-                            and not emitted_delta
+                            attempt == 0
+                            and self._is_transient_cloud_error(self.last_cloud_error or "", status_code=resp.status_code)
                             and _can_retry_transient()
                         ):
-                            self.last_cloud_error = f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish})."
-                            effective_prompt = (
-                                prompt
-                                + "\n\n[SİSTEM NOTU: Yerleşik functionCall protokolü kullanma; araç çağrısı gerekiyorsa SADECE düz metin JSON (`{\"tool\":\"...\",\"args\":{...}}`) veya normal Türkçe yanıt yaz.]"
-                            )
-                            if not _wait_before_retry():
-                                yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
-                                return
-                            continue
-                        if saw_bad_finish:
-                            yield {
-                                "type": "error",
-                                "truncated": saw_bad_finish == "MAX_TOKENS",
-                                "retryable": saw_bad_finish in {"MAX_TOKENS", "OTHER", "RECITATION", "MALFORMED_FUNCTION_CALL"},
-                                "finish_reason": saw_bad_finish,
-                                "message": f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish}).",
-                            }
-                        return
-                    try:
-                        resp.read()
-                    except Exception:
-                        pass
-                    self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
-                    if (
-                        attempt == 0
-                        and self._is_transient_cloud_error(self.last_cloud_error or "", status_code=resp.status_code)
-                        and _can_retry_transient()
-                    ):
-                        should_retry = True
+                            should_retry = True
+                    finally:
+                        stream_done.set()
+                        if cancel_watcher is not None:
+                            cancel_watcher.join(timeout=0.5)
             except Exception as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}

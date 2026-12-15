@@ -19,6 +19,8 @@ const state = {
  activePftTaskId: null,
  activeResumingTaskIds: new Set(),
  activeAbortController: null,
+ pendingCancelPromise: null,
+ cancelPreviousOnSessionId: null,
  pageUnloading: false,
  activeSessionId: (()=>{try{return localStorage.getItem('iz_active_chat_id')||null;}catch{return null;}})(),
  modelChoice: (()=>{try{return localStorage.getItem('iz_chat_model')||'';}catch{return '';}})(),
@@ -115,8 +117,13 @@ window.addEventListener('pagehide',()=>{
  if(!state.chatBusy)return;
  if(state.activePftTaskId){
   savePendingPftTask({taskId:state.activePftTaskId,sessionId:state.activeSessionId,question:''});
- }else if(state.activeTaskId){
-  try{fetch(`/api/tasks/${encodeURIComponent(state.activeTaskId)}/cancel`,{method:'POST',keepalive:true}).catch(()=>{});}catch{}
+ }else{
+  if(state.activeTaskId){
+   try{fetch(`/api/tasks/${encodeURIComponent(state.activeTaskId)}/cancel`,{method:'POST',keepalive:true}).catch(()=>{});}catch{}
+  }
+  if(state.activeSessionId){
+   try{fetch(`/api/chats/${encodeURIComponent(state.activeSessionId)}/cancel`,{method:'POST',keepalive:true}).catch(()=>{});}catch{}
+  }
  }
  if(state.activeAbortController){
   try{state.activeAbortController.abort('pagehide');}catch{}
@@ -4068,8 +4075,11 @@ function startNewChat({focus=true}={}){
   deletingChatIds.add(sessionId);
   const wasActiveBusy=Boolean(state.chatBusy&&sessionId===state.activeSessionId);
   try{
-   if(wasActiveBusy&&state.activeTaskId){
-    await fetch(`/api/tasks/${encodeURIComponent(state.activeTaskId)}/cancel`,{method:'POST'}).catch(()=>{});
+   if(wasActiveBusy){
+    if(state.activeTaskId){
+     await fetch(`/api/tasks/${encodeURIComponent(state.activeTaskId)}/cancel`,{method:'POST'}).catch(()=>{});
+    }
+    await fetch(`/api/chats/${encodeURIComponent(sessionId)}/cancel`,{method:'POST'}).catch(()=>{});
    }
    await api(`/api/chats/${encodeURIComponent(sessionId)}`,undefined,'DELETE');
    if(wasActiveBusy&&state.activeAbortController){
@@ -4403,8 +4413,33 @@ function startNewChat({focus=true}={}){
   ['search_emails','M13 18H3V6h18v5M3 7l9 6 9-6m-2 10a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm-1 2 3 3'],
   ['get_current_time','M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zm-9-5v5l3 2'],
   ['recall_session_history','M3 5v5h5m-5 0a9 9 0 1 1 1 7m8-10v5l3 2'],
-  ['edit_session_draft','M11 5H5v14h14v-6m-9 2 1-4 7-7 3 3-7 7z']
+  ['edit_session_draft','M11 5H5v14h14v-6m-9 2 1-4 7-7 3 3-7 7z'],
+  ['edit_uploaded_word','M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M9 13h6M9 17h4'],
+  ['edit_uploaded_workbook','M3 5h18v14H3zm0 5h18m-18 4h18M9 5v14m6-14v14']
  ]);
+ function isWordInspectAction(item){
+  return Boolean(item&&item.kind==='action'&&item.tool==='edit_uploaded_word'&&(item.status||'ok')==='ok'&&/incelendi/i.test(String(item.text||'')));
+ }
+ function coalesceActivityLog(actLog){
+  const out=[];
+  let activeInspect=null;
+  (Array.isArray(actLog)?actLog:[]).forEach(item=>{
+   if(!item)return;
+   if(isWordInspectAction(item)){
+    if(activeInspect){
+     activeInspect._groupCount+=1;
+     activeInspect.text=`Word belgesi incelendi (${activeInspect._groupCount} adım)`;
+    }else{
+     activeInspect={...item,_groupCount:1};
+     out.push(activeInspect);
+    }
+    return;
+   }
+   if(item.kind==='action')activeInspect=null;
+   out.push(item);
+  });
+  return out;
+ }
  function buildActivityItemEl(item){
   const kind=String(item&&item.kind||'action');
   const txt=String(item&&item.text||'').trim();
@@ -4428,7 +4463,7 @@ function startNewChat({focus=true}={}){
  }
  function buildCompletedActivityBlock(coverage,thinking){
   const cov=(coverage&&typeof coverage==='object')?coverage:{};
-  const actLog=Array.isArray(cov.activity_log)?cov.activity_log:[];
+  const actLog=coalesceActivityLog(cov.activity_log);
   const elapsedMs=Number(cov.elapsed_ms||0);
   const cleanThink=String(thinking||'').trim();
   const timings=document.createElement('dl');timings.className='activity-phase-timings';
@@ -4513,6 +4548,7 @@ function startNewChat({focus=true}={}){
 
   let thinkDetails=null,thinkPre=null,thinkingText='';
   let phaseTimings=null;
+  let lastWordInspect=null;
   const localLog=[];
   const timerHandle=setInterval(()=>{
    timerEl.textContent=formatDurationShort(Date.now()-startedAt);
@@ -4537,9 +4573,26 @@ function startNewChat({focus=true}={}){
    addAction(summaryTxt,toolName='',status='ok'){
     const clean=String(summaryTxt||'').trim();
     if(!clean)return;
-    localLog.push({kind:'action',text:clean,tool:toolName,status,elapsed_ms:Date.now()-startedAt});
-    const el=buildActivityItemEl({kind:'action',text:clean,tool:toolName,status});
-    if(el){ensureVisible();timeline.insertBefore(el,thinkDetails);}
+    const item={kind:'action',text:clean,tool:toolName,status,elapsed_ms:Date.now()-startedAt};
+    if(isWordInspectAction(item)&&lastWordInspect){
+     lastWordInspect.count+=1;
+     const mergedText=`Word belgesi incelendi (${lastWordInspect.count} adım)`;
+     lastWordInspect.entry.text=mergedText;
+     lastWordInspect.labelEl.textContent=mergedText;
+     return;
+    }
+    localLog.push(item);
+    const el=buildActivityItemEl(item);
+    if(el){
+     ensureVisible();
+     timeline.insertBefore(el,thinkDetails);
+     if(isWordInspectAction(item)){
+      const labelEl=el.querySelector('.activity-action-text');
+      if(labelEl)lastWordInspect={entry:item,labelEl,count:1};
+     }else{
+      lastWordInspect=null;
+     }
+    }
    },
    appendThinking(delta){
     const chunk=String(delta||'');
@@ -5001,6 +5054,18 @@ function startNewChat({focus=true}={}){
   state.activeTaskId=null;
   state.activePftTaskId=null;
  }
+ function cancelServerActiveWork(taskId,sessionId,{keepalive=false}={}){
+  const tid=taskId?String(taskId):'';
+  const sid=sessionId?String(sessionId):'';
+  if(sid)state.cancelPreviousOnSessionId=sid;
+  const reqs=[];
+  if(tid)reqs.push(fetch(`/api/tasks/${encodeURIComponent(tid)}/cancel`,{method:'POST',keepalive}).catch(()=>{}));
+  if(sid)reqs.push(fetch(`/api/chats/${encodeURIComponent(sid)}/cancel`,{method:'POST',keepalive}).catch(()=>{}));
+  if(!reqs.length)return Promise.resolve();
+  const combined=Promise.all(reqs).finally(()=>{if(state.pendingCancelPromise===combined)state.pendingCancelPromise=null;});
+  state.pendingCancelPromise=combined;
+  return combined;
+ }
  function markActivePftTask(taskId,question){
   const effId=taskId||state.activeTaskId;
   state.activePftTaskId=effId;
@@ -5030,6 +5095,9 @@ function startNewChat({focus=true}={}){
    notice('Özgün isteğin bazı ekleri artık erişilebilir değil. Dosyaları yeniden yükleyin.',true);return;
   }
   if(!q&&!readyAtts.length)return;
+  if(state.pendingCancelPromise){
+   await Promise.race([state.pendingCancelPromise,new Promise(r=>setTimeout(r,500))]);
+  }
   const sentAttachments=readyAtts.map(a=>({...a}));
   const qFormEl=$('query-form');
   const button=qFormEl.querySelector('button[type=submit]');
@@ -5045,9 +5113,7 @@ function startNewChat({focus=true}={}){
    cancelledByUser=true;
    if(cancelBtn)cancelBtn.disabled=true;
    if(statusTextEl)statusTextEl.textContent='Görev durduruluyor…';
-   if(state.activeTaskId){
-    fetch(`/api/tasks/${encodeURIComponent(state.activeTaskId)}/cancel`,{method:'POST'}).catch(()=>{});
-   }
+   cancelServerActiveWork(state.activeTaskId,state.activeSessionId);
    try{abortController.abort('user_cancelled');}catch{}
   };
   if(cancelBtn){
@@ -5099,6 +5165,10 @@ function startNewChat({focus=true}={}){
    {
     const endpoint='/api/assistant/stream';
     const payload={question:q,prefer_cloud:cloud,session_id:state.activeSessionId,allow_archive_search:canAccessArchive()};
+    if(state.activeSessionId&&state.cancelPreviousOnSessionId===state.activeSessionId){
+     payload.cancel_previous=true;
+     state.cancelPreviousOnSessionId=null;
+    }
     if(continuation){
      const {message_id,action,doc_id}=continuation;
      payload.continuation={message_id,action,doc_id};
@@ -5197,12 +5267,15 @@ function startNewChat({focus=true}={}){
      }
      renderCompletedAnswer({question:q,answer:(effCancel&&effCancel.answer_text)||streamedTextState||'Görev kullanıcı tarafından durduruldu.',meta:'İptal edildi',providerUsed:(effCancel&&effCancel.provider_used)||'cancelled',sources:(effCancel&&effCancel.citations)||latestSourcesState,notes:(effCancel&&effCancel.security_notes)||[],thinking:(effCancel&&effCancel.thinking)||livePanel.getThinkingText(),status:(effCancel&&effCancel.status)||'cancelled',coverage:mergeActivityCoverage(effCancel&&effCancel.coverage),warnings:(effCancel&&effCancel.warnings)||[streamError||'Görev tamamlanmadan durduruldu.'],taskId:(effCancel&&effCancel.task_id)||state.activeTaskId,createdAt:new Date().toISOString(),target:turnBox});
     }else if(streamError){
+     if(!currentActivePftTaskId())cancelServerActiveWork(state.activeTaskId,state.activeSessionId);
      clearPendingPftTask(currentActivePftTaskId()||state.activeTaskId);
      renderCompletedAnswer({question:q,answer:streamedTextState||streamError,meta:'Akış hatası',providerUsed:'stream_error',sources:latestSourcesState,notes:[],thinking:livePanel.getThinkingText(),status:'failed',coverage:mergeActivityCoverage({}),warnings:[streamError],taskId:state.activeTaskId,createdAt:new Date().toISOString(),target:turnBox});
     }else{
      const activePftId=currentActivePftTaskId();
      if(activePftId){
       pendingReconnect={taskId:activePftId,host:turnBox,question:q};
+     }else{
+      cancelServerActiveWork(state.activeTaskId,state.activeSessionId);
      }
      renderCompletedAnswer({question:q,answer:streamedTextState||'Sunucu akışı tamamlanamadı.',meta:'Kesilmiş akış (doğrulanmadı)',providerUsed:'stream_interrupted',sources:latestSourcesState,notes:[],thinking:livePanel.getThinkingText(),status:'partial',coverage:mergeActivityCoverage({}),warnings:['Akış tamamlandı sinyali alınmadan sona erdi; yanıt doğrulanmamış olabilir.'],taskId:state.activeTaskId,createdAt:new Date().toISOString(),target:turnBox});
     }
@@ -5218,6 +5291,7 @@ function startNewChat({focus=true}={}){
    }else{
    const isAbort=Boolean((error&&error.name==='AbortError')||cancelledByUser);
    if(isAbort||cancelledByUser){
+    if(!cancelledByUser)cancelServerActiveWork(state.activeTaskId,state.activeSessionId);
     clearPendingPftTask(activePftId||state.activeTaskId);
     let effCancel=null;
     if(activePftId){
@@ -5247,6 +5321,8 @@ function startNewChat({focus=true}={}){
    }else{
     if(turnBox&&activePftId){
      pendingReconnect={taskId:activePftId,host:turnBox,question:q};
+    }else{
+     cancelServerActiveWork(state.activeTaskId,state.activeSessionId);
     }
     if(turnBox){
      renderCompletedAnswer({

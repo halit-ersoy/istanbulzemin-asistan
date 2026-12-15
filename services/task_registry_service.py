@@ -557,6 +557,58 @@ class TaskRegistryService:
             )
         return self.get_task(task_id)
 
+    def request_cancel_session(
+        self,
+        session_id: Optional[str],
+        reason: str = "Kullanıcı isteğiyle iptal edildi.",
+    ) -> dict[str, Any]:
+        """Oturuma bağlı tüm etkin akış olaylarını ve çalışan görev kayıtlarını anında iptal eder."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return {"session_id": "", "cancelled_events": 0, "cancelled_task_ids": []}
+        ev_cnt = self.cancel_session_events(sid)
+        cancelled_ids: list[str] = []
+        now = _utc_now()
+        with self.catalog.atomic():
+            rows = self.catalog._conn.execute(
+                "SELECT task_id FROM task_runs WHERE session_id = ? AND status IN ('pending', 'running')",
+                (sid,),
+            ).fetchall()
+            for row in rows:
+                tid = str(row["task_id"] or "")
+                if tid:
+                    cancelled_ids.append(tid)
+                    self.get_cancel_event(tid).set()
+            if cancelled_ids:
+                self.catalog._conn.execute(
+                    """
+                    UPDATE task_runs
+                    SET cancel_requested = 1,
+                        status = 'cancelled',
+                        error_message = ?,
+                        updated_at = ?,
+                        finished_at = ?
+                    WHERE session_id = ? AND status IN ('pending', 'running')
+                    """,
+                    (reason, now, now, sid),
+                )
+                placeholders = ",".join("?" for _ in cancelled_ids)
+                self.catalog._conn.execute(
+                    f"""
+                    UPDATE task_steps
+                    SET status = 'cancelled',
+                        finished_at = ?,
+                        error_message = ?
+                    WHERE task_id IN ({placeholders}) AND status = 'running'
+                    """,
+                    (now, reason, *cancelled_ids),
+                )
+        return {
+            "session_id": sid,
+            "cancelled_events": ev_cnt,
+            "cancelled_task_ids": cancelled_ids,
+        }
+
     def is_cancelled(self, task_id: Optional[str]) -> bool:
         if not task_id:
             return False

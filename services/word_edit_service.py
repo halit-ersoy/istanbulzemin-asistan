@@ -89,21 +89,227 @@ def _read_relationships(package: ZipFile, rels_part: str = "word/_rels/document.
     return out
 
 
-def _read_styles_map(package: ZipFile) -> dict[str, str]:
+def _read_styles_catalog(package: ZipFile) -> tuple[dict[str, str], dict[int, str], set[str]]:
+    """word/styles.xml içinden stil adı haritasını, başlık seviyesi->styleId eşlemesini ve numaralı stilleri okur."""
     if "word/styles.xml" not in package.namelist():
-        return {}
+        return {}, {}, set()
     try:
         root = etree.fromstring(package.read("word/styles.xml"), _safe_xml_parser())
     except Exception:
-        return {}
+        return {}, {}, set()
     styles: dict[str, str] = {}
+    heading_ids: dict[int, str] = {}
+    heading_scores: dict[int, int] = {}
+    numbered_ids: set[str] = set()
     for st in root.findall("w:style", NS):
         sid = st.get(_wtag("styleId"))
+        if not sid:
+            continue
         name_el = st.find("w:name", NS)
-        sname = name_el.get(_wtag("val")) if name_el is not None else sid
-        if sid:
-            styles[sid] = str(sname or sid)
+        sname = str((name_el.get(_wtag("val")) if name_el is not None else sid) or sid)
+        styles[sid] = sname
+        if str(st.get(_wtag("type")) or "paragraph").lower() != "paragraph":
+            continue
+        p_pr = st.find("w:pPr", NS)
+        if p_pr is not None:
+            num_pr = p_pr.find("w:numPr", NS)
+            if num_pr is not None:
+                nid_el = num_pr.find("w:numId", NS)
+                nid_val = str(nid_el.get(_wtag("val")) or "").strip() if nid_el is not None else ""
+                if nid_val and nid_val != "0":
+                    numbered_ids.add(sid)
+        if _is_toc_style(sid, sname):
+            continue
+        lvl: Optional[int] = None
+        score = 0
+        for cand_txt, base_sc in ((sname, 3), (sid, 2)):
+            low = str(cand_txt or "").strip().casefold()
+            m = re.match(r"^(?:heading|baslik|başlık|balk)\s*(\d+)$", low)
+            if m:
+                parsed = int(m.group(1))
+                if 1 <= parsed <= 9:
+                    lvl = parsed
+                    score = base_sc + (1 if low.startswith("heading") else 0)
+                    break
+        if lvl is None and p_pr is not None:
+            ol_el = p_pr.find("w:outlineLvl", NS)
+            if ol_el is not None and str(ol_el.get(_wtag("val")) or "").isdigit():
+                parsed = int(ol_el.get(_wtag("val"))) + 1
+                if 1 <= parsed <= 9:
+                    lvl = parsed
+                    score = 1
+        if lvl is not None and score > heading_scores.get(lvl, 0):
+            heading_scores[lvl] = score
+            heading_ids[lvl] = sid
+    return styles, heading_ids, numbered_ids
+
+
+def _read_styles_map(package: ZipFile) -> dict[str, str]:
+    styles, _, _ = _read_styles_catalog(package)
     return styles
+
+
+def _parse_requested_heading_level(style: Optional[str]) -> Optional[int]:
+    low = str(style or "").strip().casefold()
+    if not low:
+        return None
+    m = re.match(r"^(?:heading|baslik|başlık|balk)\s*(\d+)$", low)
+    if m:
+        lvl = int(m.group(1))
+        if 1 <= lvl <= 9:
+            return lvl
+    return None
+
+
+def _resolve_heading_style_and_level(
+    style: Optional[str],
+    styles_map: dict[str, str],
+    heading_style_ids: dict[int, str],
+) -> tuple[Optional[str], Optional[int]]:
+    """İstenen başlık/paragraf stilini belgenin gerçek styles.xml styleId değerine çözümler."""
+    raw = str(style or "").strip()
+    if not raw:
+        return None, None
+    req_lvl = _parse_requested_heading_level(raw)
+    if req_lvl is not None:
+        if raw in styles_map:
+            return raw, req_lvl
+        if req_lvl in heading_style_ids:
+            return heading_style_ids[req_lvl], req_lvl
+        return (raw if not styles_map else None), req_lvl
+    if raw in styles_map:
+        return raw, None
+
+
+def _ensure_heading_style_in_styles_xml(
+    original: ZipFile,
+    extra_xml_parts: dict[str, etree._Element],
+    styles_map: dict[str, str],
+    heading_style_ids: dict[int, str],
+    level: int,
+) -> Optional[str]:
+    """word/styles.xml içinde istenen Heading seviyesi yoksa geçerli OOXML stil tanımını ekler."""
+    if level in heading_style_ids:
+        return heading_style_ids[level]
+    if "word/styles.xml" not in original.namelist():
+        return None
+    styles_root = extra_xml_parts.get("word/styles.xml")
+    if styles_root is None:
+        try:
+            styles_root = etree.fromstring(original.read("word/styles.xml"), _safe_xml_parser())
+        except Exception:
+            return None
+        extra_xml_parts["word/styles.xml"] = styles_root
+
+    style_id = f"Heading{level}"
+    if style_id in styles_map:
+        style_id = f"IZHeading{level}"
+
+    st = etree.SubElement(styles_root, _wtag("style"))
+    st.set(_wtag("type"), "paragraph")
+    st.set(_wtag("styleId"), style_id)
+    name_el = etree.SubElement(st, _wtag("name"))
+    name_el.set(_wtag("val"), f"heading {level}")
+    if "Normal" in styles_map:
+        based_el = etree.SubElement(st, _wtag("basedOn"))
+        based_el.set(_wtag("val"), "Normal")
+        next_el = etree.SubElement(st, _wtag("next"))
+        next_el.set(_wtag("val"), "Normal")
+    ui_el = etree.SubElement(st, _wtag("uiPriority"))
+    ui_el.set(_wtag("val"), "9")
+    etree.SubElement(st, _wtag("qFormat"))
+
+    p_pr = etree.SubElement(st, _wtag("pPr"))
+    etree.SubElement(p_pr, _wtag("keepNext"))
+    etree.SubElement(p_pr, _wtag("keepLines"))
+    sp = etree.SubElement(p_pr, _wtag("spacing"))
+    before_tw = {1: "280", 2: "200"}.get(level, "140")
+    after_tw = {1: "80", 2: "60"}.get(level, "40")
+    sp.set(_wtag("before"), before_tw)
+    sp.set(_wtag("after"), after_tw)
+    ol = etree.SubElement(p_pr, _wtag("outlineLvl"))
+    ol.set(_wtag("val"), str(max(0, min(8, level - 1))))
+
+    r_pr = etree.SubElement(st, _wtag("rPr"))
+    etree.SubElement(r_pr, _wtag("b"))
+    etree.SubElement(r_pr, _wtag("bCs"))
+    sz_half_pt = {1: "28", 2: "24", 3: "22"}.get(level, "22")
+    sz = etree.SubElement(r_pr, _wtag("sz"))
+    sz.set(_wtag("val"), sz_half_pt)
+    sz_cs = etree.SubElement(r_pr, _wtag("szCs"))
+    sz_cs.set(_wtag("val"), sz_half_pt)
+
+    styles_map[style_id] = f"heading {level}"
+    heading_style_ids[level] = style_id
+    return style_id
+    low = raw.casefold()
+    for sid, sname in styles_map.items():
+        if sid.casefold() == low or sname.casefold() == low:
+            return sid, None
+    return raw, None
+
+
+def _ensure_heading_style_in_styles_xml(
+    original: ZipFile,
+    extra_xml_parts: dict[str, etree._Element],
+    styles_map: dict[str, str],
+    heading_style_ids: dict[int, str],
+    level: int,
+) -> Optional[str]:
+    """word/styles.xml içinde istenen Heading seviyesi yoksa geçerli OOXML stil tanımını ekler."""
+    if level in heading_style_ids:
+        return heading_style_ids[level]
+    if "word/styles.xml" not in original.namelist():
+        return None
+    styles_root = extra_xml_parts.get("word/styles.xml")
+    if styles_root is None:
+        try:
+            styles_root = etree.fromstring(original.read("word/styles.xml"), _safe_xml_parser())
+        except Exception:
+            return None
+        extra_xml_parts["word/styles.xml"] = styles_root
+
+    style_id = f"Heading{level}"
+    if style_id in styles_map:
+        style_id = f"IZHeading{level}"
+
+    st = etree.SubElement(styles_root, _wtag("style"))
+    st.set(_wtag("type"), "paragraph")
+    st.set(_wtag("styleId"), style_id)
+    name_el = etree.SubElement(st, _wtag("name"))
+    name_el.set(_wtag("val"), f"heading {level}")
+    if "Normal" in styles_map:
+        based_el = etree.SubElement(st, _wtag("basedOn"))
+        based_el.set(_wtag("val"), "Normal")
+        next_el = etree.SubElement(st, _wtag("next"))
+        next_el.set(_wtag("val"), "Normal")
+    ui_el = etree.SubElement(st, _wtag("uiPriority"))
+    ui_el.set(_wtag("val"), "9")
+    etree.SubElement(st, _wtag("qFormat"))
+
+    p_pr = etree.SubElement(st, _wtag("pPr"))
+    etree.SubElement(p_pr, _wtag("keepNext"))
+    etree.SubElement(p_pr, _wtag("keepLines"))
+    sp = etree.SubElement(p_pr, _wtag("spacing"))
+    before_tw = {1: "280", 2: "200"}.get(level, "140")
+    after_tw = {1: "80", 2: "60"}.get(level, "40")
+    sp.set(_wtag("before"), before_tw)
+    sp.set(_wtag("after"), after_tw)
+    ol = etree.SubElement(p_pr, _wtag("outlineLvl"))
+    ol.set(_wtag("val"), str(max(0, min(8, level - 1))))
+
+    r_pr = etree.SubElement(st, _wtag("rPr"))
+    etree.SubElement(r_pr, _wtag("b"))
+    etree.SubElement(r_pr, _wtag("bCs"))
+    sz_half_pt = {1: "28", 2: "24", 3: "22"}.get(level, "22")
+    sz = etree.SubElement(r_pr, _wtag("sz"))
+    sz.set(_wtag("val"), sz_half_pt)
+    sz_cs = etree.SubElement(r_pr, _wtag("szCs"))
+    sz_cs.set(_wtag("val"), sz_half_pt)
+
+    styles_map[style_id] = f"heading {level}"
+    heading_style_ids[level] = style_id
+    return style_id
 
 
 def _text_groups(root: etree._Element):
@@ -199,7 +405,7 @@ def _extract_heading_level(
                 return lvl + 1
     for candidate in (style_id, style_name):
         low = str(candidate or "").strip().casefold()
-        m = re.search(r"(?:heading|baslik|başlık)\s*(\d+)$", low)
+        m = re.search(r"(?:heading|baslik|başlık|balk)\s*(\d+)$", low)
         if m:
             lvl = int(m.group(1))
             if 1 <= lvl <= 9:
@@ -220,6 +426,32 @@ def _is_bold_paragraph(p_el: etree._Element) -> bool:
     return bold_runs == len(runs)
 
 
+def _extract_paragraph_visual_hints(p_el: etree._Element) -> tuple[bool, Optional[float]]:
+    is_bold = _is_bold_paragraph(p_el)
+    max_pt: Optional[float] = None
+    for r in p_el.findall("./w:r", NS):
+        if not _element_text(r).strip():
+            continue
+        r_pr = r.find("w:rPr", NS)
+        if r_pr is None:
+            continue
+        for tag_name in ("sz", "szCs"):
+            sz_el = r_pr.find(f"w:{tag_name}", NS)
+            if sz_el is not None:
+                raw_val = str(sz_el.get(_wtag("val")) or "").strip()
+                if raw_val.isdigit():
+                    pt = int(raw_val) / 2.0
+                    if max_pt is None or pt > max_pt:
+                        max_pt = pt
+    return is_bold, max_pt
+
+
+_CAPTION_OR_META_PREFIX_RE = re.compile(
+    r"^(?:tablo|şekil|sekil|grafik|resim|ek|not|kaynak|sayfa)\s*\d*\s*[:.\-–—]",
+    re.IGNORECASE,
+)
+
+
 def _detect_numbered_heading_candidate(p_el: etree._Element, text: str) -> Optional[int]:
     clean = " ".join(str(text or "").split())
     if not (2 <= len(clean) <= 115) or _is_toc_title_text(clean):
@@ -237,6 +469,77 @@ def _detect_numbered_heading_candidate(p_el: etree._Element, text: str) -> Optio
         if clean.casefold() not in {"not", "kaynak", "tablo", "şekil", "ozet"}:
             return 1
     return None
+
+
+def _detect_unnumbered_heading_candidate(
+    p_el: etree._Element,
+    text: str,
+    *,
+    is_bold: Optional[bool] = None,
+    font_size_pt: Optional[float] = None,
+    keep_next: bool = False,
+) -> Optional[int]:
+    clean = " ".join(str(text or "").split())
+    if not (3 <= len(clean) <= 95) or _is_toc_title_text(clean):
+        return None
+    if clean.endswith((".", ",", ";", ":", "?", "!")):
+        return None
+    if clean.startswith(("•", "▪", "- ", "* ")) or "\t" in text or "|" in clean or "http" in clean.lower():
+        return None
+    if _CAPTION_OR_META_PREFIX_RE.match(clean):
+        return None
+    if not any(ch.isalpha() for ch in clean):
+        return None
+    if is_bold is None or font_size_pt is None:
+        b_flag, sz_pt = _extract_paragraph_visual_hints(p_el)
+        if is_bold is None:
+            is_bold = b_flag
+        if font_size_pt is None:
+            font_size_pt = sz_pt
+    has_signal = (
+        (bool(is_bold) and len(clean) <= 85)
+        or (font_size_pt is not None and font_size_pt >= 12.5)
+        or (keep_next and len(clean) <= 80)
+    )
+    if not has_signal:
+        return None
+    if (font_size_pt is not None and font_size_pt >= 14.0) or (
+        bool(is_bold) and clean.upper() == clean and clean.lower() != clean and len(clean) <= 60
+    ):
+        return 1
+    return 2
+
+
+def _detect_dominant_font(body: etree._Element, package: Optional[ZipFile] = None) -> str:
+    counts: dict[str, int] = {}
+    for p in list(body)[:120]:
+        if p.tag != _wtag("p"):
+            continue
+        for r in p.findall("./w:r", NS):
+            r_pr = r.find("w:rPr", NS)
+            rf = r_pr.find("w:rFonts", NS) if r_pr is not None else None
+            if rf is None:
+                continue
+            fn = str(rf.get(_wtag("ascii")) or rf.get(_wtag("hAnsi")) or rf.get(_wtag("cs")) or "").strip()
+            if fn:
+                counts[fn] = counts.get(fn, 0) + 1
+    if counts:
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+    if package is not None and "word/styles.xml" in package.namelist():
+        try:
+            s_root = etree.fromstring(package.read("word/styles.xml"), _safe_xml_parser())
+            for xp in (
+                ".//w:docDefaults//w:rFonts",
+                ".//w:style[@w:styleId='Normal']//w:rFonts",
+            ):
+                rf = s_root.find(xp, NS)
+                if rf is not None:
+                    fn = str(rf.get(_wtag("ascii")) or rf.get(_wtag("hAnsi")) or "").strip()
+                    if fn:
+                        return fn
+        except Exception:
+            pass
+    return "Times New Roman"
 
 
 def _is_sdt_toc(sdt_el: etree._Element) -> bool:
@@ -398,6 +701,8 @@ def analyze_word_structure(
         matched_elements: list[dict[str, Any]] = []
         headings_outline: list[dict[str, Any]] = []
         numbered_candidates: list[dict[str, Any]] = []
+        unnumbered_candidates: list[dict[str, Any]] = []
+        is_outline_view = view_norm in {"outline", "compact"}
         toc_sdt_list: list[dict[str, Any]] = []
         toc_field_indices: list[int] = []
         toc_styled_indices: list[int] = []
@@ -438,6 +743,7 @@ def analyze_word_structure(
                 text = raw_texts[idx]
                 h_level = _extract_heading_level(style_id, style_name, outline_el)
                 is_toc_s = _is_toc_style(style_id, style_name)
+                is_bold_p, font_sz_pt = _extract_paragraph_visual_hints(child)
 
                 if has_toc_field:
                     toc_field_indices.append(idx)
@@ -493,11 +799,34 @@ def analyze_word_structure(
                             "style": style_id or "Normal",
                             "text": text[:160],
                         }
+                        if is_bold_p:
+                            cand_entry["bold"] = True
+                        if font_sz_pt is not None:
+                            cand_entry["font_size_pt"] = font_sz_pt
                         if num_id:
                             cand_entry["num_id"] = num_id
                             if ilvl is not None:
                                 cand_entry["ilvl"] = ilvl
                         numbered_candidates.append(cand_entry)
+                    else:
+                        un_lvl = _detect_unnumbered_heading_candidate(
+                            child, text, is_bold=is_bold_p, font_size_pt=font_sz_pt, keep_next=keep_next
+                        )
+                        if un_lvl is not None and len(unnumbered_candidates) < 200:
+                            un_entry: dict[str, Any] = {
+                                "body_index": idx,
+                                "level": un_lvl,
+                                "kind": "heading_candidate",
+                                "style": style_id or "Normal",
+                                "text": text[:160],
+                            }
+                            if is_bold_p:
+                                un_entry["bold"] = True
+                            if font_sz_pt is not None:
+                                un_entry["font_size_pt"] = font_sz_pt
+                            if num_id:
+                                un_entry["num_id"] = num_id
+                            unnumbered_candidates.append(un_entry)
 
                 include_item = True
                 if q_cf:
@@ -510,36 +839,54 @@ def analyze_word_structure(
                     include_item = False
                 elif view_norm == "images":
                     include_item = bool(img_items)
+                elif is_outline_view:
+                    include_item = include_item and bool(text or num_id or img_items)
 
                 if include_item:
-                    item: dict[str, Any] = {
-                        "body_index": idx,
-                        "paragraph": p_counter,
-                        "type": "p",
-                        "run_count": run_count,
-                        "text": text[:400],
-                    }
-                    if style_id:
-                        item["style"] = style_id
-                    if style_name and style_name != style_id:
-                        item["style_name"] = style_name
-                    if h_level is not None:
-                        item["heading_level"] = h_level
-                    if outline_el is not None:
-                        item["outline_level"] = outline_el.get(_wtag("val"))
-                    if num_id is not None:
-                        item["num_id"] = num_id
-                        if ilvl is not None:
-                            item["ilvl"] = ilvl
-                    if keep_next:
-                        item["keep_next"] = True
-                    if has_page_br:
-                        item["has_page_break"] = True
-                    if has_field:
-                        item["has_field"] = True
-                    if img_items:
-                        item["images"] = img_items
-                    matched_elements.append(item)
+                    if is_outline_view:
+                        compact_item: dict[str, Any] = {"body_index": idx, "t": text[:110]}
+                        if style_id and style_id != "Normal":
+                            compact_item["s"] = style_id
+                        if h_level is not None:
+                            compact_item["h"] = h_level
+                        if is_bold_p:
+                            compact_item["b"] = 1
+                        if font_sz_pt is not None and font_sz_pt >= 12.0:
+                            compact_item["sz"] = font_sz_pt
+                        if keep_next:
+                            compact_item["kn"] = 1
+                        if num_id is not None:
+                            compact_item["num"] = num_id
+                        matched_elements.append(compact_item)
+                    else:
+                        item: dict[str, Any] = {
+                            "body_index": idx,
+                            "paragraph": p_counter,
+                            "type": "p",
+                            "run_count": run_count,
+                            "text": text[:400],
+                        }
+                        if style_id:
+                            item["style"] = style_id
+                        if style_name and style_name != style_id:
+                            item["style_name"] = style_name
+                        if h_level is not None:
+                            item["heading_level"] = h_level
+                        if outline_el is not None:
+                            item["outline_level"] = outline_el.get(_wtag("val"))
+                        if num_id is not None:
+                            item["num_id"] = num_id
+                            if ilvl is not None:
+                                item["ilvl"] = ilvl
+                        if keep_next:
+                            item["keep_next"] = True
+                        if has_page_br:
+                            item["has_page_break"] = True
+                        if has_field:
+                            item["has_field"] = True
+                        if img_items:
+                            item["images"] = img_items
+                        matched_elements.append(item)
 
             elif tag == "tbl":
                 rows_el = child.findall("./w:tr", NS)
@@ -585,14 +932,23 @@ def analyze_word_structure(
                     tables_summary.append(tbl_info)
                 include_tbl = (not q_cf or q_cf in raw_texts[idx].casefold()) and view_norm not in {"headings", "toc", "images"}
                 if include_tbl:
-                    matched_elements.append({
-                        "body_index": idx,
-                        "table_index": tbl_counter,
-                        "type": "tbl",
-                        "rows": len(rows_el),
-                        "cols": max_c,
-                        "sample_rows": sample_rows[:4],
-                    })
+                    if is_outline_view:
+                        matched_elements.append({
+                            "body_index": idx,
+                            "type": "tbl",
+                            "rows": len(rows_el),
+                            "cols": max_c,
+                            "t": raw_texts[idx][:90],
+                        })
+                    else:
+                        matched_elements.append({
+                            "body_index": idx,
+                            "table_index": tbl_counter,
+                            "type": "tbl",
+                            "rows": len(rows_el),
+                            "cols": max_c,
+                            "sample_rows": sample_rows[:4],
+                        })
                 tbl_counter += 1
             elif tag == "sdt":
                 sdt_pr = child.find("w:sdtPr", NS)
@@ -652,8 +1008,9 @@ def analyze_word_structure(
                 if not q_cf and view_norm in {"", "all", "elements"}:
                     matched_elements.append({"body_index": idx, "type": tag, "text": raw_texts[idx][:200]})
 
-        if len(headings_outline) < 3 and numbered_candidates:
-            merged = headings_outline + numbered_candidates
+        all_candidates = numbered_candidates + unnumbered_candidates
+        if all_candidates:
+            merged = headings_outline + all_candidates
             seen_bidx = set()
             deduped: list[dict[str, Any]] = []
             for entry in sorted(merged, key=lambda x: x["body_index"]):
@@ -678,7 +1035,7 @@ def analyze_word_structure(
             "update_fields_enabled": update_fields_enabled,
         }
 
-        include_heavy = safe_offset == 0 and view_norm not in {"headings", "elements"}
+        include_heavy = safe_offset == 0 and view_norm not in {"headings", "elements", "outline", "compact"}
         result: dict[str, Any] = {
             "total_body_children": len(body_children),
             "paragraphs_count": p_counter,
@@ -688,7 +1045,7 @@ def analyze_word_structure(
             "media_count": len(media_files),
             "header_footer_parts": header_footer_parts,
             "toc_summary": toc_summary,
-            "headings_outline": headings_outline if (safe_offset == 0 or view_norm in {"headings", "toc"}) else [],
+            "headings_outline": headings_outline if (safe_offset == 0 or view_norm in {"headings", "toc", "outline", "compact"}) else [],
             "total_elements": total_elements,
             "offset": 0 if view_norm == "headings" else safe_offset,
             "limit": 0 if view_norm == "headings" else page_limit,
@@ -760,9 +1117,22 @@ def _replace_paragraph_preserving_style(p_el: etree._Element, new_text: str) -> 
     first_r = p_el.find("w:r", NS)
     r_pr_copy = deepcopy(first_r.find("w:rPr", NS)) if first_r is not None and first_r.find("w:rPr", NS) is not None else None
     has_lrpb = p_el.find(".//w:lastRenderedPageBreak", NS) is not None
+    bookmark_starts: list[etree._Element] = []
+    bookmark_ends: list[etree._Element] = []
     for child in list(p_el):
-        if child.tag != _wtag("pPr"):
+        if child.tag == _wtag("pPr"):
+            continue
+        if child.tag == _wtag("bookmarkStart"):
+            bookmark_starts.append(child)
             p_el.remove(child)
+            continue
+        if child.tag == _wtag("bookmarkEnd"):
+            bookmark_ends.append(child)
+            p_el.remove(child)
+            continue
+        p_el.remove(child)
+    for bm in bookmark_starts:
+        p_el.append(bm)
     r = etree.SubElement(p_el, _wtag("r"))
     if r_pr_copy is not None:
         r.append(r_pr_copy)
@@ -771,6 +1141,8 @@ def _replace_paragraph_preserving_style(p_el: etree._Element, new_text: str) -> 
     t = etree.SubElement(r, _wtag("t"))
     t.text = new_text
     _set_preserve_space_if_needed(t)
+    for bm in bookmark_ends:
+        p_el.append(bm)
 
 
 def _ensure_child(parent: etree._Element, tag_local: str, *, prepend: bool = False) -> etree._Element:
@@ -790,6 +1162,9 @@ def _apply_paragraph_formatting(
     *,
     style: Optional[str] = None,
     outline_level: Optional[int] = None,
+    clear_outline_level: bool = False,
+    clear_numbering: bool = False,
+    suppress_style_numbering: bool = False,
     keep_next: Optional[bool] = None,
     align: Optional[str] = None,
     space_before_pt: Optional[float] = None,
@@ -803,9 +1178,19 @@ def _apply_paragraph_formatting(
 ) -> None:
     p_pr = _ensure_child(p_el, "pPr", prepend=True)
     if style is not None and str(style).strip():
-        ps = _ensure_child(p_pr, "pStyle")
+        ps = _ensure_child(p_pr, "pStyle", prepend=True)
         ps.set(_wtag("val"), str(style).strip())
-    if outline_level is not None:
+    if clear_numbering:
+        for old_np in list(p_pr.findall(_wtag("numPr"))):
+            p_pr.remove(old_np)
+        if suppress_style_numbering:
+            np_el = etree.SubElement(p_pr, _wtag("numPr"))
+            nid_el = etree.SubElement(np_el, _wtag("numId"))
+            nid_el.set(_wtag("val"), "0")
+    if clear_outline_level:
+        for old_ol in list(p_pr.findall(_wtag("outlineLvl"))):
+            p_pr.remove(old_ol)
+    elif outline_level is not None:
         lvl = max(0, min(9, int(outline_level)))
         ol = _ensure_child(p_pr, "outlineLvl")
         ol.set(_wtag("val"), str(lvl))
@@ -863,6 +1248,34 @@ def _apply_paragraph_formatting(
             if color_hex is not None and str(color_hex).strip():
                 col = _ensure_child(r_pr, "color")
                 col.set(_wtag("val"), str(color_hex).strip().lstrip("#").upper())
+
+
+_HEADING_NUMBER_PREFIX_PATTERNS = (
+    re.compile(r"^(?:BÖLÜM|Bölüm|bölüm)\s+\d+(?:\.\d+)*\.?\s*[:\-–—.]?\s+"),
+    re.compile(r"^\d{1,2}(?:\.\d{1,2})+\.?(?:\)|\s*[:\-–—])?\s+"),
+    re.compile(r"^\d{1,2}(?:\.|\))\s+"),
+    re.compile(r"^\d{1,2}\s*[-–—:]\s+"),
+)
+
+
+def _strip_leading_heading_number(text: str) -> str:
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return ""
+    for pat in _HEADING_NUMBER_PREFIX_PATTERNS:
+        candidate = pat.sub("", clean, count=1).strip()
+        if candidate and candidate != clean and any(ch.isalnum() for ch in candidate):
+            return candidate
+    return clean
+
+
+def _format_heading_number(counters: list[int], level: int, trailing_dot: Any) -> str:
+    nums = ".".join(str(counters[i]) for i in range(level))
+    if trailing_dot is True or str(trailing_dot or "").strip().lower() in {"all", "true"}:
+        return f"{nums}."
+    if trailing_dot is False or str(trailing_dot or "").strip().lower() in {"none", "false"}:
+        return nums
+    return f"{nums}." if level == 1 else nums
 
 
 def _build_styled_paragraph(
@@ -954,7 +1367,21 @@ def _collect_toc_entries_from_body(
             if cand is not None and cand <= max_level:
                 candidate_entries.append({"text": text[:200], "level": cand, "body_index": idx})
 
-    return styled_entries if len(styled_entries) >= 2 else (styled_entries or candidate_entries)
+    if not styled_entries:
+        return candidate_entries
+    if len(styled_entries) < 2:
+        seen_idx = {e["body_index"] for e in styled_entries}
+        merged = styled_entries + [c for c in candidate_entries if c["body_index"] not in seen_idx]
+        return sorted(merged, key=lambda x: x["body_index"])
+    explicit_num_cands = [
+        c for c in candidate_entries
+        if re.match(r"^(?:BÖLÜM\s+)?\d+(?:\.\d+)*\.?\s+\S", c["text"], re.IGNORECASE)
+    ]
+    if explicit_num_cands:
+        seen_idx = {e["body_index"] for e in styled_entries}
+        merged = styled_entries + [c for c in explicit_num_cands if c["body_index"] not in seen_idx]
+        return sorted(merged, key=lambda x: x["body_index"])
+    return styled_entries
 
 
 def _build_toc_entry_paragraphs(
@@ -1082,7 +1509,7 @@ def edit_word_document_detailed(
 
     with ZipFile(source) as original:
         stories = _stories(original)
-        styles_map = _read_styles_map(original)
+        styles_map, heading_style_ids, numbered_style_ids = _read_styles_catalog(original)
         doc_root = stories.get("word/document.xml")
         if doc_root is None:
             raise ValueError("Word dosyasında 'word/document.xml' bulunamadı.")
@@ -1121,10 +1548,21 @@ def edit_word_document_detailed(
             ps = p_pr.find("w:pStyle", NS)
             if ps is not None:
                 sv = str(ps.get(_wtag("val")) or "")
-                m = re.search(r"(\d+)$", sv)
-                if m and any(k in sv.lower() for k in ("heading", "baslik", "başlık", "title")):
-                    return int(m.group(1))
+                for cand_s in (sv, styles_map.get(sv, "")):
+                    m = re.search(r"(\d+)$", cand_s)
+                    if m and any(k in cand_s.lower() for k in ("heading", "baslik", "başlık", "balk", "title")):
+                        return int(m.group(1))
             return None
+
+        def _resolve_or_create_style(req_style: Optional[str]) -> tuple[Optional[str], Optional[int]]:
+            resolved_style, resolved_lvl = _resolve_heading_style_and_level(
+                req_style, styles_map, heading_style_ids
+            )
+            if resolved_style is None and resolved_lvl is not None:
+                resolved_style = _ensure_heading_style_in_styles_xml(
+                    original, extra_xml_parts, styles_map, heading_style_ids, resolved_lvl
+                )
+            return resolved_style, resolved_lvl
 
         for raw_op in operations:
             if not isinstance(raw_op, dict):
@@ -1324,10 +1762,32 @@ def edit_word_document_detailed(
                     if any(c in new_text for c in "\r\n\t"):
                         raise ValueError("Başlık/paragraf metni tek satır olmalıdır.")
                     _replace_paragraph_preserving_style(target_el, new_text)
+                resolved_style, resolved_lvl = _resolve_or_create_style(raw_op.get("style"))
+                outline_lvl = raw_op.get("outline_level")
+                if outline_lvl is None and action == "update_heading" and resolved_lvl is not None:
+                    outline_lvl = resolved_lvl - 1
+                clear_outline_lvl = bool(raw_op.get("clear_heading")) or (
+                    action == "update_heading"
+                    and resolved_style is not None
+                    and str(resolved_style).casefold() in {"normal", "bodytext"}
+                    and outline_lvl is None
+                )
+                has_manual_num = isinstance(new_text, str) and bool(
+                    re.match(r"^\d{1,2}(?:\.\d{1,2})*\.?\s+\S", new_text.strip())
+                )
+                clear_num = raw_op.get("clear_numbering") is True or (
+                    action == "update_heading"
+                    and raw_op.get("preserve_numbering") is not True
+                    and has_manual_num
+                )
+                suppress_style_num = bool(clear_num and resolved_style and resolved_style in numbered_style_ids)
                 _apply_paragraph_formatting(
                     target_el,
-                    style=raw_op.get("style"),
-                    outline_level=raw_op.get("outline_level"),
+                    style=resolved_style,
+                    outline_level=outline_lvl,
+                    clear_outline_level=clear_outline_lvl,
+                    clear_numbering=clear_num,
+                    suppress_style_numbering=suppress_style_num,
                     keep_next=raw_op.get("keep_next"),
                     align=raw_op.get("align"),
                     space_before_pt=raw_op.get("space_before_pt"),
@@ -1342,6 +1802,120 @@ def edit_word_document_detailed(
                 changed_parts.add("word/document.xml")
                 changed += 1
                 applied_ops.append({"action": action, "body_index": int(body_idx)})
+
+            elif action in {"renumber_headings", "normalize_headings"}:
+                has_explicit_key = any(k in raw_op for k in ("headings", "items", "entries"))
+                raw_items = raw_op.get("headings")
+                if raw_items is None:
+                    raw_items = raw_op.get("items")
+                if raw_items is None:
+                    raw_items = raw_op.get("entries")
+                if has_explicit_key:
+                    if not isinstance(raw_items, list) or not raw_items:
+                        raise ValueError("renumber_headings için geçerli ve boş olmayan 'headings' listesi belirtin.")
+                else:
+                    raw_items = _collect_toc_entries_from_body(
+                        body,
+                        styles_map,
+                        max_level=max(1, min(6, int(raw_op.get("max_level") or 6))),
+                    )
+                    if not raw_items:
+                        raise ValueError("Yeniden numaralandırılacak başlık bulunamadı; 'headings' listesi belirtin.")
+
+                by_index: dict[int, dict[str, Any]] = {}
+                for item in raw_items:
+                    if not isinstance(item, dict):
+                        raise ValueError("renumber_headings içindeki her başlık öğesi sözlük (dict) olmalıdır.")
+                    b_raw = item.get("body_index") if item.get("body_index") is not None else item.get("target_id")
+                    t_el = _resolve_body_element(body_refs, b_raw)
+                    if t_el.tag != _wtag("p"):
+                        raise ValueError(f"Başlık hedefi bir Word paragrafı (<w:p>) değil (body_index={b_raw}).")
+                    b_idx = int(b_raw)
+                    by_index[b_idx] = item
+
+                trailing_dot = raw_op.get("trailing_dot", "top_only")
+                separator = str(raw_op.get("separator") if raw_op.get("separator") is not None else " ")
+                strip_existing = raw_op.get("strip_existing_numbers") is not False
+                apply_styles = raw_op.get("apply_styles") is not False
+                clear_num = raw_op.get("preserve_numbering") is not True
+                default_keep_next = raw_op.get("keep_next", True)
+
+                counters = [0] * 6
+                renumbered_count = 0
+                for b_idx in sorted(by_index):
+                    item = by_index[b_idx]
+                    t_el = body_refs[b_idx]
+                    raw_lvl = item.get("level")
+                    if raw_lvl is None:
+                        p_pr_cur = t_el.find("w:pPr", NS)
+                        ps_cur = p_pr_cur.find("w:pStyle", NS) if p_pr_cur is not None else None
+                        sid_cur = str(ps_cur.get(_wtag("val")) or "") if ps_cur is not None else ""
+                        ol_cur = p_pr_cur.find("w:outlineLvl", NS) if p_pr_cur is not None else None
+                        raw_lvl = _extract_heading_level(sid_cur, styles_map.get(sid_cur, sid_cur), ol_cur)
+                        if raw_lvl is None:
+                            raw_lvl = _detect_numbered_heading_candidate(t_el, _element_text(t_el)) or 1
+                    lvl = max(1, min(6, int(raw_lvl)))
+
+                    raw_title = (
+                        item["new_text"]
+                        if isinstance(item.get("new_text"), str)
+                        else item["title"]
+                        if isinstance(item.get("title"), str)
+                        else _element_text(t_el)
+                    )
+                    clean_title = " ".join(str(raw_title or "").split())
+                    if not clean_title:
+                        raise ValueError(f"Başlık metni boş (body_index={b_idx}).")
+                    if strip_existing:
+                        clean_title = _strip_leading_heading_number(clean_title)
+
+                    is_numbered = item.get("numbered") is not False and item.get("skip_numbering") is not True
+                    if is_numbered:
+                        for p_i in range(lvl - 1):
+                            if counters[p_i] == 0:
+                                counters[p_i] = 1
+                        counters[lvl - 1] += 1
+                        for r_i in range(lvl, 6):
+                            counters[r_i] = 0
+                        num_prefix = _format_heading_number(counters, lvl, trailing_dot)
+                        final_text = f"{num_prefix}{separator}{clean_title}"
+                    else:
+                        final_text = clean_title
+
+                    _replace_paragraph_preserving_style(t_el, final_text)
+
+                    if apply_styles:
+                        req_style = item.get("style") or f"Heading{lvl}"
+                        resolved_style, resolved_lvl = _resolve_or_create_style(req_style)
+                        outline_lvl = (resolved_lvl - 1) if resolved_lvl is not None else (lvl - 1)
+                        suppress_style_num = bool(clear_num and resolved_style and resolved_style in numbered_style_ids)
+                    else:
+                        resolved_style = None
+                        outline_lvl = lvl - 1
+                        suppress_style_num = False
+
+                    _apply_paragraph_formatting(
+                        t_el,
+                        style=resolved_style,
+                        outline_level=outline_lvl,
+                        clear_numbering=clear_num,
+                        suppress_style_numbering=suppress_style_num,
+                        keep_next=item.get("keep_next", default_keep_next),
+                        align=item.get("align", raw_op.get("align")),
+                        space_before_pt=item.get("space_before_pt", raw_op.get("space_before_pt")),
+                        space_after_pt=item.get("space_after_pt", raw_op.get("space_after_pt")),
+                        line_spacing=item.get("line_spacing", raw_op.get("line_spacing")),
+                        font_name=item.get("font_name", raw_op.get("font_name")),
+                        font_size_pt=item.get("font_size_pt", raw_op.get("font_size_pt")),
+                        bold=item.get("bold", raw_op.get("bold")),
+                        italic=item.get("italic", raw_op.get("italic")),
+                        color_hex=item.get("color_hex", raw_op.get("color_hex")),
+                    )
+                    renumbered_count += 1
+
+                changed_parts.add("word/document.xml")
+                changed += renumbered_count
+                applied_ops.append({"action": "renumber_headings", "count": renumbered_count})
 
             elif action == "update_table_cell":
                 if raw_op.get("body_index") is not None:
@@ -1531,8 +2105,9 @@ def edit_word_document_detailed(
                 max_level = max(1, min(6, int(raw_op.get("max_level") or 3)))
                 toc_title = str(raw_op.get("title") or "İÇİNDEKİLER").strip() or "İÇİNDEKİLER"
                 include_toc_field = raw_op.get("include_toc_field") is not False
-                page_break_after = raw_op.get("page_break_after") is True
-                font_name = str(raw_op.get("font_name") or "Times New Roman").strip() or "Times New Roman"
+                explicit_pb = raw_op.get("page_break_after")
+                page_break_after = explicit_pb is True
+                font_name = str(raw_op.get("font_name") or "").strip() or _detect_dominant_font(body, original)
 
                 explicit_entries = raw_op.get("entries")
                 if isinstance(explicit_entries, list) and explicit_entries:
@@ -1647,6 +2222,12 @@ def edit_word_document_detailed(
                             bold=True,
                         )
                         all_new_nodes = [title_p, *built_paras]
+                        if explicit_pb is None and len(toc_entries) >= 4:
+                            br_p = etree.Element(_wtag("p"))
+                            br_r = etree.SubElement(br_p, _wtag("r"))
+                            br_el = etree.SubElement(br_r, _wtag("br"))
+                            br_el.set(_wtag("type"), "page")
+                            all_new_nodes.append(br_p)
                         if insert_anchor is not None and insert_anchor.getparent() is body:
                             if anchor_pos == "before":
                                 for p_el in all_new_nodes:

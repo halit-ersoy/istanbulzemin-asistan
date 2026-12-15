@@ -211,8 +211,17 @@ def test_word_chat_apply_plan_and_compare_e2e(tmp_path: Path) -> None:
             },
         )
         assert resp.status_code == 200
-        done = next(ev["payload"] for ev in _parse_ndjson(resp.text) if ev.get("type") == "done")
+        evs = _parse_ndjson(resp.text)
+        tool_results = [ev for ev in evs if ev.get("type") == "tool_result" and ev.get("tool") == "edit_uploaded_word"]
+        assert len(tool_results) == 2
+        assert tool_results[0]["summary"] == "Word belgesinin yapısı incelendi"
+        assert "Word belgesi düzenlendi ve doğrulandı" in tool_results[1]["summary"]
+        assert not any("Araç tamamlandı: edit_uploaded_word" in (tr.get("summary") or "") for tr in tool_results)
+        done = next(ev["payload"] for ev in evs if ev.get("type") == "done")
         assert done["status"] == "completed", done
+        act_texts = [a.get("text") or "" for a in (done.get("coverage") or {}).get("activity_log") or []]
+        assert "Word belgesinin yapısı incelendi" in act_texts
+        assert any("Word belgesi düzenlendi ve doğrulandı" in t for t in act_texts)
         exported = done["file_exports"][0]
         assert exported["validation"]["media_preserved"] is True
         assert exported["validation"]["media_count"] == 1
@@ -431,8 +440,17 @@ def test_word_sdt_inspection_delete_section_and_cv_chat_e2e(tmp_path: Path) -> N
             },
         )
         assert resp.status_code == 200
-        done = next(ev["payload"] for ev in _parse_ndjson(resp.text) if ev.get("type") == "done")
+        evs = _parse_ndjson(resp.text)
+        tool_results = [ev for ev in evs if ev.get("type") == "tool_result" and ev.get("tool") == "edit_uploaded_word"]
+        assert len(tool_results) == 2
+        assert tool_results[0]["summary"] == "Word belgesinin yapısı incelendi"
+        assert "Word belgesi düzenlendi ve doğrulandı" in tool_results[1]["summary"]
+        assert not any("Araç tamamlandı: edit_uploaded_word" in (tr.get("summary") or "") for tr in tool_results)
+        done = next(ev["payload"] for ev in evs if ev.get("type") == "done")
         assert done["status"] == "completed", done
+        act_texts = [a.get("text") or "" for a in (done.get("coverage") or {}).get("activity_log") or []]
+        assert "Word belgesinin yapısı incelendi" in act_texts
+        assert any("Word belgesi düzenlendi ve doğrulandı" in t for t in act_texts)
         dl = client.get(done["file_exports"][0]["download_url"])
         assert dl.status_code == 200
         with ZipFile(BytesIO(dl.content)) as zf:
@@ -724,3 +742,293 @@ def test_word_followup_icinekiler_forces_tool_and_never_hallucinates_stale_link(
         assert any("YÖNETİCİ ÖZETİ" in t for t in texts)
     finally:
         vm.close()
+
+
+def test_word_ooxml_renumber_headings_clears_numpr_preserves_bookmarks_and_builds_toc(tmp_path: Path) -> None:
+    from services.general_assistant_service import GeneralAssistantService
+
+    src = tmp_path / "bozuk_basliklar.docx"
+
+    doc = Document()
+    p0 = doc.add_paragraph("BÖLÜM 4: YÖNETİCİ ÖZETİ")
+    p0.runs[0].bold = True
+    doc.add_paragraph("Özet metni.")
+    p1 = doc.add_paragraph("9.3 2025 Yılı Hedefleri")
+    p1.runs[0].bold = True
+    doc.add_paragraph("Hedef metni.")
+    p2 = doc.add_paragraph("9.8.1 Robot Yatırımı")
+    p2.runs[0].bold = True
+    doc.add_paragraph("Yatırım metni.")
+    p3 = doc.add_paragraph("SONUÇ VE ÖNERİLER")
+    p3.runs[0].bold = True
+    p4 = doc.add_paragraph("KAYNAKÇA")
+    p4.runs[0].bold = True
+    doc.save(src)
+
+    # Manuel Word liste numarası (<w:numPr>) ve _Toc yer imi ekleyerek gerçek bozuk belgeyi simüle et
+    w_ns = NS["w"]
+    with ZipFile(src) as zin:
+        files = {n: zin.read(n) for n in zin.namelist()}
+    root = etree.fromstring(files["word/document.xml"])
+    body = root.find("w:body", NS)
+    paras = body.findall("w:p", NS)
+    for target_p in (paras[0], paras[2]):
+        p_pr = etree.Element(f"{{{w_ns}}}pPr")
+        num_pr = etree.SubElement(p_pr, f"{{{w_ns}}}numPr")
+        etree.SubElement(num_pr, f"{{{w_ns}}}ilvl").set(f"{{{w_ns}}}val", "0")
+        etree.SubElement(num_pr, f"{{{w_ns}}}numId").set(f"{{{w_ns}}}val", "5")
+        target_p.insert(0, p_pr)
+    bm_start = etree.Element(f"{{{w_ns}}}bookmarkStart")
+    bm_start.set(f"{{{w_ns}}}id", "11")
+    bm_start.set(f"{{{w_ns}}}name", "_Toc999111")
+    bm_end = etree.Element(f"{{{w_ns}}}bookmarkEnd")
+    bm_end.set(f"{{{w_ns}}}id", "11")
+    paras[0].insert(1, bm_start)
+    paras[0].append(bm_end)
+    files["word/document.xml"] = etree.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
+    with ZipFile(src, "w", 8) as zout:
+        for n, data in files.items():
+            zout.writestr(n, data)
+
+    gas = object.__new__(GeneralAssistantService)
+    gas.engine = None
+
+    class _DummyExportDir:
+        export_dir = tmp_path / "exports"
+
+    gas.python_executor = _DummyExportDir()
+    msg, made = gas._run_word_edit(
+        {
+            "operation": "apply_plan",
+            "operations": [
+                {
+                    "action": "renumber_headings",
+                    "headings": [
+                        {"body_index": 0, "level": 1},
+                        {"body_index": 2, "level": 2},
+                        {"body_index": 4, "level": 3},
+                        {"body_index": 6, "level": 1},
+                        {"body_index": 7, "level": 1, "numbered": False},
+                    ],
+                },
+                {"action": "rebuild_toc", "title": "İÇİNDEKİLER", "max_level": 3, "page_break_after": True},
+            ],
+        },
+        {
+            "candidates": [
+                {
+                    "attachment_id": "att_renum",
+                    "file_name": src.name,
+                    "stored_path": str(src),
+                    "sha256": compute_file_sha256(src),
+                    "extension": ".docx",
+                }
+            ],
+            "active_id": "att_renum",
+            "context": {},
+        },
+        session_id="",
+        active_task_id="",
+        created_outputs=[],
+        tool_meta={},
+    )
+    assert made is True, msg
+    exported_file = next((tmp_path / "exports").glob("*.docx"))
+
+    d_out = Document(exported_file)
+    all_texts = [p.text for p in d_out.paragraphs if p.text.strip()]
+    assert "1. YÖNETİCİ ÖZETİ" in all_texts
+    assert "1.1 2025 Yılı Hedefleri" in all_texts  # 2025 korunmalı!
+    assert "1.1.1 Robot Yatırımı" in all_texts
+    assert "2. SONUÇ VE ÖNERİLER" in all_texts
+    assert "KAYNAKÇA" in all_texts
+    assert not any(t.startswith("3. KAYNAKÇA") for t in all_texts)
+
+    # İçindekiler tüm yeni numaralı başlıkları ve KAYNAKÇA'yı içermeli
+    toc_idx = all_texts.index("İÇİNDEKİLER")
+    toc_slice = all_texts[toc_idx : toc_idx + 7]
+    assert "1. YÖNETİCİ ÖZETİ" in toc_slice
+    assert "1.1 2025 Yılı Hedefleri" in toc_slice
+    assert "1.1.1 Robot Yatırımı" in toc_slice
+    assert "2. SONUÇ VE ÖNERİLER" in toc_slice
+    assert "KAYNAKÇA" in toc_slice
+
+    # OOXML kontrolleri: numPr temizlenmiş, pStyle/outlineLvl/keepNext ve bookmarkStart korunmuş olmalı
+    with ZipFile(exported_file) as zout:
+        out_root = etree.fromstring(zout.read("word/document.xml"))
+        out_body = out_root.find("w:body", NS)
+        h1_p = [p for p in out_body.findall("w:p", NS) if "".join(t.text or "" for t in p.findall(".//w:t", NS)) == "1. YÖNETİCİ ÖZETİ"][-1]
+        assert h1_p.find("w:pPr/w:numPr", NS) is None
+        assert h1_p.find("w:pPr/w:pStyle", NS).get(f"{{{w_ns}}}val") == "Heading1"
+        assert h1_p.find("w:pPr/w:outlineLvl", NS).get(f"{{{w_ns}}}val") == "0"
+        assert h1_p.find("w:pPr/w:keepNext", NS) is not None
+        assert h1_p.find("w:bookmarkStart", NS) is not None
+        assert h1_p.find("w:bookmarkEnd", NS) is not None
+
+        h2_p = [p for p in out_body.findall("w:p", NS) if "".join(t.text or "" for t in p.findall(".//w:t", NS)) == "1.1 2025 Yılı Hedefleri"][-1]
+        assert h2_p.find("w:pPr/w:numPr", NS) is None
+        assert h2_p.find("w:pPr/w:pStyle", NS).get(f"{{{w_ns}}}val") == "Heading2"
+        assert h2_p.find("w:pPr/w:outlineLvl", NS).get(f"{{{w_ns}}}val") == "1"
+
+
+def test_word_ooxml_resolves_localized_heading_styles_and_suppresses_style_numbering(tmp_path: Path) -> None:
+    src = tmp_path / "turkish_styles.docx"
+    out = tmp_path / "turkish_styles_out.docx"
+
+    doc = Document()
+    doc.add_paragraph("Giriş")
+    doc.add_paragraph("Kapsam")
+    doc.save(src)
+
+    # styles.xml içindeki Heading1/Heading2 tanımlarını Türkçe Word styleId'lerine ("Balk1", "Balk2") çevir
+    # ve Balk1 stiline style-level <w:numPr> ekle
+    w_ns = NS["w"]
+    with ZipFile(src) as zin:
+        files = {n: zin.read(n) for n in zin.namelist()}
+    styles_root = etree.fromstring(files["word/styles.xml"])
+    for st in styles_root.findall("w:style", NS):
+        sid = st.get(f"{{{w_ns}}}styleId")
+        if sid == "Heading1":
+            st.set(f"{{{w_ns}}}styleId", "Balk1")
+            name_el = st.find("w:name", NS)
+            if name_el is not None:
+                name_el.set(f"{{{w_ns}}}val", "Başlık 1")
+            p_pr = st.find("w:pPr", NS)
+            if p_pr is None:
+                p_pr = etree.SubElement(st, f"{{{w_ns}}}pPr")
+            num_pr = etree.SubElement(p_pr, f"{{{w_ns}}}numPr")
+            etree.SubElement(num_pr, f"{{{w_ns}}}numId").set(f"{{{w_ns}}}val", "7")
+        elif sid == "Heading2":
+            st.set(f"{{{w_ns}}}styleId", "Balk2")
+            name_el = st.find("w:name", NS)
+            if name_el is not None:
+                name_el.set(f"{{{w_ns}}}val", "Başlık 2")
+    files["word/styles.xml"] = etree.tostring(styles_root, encoding="UTF-8", xml_declaration=True, standalone=True)
+    with ZipFile(src, "w", 8) as zout:
+        for n, data in files.items():
+            zout.writestr(n, data)
+
+    report = edit_word_document_detailed(
+        src,
+        out,
+        [
+            {
+                "action": "renumber_headings",
+                "headings": [
+                    {"body_index": 0, "level": 1},
+                    {"body_index": 1, "level": 2},
+                ],
+            }
+        ],
+    )
+    assert report["valid"] is True
+    with ZipFile(out) as zout:
+        out_root = etree.fromstring(zout.read("word/document.xml"))
+        paras = out_root.find("w:body", NS).findall("w:p", NS)
+        assert paras[0].find("w:pPr/w:pStyle", NS).get(f"{{{w_ns}}}val") == "Balk1"
+        assert paras[0].find("w:pPr/w:outlineLvl", NS).get(f"{{{w_ns}}}val") == "0"
+        # Balk1 stilinde numId=7 olduğu için çift numaralandırmayı bastırmak adına numId=0 yazılmış olmalı
+        num_id_el = paras[0].find("w:pPr/w:numPr/w:numId", NS)
+        assert num_id_el is not None and num_id_el.get(f"{{{w_ns}}}val") == "0"
+        assert paras[1].find("w:pPr/w:pStyle", NS).get(f"{{{w_ns}}}val") == "Balk2"
+        assert paras[1].find("w:pPr/w:outlineLvl", NS).get(f"{{{w_ns}}}val") == "1"
+
+
+def test_word_ooxml_single_inspect_headings_and_outline_for_large_mixed_doc(tmp_path: Path) -> None:
+    from docx.shared import Pt
+    from services.general_assistant_service import GeneralAssistantService
+
+    src = tmp_path / "karma_buyuk_rapor.docx"
+    out = tmp_path / "karma_buyuk_rapor_toc.docx"
+    doc = Document()
+
+    # 3 stil verilmiş başlık (önceden >= 3 olunca diğer adaylar gizleniyordu!)
+    for title in ("1. GİRİŞ", "2. MEVCUT DURUM", "3. SİSTEM TASARIMI"):
+        doc.add_heading(title, level=1)
+        # Stil verilmemiş kalın alt başlık ve büyük puntolu numarasız başlık adayları
+        p_sub = doc.add_paragraph()
+        r_sub = p_sub.add_run(f"Alt Başlık - {title}")
+        r_sub.bold = True
+        r_sub.font.name = "Calibri"
+
+        p_big = doc.add_paragraph()
+        r_big = p_big.add_run(f"Ekonomik Analiz ({title})")
+        r_big.font.size = Pt(14)
+        r_big.font.name = "Calibri"
+
+        p_num = doc.add_paragraph()
+        r_num = p_num.add_run("3.1 Yatırım Kalemleri" if title.startswith("3") else "1.1 Alt Kalem")
+        r_num.font.name = "Calibri"
+
+        p_cap = doc.add_paragraph()
+        r_cap = p_cap.add_run("Tablo 1: Örnek Tablo Başlığı")
+        r_cap.bold = True
+
+        for k in range(32):
+            p_body = doc.add_paragraph(f"{title} gövde paragrafı {k + 1}. Detaylı açıklama metni.")
+            for run in p_body.runs:
+                run.font.name = "Calibri"
+
+    doc.save(src)
+
+    # 1) view="headings" tek çağrıda hem stilli başlıkları hem de stillenmemiş kalın/büyük/numaralı adayları görmeli
+    st_h = analyze_word_structure(src, view="headings")
+    assert st_h["paragraphs_count"] > 100
+    assert st_h["elements"] == []
+    outline_texts = [x["text"] for x in st_h["headings_outline"]]
+    assert "1. GİRİŞ" in outline_texts
+    assert "Alt Başlık - 1. GİRİŞ" in outline_texts
+    assert "Ekonomik Analiz (3. SİSTEM TASARIMI)" in outline_texts
+    assert "3.1 Yatırım Kalemleri" in outline_texts
+    assert "Tablo 1: Örnek Tablo Başlığı" not in outline_texts
+
+    # 2) view="outline" tüm belgeyi tek seferde (sayfalama olmadan) 22000 karakter altında döndürmeli
+    gas = object.__new__(GeneralAssistantService)
+    gas.engine = None
+    raw_outline, made = gas._run_word_edit(
+        {"operation": "inspect", "view": "outline"},
+        {
+            "candidates": [
+                {
+                    "attachment_id": "att_big",
+                    "file_name": src.name,
+                    "stored_path": str(src),
+                    "sha256": compute_file_sha256(src),
+                    "extension": ".docx",
+                }
+            ],
+            "active_id": "att_big",
+            "context": {},
+        },
+        session_id="",
+        active_task_id="",
+        created_outputs=[],
+        tool_meta={},
+    )
+    assert made is False
+    assert len(raw_outline) <= 22000
+    parsed_outline = json.loads(raw_outline)["document_structure"]
+    assert parsed_outline["has_more"] is False
+    assert len(parsed_outline["elements"]) == parsed_outline["total_elements"]
+
+    # 3) rebuild_toc karma belgede numaralı alt başlığı düşürmemeli, Calibri'yi algılamalı ve sayfa sonu eklemeli
+    report = edit_word_document_detailed(
+        src,
+        out,
+        [{"action": "rebuild_toc", "title": "İÇİNDEKİLER", "max_level": 3}],
+    )
+    assert report["valid"] is True
+    w_ns = NS["w"]
+    with ZipFile(out) as zout:
+        out_root = etree.fromstring(zout.read("word/document.xml"))
+        out_body = out_root.find("w:body", NS)
+        all_p = out_body.findall("w:p", NS)
+        toc_texts = ["".join(t.text or "" for t in p.findall(".//w:t", NS)) for p in all_p[:12]]
+        assert "İÇİNDEKİLER" in toc_texts
+        assert "3.1 Yatırım Kalemleri" in toc_texts
+        # Baskın yazı tipi Calibri kullanılmış olmalı
+        toc_entry_p = next(p for p in all_p[:12] if "".join(t.text or "" for t in p.findall(".//w:t", NS)) == "1. GİRİŞ")
+        r_font = toc_entry_p.find(".//w:rPr/w:rFonts", NS)
+        assert r_font is not None and r_font.get(f"{{{w_ns}}}ascii") == "Calibri"
+        # >= 4 girişli yeni TOC sonrası otomatik sayfa sonu eklenmiş olmalı
+        assert any(p.find(".//w:br[@w:type='page']", NS) is not None for p in all_p[:12])

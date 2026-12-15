@@ -513,3 +513,123 @@ def test_local_tls_cert_generation_when_openssl_available(tmp_path: Path):
     assert key_file.is_file() and key_file.stat().st_size > 100
 
 
+def test_gemini_blocked_stream_closes_immediately_on_cancel(monkeypatch):
+    from models.provider_model import ProviderModel
+    from models.schemas import SecurityPolicy
+
+    provider = ProviderModel(SecurityPolicy(allowed_roots=[]), gemini_api_key="test-key", gemini_model="gemini-3.8-flash")
+    cancel_ev = threading.Event()
+    closed_ev = threading.Event()
+
+    class BlockingResp:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def close(self):
+            closed_ev.set()
+
+        def iter_lines(self):
+            # Sunucu henüz hiç token göndermeden (thinking fazında) bloke olur
+            closed_ev.wait(timeout=5.0)
+            if not closed_ev.is_set():
+                yield 'data: {"candidates":[{"content":{"parts":[{"text":"gecikmis"}]}}]}'
+
+    monkeypatch.setattr("models.provider_model.httpx.stream", lambda *a, **kw: BlockingResp())
+
+    timer = threading.Timer(0.15, cancel_ev.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        events = list(provider.stream_gemini_api("Uzun düşünülecek soru", cancel_event=cancel_ev))
+    finally:
+        timer.cancel()
+    elapsed = time.monotonic() - started
+
+    assert closed_ev.is_set()
+    assert elapsed < 1.5
+    assert events[-1]["type"] == "cancelled"
+
+
+def test_session_cancel_endpoint_and_cancel_previous_unblock_new_request(tmp_path: Path):
+    vm = _build_main_vm(tmp_path)
+    try:
+        sid = vm.query_vm.create_chat_session(mode="assistant")["id"]
+        old_started = threading.Event()
+        old_cancelled = threading.Event()
+        call_no = {"n": 0}
+
+        def fake_stream_run(**kwargs):
+            call_no["n"] += 1
+            if call_no["n"] == 1:
+                ce = kwargs["cancel_event"]
+                old_started.set()
+                if ce.wait(timeout=5.0):
+                    old_cancelled.set()
+                    yield {"type": "cancelled", "message": "Yeni istek veya durdurma ile iptal edildi."}
+                    return
+                yield {"type": "done", "payload": {"answer_text": "Eski işlem tamamlandı", "status": "completed", "citations": []}}
+                return
+            yield {"type": "token", "delta": "Yeni istek yanıtı"}
+            yield {"type": "done", "payload": {"answer_text": "Yeni istek yanıtı", "status": "completed", "citations": [], "provider_used": "local_qwen3"}}
+
+        vm.query_vm.assistant_service.stream_run = fake_stream_run  # type: ignore[method-assign]
+        app = create_app(vm)
+
+        with _run_uvicorn(app) as base_url:
+            t1_done = threading.Event()
+
+            def _run_slow_first():
+                with httpx.stream(
+                    "POST",
+                    f"{base_url}/api/assistant/stream",
+                    json={"question": "İlk yavaş istek", "session_id": sid, "prefer_cloud": False},
+                    timeout=10.0,
+                ) as resp:
+                    list(resp.iter_lines())
+                t1_done.set()
+
+            th = threading.Thread(target=_run_slow_first, daemon=True)
+            th.start()
+            assert old_started.wait(timeout=3.0)
+
+            # 1) Yeni istek cancel_previous=True ile geldiğinde önceki görevi anında iptal edip çalışmalı
+            with httpx.stream(
+                "POST",
+                f"{base_url}/api/assistant/stream",
+                json={"question": "Yeni hızlı istek", "session_id": sid, "prefer_cloud": False, "cancel_previous": True},
+                timeout=10.0,
+            ) as resp2:
+                assert resp2.status_code == 200
+                events2 = [json.loads(ln) for ln in resp2.iter_lines() if ln.strip()]
+
+            assert old_cancelled.wait(timeout=2.0)
+            assert t1_done.wait(timeout=2.0)
+            assert any(e.get("type") == "done" and e["payload"]["answer_text"] == "Yeni istek yanıtı" for e in events2)
+
+            # 2) Doğrudan POST /api/chats/{sid}/cancel uç noktası da çalışan görevi durdurmalı
+            old_cancelled.clear()
+            old_started.clear()
+            call_no["n"] = 0
+            th2 = threading.Thread(target=_run_slow_first, daemon=True)
+            th2.start()
+            assert old_started.wait(timeout=3.0)
+            r_cancel = httpx.post(f"{base_url}/api/chats/{sid}/cancel", timeout=5.0)
+            assert r_cancel.status_code == 200
+            assert r_cancel.json()["cancelled_events"] >= 1
+            assert old_cancelled.wait(timeout=2.0)
+            th2.join(timeout=2.0)
+
+        root = Path(__file__).resolve().parent.parent
+        js_text = (root / "views" / "static" / "dashboard.js").read_text(encoding="utf-8")
+        assert "cancelServerActiveWork" in js_text
+        assert "payload.cancel_previous=true" in js_text
+        assert "/api/chats/${encodeURIComponent(" in js_text
+    finally:
+        vm.engine.close()
+
+

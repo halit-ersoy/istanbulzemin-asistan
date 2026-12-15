@@ -651,6 +651,9 @@ class JobsViewModel:
     def cancel_task(self, task_id: str, reason: str = "Kullanıcı isteğiyle iptal edildi.") -> Optional[dict[str, Any]]:
         return self.task_registry.request_cancel(task_id, reason=reason)
 
+    def cancel_session_tasks(self, session_id: Optional[str], reason: str = "Kullanıcı isteğiyle iptal edildi.") -> dict[str, Any]:
+        return self.task_registry.request_cancel_session(session_id, reason=reason)
+
     def prepare_resume_task(self, task_id: str) -> dict[str, Any]:
         return self.task_registry.prepare_resume(task_id)
 

@@ -306,6 +306,7 @@ class AssistantRequest(BaseModel):
     archive_top_k: Optional[int] = Field(default=None, ge=1, le=50)
     attachment_ids: list[str] = Field(default_factory=list, max_length=20)
     continuation: Optional[PartialContinuationRequest] = None
+    cancel_previous: bool = False
 
 
 class VaultEntryCreateRequest(BaseModel):
@@ -2494,6 +2495,11 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         vault_owner_id = scope["owner_user_id"] if auth_enforced else _mail_owner_id(request)
         mail_admin_flag = _is_mail_admin(request) if not is_anon else False
         vault_admin_flag = _is_vault_admin(request) if not is_anon else False
+        if req.cancel_previous and req.session_id:
+            main_vm.jobs_vm.cancel_session_tasks(
+                req.session_id,
+                reason="Yeni istek gönderildiği için önceki görev durduruldu.",
+            )
 
         def _make_iter(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
             turn_question = question
@@ -3195,6 +3201,13 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         if task is None:
             raise HTTPException(status_code=404, detail="İptal edilecek görev bulunamadı.")
         return task
+
+    @app.post("/api/chats/{session_id}/cancel")
+    def cancel_chat_session_tasks(session_id: str, request: Request) -> JSONResponse:
+        scope, new_anon = _chat_scope(request)
+        _assert_chat_and_attachments_access(scope, session_id)
+        res = main_vm.jobs_vm.cancel_session_tasks(session_id)
+        return _attach_anon_cookie(JSONResponse(res), request, new_anon)
 
     @app.post("/api/tasks/{task_id}/retry")
     def retry_task(task_id: str, request: Request) -> dict[str, Any]:
