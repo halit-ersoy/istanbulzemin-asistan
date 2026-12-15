@@ -481,3 +481,246 @@ def test_gemini_malformed_function_call_retries_and_recovers(monkeypatch) -> Non
     tokens = "".join(ev["delta"] for ev in events if ev.get("type") == "token")
     assert '"edit_uploaded_word"' in tokens
     assert not any(ev.get("type") == "error" for ev in events)
+
+
+def _build_large_report_with_toc_docx(path: Path) -> Path:
+    img_path = path.parent / "report_fig.png"
+    img_path.write_bytes(_TINY_PNG)
+    W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    w = lambda t: f"{{{W_NS}}}{t}"
+
+    doc = Document()
+    doc.add_paragraph("Rapor Kapağı")
+    # İçindekiler SDT (Table of Contents) eski/eksik girdilerle eklenecek yer tutucu
+    doc.add_paragraph("TOC_PLACEHOLDER")
+
+    chapters = [
+        ("1. GİRİŞ VE AMAÇ", "1.1 Çalışma Kapsamı"),
+        ("2. MEVCUT DEPO ANALİZİ", "2.1 Süreç ve Sipariş Profili"),
+        ("3. SİSTEM TASARIMI", "3.1 İlk Yatırım ve Kur Varsayımı"),
+        ("7. DEĞERLENDİRME", "10.1 Yatırım Kararı"),  # Hatalı başlık numarası: 10.1 -> 7.1 yapılmalı
+    ]
+    for h1_txt, h2_txt in chapters:
+        doc.add_heading(h1_txt, level=1)
+        for p_i in range(20):
+            doc.add_paragraph(f"{h1_txt} detay paragraf {p_i + 1}: operasyonel veri açıklaması ve kapasite notları.")
+        doc.add_heading(h2_txt, level=2)
+        p_img = doc.add_paragraph()
+        p_img.add_run().add_picture(str(img_path), width=Inches(0.5))
+        for p_i in range(18):
+            doc.add_paragraph(f"{h2_txt} analiz satırı {p_i + 1}: metin uzunluğu artırılarak inspect sınırı test edilir.")
+    doc.save(path)
+
+    # TOC_PLACEHOLDER paragrafını standart Word TOC <w:sdt> bloğuyla değiştir
+    with ZipFile(path, "r") as zin:
+        files = {n: zin.read(n) for n in zin.namelist()}
+    root = etree.fromstring(files["word/document.xml"])
+    body = root.find("w:body", NS)
+    assert body is not None
+    placeholder = next(
+        p for p in body.findall("w:p", NS)
+        if "TOC_PLACEHOLDER" in "".join(t.text or "" for t in p.findall(".//w:t", NS))
+    )
+    sdt = etree.Element(w("sdt"))
+    sdt_pr = etree.SubElement(sdt, w("sdtPr"))
+    dp = etree.SubElement(sdt_pr, w("docPartObj"))
+    gal = etree.SubElement(dp, w("docPartGallery"))
+    gal.set(w("val"), "Table of Contents")
+    etree.SubElement(dp, w("docPartUnique"))
+    sdt_c = etree.SubElement(sdt, w("sdtContent"))
+    p_hdr = etree.SubElement(sdt_c, w("p"))
+    r_hdr = etree.SubElement(p_hdr, w("r"))
+    t_hdr = etree.SubElement(r_hdr, w("t"))
+    t_hdr.text = "İÇİNDEKİLER"
+    p_old = etree.SubElement(sdt_c, w("p"))
+    r_old = etree.SubElement(p_old, w("r"))
+    t_old = etree.SubElement(r_old, w("t"))
+    t_old.text = "Eski Örnek Başlık ... 1"
+    placeholder.addprevious(sdt)
+    body.remove(placeholder)
+    files["word/document.xml"] = etree.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
+    with ZipFile(path, "w", files_compression := 8) as zout:  # ZIP_DEFLATED=8
+        for n, data in files.items():
+            zout.writestr(n, data)
+    return path
+
+
+def test_word_ooxml_large_report_paginated_inspect_heading_fix_and_rebuild_toc(tmp_path: Path) -> None:
+    from services.general_assistant_service import GeneralAssistantService
+
+    src = _build_large_report_with_toc_docx(tmp_path / "fizibilite_buyuk.docx")
+    out = tmp_path / "fizibilite_buyuk_v2.docx"
+
+    # 1) Paginated structure inspection sees ALL headings + TOC SDT in 1st call
+    st0 = analyze_word_structure(src, offset=0, limit=40)
+    assert st0["paragraphs_count"] > 150
+    assert st0["has_more"] is True
+    assert st0["next_offset"] == 40
+    assert len(st0["elements"]) == 40
+    assert st0["toc_summary"]["has_toc_sdt"] is True
+    outline_texts = [h["text"] for h in st0["headings_outline"]]
+    assert "1. GİRİŞ VE AMAÇ" in outline_texts
+    assert "10.1 Yatırım Kararı" in outline_texts
+
+    st_headings = analyze_word_structure(src, view="headings")
+    assert st_headings["elements"] == []
+    assert any(h["text"] == "10.1 Yatırım Kararı" for h in st_headings["headings_outline"])
+
+    st1 = analyze_word_structure(src, offset=40, limit=40)
+    assert st1["offset"] == 40
+    assert st1["elements"][0]["body_index"] > st0["elements"][-1]["body_index"]
+
+    # 2) Even on huge documents, GeneralAssistantService inspect returns valid compact JSON (never chopped mid-JSON)
+    gas = object.__new__(GeneralAssistantService)
+    gas.engine = None
+    raw_json_str, made = gas._run_word_edit(
+        {"operation": "inspect", "query": "", "limit": 80},
+        {"candidates": [{"attachment_id": "att1", "file_name": src.name, "stored_path": str(src), "sha256": compute_file_sha256(src), "extension": ".docx"}], "active_id": "att1", "context": {}},
+        session_id="",
+        active_task_id="",
+        created_outputs=[],
+        tool_meta={},
+    )
+    assert made is False
+    assert len(raw_json_str) <= 22000
+    parsed = json.loads(raw_json_str)
+    assert parsed["document_structure"]["toc_summary"]["has_toc_sdt"] is True
+    assert len(parsed["document_structure"]["headings_outline"]) >= 8
+
+    # 3) Fix 10.1 -> 7.1 and rebuild_toc inside the existing TOC SDT + enable updateFields
+    wrong_h = next(h for h in st0["headings_outline"] if h["text"] == "10.1 Yatırım Kararı")
+    report = edit_word_document_detailed(
+        src,
+        out,
+        [
+            {"action": "update_heading", "body_index": wrong_h["body_index"], "new_text": "7.1 Yatırım Kararı"},
+            {"action": "rebuild_toc", "max_level": 3},
+        ],
+    )
+    assert report["valid"] is True
+    assert report["media_preserved"] is True
+    assert report["media_count"] == 1
+    with ZipFile(out) as zf:
+        doc_root = etree.fromstring(zf.read("word/document.xml"))
+        toc_sdt = next(s for s in doc_root.findall(".//w:sdt", NS))
+        toc_txt = "".join(t.text or "" for t in toc_sdt.findall(".//w:t", NS))
+        assert "Eski Örnek Başlık" not in toc_txt
+        assert "7.1 Yatırım Kararı" in toc_txt
+        assert "10.1 Yatırım Kararı" not in toc_txt
+        assert any("TOC" in (it.text or "") for it in toc_sdt.findall(".//w:instrText", NS))
+        settings_root = etree.fromstring(zf.read("word/settings.xml"))
+        uf = settings_root.find("w:updateFields", NS)
+        assert uf is not None and uf.get(f"{{{NS['w']}}}val") == "true"
+
+
+def test_word_ooxml_rebuild_toc_inserts_into_doc_without_existing_toc(tmp_path: Path) -> None:
+    src = tmp_path / "no_toc.docx"
+    out = tmp_path / "with_toc.docx"
+    doc = Document()
+    doc.add_heading("1. Giriş", level=1)
+    doc.add_paragraph("İlk bölüm içeriği.")
+    doc.add_heading("1.1 Amaç", level=2)
+    doc.add_paragraph("Alt bölüm içeriği.")
+    doc.add_heading("2. Sonuç", level=1)
+    doc.save(src)
+
+    report = edit_word_document_detailed(
+        src,
+        out,
+        [{"action": "rebuild_toc", "title": "İÇİNDEKİLER", "max_level": 2, "page_break_after": True}],
+    )
+    assert report["valid"] is True
+    d_out = Document(out)
+    para_texts = [p.text for p in d_out.paragraphs if p.text.strip()]
+    assert para_texts[0] == "İÇİNDEKİLER"
+    assert "1. Giriş" in para_texts[1:5]
+    assert "1.1 Amaç" in para_texts[1:5]
+    assert "2. Sonuç" in para_texts[1:5]
+
+
+def test_word_followup_icinekiler_forces_tool_and_never_hallucinates_stale_link(tmp_path: Path) -> None:
+    src = tmp_path / "Fizibilite.docx"
+    doc = Document()
+    doc.add_heading("1. Yönetici Özeti", level=1)
+    doc.add_paragraph("Özet metni.")
+    doc.add_heading("2. Sonuç", level=1)
+    doc.add_paragraph("Sonuç metni.")
+    doc.save(src)
+
+    class TocFollowupProvider(_WorkbookAwareScriptedProvider):
+        def __init__(self) -> None:
+            self.turn_calls = 0
+
+        def _next_reply(self, prompt: str) -> str:
+            self.turn_calls += 1
+            if "tamam.simdi bana icinekiler bolumunu yap" in prompt and "[ARAÇ SONUCU (edit_uploaded_word)]" not in prompt.split("Kullanıcı Sorusu:")[-1]:
+                # İlk denemede araç çağırmadan eski linki halüsine etmeyi dener; sistem nudge ile edit_uploaded_word'e zorlamalı!
+                if "Henüz `edit_uploaded_word` ile doğrulanmış bir düzenleme uygulamadın" not in prompt:
+                    return "İçindekiler kısmı başarıyla eklendi: [Fizibilite_duzenlenmis.docx](/api/export/file/Fizibilite_duzenlenmis_stale123.docx)"
+                return json.dumps(
+                    {"tool": "edit_uploaded_word", "args": {"operation": "apply_plan", "operations": [{"action": "rebuild_toc", "title": "İÇİNDEKİLER", "max_level": 2}]}},
+                    ensure_ascii=False,
+                )
+            if "[ARAÇ SONUCU (edit_uploaded_word)]" in prompt:
+                last = prompt.rsplit("[ARAÇ SONUCU (edit_uploaded_word)]", 1)[-1].strip()
+                if "document_structure" in last:
+                    return json.dumps(
+                        {"tool": "edit_uploaded_word", "args": {"operation": "apply_plan", "operations": [{"action": "replace_text", "body_index": 0, "old_text": "1. Yönetici Özeti", "new_text": "1. YÖNETİCİ ÖZETİ"}]}},
+                        ensure_ascii=False,
+                    )
+                return "İstenen Word düzenlemesi uygulandı ve doğrulandı.\n" + last
+            return json.dumps({"tool": "edit_uploaded_word", "args": {"operation": "inspect", "view": "headings"}}, ensure_ascii=False)
+
+    client, vm, _ = _build_temp_app(tmp_path)
+    try:
+        vm.engine.provider = TocFollowupProvider()
+        _make_auth_headers(vm, client)
+        sid = "word-toc-followup"
+
+        up = client.post(
+            "/api/chats/attachments",
+            params={"session_id": sid, "file_name": "Fizibilite.docx"},
+            content=src.read_bytes(),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert up.status_code == 200
+        aid = up.json()["attachment_id"]
+
+        r1 = client.post(
+            "/api/assistant/stream",
+            json={
+                "session_id": sid,
+                "question": "bu dosyadaki baslik numaralandirmasini duzenle",
+                "attachment_ids": [aid],
+                "allow_archive_search": False,
+                "allow_web_search": False,
+            },
+        )
+        assert r1.status_code == 200
+        done1 = next(ev["payload"] for ev in _parse_ndjson(r1.text) if ev.get("type") == "done")
+        assert done1["status"] == "completed", done1
+        export1_url = done1["file_exports"][0]["download_url"]
+
+        r2 = client.post(
+            "/api/assistant/stream",
+            json={
+                "session_id": sid,
+                "question": "tamam.simdi bana icinekiler bolumunu yap",
+                "allow_archive_search": False,
+                "allow_web_search": False,
+            },
+        )
+        assert r2.status_code == 200
+        evs2 = _parse_ndjson(r2.text)
+        done2 = next(ev["payload"] for ev in evs2 if ev.get("type") == "done")
+        assert done2["status"] == "completed", done2
+        assert "stale123" not in done2.get("answer", "")
+        assert done2["file_exports"][0]["download_url"] != export1_url
+        dl = client.get(done2["file_exports"][0]["download_url"])
+        assert dl.status_code == 200
+        d_final = Document(BytesIO(dl.content))
+        texts = [p.text for p in d_final.paragraphs if p.text.strip()]
+        assert "İÇİNDEKİLER" in texts
+        assert any("YÖNETİCİ ÖZETİ" in t for t in texts)
+    finally:
+        vm.close()

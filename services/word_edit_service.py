@@ -168,18 +168,195 @@ def _extract_plain_text_lines(package: ZipFile) -> list[str]:
     return lines
 
 
+_TOC_TITLE_SET = {"içindekiler", "icindekiler", "contents", "table of contents"}
+
+
+def _is_toc_title_text(text: str) -> bool:
+    norm = " ".join(str(text or "").strip().casefold().split())
+    return norm in _TOC_TITLE_SET
+
+
+def _is_toc_style(style_id: str, style_name: str) -> bool:
+    sid = str(style_id or "").strip().casefold()
+    sname = str(style_name or "").strip().casefold()
+    if sid.startswith("toc"):
+        return True
+    return sname.startswith(("toc", "table of contents", "içindekiler", "icindekiler"))
+
+
+def _extract_heading_level(
+    style_id: str,
+    style_name: str,
+    outline_el: Optional[etree._Element],
+) -> Optional[int]:
+    if _is_toc_style(style_id, style_name):
+        return None
+    if outline_el is not None:
+        val = str(outline_el.get(_wtag("val")) or "").strip()
+        if val.isdigit():
+            lvl = int(val)
+            if 0 <= lvl <= 8:
+                return lvl + 1
+    for candidate in (style_id, style_name):
+        low = str(candidate or "").strip().casefold()
+        m = re.search(r"(?:heading|baslik|başlık)\s*(\d+)$", low)
+        if m:
+            lvl = int(m.group(1))
+            if 1 <= lvl <= 9:
+                return lvl
+    return None
+
+
+def _is_bold_paragraph(p_el: etree._Element) -> bool:
+    runs = [r for r in p_el.findall("./w:r", NS) if _element_text(r).strip()]
+    if not runs:
+        return False
+    bold_runs = 0
+    for r in runs:
+        r_pr = r.find("w:rPr", NS)
+        b_el = r_pr.find("w:b", NS) if r_pr is not None else None
+        if b_el is not None and str(b_el.get(_wtag("val")) or "1").lower() not in {"0", "false", "off"}:
+            bold_runs += 1
+    return bold_runs == len(runs)
+
+
+def _detect_numbered_heading_candidate(p_el: etree._Element, text: str) -> Optional[int]:
+    clean = " ".join(str(text or "").split())
+    if not (2 <= len(clean) <= 115) or _is_toc_title_text(clean):
+        return None
+    if clean.endswith((".", ",", ";", ":")) and not re.match(r"^\d+(?:\.\d+)+\.?$", clean):
+        return None
+    m = re.match(r"^(?:BÖLÜM\s+)?(\d+(?:\.\d+){0,3})\.?\s+(.+)$", clean, re.IGNORECASE)
+    if m:
+        num_token = m.group(1)
+        body_part = m.group(2).strip()
+        if len(body_part) >= 2 and not body_part.endswith("."):
+            if "." in num_token or _is_bold_paragraph(p_el) or clean.upper() == clean:
+                return min(4, num_token.count(".") + 1)
+    if _is_bold_paragraph(p_el) and clean.upper() == clean and len(clean) <= 60 and any(ch.isalpha() for ch in clean):
+        if clean.casefold() not in {"not", "kaynak", "tablo", "şekil", "ozet"}:
+            return 1
+    return None
+
+
+def _is_sdt_toc(sdt_el: etree._Element) -> bool:
+    sdt_pr = sdt_el.find("w:sdtPr", NS)
+    if sdt_pr is not None:
+        gallery = sdt_pr.find(".//w:docPartGallery", NS)
+        if gallery is not None:
+            g_val = str(gallery.get(_wtag("val")) or "").casefold()
+            if "table of contents" in g_val or "içindekiler" in g_val or g_val == "toc":
+                return True
+        for tag_name in ("alias", "tag"):
+            el = sdt_pr.find(f"w:{tag_name}", NS)
+            if el is not None:
+                v = str(el.get(_wtag("val")) or "").casefold()
+                if "içindekiler" in v or "icindekiler" in v or "table of contents" in v or v == "toc":
+                    return True
+    for instr in sdt_el.findall(".//w:instrText", NS):
+        if instr.text and re.search(r"\bTOC\b", instr.text, re.IGNORECASE):
+            return True
+    return False
+
+
+def _find_static_toc_range(body_children: list[etree._Element], raw_texts: list[str], styles_map: dict[str, str]) -> Optional[tuple[int, int]]:
+    toc_start = None
+    for idx, child in enumerate(body_children):
+        if etree.QName(child).localname == "p" and _is_toc_title_text(raw_texts[idx]):
+            toc_start = idx
+            break
+    if toc_start is None:
+        return None
+    end_idx = toc_start
+    for idx in range(toc_start + 1, min(len(body_children), toc_start + 85)):
+        el = body_children[idx]
+        tag = etree.QName(el).localname
+        if tag == "sectPr":
+            break
+        if tag == "tbl":
+            break
+        if tag == "sdt":
+            if _is_sdt_toc(el):
+                end_idx = idx
+                continue
+            break
+        if tag != "p":
+            break
+        p_pr = el.find("w:pPr", NS)
+        p_style_el = p_pr.find("w:pStyle", NS) if p_pr is not None else None
+        style_id = str(p_style_el.get(_wtag("val")) or "") if p_style_el is not None else ""
+        style_name = styles_map.get(style_id, style_id)
+        outline_el = p_pr.find("w:outlineLvl", NS) if p_pr is not None else None
+        has_fld = any(
+            it.text and re.search(r"\b(?:TOC|PAGEREF|HYPERLINK)\b", it.text, re.IGNORECASE)
+            for it in el.findall(".//w:instrText", NS)
+        )
+        txt = raw_texts[idx]
+        h_lvl = _extract_heading_level(style_id, style_name, outline_el)
+        if h_lvl is not None and not _is_toc_title_text(txt):
+            break
+        if _is_toc_style(style_id, style_name) or has_fld:
+            end_idx = idx
+            if el.find(".//w:br[@w:type='page']", NS) is not None:
+                break
+            continue
+        # Statik içindekiler satırı (nokta/sekme/sayfa no sonu) veya boş ara paragraf
+        if not txt or re.search(r"(?:\.{2,}|\t)\s*\d*\s*$", txt) or re.match(r"^(?:\d+(?:\.\d+)*\.?\s+).{2,90}\s+\d{1,3}$", txt):
+            end_idx = idx
+            if el.find(".//w:br[@w:type='page']", NS) is not None or el.find(".//w:lastRenderedPageBreak", NS) is not None:
+                break
+            continue
+        break
+    return (toc_start, end_idx)
+
+
+def _extract_num_pr(p_pr: Optional[etree._Element]) -> tuple[Optional[str], Optional[str]]:
+    if p_pr is None:
+        return None, None
+    num_pr = p_pr.find("w:numPr", NS)
+    if num_pr is None:
+        return None, None
+    num_id_el = num_pr.find("w:numId", NS)
+    ilvl_el = num_pr.find("w:ilvl", NS)
+    num_id = str(num_id_el.get(_wtag("val")) or "") if num_id_el is not None else None
+    ilvl = str(ilvl_el.get(_wtag("val")) or "") if ilvl_el is not None else None
+    return (num_id or None), (ilvl or None)
+
+
+def _read_update_fields_flag(package: ZipFile) -> bool:
+    if "word/settings.xml" not in package.namelist():
+        return False
+    try:
+        root = etree.fromstring(package.read("word/settings.xml"), _safe_xml_parser())
+    except Exception:
+        return False
+    uf = root.find("w:updateFields", NS)
+    if uf is None:
+        return False
+    val = str(uf.get(_wtag("val")) or "true").strip().lower()
+    return val in {"1", "true", "on", "yes"}
+
+
 def analyze_word_structure(
     source: Path,
     *,
     query: str = "",
+    offset: int = 0,
+    limit: Optional[int] = None,
+    view: str = "",
     max_elements: int = 240,
 ) -> dict[str, Any]:
-    """DOCX belgesinin OOXML gövde ağacını, tablolarını, görsellerini ve çevre bağlamını analiz eder."""
+    """DOCX belgesinin OOXML gövde ağacını, başlık anahattını, içindekileri, tablolarını ve görsellerini analiz eder."""
+    safe_offset = max(0, int(offset or 0))
+    page_limit = max(1, int(limit)) if limit is not None else max(1, int(max_elements or 240))
+    view_norm = str(view or "").strip().lower()
+
     with ZipFile(source) as package:
         names = package.namelist()
         stories = _stories(package)
         rels = _read_relationships(package)
         styles_map = _read_styles_map(package)
+        update_fields_enabled = _read_update_fields_flag(package)
         media_files = sorted(n for n in names if n.startswith("word/media/") and not n.endswith("/"))
 
         doc_root = stories.get("word/document.xml")
@@ -217,7 +394,14 @@ def analyze_word_structure(
                     after.append({"body_index": j, "text": raw_texts[j][:220]})
             return {"before": before, "after": after}
 
-        elements: list[dict[str, Any]] = []
+        static_toc_range = _find_static_toc_range(body_children, raw_texts, styles_map)
+        matched_elements: list[dict[str, Any]] = []
+        headings_outline: list[dict[str, Any]] = []
+        numbered_candidates: list[dict[str, Any]] = []
+        toc_sdt_list: list[dict[str, Any]] = []
+        toc_field_indices: list[int] = []
+        toc_styled_indices: list[int] = []
+        toc_heading_idx: Optional[int] = static_toc_range[0] if static_toc_range is not None else None
         images_with_context: list[dict[str, Any]] = []
         tables_summary: list[dict[str, Any]] = []
         sdt_summary: list[dict[str, Any]] = []
@@ -231,6 +415,7 @@ def analyze_word_structure(
             tag = etree.QName(child).localname
             if tag == "sectPr":
                 continue
+            in_static_toc = static_toc_range is not None and static_toc_range[0] <= idx <= static_toc_range[1]
             if tag == "p":
                 p_counter += 1
                 p_pr = child.find("w:pPr", NS)
@@ -238,13 +423,28 @@ def analyze_word_structure(
                 style_id = str(p_style_el.get(_wtag("val")) or "") if p_style_el is not None else ""
                 style_name = styles_map.get(style_id, style_id)
                 outline_el = p_pr.find("w:outlineLvl", NS) if p_pr is not None else None
+                num_id, ilvl = _extract_num_pr(p_pr)
                 keep_next = p_pr is not None and p_pr.find("w:keepNext", NS) is not None
                 has_lrpb = child.find(".//w:lastRenderedPageBreak", NS) is not None
                 has_page_br = has_lrpb or any(
                     br.get(_wtag("type")) == "page" for br in child.findall(".//w:br", NS)
                 ) or (p_pr is not None and p_pr.find("w:pageBreakBefore", NS) is not None)
+                has_toc_field = any(
+                    it.text and re.search(r"\bTOC\b", it.text, re.IGNORECASE)
+                    for it in child.findall(".//w:instrText", NS)
+                )
+                has_field = has_toc_field or (child.find(".//w:fldChar", NS) is not None)
                 run_count = len(child.findall("./w:r", NS))
                 text = raw_texts[idx]
+                h_level = _extract_heading_level(style_id, style_name, outline_el)
+                is_toc_s = _is_toc_style(style_id, style_name)
+
+                if has_toc_field:
+                    toc_field_indices.append(idx)
+                if is_toc_s or in_static_toc:
+                    toc_styled_indices.append(idx)
+                if toc_heading_idx is None and _is_toc_title_text(text):
+                    toc_heading_idx = idx
 
                 blips = child.findall(".//a:blip", NS)
                 img_items: list[dict[str, str]] = []
@@ -258,22 +458,60 @@ def analyze_word_structure(
                     })
                 if img_items:
                     ctx = _neighbor_context(idx)
-                    images_with_context.append({
-                        "body_index": idx,
-                        "paragraph": p_counter,
-                        "images": img_items,
-                        "caption_or_text": text[:240],
-                        "context_before": ctx["before"],
-                        "context_after": ctx["after"],
-                    })
+                    if not q_cf or q_cf in text.casefold() or any(q_cf in x["text"].casefold() for x in ctx["before"] + ctx["after"]):
+                        images_with_context.append({
+                            "body_index": idx,
+                            "paragraph": p_counter,
+                            "images": img_items,
+                            "caption_or_text": text[:240],
+                            "context_before": ctx["before"],
+                            "context_after": ctx["after"],
+                        })
 
-                if style_id.lower().startswith(("heading", "baslik", "başlık")) or outline_el is not None:
+                if h_level is not None and not in_static_toc:
                     headings_count += 1
+                    if len(headings_outline) < 250 and (text or num_id):
+                        h_entry: dict[str, Any] = {
+                            "body_index": idx,
+                            "level": h_level,
+                            "kind": "heading",
+                            "style": style_id or style_name,
+                            "text": text[:160],
+                        }
+                        if num_id:
+                            h_entry["num_id"] = num_id
+                            if ilvl is not None:
+                                h_entry["ilvl"] = ilvl
+                        headings_outline.append(h_entry)
+                elif not in_static_toc and not is_toc_s and not img_items:
+                    cand_lvl = _detect_numbered_heading_candidate(child, text)
+                    if cand_lvl is not None and len(numbered_candidates) < 200:
+                        cand_entry: dict[str, Any] = {
+                            "body_index": idx,
+                            "level": cand_lvl,
+                            "kind": "numbered_candidate",
+                            "style": style_id or "Normal",
+                            "text": text[:160],
+                        }
+                        if num_id:
+                            cand_entry["num_id"] = num_id
+                            if ilvl is not None:
+                                cand_entry["ilvl"] = ilvl
+                        numbered_candidates.append(cand_entry)
 
                 include_item = True
                 if q_cf:
-                    include_item = q_cf in text.casefold() or bool(img_items)
-                if include_item and len(elements) < max_elements:
+                    include_item = q_cf in text.casefold() or bool(img_items) or (h_level is not None and q_cf in text.casefold())
+                if view_norm == "toc":
+                    include_item = include_item and (in_static_toc or has_toc_field or is_toc_s or idx == toc_heading_idx)
+                elif view_norm == "headings":
+                    include_item = False
+                elif view_norm == "tables":
+                    include_item = False
+                elif view_norm == "images":
+                    include_item = bool(img_items)
+
+                if include_item:
                     item: dict[str, Any] = {
                         "body_index": idx,
                         "paragraph": p_counter,
@@ -285,27 +523,35 @@ def analyze_word_structure(
                         item["style"] = style_id
                     if style_name and style_name != style_id:
                         item["style_name"] = style_name
+                    if h_level is not None:
+                        item["heading_level"] = h_level
                     if outline_el is not None:
                         item["outline_level"] = outline_el.get(_wtag("val"))
+                    if num_id is not None:
+                        item["num_id"] = num_id
+                        if ilvl is not None:
+                            item["ilvl"] = ilvl
                     if keep_next:
                         item["keep_next"] = True
                     if has_page_br:
                         item["has_page_break"] = True
+                    if has_field:
+                        item["has_field"] = True
                     if img_items:
                         item["images"] = img_items
-                    elements.append(item)
+                    matched_elements.append(item)
 
             elif tag == "tbl":
                 rows_el = child.findall("./w:tr", NS)
                 sample_rows: list[list[str]] = []
                 rows_preview: list[dict[str, Any]] = []
                 max_c = 0
-                for r_i, tr in enumerate(rows_el[:16]):
-                    cells = [_element_text(tc).strip()[:160] for tc in tr.findall("./w:tc", NS)]
+                for r_i, tr in enumerate(rows_el[:12]):
+                    cells = [_element_text(tc).strip()[:120] for tc in tr.findall("./w:tc", NS)]
                     max_c = max(max_c, len(cells))
-                    if r_i < 6:
-                        sample_rows.append(cells[:8])
-                    rows_preview.append({"row": r_i, "cells": cells[:8]})
+                    if r_i < 4:
+                        sample_rows.append(cells[:6])
+                    rows_preview.append({"row": r_i, "cells": cells[:6]})
                     for c_i, tc in enumerate(tr.findall("./w:tc", NS)):
                         for nested_sdt in tc.iter(_wtag("sdt")):
                             sdt_pr = nested_sdt.find("w:sdtPr", NS)
@@ -320,7 +566,7 @@ def analyze_word_structure(
                                 "col": c_i,
                                 "alias": str(alias_el.get(_wtag("val")) or "") if alias_el is not None else "",
                                 "tag": str(tag_el.get(_wtag("val")) or "") if tag_el is not None else "",
-                                "text": _element_text(nested_sdt).strip()[:280],
+                                "text": _element_text(nested_sdt).strip()[:200],
                             })
                 if not max_c and rows_el:
                     max_c = len(rows_el[0].findall("./w:tc", NS))
@@ -335,9 +581,11 @@ def analyze_word_structure(
                     "context_before": ctx["before"],
                     "context_after": ctx["after"],
                 }
-                tables_summary.append(tbl_info)
-                if (not q_cf or q_cf in raw_texts[idx].casefold()) and len(elements) < max_elements:
-                    elements.append({
+                if not q_cf or q_cf in raw_texts[idx].casefold():
+                    tables_summary.append(tbl_info)
+                include_tbl = (not q_cf or q_cf in raw_texts[idx].casefold()) and view_norm not in {"headings", "toc", "images"}
+                if include_tbl:
+                    matched_elements.append({
                         "body_index": idx,
                         "table_index": tbl_counter,
                         "type": "tbl",
@@ -357,47 +605,107 @@ def analyze_word_structure(
                     ln
                     for ln in (_element_text(p).strip() for p in child.iter(_wtag("p")))
                     if ln
-                ][:10]
+                ][:12]
                 s_idx = sdt_index_by_el.get(child)
-                sdt_summary.append({
+                is_toc = _is_sdt_toc(child)
+                sdt_entry = {
                     "sdt_index": s_idx,
                     "body_index": idx,
                     "in_table": False,
+                    "is_toc": is_toc,
                     "alias": alias_val,
                     "tag": tag_val,
-                    "text": sdt_txt[:320],
+                    "text": sdt_txt[:260],
                     "items": sdt_items,
-                })
-                if (not q_cf or q_cf in sdt_txt.casefold() or q_cf in alias_val.casefold() or q_cf in tag_val.casefold()) and len(elements) < max_elements:
-                    elements.append({
+                }
+                sdt_summary.append(sdt_entry)
+                if is_toc:
+                    toc_sdt_list.append({
+                        "sdt_index": s_idx,
+                        "body_index": idx,
+                        "alias": alias_val,
+                        "tag": tag_val,
+                        "has_toc_field": any(
+                            it.text and re.search(r"\bTOC\b", it.text, re.IGNORECASE)
+                            for it in child.findall(".//w:instrText", NS)
+                        ),
+                        "entries_count": len(sdt_items),
+                        "sample_entries": sdt_items[:12],
+                    })
+                include_sdt = (not q_cf or q_cf in sdt_txt.casefold() or q_cf in alias_val.casefold() or q_cf in tag_val.casefold())
+                if view_norm == "toc":
+                    include_sdt = include_sdt and (is_toc or in_static_toc)
+                elif view_norm in {"headings", "tables", "images"}:
+                    include_sdt = False
+                if include_sdt:
+                    matched_elements.append({
                         "body_index": idx,
                         "sdt_index": s_idx,
                         "type": "sdt",
+                        "is_toc": is_toc,
                         "alias": alias_val,
                         "tag": tag_val,
-                        "text": sdt_txt[:400],
+                        "text": sdt_txt[:360],
                         "items": sdt_items,
                     })
             else:
-                if not q_cf and len(elements) < max_elements:
-                    elements.append({"body_index": idx, "type": tag, "text": raw_texts[idx][:200]})
+                if not q_cf and view_norm in {"", "all", "elements"}:
+                    matched_elements.append({"body_index": idx, "type": tag, "text": raw_texts[idx][:200]})
+
+        if len(headings_outline) < 3 and numbered_candidates:
+            merged = headings_outline + numbered_candidates
+            seen_bidx = set()
+            deduped: list[dict[str, Any]] = []
+            for entry in sorted(merged, key=lambda x: x["body_index"]):
+                if entry["body_index"] not in seen_bidx:
+                    seen_bidx.add(entry["body_index"])
+                    deduped.append(entry)
+            headings_outline = deduped[:250]
 
         header_footer_parts = sorted(p for p in stories if p != "word/document.xml")
-        return {
+        total_elements = len(matched_elements)
+        elements = [] if view_norm == "headings" else matched_elements[safe_offset : safe_offset + page_limit]
+        has_more = False if view_norm == "headings" else (safe_offset + len(elements)) < total_elements
+        next_offset = (safe_offset + len(elements)) if has_more else None
+
+        toc_summary: dict[str, Any] = {
+            "has_toc_sdt": bool(toc_sdt_list),
+            "toc_sdt": toc_sdt_list,
+            "toc_heading_body_index": toc_heading_idx,
+            "toc_field_body_indices": toc_field_indices[:20],
+            "toc_styled_body_indices": toc_styled_indices[:60],
+            "static_toc_range": list(static_toc_range) if static_toc_range is not None else None,
+            "update_fields_enabled": update_fields_enabled,
+        }
+
+        include_heavy = safe_offset == 0 and view_norm not in {"headings", "elements"}
+        result: dict[str, Any] = {
             "total_body_children": len(body_children),
             "paragraphs_count": p_counter,
             "tables_count": tbl_counter,
             "sdt_count": len(all_sdts),
             "headings_count": headings_count,
             "media_count": len(media_files),
-            "media_files": media_files[:60],
             "header_footer_parts": header_footer_parts,
-            "images_with_context": images_with_context[:40],
-            "tables_summary": tables_summary[:30],
-            "sdt_summary": sdt_summary[:40],
+            "toc_summary": toc_summary,
+            "headings_outline": headings_outline if (safe_offset == 0 or view_norm in {"headings", "toc"}) else [],
+            "total_elements": total_elements,
+            "offset": 0 if view_norm == "headings" else safe_offset,
+            "limit": 0 if view_norm == "headings" else page_limit,
+            "has_more": has_more,
+            "next_offset": next_offset,
+            "truncated": has_more,
             "elements": elements,
-            "truncated": len(elements) >= max_elements and len(body_children) > max_elements,
         }
+        if include_heavy:
+            if view_norm in {"", "all", "images"}:
+                result["media_files"] = media_files[:40]
+                result["images_with_context"] = images_with_context[:30]
+            if view_norm in {"", "all", "tables"}:
+                result["tables_summary"] = tables_summary[:25]
+            if view_norm in {"", "all", "toc"}:
+                result["sdt_summary"] = sdt_summary[:30]
+        return result
 
 
 def inspect_word_document(source: Path, query: str = "") -> list[dict]:
@@ -611,6 +919,151 @@ def _resolve_body_element(body_refs: list[etree._Element], body_index: Any) -> e
     return body_refs[idx]
 
 
+def _collect_toc_entries_from_body(
+    body: etree._Element,
+    styles_map: dict[str, str],
+    *,
+    max_level: int = 3,
+) -> list[dict[str, Any]]:
+    body_children = list(body)
+    raw_texts = [_element_text(el).strip() if etree.QName(el).localname == "p" else "" for el in body_children]
+    static_toc_range = _find_static_toc_range(body_children, raw_texts, styles_map)
+    styled_entries: list[dict[str, Any]] = []
+    candidate_entries: list[dict[str, Any]] = []
+
+    for idx, child in enumerate(body_children):
+        if etree.QName(child).localname != "p":
+            continue
+        if static_toc_range is not None and static_toc_range[0] <= idx <= static_toc_range[1]:
+            continue
+        text = raw_texts[idx]
+        if not text or _is_toc_title_text(text):
+            continue
+        p_pr = child.find("w:pPr", NS)
+        p_style_el = p_pr.find("w:pStyle", NS) if p_pr is not None else None
+        style_id = str(p_style_el.get(_wtag("val")) or "") if p_style_el is not None else ""
+        style_name = styles_map.get(style_id, style_id)
+        if _is_toc_style(style_id, style_name):
+            continue
+        outline_el = p_pr.find("w:outlineLvl", NS) if p_pr is not None else None
+        lvl = _extract_heading_level(style_id, style_name, outline_el)
+        if lvl is not None and lvl <= max_level:
+            styled_entries.append({"text": text[:200], "level": lvl, "body_index": idx})
+        elif child.find(".//a:blip", NS) is None:
+            cand = _detect_numbered_heading_candidate(child, text)
+            if cand is not None and cand <= max_level:
+                candidate_entries.append({"text": text[:200], "level": cand, "body_index": idx})
+
+    return styled_entries if len(styled_entries) >= 2 else (styled_entries or candidate_entries)
+
+
+def _build_toc_entry_paragraphs(
+    entries: list[dict[str, Any]],
+    *,
+    include_toc_field: bool = True,
+    max_level: int = 3,
+    font_name: str = "Times New Roman",
+) -> list[etree._Element]:
+    paragraphs: list[etree._Element] = []
+    if not entries:
+        p = etree.Element(_wtag("p"))
+        if include_toc_field:
+            r_b = etree.SubElement(p, _wtag("r"))
+            fc_b = etree.SubElement(r_b, _wtag("fldChar"))
+            fc_b.set(_wtag("fldCharType"), "begin")
+            r_i = etree.SubElement(p, _wtag("r"))
+            it = etree.SubElement(r_i, _wtag("instrText"))
+            it.set(XML_SPACE, "preserve")
+            it.text = f' TOC \\o "1-{max_level}" \\h \\z \\u '
+            r_s = etree.SubElement(p, _wtag("r"))
+            fc_s = etree.SubElement(r_s, _wtag("fldChar"))
+            fc_s.set(_wtag("fldCharType"), "separate")
+        r_t = etree.SubElement(p, _wtag("r"))
+        t = etree.SubElement(r_t, _wtag("t"))
+        t.text = "İçindekiler (Word'de Alanları Güncelle ile sayfa numaraları yenilenebilir)"
+        if include_toc_field:
+            r_e = etree.SubElement(p, _wtag("r"))
+            fc_e = etree.SubElement(r_e, _wtag("fldChar"))
+            fc_e.set(_wtag("fldCharType"), "end")
+        paragraphs.append(p)
+        return paragraphs
+
+    for i, raw_entry in enumerate(entries):
+        if isinstance(raw_entry, str):
+            title_txt = raw_entry.strip()
+            lvl = 1
+            page_txt = ""
+        else:
+            title_txt = str(raw_entry.get("text") or raw_entry.get("title") or "").strip()
+            lvl = max(1, min(6, int(raw_entry.get("level") or 1)))
+            page_val = raw_entry.get("page")
+            page_txt = str(page_val).strip() if page_val is not None and str(page_val).strip() else ""
+        if not title_txt:
+            continue
+
+        p = etree.Element(_wtag("p"))
+        p_pr = etree.SubElement(p, _wtag("pPr"))
+        ind_twips = (lvl - 1) * 260
+        if ind_twips > 0:
+            ind = etree.SubElement(p_pr, _wtag("ind"))
+            ind.set(_wtag("left"), str(ind_twips))
+        if page_txt:
+            tabs = etree.SubElement(p_pr, _wtag("tabs"))
+            tab = etree.SubElement(tabs, _wtag("tab"))
+            tab.set(_wtag("val"), "right")
+            tab.set(_wtag("leader"), "dot")
+            tab.set(_wtag("pos"), "9000")
+        spacing = etree.SubElement(p_pr, _wtag("spacing"))
+        spacing.set(_wtag("before"), "40" if lvl == 1 else "0")
+        spacing.set(_wtag("after"), "60")
+
+        if include_toc_field and not paragraphs:
+            r_b = etree.SubElement(p, _wtag("r"))
+            fc_b = etree.SubElement(r_b, _wtag("fldChar"))
+            fc_b.set(_wtag("fldCharType"), "begin")
+            r_i = etree.SubElement(p, _wtag("r"))
+            it = etree.SubElement(r_i, _wtag("instrText"))
+            it.set(XML_SPACE, "preserve")
+            it.text = f' TOC \\o "1-{max_level}" \\h \\z \\u '
+            r_s = etree.SubElement(p, _wtag("r"))
+            fc_s = etree.SubElement(r_s, _wtag("fldChar"))
+            fc_s.set(_wtag("fldCharType"), "separate")
+
+        r = etree.SubElement(p, _wtag("r"))
+        r_pr = etree.SubElement(r, _wtag("rPr"))
+        rf = etree.SubElement(r_pr, _wtag("rFonts"))
+        rf.set(_wtag("ascii"), font_name)
+        rf.set(_wtag("hAnsi"), font_name)
+        rf.set(_wtag("cs"), font_name)
+        if lvl == 1:
+            etree.SubElement(r_pr, _wtag("b"))
+        sz_val = "22" if lvl == 1 else "20"
+        sz = etree.SubElement(r_pr, _wtag("sz"))
+        sz.set(_wtag("val"), sz_val)
+        sz_cs = etree.SubElement(r_pr, _wtag("szCs"))
+        sz_cs.set(_wtag("val"), sz_val)
+        t = etree.SubElement(r, _wtag("t"))
+        t.text = title_txt
+        _set_preserve_space_if_needed(t)
+
+        if page_txt:
+            r_tab = etree.SubElement(p, _wtag("r"))
+            etree.SubElement(r_tab, _wtag("tab"))
+            r_pg = etree.SubElement(p, _wtag("r"))
+            r_pg_pr = deepcopy(r_pr)
+            r_pg.append(r_pg_pr)
+            t_pg = etree.SubElement(r_pg, _wtag("t"))
+            t_pg.text = page_txt
+
+        paragraphs.append(p)
+
+    if include_toc_field and paragraphs:
+        r_e = etree.SubElement(paragraphs[-1], _wtag("r"))
+        fc_e = etree.SubElement(r_e, _wtag("fldChar"))
+        fc_e.set(_wtag("fldCharType"), "end")
+    return paragraphs
+
+
 def edit_word_document_detailed(
     source: Path,
     output: Path,
@@ -624,10 +1077,12 @@ def edit_word_document_detailed(
 
     changed = 0
     changed_parts: set[str] = set()
+    extra_xml_parts: dict[str, etree._Element] = {}
     applied_ops: list[dict[str, Any]] = []
 
     with ZipFile(source) as original:
         stories = _stories(original)
+        styles_map = _read_styles_map(original)
         doc_root = stories.get("word/document.xml")
         if doc_root is None:
             raise ValueError("Word dosyasında 'word/document.xml' bulunamadı.")
@@ -1072,6 +1527,165 @@ def edit_word_document_detailed(
                 changed += removed_cnt
                 applied_ops.append({"action": "delete_section", "removed_elements": removed_cnt})
 
+            elif action in {"rebuild_toc", "update_toc"}:
+                max_level = max(1, min(6, int(raw_op.get("max_level") or 3)))
+                toc_title = str(raw_op.get("title") or "İÇİNDEKİLER").strip() or "İÇİNDEKİLER"
+                include_toc_field = raw_op.get("include_toc_field") is not False
+                page_break_after = raw_op.get("page_break_after") is True
+                font_name = str(raw_op.get("font_name") or "Times New Roman").strip() or "Times New Roman"
+
+                explicit_entries = raw_op.get("entries")
+                if isinstance(explicit_entries, list) and explicit_entries:
+                    toc_entries = explicit_entries
+                else:
+                    toc_entries = _collect_toc_entries_from_body(body, styles_map, max_level=max_level)
+                if not toc_entries and not include_toc_field:
+                    raise ValueError("İçindekiler tablosu için belgede başlık stili veya açık başlık listesi ('entries') bulunamadı.")
+
+                built_paras = _build_toc_entry_paragraphs(
+                    toc_entries,
+                    include_toc_field=include_toc_field,
+                    max_level=max_level,
+                    font_name=font_name,
+                )
+                if page_break_after:
+                    br_p = etree.Element(_wtag("p"))
+                    br_r = etree.SubElement(br_p, _wtag("r"))
+                    br_el = etree.SubElement(br_r, _wtag("br"))
+                    br_el.set(_wtag("type"), "page")
+                    built_paras.append(br_p)
+
+                target_sdt = None
+                if raw_op.get("sdt_index") is not None:
+                    s_idx = int(raw_op["sdt_index"])
+                    if not (0 <= s_idx < len(sdt_refs)):
+                        raise ValueError(f"Geçersiz SDT indeksi: {s_idx}")
+                    target_sdt = sdt_refs[s_idx]
+                elif raw_op.get("body_index") is not None:
+                    cand_el = _resolve_body_element(body_refs, raw_op["body_index"])
+                    if cand_el.tag == _wtag("sdt"):
+                        target_sdt = cand_el
+                else:
+                    target_sdt = next((s for s in sdt_refs if _is_sdt_toc(s) and s.getparent() is not None), None)
+
+                toc_mode = ""
+                if target_sdt is not None:
+                    sdt_content = target_sdt.find("w:sdtContent", NS)
+                    if sdt_content is None:
+                        sdt_content = etree.SubElement(target_sdt, _wtag("sdtContent"))
+                    existing_title_p = next(
+                        (
+                            p
+                            for p in list(sdt_content)
+                            if etree.QName(p).localname == "p" and _is_toc_title_text(_element_text(p))
+                        ),
+                        None,
+                    )
+                    preserved_title_p = deepcopy(existing_title_p) if existing_title_p is not None else None
+                    for child_el in list(sdt_content):
+                        sdt_content.remove(child_el)
+                    if preserved_title_p is not None:
+                        sdt_content.append(preserved_title_p)
+                    else:
+                        sdt_content.append(
+                            _build_styled_paragraph(
+                                toc_title,
+                                keep_next=True,
+                                space_before_pt=6,
+                                space_after_pt=6,
+                                font_name=font_name,
+                                font_size_pt=13,
+                                bold=True,
+                            )
+                        )
+                    for p_el in built_paras:
+                        sdt_content.append(p_el)
+                    toc_mode = "sdt"
+                else:
+                    curr_children = list(body)
+                    curr_texts = [_element_text(el).strip() if etree.QName(el).localname == "p" else "" for el in curr_children]
+                    static_range = _find_static_toc_range(curr_children, curr_texts, styles_map)
+                    if static_range is not None:
+                        start_i, end_i = static_range
+                        title_el = curr_children[start_i]
+                        for old_el in curr_children[start_i + 1 : end_i + 1]:
+                            if old_el.getparent() is body:
+                                body.remove(old_el)
+                        anchor = title_el
+                        for p_el in built_paras:
+                            anchor.addnext(p_el)
+                            anchor = p_el
+                        toc_mode = "static_replaced"
+                    else:
+                        # Yeni İçindekiler bölümü ekle
+                        insert_anchor = None
+                        if raw_op.get("insert_before_body_index") is not None:
+                            insert_anchor = _resolve_body_element(body_refs, raw_op["insert_before_body_index"])
+                            anchor_pos = "before"
+                        elif raw_op.get("insert_after_body_index") is not None:
+                            insert_anchor = _resolve_body_element(body_refs, raw_op["insert_after_body_index"])
+                            anchor_pos = "after"
+                        else:
+                            # İlk başlık veya numbered candidate öncesine yerleştir
+                            anchor_pos = "before"
+                            for el in list(body):
+                                if el.tag == _wtag("p"):
+                                    p_pr = el.find("w:pPr", NS)
+                                    ps_el = p_pr.find("w:pStyle", NS) if p_pr is not None else None
+                                    s_id = str(ps_el.get(_wtag("val")) or "") if ps_el is not None else ""
+                                    ol_el = p_pr.find("w:outlineLvl", NS) if p_pr is not None else None
+                                    if _extract_heading_level(s_id, styles_map.get(s_id, s_id), ol_el) is not None or _detect_numbered_heading_candidate(el, _element_text(el)):
+                                        insert_anchor = el
+                                        break
+                        title_p = _build_styled_paragraph(
+                            toc_title,
+                            keep_next=True,
+                            space_before_pt=6,
+                            space_after_pt=6,
+                            font_name=font_name,
+                            font_size_pt=13,
+                            bold=True,
+                        )
+                        all_new_nodes = [title_p, *built_paras]
+                        if insert_anchor is not None and insert_anchor.getparent() is body:
+                            if anchor_pos == "before":
+                                for p_el in all_new_nodes:
+                                    insert_anchor.addprevious(p_el)
+                            else:
+                                cur = insert_anchor
+                                for p_el in all_new_nodes:
+                                    cur.addnext(p_el)
+                                    cur = p_el
+                        else:
+                            # sectPr öncesine veya gövde başına ekle
+                            sect = body.find(_wtag("sectPr"))
+                            if sect is not None and len(list(body)) <= 1:
+                                for p_el in all_new_nodes:
+                                    sect.addprevious(p_el)
+                            else:
+                                insert_at = 0
+                                for offset_i, p_el in enumerate(all_new_nodes):
+                                    body.insert(insert_at + offset_i, p_el)
+                        toc_mode = "inserted"
+
+                # Word açıldığında TOC sayfa numaralarını güncellemeye hazırla
+                if include_toc_field and "word/settings.xml" in original.namelist():
+                    settings_root = extra_xml_parts.get("word/settings.xml")
+                    if settings_root is None:
+                        settings_root = etree.fromstring(original.read("word/settings.xml"), _safe_xml_parser())
+                        extra_xml_parts["word/settings.xml"] = settings_root
+                    uf_el = _ensure_child(settings_root, "updateFields")
+                    uf_el.set(_wtag("val"), "true")
+
+                changed_parts.add("word/document.xml")
+                changed += len(built_paras)
+                applied_ops.append({
+                    "action": "rebuild_toc",
+                    "mode": toc_mode,
+                    "entries_count": len(toc_entries),
+                    "max_level": max_level,
+                })
+
             else:
                 raise ValueError(f"Desteklenmeyen Word düzenleme işlemi: {action}")
 
@@ -1083,7 +1697,10 @@ def edit_word_document_detailed(
                 standalone=True if part == "word/document.xml" else None,
             )
             for part in changed_parts
+            if part in stories
         }
+        for part, root_el in extra_xml_parts.items():
+            updated[part] = etree.tostring(root_el, encoding="UTF-8", xml_declaration=True)
         output.parent.mkdir(parents=True, exist_ok=True)
         with ZipFile(output, "w", ZIP_DEFLATED) as edited:
             for item in original.infolist():
@@ -1097,7 +1714,7 @@ def edit_word_document_detailed(
                 raise ValueError("Word kopyasında beklenmeyen paket değişikliği saptandı.")
             # XML sözdizimi ve medya bütünlüğü doğrulaması
             parser = _safe_xml_parser()
-            for part in changed_parts:
+            for part in updated:
                 etree.fromstring(edited.read(part), parser)
             after_media = _media_hashes(edited)
             if after_media != before_media:

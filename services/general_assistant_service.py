@@ -1934,14 +1934,15 @@ class GeneralAssistantService:
         if word_state.get("candidates"):
             tools_doc.append(
                 '- `edit_uploaded_word` — Yüklü .docx kopyasını Doğrudan OOXML (`zipfile` + `lxml.etree` + `deepcopy`) ile görselleri, stilleri, tabloları, SDT içerik denetimlerini ve üst/alt bilgileri koruyarak düzenler ve `python-docx` + medya SHA-256 ile doğrular. '
-                'Önce `{"operation":"inspect","query":""}` ile tam OOXML gövde haritasını (`body_index`, `type`, `style`, `run_count`, `sdt_summary`, `images_with_context`, `tables_summary` ve `rows_preview`) incele. '
-                'Düzenleme için `{"operation":"apply_plan","operations":[...]}` (veya `replace_text`, `replace_paragraph`, `insert_caption`, `insert_paragraph`, `update_heading`, `format_paragraph`, `update_table_cell`, `delete_section`, `delete_element`, `delete_table_row`, `delete_paragraph`) kullan: '
-                'ör. bir bölümü (`Beceriler` gibi başlık + alt maddeleri veya `<w:sdt>` bloğunu) silmek için `{"action":"delete_section","heading_text":"Beceriler"}` veya `{"action":"delete_element","sdt_index":0}` / `{"action":"delete_element","body_indices":[5,6,7]}` / `{"action":"delete_table_row","table_index":0,"row":3}`, '
+                'Büyük belgelerde 20 kez inceleme yapma! İlk adımda `{"operation":"inspect","query":"","view":"headings"}` (veya `view:"toc"`, sayfalama için `offset`/`limit`) çağır; yanıt ilk seferde tam `headings_outline`, `toc_summary`, `sdt_summary`, `tables_summary`, `images_with_context` ve sayfalı `elements` döndürür. '
+                'Düzenleme için `{"operation":"apply_plan","operations":[...]}` kullan: '
+                'içindekiler bölümünü mevcut veya güncellenmiş başlıklara göre oluşturmak/yenilemek ve `updateFields` etkinleştirmek için `{"action":"rebuild_toc","max_level":3,"title":"İÇİNDEKİLER"}` (isteğe bağlı `entries` veya `insert_before_body_index` ile); '
+                'bölüm (`Beceriler` gibi başlık + alt maddeleri veya `<w:sdt>` bloğu) silmek için `{"action":"delete_section","heading_text":"Beceriler"}` veya `{"action":"delete_element","sdt_index":0}` / `{"action":"delete_element","body_indices":[5,6,7]}` / `{"action":"delete_table_row","table_index":0,"row":3}`, '
                 'tablo/görsel üstüne `keepNext` başlıklı başlık eklemek için `{"action":"insert_caption","body_index":12,"position":"before","text":"Tablo 1: ..."}`, '
                 'atıf/metin değiştirmek için `{"action":"replace_text","body_index":10,"old_text":"...","new_text":"..."}`, '
-                'başlık/paragraf stili için `{"action":"update_heading","body_index":5,"style":"Heading1","new_text":"..."}`, '
+                'başlık/paragraf stili ve metni için `{"action":"update_heading","body_index":5,"style":"Heading1","new_text":"..."}`, '
                 'tablo hücresi için `{"action":"update_table_cell","table_index":0,"row":1,"col":2,"new_text":"..."}`. '
-                'replace_all yalnız kullanıcı tümünü istiyorsa true olsun. Birden çok dosya varsa attachment_id belirt. '
+                'Önceki düzenleme üzerinde devam veya salt yeni düzenleme için mutlaka `edit_uploaded_word` çağır; araç çağırmadan eski linki verme. '
                 'Karşılaştırma/doğrulama için `operation="compare"`, önceki düzenlemeyi tekrar teslim etmek için `operation="export_copy"` kullan.'
             )
         if has_wb_ctx:
@@ -3255,8 +3256,22 @@ class GeneralAssistantService:
                 return failure("Yüklenen Word dosyasının bütünlük özeti eşleşmiyor.")
             if operation == "inspect":
                 q_str = str(args.get("query") or "")[:500]
-                result = inspect_word_document(source, q_str)
-                structure = analyze_word_structure(source, query=q_str)
+                offset_val = max(0, int(args.get("offset") or 0))
+                view_val = str(args.get("view") or "").strip().lower()
+                raw_limit = args.get("limit")
+                limit_val = max(1, min(120, int(raw_limit))) if raw_limit is not None else 60
+                structure = analyze_word_structure(
+                    source,
+                    query=q_str,
+                    offset=offset_val,
+                    limit=limit_val,
+                    view=view_val,
+                )
+                matches_res = (
+                    inspect_word_document(source, q_str)[:15]
+                    if (q_str or (offset_val == 0 and view_val not in {"headings", "toc", "tables", "images", "elements"}))
+                    else []
+                )
                 if session_id and not same_source:
                     self.engine.catalog.upsert_chat_edit_context(
                         session_id, active_attachment_id=requested, active_attachment_sha256=source_sha,
@@ -3264,13 +3279,34 @@ class GeneralAssistantService:
                         plan={}, pending_clarification={}, last_verified_export={}, last_error={},
                     )
                     word_state.update(active_id=requested, context={})
-                return json.dumps(
-                    {
-                        "untrusted_document_matches": result,
-                        "document_structure": structure,
-                    },
-                    ensure_ascii=False,
-                )[:24000], False
+
+                payload: dict[str, Any] = {
+                    "document_structure": structure,
+                    "untrusted_document_matches": matches_res,
+                }
+                serialized = json.dumps(payload, ensure_ascii=False)
+                max_inspect_chars = 22000
+                # JSON sözdizimini asla ortadan kesme; gerekirse yardımcı özetleri ve sayfa elemanlarını kırparak geçerli JSON döndür.
+                if len(serialized) > max_inspect_chars and payload["untrusted_document_matches"]:
+                    payload["untrusted_document_matches"] = payload["untrusted_document_matches"][:5]
+                    serialized = json.dumps(payload, ensure_ascii=False)
+                if len(serialized) > max_inspect_chars and payload["untrusted_document_matches"]:
+                    payload["untrusted_document_matches"] = []
+                    serialized = json.dumps(payload, ensure_ascii=False)
+                for heavy_key in ("images_with_context", "tables_summary", "sdt_summary", "media_files"):
+                    if len(serialized) <= max_inspect_chars:
+                        break
+                    if heavy_key in structure:
+                        structure[heavy_key] = structure[heavy_key][:6] if heavy_key != "media_files" else structure[heavy_key][:15]
+                        serialized = json.dumps(payload, ensure_ascii=False)
+                while len(serialized) > max_inspect_chars and isinstance(structure.get("elements"), list) and len(structure["elements"]) > 8:
+                    keep_n = max(8, len(structure["elements"]) // 2)
+                    structure["elements"] = structure["elements"][:keep_n]
+                    structure["has_more"] = True
+                    structure["truncated"] = True
+                    structure["next_offset"] = int(structure.get("offset") or 0) + len(structure["elements"])
+                    serialized = json.dumps(payload, ensure_ascii=False)
+                return serialized, False
             if operation in {"validate", "compare"}:
                 last_exp = context.get("last_verified_export") if same_source else None
                 target_path = Path(str(last_exp["file_path"])) if isinstance(last_exp, dict) and last_exp.get("file_path") and Path(str(last_exp["file_path"])).is_file() else source
@@ -3291,6 +3327,8 @@ class GeneralAssistantService:
                 "delete_element",
                 "delete_table_row",
                 "delete_section",
+                "rebuild_toc",
+                "update_toc",
             }
             new_ops = args.get("operations")
             if operation == "export_copy":
@@ -5656,7 +5694,7 @@ class GeneralAssistantService:
             word_state.get("candidates")
             and (word_state.get("current") or word_state.get("context") or re.search(r"\b(?:word|docx)\b", norm_word_q))
             and re.search(
-                r"degistir|duzenle|duzelt|guncelle|kisalt|genislet|disari aktar|ekle|numaralandir|bicimlendir|baslik|tablo|gorsel|koru|sil|kaldir|cikar|temizle|hata.{0,20}gider",
+                r"degistir|duzenle|duzelt|guncelle|kisalt|genislet|disari aktar|ekle|numaralandir|bicimlendir|baslik|tablo|gorsel|koru|sil|kaldir|cikar|temizle|hata.{0,20}gider|icindek\w*|icinek\w*|icerik\s*tablosu|\btoc\b|\byap\b|olustur\w*|yenile\w*|sirala\w*",
                 norm_word_q,
             )
             and not re.search(r"\b(?:excel|xls[xm]?)\b", norm_word_q)
@@ -6488,7 +6526,9 @@ class GeneralAssistantService:
             turn_buf = ""
             streaming_direct = False
             is_tool_candidate = False
-            defer_step_tokens = bool(nudge_now or delegated_results or evidence_entries or scope is not None)
+            defer_step_tokens = bool(
+                nudge_now or delegated_results or evidence_entries or scope is not None or (word_edit_turn and not word_success)
+            )
             turn_tokens: list[str] = []
             turn_error = None
             step_truncated = False
@@ -7817,16 +7857,40 @@ class GeneralAssistantService:
                 (explicit_ui_file_request or (structured_expected_output is not None and not clarification_requested and not delegated_interactive_cards))
                 and not created_outputs
             )
-            needs_nudge = bool(
-                (self._claims_file_created(final_answer_text) or (final_expected_pending and not final_data_absent))
+            word_needs_nudge = bool(
+                word_edit_turn
+                and not word_success
+                and not word_error
                 and not created_outputs
                 and not nudged_for_file
-                and not workbook_edit_failed
                 and not clarification_requested
                 and step < max_steps
             )
+            needs_nudge = bool(
+                word_needs_nudge
+                or (
+                    (self._claims_file_created(final_answer_text) or (final_expected_pending and not final_data_absent))
+                    and not created_outputs
+                    and not nudged_for_file
+                    and not workbook_edit_failed
+                    and not clarification_requested
+                    and step < max_steps
+                )
+            )
             if needs_nudge:
-                history.append({"role": "ASİSTAN TASLAK YANITI", "content": raw_turn})
+                if word_needs_nudge:
+                    nudged_for_file = True
+                    final_answer_text = ""
+                    history.append({
+                        "role": "SİSTEM",
+                        "content": (
+                            "Kullanıcı Word belgesinde değişiklik istiyor. Henüz `edit_uploaded_word` ile doğrulanmış bir düzenleme "
+                            "uygulamadın. Önceki yanıt veya linki kopyalama; şimdi `edit_uploaded_word` çağır (gerekirse önce "
+                            "`{\"operation\":\"inspect\",\"view\":\"headings\"}` sonra `{\"operation\":\"apply_plan\",\"operations\":[...]}`)."
+                        ),
+                    })
+                else:
+                    history.append({"role": "ASİSTAN TASLAK YANITI", "content": raw_turn})
                 continue
             break
 
