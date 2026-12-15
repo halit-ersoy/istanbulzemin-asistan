@@ -6982,6 +6982,7 @@ function stopMailAutoRefresh() {
 }
 
 function resetMailAssistantState() {
+ resetMailSenderExclusions();
  stopActiveGoogleOAuthFlow();
  stopMailAutoRefresh();
  mailState.activeTab = 'drafts';
@@ -7039,6 +7040,7 @@ const mailTriageLabels = {
  historical: 'Geçmiş Bellek',
  sent_archive: 'Gönderilen Arşiv',
  skipped_noreply: 'Otomatik / Yanıtsız',
+ skipped_sender_excluded: 'Taslak engeli',
  skipped_no_reply_needed: 'Yanıt Gerekmiyor',
  skipped_colleague_addressed: 'Başka Üyeye Yönelik',
  skipped_colleague_thread: 'Üye Yanıtlamış',
@@ -9707,6 +9709,89 @@ function clearMailSearch() {
  mailState.searchResults = null;
  refreshMailFromControls();
 }
+
+const mailSenderExclusions = $('mail-sender-exclusions');
+const mailExclusionsForm = $('mail-exclusions-form');
+const mailExclusionsInput = $('mail-exclusions-email');
+const mailExclusionsList = $('mail-exclusions-list');
+const mailExclusionsFeedback = $('mail-exclusions-feedback');
+const mailExclusionsUrl = '/api/mail/draft-sender-exclusions';
+let mailExclusionsRequest = null;
+
+function resetMailSenderExclusions() {
+ mailExclusionsRequest?.abort();
+ if (!mailSenderExclusions) return;
+ mailSenderExclusions.open = false;
+ mailExclusionsForm.reset();
+ mailExclusionsForm.querySelector('button').disabled = true;
+ mailExclusionsList.replaceChildren();
+ $('mail-exclusions-scope').textContent = '';
+ setInlineFeedback(mailExclusionsFeedback, '');
+}
+
+function renderMailSenderExclusions(data) {
+ $('mail-exclusions-scope').textContent = data.scope === 'global'
+  ? 'Eklediğiniz adresler tüm kullanıcılar için geçerlidir.'
+  : 'Eklediğiniz adresler yalnız sizin yanıt taslaklarınız için geçerlidir.';
+ mailExclusionsList.replaceChildren();
+ if (!data.addresses.length) {
+  const item = document.createElement('li');
+  item.className = 'muted small';
+  item.textContent = 'Henüz adres eklenmedi.';
+  mailExclusionsList.append(item);
+ }
+ for (const address of data.addresses) {
+  const item = document.createElement('li');
+  const text = document.createElement('span');
+  text.textContent = address;
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'button secondary';
+  remove.textContent = 'Kaldır';
+  remove.setAttribute('aria-label', `${address} için engeli kaldır`);
+  remove.addEventListener('click', () => updateMailSenderExclusions({ sender_email: address, enabled: false }));
+  item.append(text, remove);
+  mailExclusionsList.append(item);
+ }
+}
+
+async function updateMailSenderExclusions(change) {
+ mailExclusionsRequest?.abort();
+ if (!mailSenderExclusions.open) return;
+ const request = new AbortController();
+ mailExclusionsRequest = request;
+ const submit = mailExclusionsForm.querySelector('button');
+ submit.disabled = true;
+ mailExclusionsList.querySelectorAll('button').forEach(button => { button.disabled = true; });
+ setInlineFeedback(mailExclusionsFeedback, '');
+ try {
+  const data = await api(mailExclusionsUrl, change, undefined, { signal: request.signal });
+  if (request.signal.aborted) return;
+  renderMailSenderExclusions(data);
+  if (change) {
+   if (change.enabled) mailExclusionsInput.value = '';
+   setInlineFeedback(mailExclusionsFeedback, change.enabled ? 'Adres eklendi.' : 'Adres kaldırıldı.', 'ok');
+   mailExclusionsInput.focus();
+  }
+  submit.disabled = false;
+ } catch (err) {
+  if (request.signal.aborted) return;
+  setInlineFeedback(mailExclusionsFeedback, err.message || 'Taslak engel listesi yüklenemedi.', 'error');
+  if (change) {
+   submit.disabled = false;
+   mailExclusionsList.querySelectorAll('button').forEach(button => { button.disabled = false; });
+  }
+ }
+}
+
+mailSenderExclusions?.addEventListener('toggle', () => {
+ if (mailSenderExclusions.open) updateMailSenderExclusions();
+ else mailExclusionsRequest?.abort();
+});
+mailExclusionsForm?.addEventListener('submit', event => {
+ event.preventDefault();
+ updateMailSenderExclusions({ sender_email: mailExclusionsInput.value.trim(), enabled: true });
+});
 
 $('mail-draft-model-select')?.addEventListener('change', async event => {
  const sel = event.currentTarget;

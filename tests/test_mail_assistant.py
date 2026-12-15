@@ -658,6 +658,85 @@ def test_mail_history_vectorization_rag_confidentiality_and_approval_flow(tmp_pa
         vm.close()
 
 
+def test_draft_sender_exclusions_respect_personal_and_global_scope(tmp_path: Path, monkeypatch) -> None:
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    vm = MainViewModel(allowed_roots=[archive], db_path=tmp_path / "mail_exclusions.db", qdrant_path=tmp_path / "qdrant")
+    try:
+        _install_fast_deterministic_embeddings(vm)
+        app = create_app(vm, enforce_auth=True)
+        service = vm.mail_vm.service
+        app_users = {}
+        clients = {}
+        for name, role in (("ayhan", "user"), ("deniz", "user"), ("admin", "admin")):
+            address = f"{name}@example.com"
+            app_users[name] = vm.auth_service.create_user(
+                email=address, full_name=name, password="test-password-123", role=role,
+            )["id"]
+            clients[name] = TestClient(app)
+            assert clients[name].post("/api/auth/login", json={"email": address, "password": "test-password-123"}).status_code == 200
+
+        sender = "Sender@example.net"
+        connector = _FakeMailConnector()
+        service.connector = connector
+        account_ids = {}
+        message_ids = {}
+        for name in ("ayhan", "deniz"):
+            owner = app_users[name]
+            address = f"{name}@example.com"
+            account = service.save_account(owner, {
+                "provider_type": "gmail_app", "email_address": address, "password": "test", "automation_mode": "auto_reply",
+            })
+            raw = _make_raw_mime(sender=sender, to=address, subject="Proje sorusu",
+                                 body_text="Teklif hakkında bilgi verebilir misiniz?", message_id=f"<{name}@example.net>")
+            connector.messages_by_email[address] = [parse_raw_email(
+                raw, external_uid=name, folder_role="inbox", folder_name="INBOX", account_email=address,
+            )]
+            service.sync_account_history(account["id"], owner, process_new=False)
+            account_ids[name] = account["id"]
+            message_ids[name] = service.list_messages(owner, account_id=account["id"])[0]["id"]
+
+        model_calls = []
+
+        def invoke(*args, **kwargs):
+            model_calls.append(args)
+            return json.dumps({"needs_reply": True, "confidence": 0.9, "reply_body": "Merhaba, teşekkür ederiz."}), "test", "local"
+
+        monkeypatch.setattr(service, "_invoke_model_for_draft", invoke)
+        url = "/api/mail/draft-sender-exclusions"
+
+        def set_rule(name, enabled):
+            result = clients[name].post(url, json={"sender_email": sender, "enabled": enabled})
+            assert result.status_code == 200, result.text
+            return result.json()
+
+        def create_draft(name):
+            result = clients[name].post(f"/api/mail/messages/{message_ids[name]}/draft", json={})
+            assert result.status_code == 200, result.text
+            return result.json()["action"]
+
+        assert set_rule("ayhan", True) == {"scope": "personal", "addresses": [sender.lower()]}
+        assert set_rule("ayhan", True)["addresses"] == [sender.lower()]
+        assert clients["deniz"].get(url).json() == {"scope": "personal", "addresses": []}
+        assert clients["ayhan"].post(url, json={"sender_email": sender, "enabled": True, "scope": "global"}).status_code == 422
+        assert create_draft("ayhan") == "skipped_sender_excluded"
+        assert service.evaluate_and_draft_message(account_ids["ayhan"], message_ids["ayhan"], app_users["ayhan"])["action"] == "skipped_sender_excluded"
+        assert not model_calls and not connector.sent_calls
+        assert create_draft("deniz") == "draft_created"
+        assert len(model_calls) == 1
+
+        assert set_rule("admin", True) == {"scope": "global", "addresses": [sender.lower()]}
+        assert set_rule("ayhan", False)["addresses"] == []
+        assert set_rule("deniz", False)["addresses"] == []
+        assert create_draft("ayhan") == create_draft("deniz") == "skipped_sender_excluded"
+        assert service.evaluate_and_draft_message(account_ids["deniz"], message_ids["deniz"], app_users["deniz"])["action"] == "skipped_sender_excluded"
+        assert len(model_calls) == 1 and not connector.sent_calls
+        assert set_rule("admin", False)["addresses"] == []
+        assert create_draft("ayhan") == "draft_created"
+    finally:
+        vm.close()
+
+
 def test_auto_reply_full_permission_and_reject_delete_draft(tmp_path: Path) -> None:
     archive_dir = tmp_path / "archive"
     archive_dir.mkdir(parents=True, exist_ok=True)

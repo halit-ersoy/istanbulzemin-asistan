@@ -493,6 +493,68 @@ class MailAssistantService:
         rows = self._accessible_accounts_rows(owner_user_id, is_admin=is_admin)
         return [self._sanitize_account(r, viewer_user_id=owner_user_id) for r in rows]
 
+    def list_draft_sender_exclusions(self, owner_user_id: str, *, is_admin: bool = False) -> dict[str, Any]:
+        rows = self.catalog._conn.execute(
+            "SELECT sender_email FROM mail_draft_sender_exclusions WHERE owner_user_id = ? ORDER BY sender_email",
+            ("" if is_admin else owner_user_id,),
+        ).fetchall()
+        return {"scope": "global" if is_admin else "personal", "addresses": [row["sender_email"] for row in rows]}
+
+    def set_draft_sender_exclusion(
+        self, owner_user_id: str, sender_email: str, *, enabled: bool, is_admin: bool = False,
+    ) -> dict[str, Any]:
+        address = sender_email.strip().lower()
+        if not re.fullmatch(r"[^\s@<>,;()]+@[^\s@<>,;().]+(?:\.[^\s@<>,;().]+)*", address):
+            raise ValueError("Tek bir geçerli e-posta adresi girin.")
+        scope = "" if is_admin else owner_user_id
+        if not owner_user_id:
+            raise PermissionError("Taslak engellerini değiştirmek için oturum açın.")
+        with self.catalog.atomic("mail_draft_sender_exclusion"):
+            if enabled:
+                self.catalog._conn.execute(
+                    "INSERT OR IGNORE INTO mail_draft_sender_exclusions (owner_user_id, sender_email) VALUES (?, ?)",
+                    (scope, address),
+                )
+            else:
+                self.catalog._conn.execute(
+                    "DELETE FROM mail_draft_sender_exclusions WHERE owner_user_id = ? AND sender_email = ?",
+                    (scope, address),
+                )
+                self.catalog._conn.execute(
+                    """
+                    UPDATE email_messages SET triage_status = 'historical', triage_reason = '', needs_reply = NULL
+                    WHERE LOWER(sender_email) = ? AND triage_status = 'skipped_sender_excluded'
+                      AND (? = '' OR account_id IN (SELECT id FROM email_accounts WHERE owner_user_id = ?))
+                    """,
+                    (address, scope, scope),
+                )
+        return self.list_draft_sender_exclusions(owner_user_id, is_admin=is_admin)
+
+    def _draft_sender_exclusion(self, sender_email: str, owner_user_id: str) -> Optional[str]:
+        sender = _clean_single_email(sender_email)
+        if not sender:
+            return None
+        row = self.catalog._conn.execute(
+            """
+            SELECT owner_user_id FROM mail_draft_sender_exclusions
+            WHERE sender_email = ? AND owner_user_id IN ('', ?)
+            ORDER BY owner_user_id LIMIT 1
+            """,
+            (sender, owner_user_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return "personal" if row["owner_user_id"] else "global"
+
+    def _excluded_sender_result(self, message_id: int, scope: str, *, persist: bool) -> dict[str, Any]:
+        reason = (
+            "Bu gönderenden gelen iletiler için kurum genelinde taslak oluşturma kapalı."
+            if scope == "global" else "Bu gönderen kişisel taslak engel listenizde."
+        )
+        if persist:
+            return self._record_triage(message_id, "skipped_sender_excluded", reason, False)
+        return {"action": "skipped_sender_excluded", "message_id": message_id, "reason": reason, "draft": None}
+
     def get_default_draft_model(self, owner_user_id: str) -> str:
         row = self.catalog._conn.execute(
             "SELECT default_draft_model FROM mail_user_preferences WHERE owner_user_id = ?",
@@ -3115,6 +3177,13 @@ class MailAssistantService:
 
         if incoming.get("folder_role") == "sent":
             raise ValueError("Gönderilmiş e-postalar için yanıt taslağı oluşturulamaz.")
+        exclusion_owner = owner_user_id if force else str(account["owner_user_id"])
+        sender_email = str(incoming.get("sender_email") or "")
+        exclusion = self._draft_sender_exclusion(sender_email, exclusion_owner)
+        if exclusion:
+            return self._excluded_sender_result(
+                int(message_id), exclusion, persist=exclusion == "global" or not self._is_row_shared(account),
+            )
         headers = json.loads(incoming.get("headers_json") or "{}")
         original = str(incoming.get("body_text") or "")
         automated, automated_reason = detect_noreply_signal(
@@ -3358,13 +3427,14 @@ class MailAssistantService:
         # Mevcut kullanıcı yüklemelerini koru, önceki otomatik ekleri temizle ve yeni attachment_plan'i uygula
         prev_attachments = self._parse_json_list(existing_draft["attachments_json"]) if existing_draft else []
         kept_uploads: list[dict[str, Any]] = []
+        replaced_attachment_paths: list[str] = []
         for prev_att in prev_attachments:
             if not isinstance(prev_att, dict):
                 continue
             if str(prev_att.get("source") or "") == "upload":
                 kept_uploads.append(prev_att)
             elif prev_att.get("rel_path"):
-                self.attachment_service.delete_attachment_file(str(prev_att["rel_path"]))
+                replaced_attachment_paths.append(str(prev_att["rel_path"]))
 
         planned_attachments: list[dict[str, Any]] = []
         raw_plan = parsed.get("attachment_plan")
@@ -3411,7 +3481,8 @@ class MailAssistantService:
         race_skip_reason: Optional[str] = None
 
         with self.catalog.atomic("mail_save_draft"):
-            if not force:
+            exclusion = self._draft_sender_exclusion(sender_email, exclusion_owner)
+            if not force and not exclusion:
                 dup_holder = self._has_other_account_handled_message(
                     str(account_id),
                     str(incoming.get("message_id_header") or ""),
@@ -3422,7 +3493,7 @@ class MailAssistantService:
                         "UPDATE email_messages SET triage_status = 'skipped_colleague_handled', triage_reason = ?, needs_reply = 0 WHERE id = ?",
                         (race_skip_reason, int(message_id)),
                     )
-            if race_skip_reason is None:
+            if race_skip_reason is None and not exclusion:
                 att_json_str = json.dumps(draft_attachments, ensure_ascii=False)
                 if existing_draft:
                     self.catalog._conn.execute(
@@ -3496,16 +3567,25 @@ class MailAssistantService:
                     (decision["reason"], int(message_id)),
                 )
 
-        if race_skip_reason is not None:
+        if race_skip_reason is not None or exclusion:
             for pa in planned_attachments:
                 if pa.get("rel_path"):
                     self.attachment_service.delete_attachment_file(str(pa["rel_path"]))
+            if exclusion:
+                return self._excluded_sender_result(
+                    int(message_id), exclusion, persist=exclusion == "global" or not self._is_row_shared(account),
+                )
             return {
                 "action": "skipped_colleague_handled",
                 "message_id": int(message_id),
                 "reason": race_skip_reason,
                 "draft": None,
             }
+
+        active_attachment_paths = {str(a["rel_path"]) for a in draft_attachments if a.get("rel_path")}
+        for path in replaced_attachment_paths:
+            if path not in active_attachment_paths:
+                self.attachment_service.delete_attachment_file(path)
 
         has_restricted_att = any(bool(a.get("requires_review")) for a in draft_attachments)
         has_restricted_link = any(str(lk.get("status") or "") == "requires_auth" for lk in link_insights)
@@ -3526,6 +3606,11 @@ class MailAssistantService:
             and not incoming.get("is_noreply")
         )
         if should_auto_send:
+            exclusion = self._draft_sender_exclusion(sender_email, exclusion_owner)
+            if exclusion:
+                return self._excluded_sender_result(
+                    int(message_id), exclusion, persist=exclusion == "global" or not self._is_row_shared(account),
+                )
             sent_draft = self.approve_and_send_draft(
                 draft_id,
                 owner_user_id,
@@ -3556,7 +3641,7 @@ class MailAssistantService:
         connector: Optional[Any] = None,
         is_admin: bool = False,
     ) -> dict[str, Any]:
-        self._get_account_row(account_id, owner_user_id, is_admin=is_admin)
+        account = self._get_account_row(account_id, owner_user_id, is_admin=is_admin)
         cutoff_ts = time.time() - (max(1, int(lookback_days)) * 86400.0)
         rows = self.catalog._conn.execute(
             """
@@ -3564,6 +3649,10 @@ class MailAssistantService:
             WHERE account_id = ?
               AND folder_role = 'inbox'
               AND is_replied = 0
+              AND (? = 0 OR NOT EXISTS (
+                  SELECT 1 FROM mail_draft_sender_exclusions AS e
+                  WHERE e.owner_user_id = ? AND e.sender_email = LOWER(email_messages.sender_email)
+              ))
               AND (
                   triage_status IN ('new', 'queued_for_approval')
                   OR (triage_status IN ('historical', 'model_unavailable', 'awaiting_attachment_review', 'draft_needs_review') AND sent_at_ts >= ?)
@@ -3571,7 +3660,7 @@ class MailAssistantService:
             ORDER BY CASE WHEN triage_status = 'queued_for_approval' THEN 0 ELSE 1 END, sent_at_ts DESC
             LIMIT ?
             """,
-            (account_id, cutoff_ts, max(1, int(max_messages))),
+            (account_id, int(self._is_row_shared(account)), account["owner_user_id"], cutoff_ts, max(1, int(max_messages))),
         ).fetchall()
 
         counts = {"checked": 0, "draft_created": 0, "auto_sent": 0, "skipped": 0, "waiting_review": 0, "errors": 0}

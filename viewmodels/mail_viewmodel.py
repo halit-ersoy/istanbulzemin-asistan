@@ -30,6 +30,14 @@ class MailViewModel:
         ov["worker_running"] = bool(self._worker_thread and self._worker_thread.is_alive())
         return ov
 
+    def list_draft_sender_exclusions(self, owner_user_id: str, *, is_admin: bool = False) -> dict[str, Any]:
+        return self.service.list_draft_sender_exclusions(owner_user_id, is_admin=is_admin)
+
+    def set_draft_sender_exclusion(
+        self, owner_user_id: str, sender_email: str, *, enabled: bool, is_admin: bool = False,
+    ) -> dict[str, Any]:
+        return self.service.set_draft_sender_exclusion(owner_user_id, sender_email, enabled=enabled, is_admin=is_admin)
+
     def get_draft_model_preference(self, owner_user_id: str) -> str:
         return self.service.get_default_draft_model(owner_user_id)
 

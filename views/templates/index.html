@@ -498,6 +498,19 @@
           <p>Posta taramasını ve her hesabın yanıt ayarlarını yönetin.</p>
         </div>
       </div>
+      <details class="mail-options mail-sender-exclusions" id="mail-sender-exclusions">
+        <summary>Taslak oluşturulmayacak gönderenler</summary>
+        <p id="mail-exclusions-scope" class="muted small"></p>
+        <form id="mail-exclusions-form">
+          <label for="mail-exclusions-email">Gönderen e-posta adresi</label>
+          <div class="mail-exclusions-input">
+            <input id="mail-exclusions-email" type="email" maxlength="254" placeholder="ornek@firma.com" required>
+            <button type="submit" class="button secondary" disabled>Ekle</button>
+          </div>
+        </form>
+        <p id="mail-exclusions-feedback" class="muted small" role="status" aria-live="polite" hidden></p>
+        <ul id="mail-exclusions-list" class="mail-exclusions-list"></ul>
+      </details>
       <div id="mail-accounts-list" class="mail-list" aria-live="polite">
         <p class="muted small">Hesaplar yükleniyor…</p>
       </div>

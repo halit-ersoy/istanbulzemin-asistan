@@ -629,6 +629,12 @@ class MailModelPreferenceRequest(BaseModel):
     apply_to_accounts: bool = True
 
 
+class MailDraftSenderExclusionRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    sender_email: str = Field(min_length=3, max_length=254)
+    enabled: bool
+
+
 class MailDraftUpdateRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     recipient_email: Optional[str] = Field(default=None, max_length=220)
@@ -3366,6 +3372,21 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     def get_mail_overview(request: Request) -> dict[str, Any]:
         owner_id = _mail_owner_id(request)
         return _get_mail_vm().get_overview(owner_id, is_admin=_is_mail_admin(request))
+
+    @app.get("/api/mail/draft-sender-exclusions")
+    def list_mail_draft_sender_exclusions(request: Request) -> dict[str, Any]:
+        return _get_mail_vm().list_draft_sender_exclusions(
+            _mail_owner_id(request), is_admin=_is_mail_admin(request),
+        )
+
+    @app.post("/api/mail/draft-sender-exclusions")
+    def set_mail_draft_sender_exclusion(req: MailDraftSenderExclusionRequest, request: Request) -> dict[str, Any]:
+        try:
+            return _get_mail_vm().set_draft_sender_exclusion(
+                _mail_owner_id(request), req.sender_email, enabled=req.enabled, is_admin=_is_mail_admin(request),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/mail/model")
     def get_mail_draft_model(request: Request) -> dict[str, Any]:

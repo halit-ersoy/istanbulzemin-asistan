@@ -6173,6 +6173,13 @@ body[data-theme="obsidian"] [data-panel="mail"] {
 }
 .mail-section-head > div { min-width: 0; }
 .mail-filter-bar select { width: auto; max-width: 100%; }
+.mail-sender-exclusions { margin-bottom: 16px; }
+.mail-sender-exclusions form { display: grid; gap: 6px; }
+.mail-exclusions-input { display: flex; flex-wrap: wrap; gap: 8px; }
+.mail-exclusions-input input { flex: 1 1 180px; min-width: 0; }
+.mail-exclusions-list { display: grid; gap: 6px; margin: 10px 0 0; padding: 0; list-style: none; }
+.mail-exclusions-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mail-exclusions-list li span { overflow-wrap: anywhere; }
 .mail-list, .mail-card-content, .mail-draft-editor { display: grid; gap: 12px; min-width: 0; }
 .mail-empty {
   display: grid;

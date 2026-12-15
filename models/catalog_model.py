@@ -1531,6 +1531,11 @@ class CatalogModel:
         )
         self._conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS mail_draft_sender_exclusions (
+                owner_user_id TEXT NOT NULL,
+                sender_email TEXT NOT NULL,
+                PRIMARY KEY (owner_user_id, sender_email)
+            );
             CREATE TABLE IF NOT EXISTS password_vault_entries (
                 id TEXT PRIMARY KEY,
                 owner_user_id TEXT NOT NULL,
