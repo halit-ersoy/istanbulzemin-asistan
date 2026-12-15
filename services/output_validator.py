@@ -232,7 +232,14 @@ def validate_output_file(
     elif actual_ext == "docx":
         required_sections = [str(x) for x in (spec.get("required_sections") or []) if str(x).strip()]
         try:
+            from services.word_edit_service import validate_word_ooxml
             import docx  # type: ignore
+
+            ooxml_chk = validate_word_ooxml(path)
+            if not ooxml_chk.get("valid"):
+                errors.extend(ooxml_chk.get("errors") or ["Word (.docx) OOXML doğrulamasından geçemedi."])
+            if isinstance(ooxml_chk.get("details"), dict):
+                details.update(ooxml_chk["details"])
 
             document = docx.Document(str(path))
             para_texts = [p.text.strip() for p in document.paragraphs if p.text and p.text.strip()]
@@ -246,8 +253,8 @@ def validate_output_file(
             combined = "\n".join(para_texts + table_texts).strip()
             details["paragraph_count"] = len(para_texts)
             details["table_count"] = len(document.tables)
-            if not combined:
-                errors.append("Word (.docx) belgesi boş; hiç paragraf veya tablo metni içermiyor.")
+            if not combined and int(details.get("media_count") or 0) == 0:
+                errors.append("Word (.docx) belgesi boş; hiç paragraf, tablo metni veya medya içermiyor.")
             if required_sections:
                 missing_sec = _check_required_texts(combined, required_sections)
                 if missing_sec:

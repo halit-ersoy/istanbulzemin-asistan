@@ -9,6 +9,52 @@ from tests.test_browser_question_cards_e2e import _CDPBrowser, _TestServer
 from views.web_view import create_app
 
 
+def test_chat_incidents_capture_failures_without_user_reports(tmp_path, monkeypatch):
+    vm, app, _ = _build_env(tmp_path)
+    try:
+        admin, member = TestClient(app), TestClient(app)
+        assert admin.post("/api/auth/login", json={"email": "admin@istanbulzemin.com", "password": "12345678"}).status_code == 200
+        member_profile = admin.post("/api/admin/users", json={"email": "reporter@istanbulzemin.com", "full_name": "Reporter",
+                                                            "password": "reporter123", "role": "user"}).json()
+        assert member.post("/api/auth/login", json={"email": member_profile["email"], "password": "reporter123"}).status_code == 200
+        session = member.post("/api/chats", json={}).json()["id"]
+
+        def stream(**kwargs):
+            question = kwargs["question"]
+            yield {"type": "status", "task_id": f"task-{question}"}
+            if question == "interrupted":
+                return
+            if question == "exception":
+                raise RuntimeError("private exception detail")
+            coverage = {"validation_rejected": True} if question == "validation" else {}
+            if question == "recovered":
+                coverage = {"activity_log": [{"tool": "run_python", "status": "error", "text": "private tool error"}]}
+            status = {"validation": "failed", "partial": "partial", "cancelled": "cancelled"}.get(question, "completed")
+            yield {"type": "done", "payload": {"task_id": f"task-{question}", "status": status,
+                                               "coverage": coverage, "answer_text": "private answer detail"}}
+
+        monkeypatch.setattr(vm.query_vm.assistant_service, "stream_run", stream)
+        for question in ("validation", "partial", "interrupted", "exception", "cancelled", "success", "recovered"):
+            response = member.post("/api/assistant/stream", json={"question": question, "session_id": session})
+            assert response.status_code == 200
+        endpoint = "/api/admin/chat-incidents"
+        assert member.get(endpoint).status_code == 403
+        incidents = admin.get(endpoint)
+        assert incidents.status_code == 200
+        assert "private" not in incidents.text
+        items = incidents.json()["items"]
+        assert {item["kind"] for item in items} == {"validation_failed", "answer_partial", "stream_interrupted", "stream_failed", "tool_failed"}
+        assert len(items) == 5 and all(item["session_id"] == session for item in items)
+        assert admin.get("/api/admin/answer-feedback").json()["reports"] == []
+        incident_id = items[0]["id"]
+        assert member.post(f"{endpoint}/{incident_id}/review").status_code == 403
+        assert admin.post(f"{endpoint}/{incident_id}/review").status_code == 200
+        assert len(admin.get(endpoint).json()["items"]) == 4
+        assert [item["id"] for item in admin.get(endpoint, params={"state": "reviewed"}).json()["items"]] == [incident_id]
+    finally:
+        vm.close()
+
+
 def test_feedback_is_owner_scoped_and_approved_cases_join_evaluation(tmp_path):
     vm, app, _ = _build_env(tmp_path)
     try:
@@ -75,7 +121,10 @@ def test_browser_submits_report_and_admin_approves_it(tmp_path):
         catalog = vm.engine.catalog
         sid = catalog.create_chat_session()["id"]
         catalog.append_chat_message(sid, "user", "Temel tipi nedir?")
-        catalog.append_chat_message(sid, "assistant", "Bir temel önerisi var.", status="partial")
+        vm.query_vm._finalize_chat_turn(sid, {
+            "answer_text": "Bir temel önerisi var.", "status": "partial", "task_id": "browser-partial",
+            "citations": [{"doc_id": 1, "file_name": "temel.txt", "page_number": 2}],
+        }, mode="assistant")
         with _TestServer(create_app(vm, enforce_auth=False)) as server, _CDPBrowser() as browser:
             browser.navigate(f"{server.base_url}/#research")
             assert browser.wait_for("typeof startupPending !== 'undefined' && !startupPending"), browser.exceptions
@@ -83,6 +132,7 @@ def test_browser_submits_report_and_admin_approves_it(tmp_path):
             assert browser.wait_for("Boolean(document.querySelector('.answer-feedback-trigger'))"), (
                 browser.exceptions, browser.eval_js("document.querySelector('#chat-thread').innerText"),
             )
+            assert browser.eval_js("!document.querySelector('#studio-sources') && !!document.querySelector('.answer-evidence-bar .evidence-chip')")
             browser.eval_js("document.querySelector('.answer-feedback-trigger').click()")
             assert browser.eval_js("document.getElementById('answer-feedback-dialog').open")
             assert browser.eval_js("Array.from(document.getElementById('answer-feedback-category').options).slice(1).map(o=>o.text)") == [
@@ -95,6 +145,7 @@ def test_browser_submits_report_and_admin_approves_it(tmp_path):
             })()""")
             assert browser.wait_for("!document.getElementById('answer-feedback-dialog').open")
             browser.eval_js("document.getElementById('admin-dialog').showModal(); document.getElementById('admin-tab-feedback-btn').click()")
+            assert browser.wait_for("document.getElementById('admin-incidents-list').textContent.includes('Kısmi yanıt')")
             assert browser.wait_for("Boolean(document.querySelector('#admin-feedback-list form'))")
             browser.eval_js("""(() => {
                 const form=document.querySelector('#admin-feedback-list form');

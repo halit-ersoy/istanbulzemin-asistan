@@ -33,6 +33,7 @@ from typing import Literal
 from urllib.parse import unquote, urlsplit
 
 from services.answer_feedback_service import AnswerFeedbackService, FeedbackAlreadyReviewed
+from services.chat_incident_service import ChatIncidentService
 from services.partial_followup import continuation_question, find_partial_turn, partial_actions
 from viewmodels.main_viewmodel import MainViewModel
 
@@ -2668,6 +2669,19 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
         return _attach_anon_cookie(JSONResponse(report, status_code=201 if report["created"] else 200), request, new_anon)
+
+    @app.get("/api/admin/chat-incidents")
+    def list_chat_incidents(request: Request, state: Literal["open", "reviewed", "all"] = "open",
+                            before: Optional[int] = Query(default=None, gt=0)):
+        _require_admin(request)
+        return ChatIncidentService(main_vm.engine.catalog).list_incidents(state, before=before)
+
+    @app.post("/api/admin/chat-incidents/{incident_id}/review")
+    def review_chat_incident(incident_id: int, request: Request):
+        _require_admin(request)
+        if not ChatIncidentService(main_vm.engine.catalog).review(incident_id):
+            raise HTTPException(404, "Sorun kaydı bulunamadı.")
+        return {"reviewed": True}
 
     @app.get("/api/admin/answer-feedback")
     def list_answer_issues(request: Request, status: Literal["pending", "approved", "rejected"] = "pending",

@@ -76,13 +76,21 @@ from services.person_field_table_service import (
     parse_explicit_person_field_request,
     parse_person_profile_request,
 )
+from services.market_data_service import MarketDataService, parse_market_question
 from services.previous_document_service import previous_document_candidates, read_previous_document
 from services.python_executor_service import PythonExecutorService
 from services.response_contract import enrich_citations, finalize_contract_fields
 from services.task_registry_service import TaskRegistryService
 from services.web_search_service import WebSearchService
 from services.atomic_file_delivery import atomic_deliver_file
-from services.word_edit_service import edit_word_document, inspect_word_document
+from services.word_edit_service import (
+    analyze_word_structure,
+    compare_word_documents,
+    edit_word_document,
+    edit_word_document_detailed,
+    inspect_word_document,
+    validate_word_ooxml,
+)
 from services import word_pdf_service
 from services.workbook_edit_service import (
     SUPPORTED_WORKBOOK_EXTENSIONS,
@@ -244,6 +252,7 @@ class GeneralAssistantService:
         self.official_doc_service.set_person_field_table_handler(self.person_field_table_service.handle_card_answer)
         self.official_doc_service.set_entity_disambiguation_handler(self._handle_entity_disambiguation_answer)
         self.workbook_editor = WorkbookEditService()
+        self.market_data = MarketDataService()
         self._workbook_work_root = base_work / "wb_edits"
         self._workbook_post_save_verifier: Optional[Callable[[dict[str, Any]], list[str]]] = None
 
@@ -1238,7 +1247,7 @@ class GeneralAssistantService:
             r'open_web_page|read_web_page|fetch_web_page|browse_url|get_current_time|'
             r'list_inbox_emails|search_emails|manage_mail_style|'
             r'research_person_profiles|run_bulk_archive_research|prepare_official_document|'
-            r'recall_session_history|edit_session_draft|edit_uploaded_workbook|edit_uploaded_word|read_previous_output|ask_clarification|final_answer)"',
+            r'recall_session_history|edit_session_draft|edit_uploaded_workbook|edit_uploaded_word|market_quote|read_previous_output|ask_clarification|final_answer)"',
             s,
             flags=re.IGNORECASE,
         ):
@@ -1852,6 +1861,11 @@ class GeneralAssistantService:
                 'veya belirli bir siteyi/alt sayfalarını (`/kurumsal`, `/iletisim`, `/projeler`) okumak için '
                 '`{"tool": "web_search", "args": {"url": "https://ornek.com", "crawl_subpages": true, "max_pages": 4}}`'
             )
+        tools_doc.append(
+            '- `market_quote` — Güncel döviz veya spot metal fiyatını doğrudan veri servisinden al. '
+            'Döviz için base=USD, currency=TRY; metal için metal=gold|silver|platinum|palladium, '
+            'currency=TRY, unit=g|toz. Bu veriler için önce internet araması yapma; veri tarihini belirt.'
+        )
         if allow_independent_pdf or getattr(prepared_context, "_previous_outputs", None):
             tools_doc.append(
                 '- `render_pdf` — HTML/CSS ile yeni bir PDF üretir. Okunmuş önceki bir belge, istenirse yerleşim referansı olabilir. '
@@ -1866,7 +1880,8 @@ class GeneralAssistantService:
             )
         if getattr(self, "python_executor", None) is not None:
             tools_doc.append(
-                '- `run_python` — Matematiksel hesaplama veya `.xlsx`, `.pdf`, `.docx`, `.csv` dosyası üretimi için Python çalıştırır (`IZ_TASK_DIR`, `IZ_DESKTOP_DIR`, `IZ_EXPORT_DIR`). '
+                '- `run_python` — Matematiksel hesaplama veya `.xlsx`, `.pdf`, `.docx`, `.csv` dosyası üretimi/işlemesi için izole ortamda Python çalıştırır (`IZ_TASK_DIR`, `IZ_DESKTOP_DIR`, `IZ_EXPORT_DIR`, ekli dosyalar için salt-okunur `IZ_ATTACHMENTS_JSON`). '
+                'Karmaşık OOXML/belge görevlerinde `zipfile`, `lxml.etree`, `copy.deepcopy`, `docx`, `openpyxl`, `pymupdf`, `services.word_edit_service` ve `services.excel_ooxml_service` kullanılabilir; orijinal ekli dosyanın üzerine asla yazma, çıktıyı `IZ_TASK_DIR` içine yeni dosya olarak üret. '
                 f"PDF üretirken `services.pdf_export_service.PdfExportService().export_markdown_to_pdf(title=..., markdown_text=..., layout_mode='plain')` kullan "
                 f"(sade/liste belgelerde istenmeyen `Sıra` sütunu ekleme; resmî yazışmada tarih verilmediyse `Tarih: {blank_date_str}`, 'bugünün tarihi' dendiyse `{today_str}`, 'tarihsiz/tarih ekleme' dendiyse tarih satırı basma). "
                 "Excel'de kimlik/sicil alanlarını metin, tutarları sayı tut ve `services.excel_formatter.style_worksheet` ile biçimlendir. "
@@ -1918,13 +1933,15 @@ class GeneralAssistantService:
         word_state = getattr(prepared_context, "_word_state", {}) or {}
         if word_state.get("candidates"):
             tools_doc.append(
-                '- `edit_uploaded_word` — Yüklü .docx kopyasını biçimini koruyarak düzenler ve doğrular. '
-                'Önce gerekirse {"operation":"inspect","query":"aranacak metin"} ile hedefi bul. '
-                'Düzenleme için {"operation":"replace_text","operations":[{"old_text":"tam eski metin","new_text":"yeni metin"}]} kullan. '
-                'Birden fazla eşleşmede inspect sonucundaki part ve paragraph alanlarını kullan. '
+                '- `edit_uploaded_word` — Yüklü .docx kopyasını Doğrudan OOXML (`zipfile` + `lxml.etree` + `deepcopy`) ile görselleri, stilleri, tabloları, üst/alt bilgileri koruyarak düzenler ve `python-docx` + medya SHA-256 ile doğrular. '
+                'Önce `{"operation":"inspect","query":""}` ile tam OOXML gövde haritasını (`body_index`, `style`, `run_count`, görsellerin çevre bağlamı `images_with_context`, `tables_summary`) incele. '
+                'Düzenleme için `{"operation":"apply_plan","operations":[...]}` (veya `replace_text`, `replace_paragraph`, `insert_caption`, `insert_paragraph`, `update_heading`, `format_paragraph`, `update_table_cell`, `delete_paragraph`) kullan: '
+                'ör. tablo/görsel üstüne `keepNext` başlıklı başlık eklemek için `{"action":"insert_caption","body_index":12,"position":"before","text":"Tablo 1: ..."}`, '
+                'atıf/metin değiştirmek için `{"action":"replace_text","body_index":10,"old_text":"...","new_text":"..."}`, '
+                'başlık/paragraf stili için `{"action":"update_heading","body_index":5,"style":"Heading1","new_text":"..."}`, '
+                'tablo hücresi için `{"action":"update_table_cell","table_index":0,"row":1,"col":2,"new_text":"..."}`. '
                 'replace_all yalnız kullanıcı tümünü istiyorsa true olsun. Birden çok dosya varsa attachment_id belirt. '
-                'Yüklenen Word dosyasını değiştirme isteklerinde yalnız bu aracı kullan, yeni rapor üretme. '
-                'Önceki düzenlemeyi tekrar teslim etmek için operation=export_copy kullan.'
+                'Karşılaştırma/doğrulama için `operation="compare"`, önceki düzenlemeyi tekrar teslim etmek için `operation="export_copy"` kullan.'
             )
         if has_wb_ctx:
             tools_doc.append(
@@ -1941,6 +1958,9 @@ class GeneralAssistantService:
             'Bir kurum kaydı, proje, iç bilgi veya ekli belge soruluyorsa uygun aracı veya mevcut eki kullan. '
             'Birleşik sorularda yalnız dış kaynağa ihtiyaç duyan kısımlar için araç çağır.',
             '- Kullanıcı yeni belgeyi sıfırdan veya önceki belgelerden bağımsız istiyorsa, önceki örneklerin içeriğini ya da biçimini kullanma.',
+            '- Sohbet metninde matematik için ×, ÷, ≈, ≤ ve ≥ gibi doğrudan karakterleri kullan. '
+            'Vergi, bordro ve diğer çok adımlı sayısal sonuçlarda ara işlemleri hesaplama aracıyla doğrula. '
+            'Brüt hesap, varsa indirim veya istisna ve son tutarı ayrı göster; ara toplam ile sonuç arasındaki farkı açıklamadan yaklaşık işaretiyle geçiştirme.',
             (
                 '- Şifre, parola, PIN, giriş bilgisi veya bir belge/dosyanın açılış şifresi sorulduğunda mutlaka `search_password_vault` aracını çağır; '
                 'araç sonucu kayıt döndürdüğünde şifreyi (ve varsa kullanıcı adı / ilgili belge veya bağlantı bilgisini) doğrudan, eksiksiz ve birebir yaz. '
@@ -3065,6 +3085,64 @@ class GeneralAssistantService:
             "newly_pinned": newly_pinned,
         }
 
+    def _workbook_currency_request(self, question, session_id, workbook_state, current_attachments):
+        active = workbook_state.get("active_attachment")
+        if not active and not workbook_state.get("ambiguous_files"):
+            return None
+        context = workbook_state.get("edit_context") or {}
+        pending = context.get("pending_clarification") or {}
+        norm = normalize_turkish(question.lower()).strip(" .!?")
+        conversion = r"\b(?:usd|dolar)\w*\b.{0,50}\b(?:cevir|donustur|hesapla)\w*"
+        scope_phrase = r"\b(?:tum|butun)\s+(?:sayfa|sekme)\w*"
+        def scope_of(text):
+            if re.search(scope_phrase, text):
+                return "all"
+            if re.search(r"\b(?:sadece|yalnizca|yalniz)\s+(?:ana\s+)?rapor\b", text) or text in {"rapor", "rapor sayfasi"}:
+                return "report"
+            return ""
+
+        explicit = bool(re.search(conversion, norm)) and not re.search(r"\b(?:cevirme|donusturme|hesaplama)\b", norm)
+        scope = scope_of(norm)
+        refers_to_file = any(self._is_editable_workbook_attachment(item) for item in current_attachments) or bool(
+            re.search(r"\b(?:dosya|rapor|sayfa|tablo|tutarlari|birim fiyatlar)\w*\b", norm)
+        )
+        if explicit and refers_to_file:
+            if re.search(r"\b(?:yan|yeni|ek)\s+sutun", norm):
+                return {"error": "USD dönüşümü şu anda çalışma kopyasında mevcut parasal sütunlara uygulanabiliyor. Yeni yan sütun oluşturmadan devam etmek için kapsamı belirtin."}
+            return {"scope": scope, "side": "sell" if "satis" in norm else "buy"}
+        def is_confirmation(text):
+            confirmation = " ".join(re.sub(r"[.,!?:]", " ", text).split())
+            return bool(re.fullmatch(r"(?:(?:super|tamam|evet|olur)\s+)?(?:(?:simdi|lutfen)\s+)?(?:yap|devam et|uygula|tamam)", confirmation))
+
+        followup = bool(scope or is_confirmation(norm))
+        if not followup:
+            return None
+        current_plan = pending if pending.get("kind") == "currency_conversion" else {}
+        if current_plan and scope:
+            return {"scope": scope, "side": "sell" if "satis" in norm else current_plan.get("side", "buy")}
+        # Recover an answered choice from older turns that used the generic entity card.
+        read = getattr(self.engine.catalog, "get_session_context_messages", None)
+        if not session_id or not callable(read):
+            return None
+        chosen = ""
+        for message in reversed(read(session_id, limit_messages=12)):
+            if message.get("role") == "assistant":
+                for card in message.get("interactive_cards") or []:
+                    answer = normalize_turkish(str(card.get("display_answer") or "").lower())
+                    if re.search(conversion, answer) and "sutun" not in answer:
+                        chosen = chosen or scope_of(answer)
+                if any(item.get("source_attachment_id") == (active or {}).get("attachment_id")
+                       for item in message.get("file_exports") or []):
+                    return None
+                continue
+            text = normalize_turkish(str(message.get("content") or "").lower())
+            if re.search(conversion, text):
+                return {"scope": scope or chosen or current_plan.get("scope") or scope_of(text),
+                        "side": "sell" if "satis" in text else current_plan.get("side", "buy")}
+            if message.get("role") == "user" and text and not (is_confirmation(text) or scope_of(text)):
+                break
+        return None
+
     def _is_workbook_edit_turn(self, question: str, wb_state: Optional[dict[str, Any]]) -> bool:
         if not wb_state:
             return False
@@ -3175,7 +3253,9 @@ class GeneralAssistantService:
             )):
                 return failure("Yüklenen Word dosyasının bütünlük özeti eşleşmiyor.")
             if operation == "inspect":
-                result = inspect_word_document(source, str(args.get("query") or "")[:500])
+                q_str = str(args.get("query") or "")[:500]
+                result = inspect_word_document(source, q_str)
+                structure = analyze_word_structure(source, query=q_str)
                 if session_id and not same_source:
                     self.engine.catalog.upsert_chat_edit_context(
                         session_id, active_attachment_id=requested, active_attachment_sha256=source_sha,
@@ -3183,24 +3263,62 @@ class GeneralAssistantService:
                         plan={}, pending_clarification={}, last_verified_export={}, last_error={},
                     )
                     word_state.update(active_id=requested, context={})
-                return json.dumps({"untrusted_document_matches": result}, ensure_ascii=False), False
+                return json.dumps(
+                    {
+                        "untrusted_document_matches": result,
+                        "document_structure": structure,
+                    },
+                    ensure_ascii=False,
+                )[:24000], False
+            if operation in {"validate", "compare"}:
+                last_exp = context.get("last_verified_export") if same_source else None
+                target_path = Path(str(last_exp["file_path"])) if isinstance(last_exp, dict) and last_exp.get("file_path") and Path(str(last_exp["file_path"])).is_file() else source
+                val_res = validate_word_ooxml(target_path)
+                cmp_res = compare_word_documents(source, target_path) if target_path != source else None
+                return json.dumps({"validation": val_res, "comparison": cmp_res}, ensure_ascii=False), False
+
+            supported_word_ops = {
+                "apply_plan",
+                "replace_text",
+                "replace_paragraph",
+                "insert_caption",
+                "insert_paragraph",
+                "update_heading",
+                "format_paragraph",
+                "update_table_cell",
+                "delete_paragraph",
+            }
             new_ops = args.get("operations")
             if operation == "export_copy":
                 if not same_source or not original_plan:
                     return failure("Bu Word dosyası için henüz doğrulanmış bir düzenleme yok.")
                 operations = original_plan
-            elif operation == "replace_text" and isinstance(new_ops, list) and new_ops and all(
-                isinstance(item, dict) for item in new_ops
-            ):
-                operations = [*original_plan, *new_ops]
+            elif operation in supported_word_ops:
+                if isinstance(new_ops, list) and new_ops and all(isinstance(item, dict) for item in new_ops):
+                    normalized_new = [
+                        (
+                            item
+                            if (item.get("action") or item.get("operation") or operation == "apply_plan")
+                            else {**item, "action": operation}
+                        )
+                        for item in new_ops
+                    ]
+                    operations = [*original_plan, *normalized_new]
+                elif operation != "apply_plan":
+                    single_op = {k: v for k, v in args.items() if k not in {"attachment_id", "operation"}}
+                    single_op.setdefault("action", operation)
+                    operations = [*original_plan, single_op]
+                else:
+                    return failure("Word düzenleme planı için geçerli 'operations' listesi belirtin.")
             else:
-                return failure("Word dosyasında değiştirilecek eski ve yeni metni belirtin.")
+                return failure("Word dosyasında uygulanacak geçerli bir düzenleme işlemi ve hedef belirtin.")
             if len(operations) > 100:
-                return failure("Word düzenleme planı 100 metin değişikliği adımını aşıyor.")
+                return failure("Word düzenleme planı 100 düzenleme adımını aşıyor.")
 
             with tempfile.TemporaryDirectory(prefix="iz_word_edit_") as directory:
                 output = Path(directory) / "edited.docx"
-                count = edit_word_document(source, output, operations)
+                report = edit_word_document_detailed(source, output, operations)
+                count = int(report["changed_count"])
                 if compute_file_sha256(source) != source_sha:
                     return failure("Word kaynağı düzenleme sırasında değişti.")
                 name = sanitize_export_filename(
@@ -3213,7 +3331,15 @@ class GeneralAssistantService:
                 "relative_path": path.name, "extension": ".docx", "size_bytes": path.stat().st_size,
                 "sha256": meta["sha256"], "download_url": f"/api/export/file/{path.name}",
                 "source_attachment_id": requested, "source_sha256": source_sha,
-                "word_edit": True, "changed_occurrences": count, "validation": {"valid": True},
+                "word_edit": True, "changed_occurrences": count,
+                "validation": {
+                    "valid": True,
+                    "media_preserved": report.get("media_preserved", True),
+                    "media_count": report.get("media_count", 0),
+                    "paragraphs_count": report.get("paragraphs_count", 0),
+                    "tables_count": report.get("tables_count", 0),
+                    "changed_parts": report.get("changed_parts", []),
+                },
                 "task_id": active_task_id,
             }
             if session_id:
@@ -3230,7 +3356,11 @@ class GeneralAssistantService:
                 word_state.update(active_id=requested, context=saved)
             if created_outputs is not None:
                 created_outputs.append(delivered)
-            text = f"Word dosyasında {count} metin eşleşmesi güncellendi ve kopya doğrulandı. [{name}]({delivered['download_url']})"
+            text = (
+                f"Word dosyasında {count} OOXML düzenleme adımı uygulandı ve kopya doğrulandı "
+                f"(medya korundu={report.get('media_count', 0)}, tablo={report.get('tables_count', 0)}, "
+                f"paragraf={report.get('paragraphs_count', 0)}). [{name}]({delivered['download_url']})"
+            )
             tool_meta["word_edit_success"] = text
             return text, True
         except ValueError as exc:
@@ -3387,12 +3517,20 @@ class GeneralAssistantService:
         if op == "inspect":
             sheet_req = str(args.get("sheet_name") or args.get("sheet") or "").strip() or None
             row_hint = int(args.get("end_row") or args.get("source_row") or 30)
-            insp = self.workbook_editor.inspect_workbook(
-                stored_path,
-                expected_sha256=src_sha,
-                focus_sheet=sheet_req,
-                target_row_hint=row_hint,
-            )
+            try:
+                insp = self.workbook_editor.inspect_workbook(
+                    stored_path,
+                    expected_sha256=src_sha,
+                    focus_sheet=sheet_req,
+                    target_row_hint=row_hint,
+                )
+            except (WorkbookEditorUnavailableError, RuntimeError, ValueError) as exc:
+                _persist_ctx(last_verified_export={}, last_error={"type": "inspect_failed", "reason": str(exc)})
+                if tool_meta_out is not None:
+                    tool_meta_out["workbook_edit_failed"] = True
+                    tool_meta_out["workbook_editor_unavailable"] = isinstance(exc, WorkbookEditorUnavailableError)
+                    tool_meta_out["workbook_failure_reason"] = str(exc)
+                return f"HATA (Çalışma Kitabı İncelenemedi): {exc}", False
             snap = insp.get("snapshot") or {}
             return json.dumps(
                 {
@@ -3447,7 +3585,15 @@ class GeneralAssistantService:
                 return msg, False
             else:
                 # Düzenleme yok, aynı biçimde doğrulanmış kopya teslim et
-                insp = self.workbook_editor.inspect_workbook(stored_path, expected_sha256=src_sha)
+                try:
+                    insp = self.workbook_editor.inspect_workbook(stored_path, expected_sha256=src_sha)
+                except (WorkbookEditorUnavailableError, RuntimeError, ValueError) as exc:
+                    _persist_ctx(last_verified_export={}, last_error={"type": "inspect_failed", "reason": str(exc)})
+                    if tool_meta_out is not None:
+                        tool_meta_out["workbook_edit_failed"] = True
+                        tool_meta_out["workbook_editor_unavailable"] = isinstance(exc, WorkbookEditorUnavailableError)
+                        tool_meta_out["workbook_failure_reason"] = str(exc)
+                    return f"HATA (Çalışma Kitabı İncelenemedi): {exc}", False
                 work_dir = self._workbook_work_root / (active_task_id or uuid.uuid4().hex[:10])
                 work_dir.mkdir(parents=True, exist_ok=True)
                 work_copy = work_dir / stored_path.name
@@ -3516,20 +3662,30 @@ class GeneralAssistantService:
                 sheet_name = str(ops[0].get("sheet_name") or sheet_name)
                 sentinels = list(pending_clar.get("footer_sentinels") or [])
             else:
+                if op not in {"", "extend_formulas"}:
+                    return "Bu işlem için geçerli bir hedef ve değişiklik planı gerekli.", False
                 end_row_hint = (
                     args.get("end_row")
                     or (parsed_cmd or {}).get("end_row")
                     or pending_clar.get("end_row")
                 )
-                analysis = self.workbook_editor.analyze_extend_formulas_request(
-                    source_path=stored_path,
-                    expected_sha256=src_sha,
-                    sheet_name=sheet_name,
-                    start_row=args.get("start_row") or pending_clar.get("inferred_start_row"),
-                    end_row=end_row_hint,
-                    explicit_columns=args.get("columns") or (parsed_cmd or {}).get("columns"),
-                    source_row=args.get("source_row") or (parsed_cmd or {}).get("source_row"),
-                )
+                try:
+                    analysis = self.workbook_editor.analyze_extend_formulas_request(
+                        source_path=stored_path,
+                        expected_sha256=src_sha,
+                        sheet_name=sheet_name,
+                        start_row=args.get("start_row") or pending_clar.get("inferred_start_row"),
+                        end_row=end_row_hint,
+                        explicit_columns=args.get("columns") or (parsed_cmd or {}).get("columns"),
+                        source_row=args.get("source_row") or (parsed_cmd or {}).get("source_row"),
+                    )
+                except (WorkbookEditorUnavailableError, RuntimeError, ValueError) as exc:
+                    _persist_ctx(last_verified_export={}, last_error={"type": "analyze_failed", "reason": str(exc)})
+                    if tool_meta_out is not None:
+                        tool_meta_out["workbook_edit_failed"] = True
+                        tool_meta_out["workbook_editor_unavailable"] = isinstance(exc, WorkbookEditorUnavailableError)
+                        tool_meta_out["workbook_failure_reason"] = str(exc)
+                    return f"HATA (Çalışma Kitabı Analiz Edilemedi): {exc}", False
                 if analysis.get("ambiguous"):
                     clar_state = {
                         "sheet_name": analysis.get("sheet_name") or sheet_name,
@@ -3579,6 +3735,12 @@ class GeneralAssistantService:
                 tool_meta_out["workbook_edit_failed"] = True
                 tool_meta_out["workbook_failure_reason"] = str(exc)
             return f"HATA (Hedef Hücre Çakışması): {exc}", False
+        except (RuntimeError, ValueError) as exc:
+            _persist_ctx(last_verified_export={}, last_error={"type": "runtime_error", "reason": str(exc)})
+            if tool_meta_out is not None:
+                tool_meta_out["workbook_edit_failed"] = True
+                tool_meta_out["workbook_failure_reason"] = str(exc)
+            return f"HATA (Çalışma Kitabı Düzenlenemedi): {exc}", False
 
         if not edit_res.get("valid"):
             errs = list(edit_res.get("errors") or ["Doğrulama başarısız."])
@@ -4981,6 +5143,15 @@ class GeneralAssistantService:
                 + (f"\n\n[PDF oluşturuldu: {c_pdf.get('file_name')}]" if pdf_made and isinstance(c_pdf, dict) else "")
             ), new_sources, pdf_made
 
+        if tname == "market_quote":
+            try:
+                quote = self.market_data.quote(args)
+            except ValueError as exc:
+                return str(exc), new_sources, False
+            except Exception:
+                return "Piyasa verisi doğrulanamadı.", new_sources, False
+            return quote.answer(), new_sources, False
+
         if tname == "read_previous_output":
             candidates = getattr(prepared_context, "_previous_outputs", []) or []
             candidate = next((item for item in candidates if item["reference_id"] == args.get("reference_id")), None)
@@ -5059,6 +5230,22 @@ class GeneralAssistantService:
             if question:
                 extra_env["IZ_USER_REQUEST"] = str(question)[:1500]
                 extra_env["IZ_PDF_DOCUMENT_TYPE"] = str(detect_pdf_layout_preferences(question)["document_type"])
+            curr_atts = getattr(prepared_context, "_current_attachments", None) or []
+            if curr_atts:
+                att_manifest = [
+                    {
+                        "attachment_id": str(a.get("attachment_id") or a.get("id") or ""),
+                        "file_name": str(a.get("file_name") or ""),
+                        "extension": str(a.get("extension") or ""),
+                        "stored_path": str(a.get("stored_path") or ""),
+                        "sha256": str(a.get("sha256") or ""),
+                        "size_bytes": int(a.get("size_bytes") or 0),
+                    }
+                    for a in curr_atts
+                    if isinstance(a, dict) and a.get("stored_path")
+                ]
+                if att_manifest:
+                    extra_env["IZ_ATTACHMENTS_JSON"] = json.dumps(att_manifest, ensure_ascii=False)
 
             raw_expected = args.get("expected_outputs") or args.get("output_spec") or args.get("outputs")
             expected_outputs = raw_expected if isinstance(raw_expected, list) else None
@@ -5464,7 +5651,10 @@ class GeneralAssistantService:
         word_edit_turn = bool(
             word_state.get("candidates")
             and (word_state.get("current") or word_state.get("context") or re.search(r"\b(?:word|docx)\b", norm_word_q))
-            and re.search(r"degistir|duzenle|duzelt|guncelle|kisalt|genislet|disari aktar|hata.{0,20}gider", norm_word_q)
+            and re.search(
+                r"degistir|duzenle|duzelt|guncelle|kisalt|genislet|disari aktar|ekle|numaralandir|bicimlendir|baslik|tablo|gorsel|koru|hata.{0,20}gider",
+                norm_word_q,
+            )
             and not re.search(r"\b(?:excel|xls[xm]?)\b", norm_word_q)
             and (word_state.get("current") or not re.search(r"\byeni\s+(?:bir\s+)?(?:dosya|belge|word|rapor)\b", norm_word_q))
         )
@@ -6094,7 +6284,88 @@ class GeneralAssistantService:
         last_prompt_chars = 0
         pdf_current_date = get_current_time_info(DEFAULT_TIMEZONE)["date_dd_mm_yyyy"] if can_start_independent_pdf else ""
         step = 0
-        word_pdf_sources = self._word_pdf_sources(question, session_id) if not clean_attachments else None
+        worksheet_fx = self._workbook_currency_request(question, session_id, wb_state, clean_attachments)
+        market_request = parse_market_question(question) if not clean_attachments and not worksheet_fx else None
+        direct_market = worksheet_fx is not None or market_request is not None
+        market_error = ""
+        market_success = ""
+        if direct_market and not _is_cancelled():
+            try:
+                if worksheet_fx is not None:
+                    if worksheet_fx.get("error"):
+                        raise ValueError(worksheet_fx["error"])
+                    source = wb_state.get("active_attachment")
+                    if not source:
+                        clarification_requested = True
+                        final_answer_text = "USD’ye dönüştürülecek Excel dosyasını seçin veya tek başına tekrar yükleyin."
+                    else:
+                        aid = source.get("attachment_id") or source.get("id")
+                        path = Path(source["stored_path"])
+                        expected_sha = str(source.get("sha256") or compute_file_sha256(path))
+                        if session_id:
+                            self.engine.catalog.upsert_chat_edit_context(
+                                session_id, active_attachment_id=aid, active_attachment_sha256=expected_sha,
+                                file_name=source["file_name"], stored_path=str(path), extension=path.suffix.lower(),
+                                plan={}, pending_clarification={"kind": "currency_conversion", **worksheet_fx},
+                                last_error={}, last_verified_export={},
+                            )
+                        if not worksheet_fx["scope"]:
+                            clarification_requested = True
+                            final_answer_text = (
+                                "TL tutarlarını ve birim fiyatları doğrulanmış çalışma kopyasında USD’ye çevirebilirim. "
+                                "**Yalnızca Rapor sayfası** mı, yoksa **Tüm sayfalar** mı? "
+                                "Kur türü belirtilmezse TCMB döviz alış kurunu kullanacağım."
+                            )
+                        else:
+                            self.task_registry.start_step(active_task_id, "produce", input_data={"tool_name": "convert_workbook_currency"})
+                            yield {"type": "status", "stage": "tool:convert_workbook_currency", "phase": "produce",
+                                   "task_id": active_task_id, "message": "TCMB kuru alınıyor ve çalışma kopyası doğrulanıyor…"}
+                            quote = timings.call("market_data", self.market_data.currency, "USD", "TRY")
+                            sell = worksheet_fx["side"] == "sell"
+                            rate = quote.sell if sell else quote.value
+                            if rate is None:
+                                raise ValueError("İstenen TCMB döviz satış kuru alınamadı.")
+                            with tempfile.TemporaryDirectory(prefix="iz_currency_book_") as directory:
+                                edit = timings.call("document_export", self.workbook_editor.convert_currency_verified,
+                                                    path, expected_sha, worksheet_fx["scope"], float(rate), Path(directory))
+                                if not _is_cancelled():
+                                    converted = self.workbook_editor.deliver_verified_workbook(
+                                        work_copy=Path(edit["work_copy_path"]), export_dir=self.python_executor.export_dir,
+                                        desired_name=f"{Path(source['file_name']).stem}_USD{path.suffix.lower()}",
+                                        validation_report=edit, source_attachment_id=str(aid), source_sha256=expected_sha,
+                                        sheet_name=", ".join(edit["converted_sheets"]), target_summary="TL → USD", task_id=active_task_id,
+                                    )
+                                    if session_id:
+                                        try:
+                                            self.engine.catalog.upsert_chat_edit_context(
+                                                session_id, pending_clarification={}, last_verified_export=converted,
+                                            )
+                                        except Exception:
+                                            Path(converted["file_path"]).unlink(missing_ok=True)
+                                            raise
+                                    created_outputs.append(converted)
+                                    market_success = (
+                                        f"{len(edit['converted_sheets'])} sayfada {edit['converted_cells']} parasal hücre USD’ye "
+                                        f"dönüştürüldü ve kaydedilen kopya doğrulandı. "
+                                        f"[{converted['file_name']}]({converted['download_url']})\n\n"
+                                        f"1 USD = {format(rate, 'f').replace('.', ',')} TL. TCMB döviz "
+                                        f"{'satış' if sell else 'alış'} kuru, {quote.timestamp}. [TCMB]({quote.link})"
+                                    )
+                                    self.task_registry.complete_step(active_task_id, "produce", output_data={"created_outputs": [converted]})
+                                else:
+                                    is_cancelled = True
+                else:
+                    yield {"type": "status", "stage": "tool:market_quote", "phase": "market_data",
+                           "task_id": active_task_id, "message": "Piyasa verisi doğrudan sağlayıcıdan alınıyor…"}
+                    market_success = timings.call("market_data", self.market_data.quote, market_request).answer()
+                if market_success:
+                    final_answer_text = market_success
+            except (ValueError, RuntimeError) as exc:
+                market_error = final_answer_text = str(exc)
+            except Exception:
+                logger.warning("Doğrudan piyasa veya dönüşüm işlemi tamamlanamadı", exc_info=True)
+                market_error = final_answer_text = "Piyasa verisi veya çalışma kitabı dönüşümü doğrulanamadı."
+        word_pdf_sources = self._word_pdf_sources(question, session_id) if not clean_attachments and not direct_market else None
         if word_pdf_sources is not None and not _is_cancelled():
             if len(word_pdf_sources) != 1:
                 clarification_requested = True
@@ -6128,7 +6399,7 @@ class GeneralAssistantService:
                 if word_error:
                     final_answer_text = word_error
                     self.task_registry.fail_step(active_task_id, "produce", word_error)
-        while step < max_steps and word_pdf_sources is None:
+        while step < max_steps and word_pdf_sources is None and not direct_market:
             if _is_cancelled():
                 is_cancelled = True
                 break
@@ -7406,6 +7677,8 @@ class GeneralAssistantService:
                             "Çalışma kitabı doğrulaması başarısız"
                             if turn_tool_meta.get("workbook_edit_failed")
                             else "Yüklü çalışma kitabı düzenlendi ve doğrulandı"
+                            if turn_tool_meta.get("workbook_edit_success")
+                            else "Yüklü çalışma kitabı incelendi"
                         )
                     else:
                         _act_summary = f"Araç tamamlandı: {norm_tool}"
@@ -8054,6 +8327,16 @@ class GeneralAssistantService:
             if not final_answer_text:
                 final_answer_text = "Görev kullanıcı isteğiyle iptal edildi; tamamlanmamış kısmi çıktılar yayımlanmadı."
             self.task_registry.fail_step(active_task_id, "validate", "Görev iptal edildi.", cancelled=True)
+        elif market_success:
+            verified = True
+            final_answer_text = market_success
+            self.task_registry.complete_step(active_task_id, "validate", output_data={"verified": True})
+        elif market_error:
+            verified = False
+            is_fallback = stream_error = True
+            validation_rejected = worksheet_fx is not None
+            final_answer_text = market_error
+            self.task_registry.fail_step(active_task_id, "validate", market_error)
         elif word_success:
             verified = True
             final_answer_text = word_success
@@ -9064,6 +9347,8 @@ class GeneralAssistantService:
                 "curated_evidence_items": len(curated_evidence),
             },
         }
+        if worksheet_fx is not None and clarification_requested:
+            extra_coverage["text_clarification"] = True
         if fallback_attempted_info is not None:
             extra_coverage["synthesis_fallback"] = fallback_attempted_info
         if partial_timeout_recovery:

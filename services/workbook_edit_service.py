@@ -214,7 +214,8 @@ class WorkbookEditService:
         with tempfile.TemporaryDirectory(prefix="iz_wb_com_", dir=temp_root) as tmpdir:
             tdir = Path(tmpdir)
             action = payload.get("action")
-            path_key = {"inspect": "source_path", "verify": "target_path", "edit_and_verify": "work_path"}.get(action)
+            path_key = {"inspect": "source_path", "verify": "target_path", "edit_and_verify": "work_path",
+                        "convert_currency": "work_path"}.get(action)
             if path_key is None:
                 return self._invoke_worker(payload, tdir, timeout_sec, desktop_user=desktop_user)
 
@@ -227,7 +228,7 @@ class WorkbookEditService:
             result = self._invoke_worker(
                 {**payload, path_key: str(staged)}, tdir, timeout_sec, desktop_user=desktop_user
             )
-            if action == "edit_and_verify":
+            if action in {"edit_and_verify", "convert_currency"}:
                 shutil.copyfile(staged, original)
             return result
 
@@ -305,6 +306,9 @@ class WorkbookEditService:
                 or "cannot create activex" in lower_e
                 or "comexception" in lower_e
                 or "sınıf kaydedilmemiş" in lower_e
+                or "dosyasına erişemiyor" in lower_e
+                or "cannot access the file" in lower_e
+                or "0x800a03ec" in lower_e
             ):
                 raise WorkbookEditorUnavailableError(
                     f"Microsoft Excel COM düzenleyicisi ortamda kullanılamıyor: {err_msg}"
@@ -329,6 +333,8 @@ class WorkbookEditService:
                     "koruyabilen yerel Excel COM düzenleyicisi kullanılamıyor."
                 ),
             }
+        if ext in {".xlsx", ".xlsm"} and self._com_runner is None and self._editor_available_override is None:
+            return {"available": True, "engine": "ooxml_direct"}
         if self._probe_cache is not None:
             return dict(self._probe_cache)
         if self._com_runner is None and self._editor_available_override is None:
@@ -388,6 +394,23 @@ class WorkbookEditService:
         else:
             s_start = int(scan_start_row)
             s_end = int(scan_end_row)
+        if path.suffix.lower() in {".xlsx", ".xlsm"} and self._com_runner is None and self._editor_available_override is None:
+            from services.excel_ooxml_service import inspect_xlsx_ooxml
+
+            snap = inspect_xlsx_ooxml(
+                path,
+                focus_sheet=focus_sheet or "",
+                scan_start_row=s_start,
+                scan_end_row=s_end,
+                max_cols=int(max_cols),
+                sentinel_cells=list(sentinel_cells or []),
+            )
+            return {
+                "source_path": str(path),
+                "source_sha256": actual_sha,
+                "extension": path.suffix.lower(),
+                "snapshot": snap,
+            }
         resp = self._run_worker(
             {
                 "action": "inspect",
@@ -723,6 +746,37 @@ class WorkbookEditService:
             )
         return built
 
+    def convert_currency_verified(
+        self, source_path: Path, expected_sha256: str, scope: str, rate: float, work_dir: Path,
+    ) -> dict[str, Any]:
+        if scope not in {"all", "report"}:
+            raise ValueError("Dönüşüm kapsamı tanımlı değil.")
+        valid, reason = check_workbook_container_magic(source_path)
+        if not valid:
+            raise ValueError(reason)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        work_copy = work_dir / f"usd{source_path.suffix.lower()}"
+        shutil.copyfile(source_path, work_copy)
+        try:
+            result = self._run_worker(
+                {"action": "convert_currency", "work_path": str(work_copy), "scope": scope, "rate": rate},
+                input_sha256=expected_sha256, timeout_sec=180,
+            )
+        except RuntimeError as exc:
+            code, _, detail = str(exc).partition(":")
+            if code == "FX_NO_MONEY_HEADERS":
+                raise ValueError(f"{detail or 'Seçilen sayfalarda'} parasal sütunlar güvenle tanımlanamadı.") from exc
+            if code == "FX_VERIFICATION":
+                raise ValueError(f"USD sonuçları veya değişmeden kalması gereken değerler doğrulanamadı. İlk hücreler: {detail}.") from exc
+            if code == "FX_STRUCTURE":
+                raise ValueError("Kaydedilen dosyada çalışma kitabı yapısı doğrulanamadı.") from exc
+            raise
+        if (not result.get("converted_cells") or compute_file_sha256(source_path) != expected_sha256
+                or not check_workbook_container_magic(work_copy)[0]):
+            raise ValueError("Dönüşüm sonrası kaynak veya dosya biçimi doğrulanamadı.")
+        return {"valid": True, "work_copy_path": str(work_copy), "converted_cells": int(result["converted_cells"]),
+                "converted_sheets": result["converted_sheets"]}
+
     def apply_and_verify_edit(
         self,
         *,
@@ -801,19 +855,39 @@ class WorkbookEditService:
                         if f"{eff_focus.upper()}!{cand}" not in target_set and cand not in sentinel_set:
                             sentinel_set.append(cand)
 
-        worker_res = self._run_worker(
-            {
-                "action": "edit_and_verify",
-                "work_path": str(work_copy),
-                "focus_sheet": eff_focus,
-                "scan_start_row": s_start,
-                "scan_end_row": s_end,
-                "max_cols": 24,
-                "sentinel_cells": sentinel_set,
-                "operations": list(operations),
-            },
-            input_sha256=sha_before,
-        )
+        if src.suffix.lower() in {".xlsx", ".xlsm"} and self._com_runner is None and self._editor_available_override is None:
+            from services.excel_ooxml_service import edit_xlsx_ooxml
+
+            try:
+                worker_res = edit_xlsx_ooxml(
+                    src,
+                    work_copy,
+                    operations,
+                    focus_sheet=eff_focus,
+                    scan_start_row=s_start,
+                    scan_end_row=s_end,
+                    max_cols=24,
+                    sentinel_cells=sentinel_set,
+                )
+            except RuntimeError as exc:
+                err_msg = str(exc)
+                if err_msg.startswith("NON_EMPTY_TARGET_CELL:") or err_msg.startswith("SOURCE_CELL_NOT_FORMULA:"):
+                    raise WorkbookEditConflictError(err_msg) from exc
+                raise
+        else:
+            worker_res = self._run_worker(
+                {
+                    "action": "edit_and_verify",
+                    "work_path": str(work_copy),
+                    "focus_sheet": eff_focus,
+                    "scan_start_row": s_start,
+                    "scan_end_row": s_end,
+                    "max_cols": 24,
+                    "sentinel_cells": sentinel_set,
+                    "operations": list(operations),
+                },
+                input_sha256=sha_before,
+            )
 
         # Kaynak dosya kesinlikle değişmemiş olmalı
         sha_after_source = compute_file_sha256(src)

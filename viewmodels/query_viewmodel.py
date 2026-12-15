@@ -9,10 +9,12 @@ from pathlib import Path
 import os
 import threading
 import time
+import uuid
 from typing import Any, Iterator, Optional, Sequence
 
 from models.engine_model import EngineModel
 from services.chat_attachment_service import ChatAttachmentService
+from services.chat_incident_service import ChatIncidentService
 from services.conversation_context_service import (
     ConversationContextService,
     PreparedConversationContext,
@@ -438,6 +440,7 @@ class QueryViewModel:
         payload["session_id"] = session_id
         if isinstance(saved_msg, dict) and saved_msg.get("id") is not None:
             payload["message_id"] = int(saved_msg["id"])
+            ChatIncidentService(self.engine.catalog).record_outcome(session_id, payload["message_id"], payload)
             for card in interactive_cards:
                 if isinstance(card, dict) and card.get("question_id"):
                     try:
@@ -1053,6 +1056,11 @@ class QueryViewModel:
         def _tracked_iter() -> Iterator[dict[str, Any]]:
             acquired = False
             raw_iter: Any = None
+            sid = clean_sid
+            stream_key = uuid.uuid4().hex
+            stream_task_id = None
+            terminal = False
+            stream_error = False
             try:
                 if self._is_session_deleted(clean_sid):
                     yield {"type": "cancelled", "message": "Sohbet oturumu silindiği için işlem iptal edildi."}
@@ -1136,6 +1144,9 @@ class QueryViewModel:
                 meta_think: Optional[bool] = None
                 meta_ctx: Optional[int] = None
                 for ev in raw_iter:
+                    stream_task_id = ev.get("task_id") or stream_task_id
+                    terminal = terminal or ev.get("type") in {"done", "cancelled"}
+                    stream_error = stream_error or ev.get("type") == "error"
                     if self._is_session_deleted(clean_sid) or (
                         eff_cancel.is_set() and ev.get("type") not in {"cancelled", "done", "status", "sources", "heartbeat"}
                     ):
@@ -1188,7 +1199,15 @@ class QueryViewModel:
                         ev = dict(ev)
                         ev["payload"] = payload
                     yield ev
+            except Exception:
+                stream_error = True
+                raise
             finally:
+                if not terminal and not eff_cancel.is_set() and (stream_error or raw_iter is not None):
+                    ChatIncidentService(self.engine.catalog).record(
+                        sid, "stream_failed" if stream_error else "stream_interrupted",
+                        task_id=stream_task_id, stream_key=stream_key,
+                    )
                 TaskRegistryService.unregister_session_cancel_event(clean_sid, eff_cancel)
                 if raw_iter is not None and hasattr(raw_iter, "close"):
                     try:

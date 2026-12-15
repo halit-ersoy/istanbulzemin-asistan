@@ -764,6 +764,17 @@ class CatalogModel:
             );
             CREATE INDEX IF NOT EXISTS idx_task_runs_status ON task_runs(status, updated_at);
             CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, step_order);
+            CREATE TABLE IF NOT EXISTS chat_incidents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                incident_key TEXT NOT NULL UNIQUE,
+                session_id TEXT REFERENCES chat_sessions(id) ON DELETE SET NULL,
+                message_id INTEGER,
+                task_id TEXT,
+                kind TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (STRFTIME('%Y-%m-%dT%H:%M:%fZ','now')),
+                reviewed_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_incidents_review ON chat_incidents(reviewed_at, id);
             CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
             INSERT OR IGNORE INTO schema_migrations VALUES(2, datetime('now'));
             CREATE INDEX IF NOT EXISTS idx_sections_version ON sections(version_id);
