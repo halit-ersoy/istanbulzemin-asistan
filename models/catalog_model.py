@@ -6474,7 +6474,8 @@ class CatalogModel:
         sid = (session_id or "").strip() or uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
         clean_role = "user" if role == "user" else "assistant"
-        clean_status = str(status or "completed").strip() or "completed"
+        default_status = "pending" if clean_role == "user" else "completed"
+        clean_status = str(status or default_status).strip() or default_status
         clean_cards = list(interactive_cards or [])
         clean_attachments = list(attachments or [])
         deleted_msg_payload = {
@@ -7025,6 +7026,36 @@ class CatalogModel:
                 updated = cur.rowcount > 0
         if retarget_target is not None:
             return retarget_target.update_chat_message_cards(message_id, interactive_cards, status=status)
+        return updated
+
+    def update_chat_message_status(
+        self,
+        message_id: int,
+        status: str,
+    ) -> bool:
+        """Belirli bir sohbet mesajının durumunu günceller."""
+        if not message_id:
+            return False
+        target = self._prepare_write_target()
+        if target is not self:
+            return target.update_chat_message_status(message_id, status)
+        clean_status = str(status or "").strip()
+        if not clean_status:
+            return False
+        with self.atomic(label="update_chat_message_status"):
+            retarget = self._resolve_active_catalog()
+            if retarget is not self:
+                retarget_target = retarget
+                updated = False
+            else:
+                retarget_target = None
+                cur = self._conn.execute(
+                    "UPDATE chat_messages SET status = ? WHERE id = ?",
+                    (clean_status, int(message_id)),
+                )
+                updated = cur.rowcount > 0
+        if retarget_target is not None:
+            return retarget_target.update_chat_message_status(message_id, clean_status)
         return updated
 
     def get_recent_chat_history(self, session_id: str, limit_messages: int = 8) -> list[dict[str, str]]:

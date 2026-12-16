@@ -27,11 +27,16 @@ class ChatIncidentService:
             kind = "tool_failed"
         else:
             return
-        self.record(session_id, kind, task_id=payload.get("task_id"), message_id=message_id)
+        task_id = payload.get("task_id") or coverage.get("task_id")
+        self.record(session_id, kind, task_id=task_id, message_id=message_id)
 
     def record(self, session_id, kind, *, task_id=None, message_id=None, stream_key=None):
         if not session_id:
             return
+        if kind == "user_cancelled":
+            return
+        if kind == "client_disconnected":
+            kind = "stream_interrupted"
         key = f"task:{task_id}" if task_id else f"message:{message_id}" if message_id else f"stream:{stream_key}"
         try:
             with self.catalog.atomic("chat_incident_record"):

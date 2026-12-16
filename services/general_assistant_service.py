@@ -5531,6 +5531,171 @@ class GeneralAssistantService:
         continuation_reads: Optional[list[dict[str, Any]]] = None,
     ) -> Iterator[dict[str, Any]]:
         """Seçili modelin sohbeti ve araç seçimini yönettiği otonom asistan akışını yürütür."""
+        # Açık UI görev devam ettirme (task_id üzerinden)
+        if resume_task_id and self.engine.catalog.get_person_field_job(resume_task_id):
+            yield from self.person_field_table_service.stream_resume(
+                resume_task_id,
+                cancel_event=cancel_event,
+            )
+            return
+
+        if resume_task_id and self.engine.catalog.get_bulk_research_plan(resume_task_id):
+            wants_desktop_bulk = bool(save_to_desktop) or (
+                "masaustu" in normalize_turkish((question or "").lower())
+            )
+            yield from self.bulk_research_service.stream_resume(
+                resume_task_id,
+                save_to_desktop=wants_desktop_bulk,
+                cancel_event=cancel_event,
+            )
+            return
+
+        resumed_completed: Optional[dict[str, dict[str, Any]]] = None
+        if resume_task_id:
+            resume_info = self.task_registry.prepare_resume(resume_task_id)
+            active_task_id = resume_task_id
+            resumed_completed = dict(resume_info.get("completed_steps") or {})
+        elif task_id and self.task_registry.get_task(task_id) is not None:
+            active_task_id = task_id
+        else:
+            init_model_hint = (local_model or "").strip() or (cloud_model or "").strip() or None
+            active_task_id = self.task_registry.create_task(
+                task_type="assistant",
+                query=question,
+                task_id=task_id,
+                session_id=session_id,
+                model_name=init_model_hint,
+                initial_status="running",
+            )
+
+        registry_cancel_event = self.task_registry.get_cancel_event(active_task_id)
+        if cancel_event is not None:
+            effective_cancel_event = cancel_event
+            if registry_cancel_event.is_set():
+                effective_cancel_event.set()
+        else:
+            effective_cancel_event = registry_cancel_event
+
+        unhandled_exc: Optional[BaseException] = None
+        generator_exited = False
+        try:
+            yield {
+                "type": "status",
+                "stage": "init",
+                "task_id": active_task_id,
+                "message": "Asistan görevi başlatılıyor…",
+            }
+            yield from self._stream_run_core(
+                question=question,
+                prefer_cloud=prefer_cloud,
+                allow_web_search=allow_web_search,
+                allow_archive_search=allow_archive_search,
+                export_pdf=export_pdf,
+                save_to_desktop=save_to_desktop,
+                max_steps=max_steps,
+                local_model=local_model,
+                think_mode=think_mode,
+                conversation_history=conversation_history,
+                archive_top_k=archive_top_k,
+                prepared_context=prepared_context,
+                task_id=active_task_id,
+                cancel_event=effective_cancel_event,
+                resume_task_id=resume_task_id,
+                session_id=session_id,
+                attachments=attachments,
+                allow_official_documents=allow_official_documents,
+                cloud_model=cloud_model,
+                allow_mail_search=allow_mail_search,
+                mail_owner_user_id=mail_owner_user_id,
+                mail_is_admin=mail_is_admin,
+                allow_vault_search=allow_vault_search,
+                vault_owner_user_id=vault_owner_user_id,
+                vault_is_admin=vault_is_admin,
+                owner_user_id=owner_user_id,
+                enforce_scope=enforce_scope,
+                continuation_reads=continuation_reads,
+                _resumed_completed=resumed_completed,
+            )
+        except GeneratorExit:
+            generator_exited = True
+            raise
+        except BaseException as exc:
+            unhandled_exc = exc
+            raise
+        finally:
+            try:
+                cur_task = self.task_registry.get_task(active_task_id)
+            except Exception:
+                cur_task = None
+            if cur_task is not None and cur_task.get("status") in {"pending", "running"}:
+                was_cancelled = bool(
+                    generator_exited
+                    or effective_cancel_event.is_set()
+                    or registry_cancel_event.is_set()
+                    or self.task_registry.is_cancelled(active_task_id)
+                )
+                fin_status = "cancelled" if was_cancelled else "failed"
+                if unhandled_exc is not None:
+                    fin_err = str(unhandled_exc) or type(unhandled_exc).__name__
+                elif was_cancelled:
+                    fin_err = "Görev tamamlanmadan durduruldu veya bağlantı kesildi."
+                else:
+                    fin_err = "Görev tamamlanmadan sonlandı."
+                try:
+                    self.task_registry.fail_step(
+                        active_task_id,
+                        "publish",
+                        fin_err,
+                        cancelled=was_cancelled,
+                    )
+                except Exception:
+                    pass
+                try:
+                    self.task_registry.finish_task(
+                        active_task_id,
+                        status=fin_status,
+                        error_message=fin_err,
+                    )
+                except Exception:
+                    logger.warning("stream_run görev kapatma başarısız (%s)", active_task_id, exc_info=True)
+            if session_id:
+                try:
+                    self.task_registry.unregister_session_cancel_event(session_id, registry_cancel_event)
+                except Exception:
+                    pass
+
+    def _stream_run_core(
+        self,
+        question: str,
+        prefer_cloud: bool = False,
+        allow_web_search: bool = True,
+        allow_archive_search: bool = True,
+        export_pdf: bool = False,
+        save_to_desktop: bool = False,
+        max_steps: int = 16,
+        local_model: Optional[str] = None,
+        think_mode: Optional[bool] = None,
+        conversation_history: Optional[list[dict[str, str]]] = None,
+        archive_top_k: Optional[int] = None,
+        prepared_context: Optional[Any] = None,
+        task_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+        resume_task_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
+        allow_official_documents: bool = True,
+        cloud_model: Optional[str] = None,
+        allow_mail_search: bool = True,
+        mail_owner_user_id: Optional[str] = None,
+        mail_is_admin: bool = False,
+        allow_vault_search: bool = True,
+        vault_owner_user_id: Optional[str] = None,
+        vault_is_admin: bool = False,
+        owner_user_id: Optional[str] = None,
+        enforce_scope: bool = False,
+        continuation_reads: Optional[list[dict[str, Any]]] = None,
+        _resumed_completed: Optional[dict[str, dict[str, Any]]] = None,
+    ) -> Iterator[dict[str, Any]]:
         run_started_t = time.perf_counter()
         timings = PhaseTimings()
         can_start_independent_pdf = not (
@@ -5655,10 +5820,15 @@ class GeneralAssistantService:
             return "".join(result)
 
         resumed_completed: dict[str, dict[str, Any]] = {}
-        if resume_task_id:
+        if _resumed_completed is not None and task_id:
+            active_task_id = task_id
+            resumed_completed = _resumed_completed
+        elif resume_task_id:
             resume_info = self.task_registry.prepare_resume(resume_task_id)
             active_task_id = resume_task_id
             resumed_completed = dict(resume_info.get("completed_steps") or {})
+        elif task_id and self.task_registry.get_task(task_id) is not None:
+            active_task_id = task_id
         else:
             active_task_id = self.task_registry.create_task(
                 task_type="assistant",

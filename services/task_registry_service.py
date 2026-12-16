@@ -15,6 +15,7 @@ import json
 import threading
 from typing import Any, Optional, Sequence
 import uuid
+import weakref
 
 from models.catalog_model import CatalogModel
 
@@ -102,10 +103,29 @@ class TaskRegistryService:
     _GLOBAL_LOCK = threading.RLock()
     _CANCEL_EVENTS: dict[str, threading.Event] = {}
     _SESSION_CANCEL_EVENTS: dict[str, set[threading.Event]] = {}
+    _CANCEL_REASONS: "weakref.WeakKeyDictionary[threading.Event, str]" = weakref.WeakKeyDictionary()
 
     def __init__(self, catalog: CatalogModel) -> None:
         self.catalog = catalog
         self._lock = threading.RLock()
+
+    @classmethod
+    def mark_cancel_reason(cls, event: Optional[threading.Event], reason: str) -> None:
+        if event is None or not reason:
+            return
+        with cls._GLOBAL_LOCK:
+            existing = cls._CANCEL_REASONS.get(event)
+            if reason == "user_cancelled":
+                cls._CANCEL_REASONS[event] = "user_cancelled"
+            elif existing != "user_cancelled" and not event.is_set():
+                cls._CANCEL_REASONS[event] = reason
+
+    @classmethod
+    def get_cancel_reason(cls, event: Optional[threading.Event]) -> Optional[str]:
+        if event is None:
+            return None
+        with cls._GLOBAL_LOCK:
+            return cls._CANCEL_REASONS.get(event)
 
     @classmethod
     def register_session_cancel_event(cls, session_id: Optional[str], event: threading.Event) -> None:
@@ -129,12 +149,17 @@ class TaskRegistryService:
                 cls._SESSION_CANCEL_EVENTS.pop(sid, None)
 
     @classmethod
-    def cancel_session_events(cls, session_id: Optional[str]) -> int:
+    def cancel_session_events(cls, session_id: Optional[str], *, reason: str = "user_cancelled") -> int:
         sid = (session_id or "").strip()
         if not sid:
             return 0
         with cls._GLOBAL_LOCK:
             events = list(cls._SESSION_CANCEL_EVENTS.get(sid) or ())
+            for ev in events:
+                if reason == "user_cancelled":
+                    cls._CANCEL_REASONS[ev] = "user_cancelled"
+                elif cls._CANCEL_REASONS.get(ev) != "user_cancelled" and not ev.is_set():
+                    cls._CANCEL_REASONS[ev] = reason
         for ev in events:
             ev.set()
         return len(events)
@@ -157,6 +182,7 @@ class TaskRegistryService:
                 cls._CANCEL_EVENTS[task_id] = ev
             else:
                 ev.clear()
+            cls._CANCEL_REASONS.pop(ev, None)
             return ev
 
     def create_task(
@@ -524,15 +550,21 @@ class TaskRegistryService:
     def request_cancel(self, task_id: str, reason: str = "Kullanıcı isteğiyle iptal edildi.") -> Optional[dict[str, Any]]:
         """Çalışan görev için iptal sinyali gönderir; model akışını ve Python alt sürecini durdurur."""
         ev = self.get_cancel_event(task_id)
+        self.mark_cancel_reason(ev, "user_cancelled")
         ev.set()
         now = _utc_now()
         with self.catalog.atomic():
             row = self.catalog._conn.execute(
-                "SELECT status FROM task_runs WHERE task_id = ?",
+                "SELECT status, session_id FROM task_runs WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             if row is None:
                 return None
+            sid = str(row["session_id"] or "").strip()
+            if sid:
+                with self._GLOBAL_LOCK:
+                    for sev in list(self._SESSION_CANCEL_EVENTS.get(sid) or ()):
+                        self._CANCEL_REASONS[sev] = "user_cancelled"
             self.catalog._conn.execute(
                 """
                 UPDATE task_runs
@@ -578,7 +610,9 @@ class TaskRegistryService:
                 tid = str(row["task_id"] or "")
                 if tid:
                     cancelled_ids.append(tid)
-                    self.get_cancel_event(tid).set()
+                    tev = self.get_cancel_event(tid)
+                    self.mark_cancel_reason(tev, "user_cancelled")
+                    tev.set()
             if cancelled_ids:
                 self.catalog._conn.execute(
                     """
@@ -608,6 +642,15 @@ class TaskRegistryService:
             "cancelled_events": ev_cnt,
             "cancelled_task_ids": cancelled_ids,
         }
+
+    def is_task_cancel_requested(self, task_id: Optional[str]) -> bool:
+        if not task_id:
+            return False
+        row = self.catalog._conn.execute(
+            "SELECT cancel_requested FROM task_runs WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        return bool(row is not None and int(row["cancel_requested"] or 0) == 1)
 
     def is_cancelled(self, task_id: Optional[str]) -> bool:
         if not task_id:

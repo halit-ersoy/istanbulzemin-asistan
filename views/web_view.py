@@ -935,6 +935,8 @@ def _ndjson_streaming_response(
     *,
     request: Optional[Request] = None,
 ) -> StreamingResponse:
+    from services.task_registry_service import TaskRegistryService
+
     cancel_event = threading.Event()
 
     async def _async_ndjson():
@@ -943,9 +945,16 @@ def _ndjson_streaming_response(
 
         def _worker() -> None:
             gen = None
+            latest_task_id: Optional[str] = None
+            latest_message_id: Optional[int] = None
             try:
                 gen = make_iter(cancel_event)
                 for event in gen:
+                    if isinstance(event, dict):
+                        if event.get("task_id"):
+                            latest_task_id = str(event["task_id"])
+                        if event.get("message_id") is not None:
+                            latest_message_id = event["message_id"]
                     if cancel_event.is_set() and event.get("type") not in {"cancelled", "done"}:
                         if event.get("type") in {"status", "heartbeat"}:
                             continue
@@ -959,17 +968,25 @@ def _ndjson_streaming_response(
                 if not cancel_event.is_set():
                     from models.catalog_model import is_sqlite_lock_error
                     busy = is_sqlite_lock_error(exc)
-                    err_line = (
-                        json.dumps(
-                            {
-                                "type": "error",
-                                "error_code": "database_busy" if busy else type(exc).__name__,
-                                "message": "Veritabanı şu anda meşgul. Biraz sonra yeniden deneyin." if busy else str(exc) or "Akış sırasında beklenmeyen bir hata oluştu.",
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n"
+                    err_msg = (
+                        "Veritabanı şu anda meşgul. Biraz sonra yeniden deneyin."
+                        if busy
+                        else getattr(exc, "_iz_user_message", None) or str(exc) or "Akış sırasında beklenmeyen bir hata oluştu."
                     )
+                    err_payload: dict[str, Any] = {
+                        "type": "error",
+                        "error_code": "database_busy" if busy else type(exc).__name__,
+                        "message": err_msg,
+                    }
+                    eff_task_id = getattr(exc, "_iz_task_id", None) or latest_task_id
+                    eff_message_id = getattr(exc, "_iz_message_id", None)
+                    if eff_message_id is None:
+                        eff_message_id = latest_message_id
+                    if eff_task_id:
+                        err_payload["task_id"] = eff_task_id
+                    if eff_message_id is not None:
+                        err_payload["message_id"] = eff_message_id
+                    err_line = json.dumps(err_payload, ensure_ascii=False) + "\n"
                     try:
                         loop.call_soon_threadsafe(queue.put_nowait, err_line)
                     except RuntimeError:
@@ -987,11 +1004,13 @@ def _ndjson_streaming_response(
 
         worker = threading.Thread(target=_worker, name="iz-ndjson-stream", daemon=True)
         worker.start()
+        stream_finished_cleanly = False
         try:
             while True:
                 if request is not None:
                     try:
                         if await request.is_disconnected():
+                            TaskRegistryService.mark_cancel_reason(cancel_event, "client_disconnected")
                             cancel_event.set()
                     except Exception:
                         pass
@@ -1002,9 +1021,12 @@ def _ndjson_streaming_response(
                 else:
                     item = await queue.get()
                 if item is None:
+                    stream_finished_cleanly = True
                     break
                 yield item
         finally:
+            if not stream_finished_cleanly:
+                TaskRegistryService.mark_cancel_reason(cancel_event, "client_disconnected")
             cancel_event.set()
 
     return StreamingResponse(
