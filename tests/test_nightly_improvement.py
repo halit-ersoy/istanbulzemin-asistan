@@ -22,7 +22,7 @@ def test_admin_settings(tmp_path):
         assert client.get(url).json()["settings"]["mode"] == "off"
         assert client.post(url, json={"mode": "auto", "model": "gemini-4-neon-medium"}).status_code == 200
         assert client.get(url).json()["settings"]["mode"] == "auto"
-        for data in ({"attempts": 0}, {"model": "--bad"}, {"timeout": 99999}, {"command": "x"}):
+        for data in ({"attempts": 0}, {"model": "--bad"}, {"timeout": 3601}, {"command": "x"}):
             assert client.post(url, json=data).status_code == 422
     finally:
         vm.close()
@@ -91,9 +91,10 @@ def test_nightly_browser(tmp_path):
             browser.eval_js("api('/api/auth/login',{email:'admin@istanbulzemin.com',password:'12345678'})")
             browser.eval_js("$('admin-dialog').showModal(); $('admin-tab-feedback-btn').click(); $('nightly-panel').open=true")
             assert browser.wait_for("!$('nightly-fields').disabled"), browser.exceptions
-            browser.eval_js("$('nightly-mode').value='auto'; $('nightly-model').value='gemini-4-neon-medium'; $('nightly-form').requestSubmit()")
+            browser.eval_js("$('nightly-mode').value='auto'; $('nightly-model').value='gemini-4-neon-medium'; $('nightly-timeout').value='3600'; $('nightly-form').requestSubmit()")
             assert browser.wait_for("$('nightly-result').textContent.includes('kaydedildi')"), browser.exceptions
             assert settings(db).mode == "auto"
+            assert settings(db).timeout == 3600
             assert settings(db).model == "gemini-4-neon-medium"
             browser.eval_js("$('review-description').value='Hatalı tablo'; $('review-form').requestSubmit()")
             assert browser.wait_for("$('review-list').textContent.includes('Hatalı tablo')"), browser.exceptions

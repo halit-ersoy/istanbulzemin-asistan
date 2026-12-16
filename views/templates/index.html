@@ -1235,7 +1235,7 @@
               <label>Akıl yürütme <select id="nightly-effort"><option value="low">Düşük</option><option value="medium">Orta</option><option value="high">Yüksek</option></select></label>
               <label>Başlangıç saati (0–6) <input id="nightly-hour" type="number" min="0" max="6" required></label>
               <label>Moladan önce deneme sayısı <input id="nightly-attempts" type="number" min="1" max="4" required></label>
-              <label>Çağrı süresi (sn) <input id="nightly-timeout" type="number" min="30" max="600" required></label>
+              <label>CLI çağrısı başına süre (sn, en fazla 1 saat) <input id="nightly-timeout" type="number" min="30" max="3600" required></label>
               <button class="button primary" type="submit">Kaydet</button>
             </div>
           </fieldset>

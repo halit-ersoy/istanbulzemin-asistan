@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +41,10 @@ class Unavailable(RuntimeError):
 LOGIN_MESSAGE = "Yakup'ta Antigravity oturumu gerekli. agy login --no-browser ile giriş yapın."
 
 
+class PrintTimeout(Unavailable):
+    pass
+
+
 class LoginRequired(RuntimeError):
     pass
 
@@ -63,6 +68,7 @@ def invoke(model, cwd, prompt, shape, timeout, edit=False):
             rule += "Öncelikle yerleşik dosya okuma ve düzenleme araçlarını kullan. "
         if not edit:
             rule += "Salt okunur çalış. Dosya yazma. Dosyaları yalnız view_file ile oku, terminal kullanma. "
+        started = time.monotonic()
         result = subprocess.run(command + ["-p", rule + prompt + " Son yanıtın yalnız şu şemaya uygun ham JSON nesnesi olsun: " + json.dumps(shape)], cwd=cwd, stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=timeout + 25)
         if result.returncode:
@@ -70,6 +76,8 @@ def invoke(model, cwd, prompt, shape, timeout, edit=False):
             if any(key in raw for key in (b"please sign in", b"not signed in", b"invalid_grant", b"unauthenticated",
                                            b"auth timed out", b"not authenticated", b"not logged in")):
                 raise LoginRequired(LOGIN_MESSAGE)
+            if b"print timeout" in raw or (result.returncode == 3 and time.monotonic() - started >= timeout - 1):
+                raise PrintTimeout(f"CLI yanıt süresi doldu ({timeout} sn).")
             if b"resource_exhausted" in raw or b"rate limit" in raw:
                 raise Unavailable("CLI istek sınırına ulaşıldı.")
             try:
@@ -193,6 +201,19 @@ def verify(base, work, folder):
     return result["ok"]
 
 
+def interrupted_report(base, work, timeout):
+    try:
+        patch, tests = changes(base, work)
+        if not patch.strip():
+            raise ValueError("empty patch")
+    except (ValueError, OSError) as exc:
+        raise PrintTimeout(f"İşçi süresi doldu ({timeout} sn). Test edilebilir yama bulunamadı.") from exc
+    return {"interrupted": True, "report": (
+        f"Sistem kaydı · İşçi {timeout} saniyede raporunu tamamlayamadı. "
+        f"Kaydedilen kod ve {len(tests)} yeni test dosyası bağımsız doğrulamaya alındı. "
+        "Planın tamamlandığı varsayılmamalı.")}
+
+
 def process(job, folder, base, evidence_dir, chief, config, publish):
     work = folder / "project"
     folder.mkdir(parents=True, exist_ok=True)
@@ -213,20 +234,30 @@ def process(job, folder, base, evidence_dir, chief, config, publish):
         publish()
     if config.mode != "auto":
         return
-    attempt = job.get("attempts", 0) + 1
-    trial = folder / f"attempt-{attempt}"
-    trial.mkdir(exist_ok=True)
-    job.update(state="working", attempts=attempt)
-    publish()
-    save(work / "assignment.json", {"issue": job["title"], "plan": job["plan"], "diagnosis": job["diagnosis"],
-                                    "criteria": job["criteria"], "feedback": job.get("review", "")})
-    try:
-        answer = invoke(WORKER, work, "İşçi olarak assignment.json içindeki planı uygula. Yalnız proje kodunu "
-                        "düzenle, mevcut testlere dokunma. tests/test_*.py biçiminde yeni bir pytest dosyası ekle. "
-                        "Test eski kodda başarısız, yeni kodda başarılı olmalı. Yaptığın değişiklikleri ve "
-                        "sınırları raporla. Testleri bağımsız sistem çalıştıracak.", schema(report=TEXT), config.timeout, True)
-    finally:
-        (work / "assignment.json").unlink(missing_ok=True)
+    recovered = job.pop("recover_timeout", None)
+    if recovered:
+        attempt = job["attempts"]
+        trial = folder / f"attempt-{attempt}"
+        answer = interrupted_report(base, work, recovered)
+    else:
+        attempt = job.get("attempts", 0) + 1
+        trial = folder / f"attempt-{attempt}"
+        trial.mkdir(exist_ok=True)
+        job.update(state="working", attempts=attempt)
+        publish()
+        save(work / "assignment.json", {"issue": job["title"], "plan": job["plan"], "diagnosis": job["diagnosis"],
+                                        "criteria": job["criteria"], "feedback": job.get("review", "")})
+        try:
+            answer = invoke(WORKER, work, "İşçi olarak assignment.json içindeki planı uygula. Yalnız proje kodunu "
+                            "düzenle, mevcut testlere dokunma. tests/test_*.py biçiminde yeni bir pytest dosyası ekle. "
+                            "Test eski kodda başarısız, yeni kodda başarılı olmalı. Yaptığın değişiklikleri ve "
+                            "sınırları raporla. Testleri bağımsız sistem çalıştıracak.", schema(report=TEXT), config.timeout, True)
+        except (PrintTimeout, subprocess.TimeoutExpired):
+            answer = None
+        finally:
+            (work / "assignment.json").unlink(missing_ok=True)
+        if answer is None:
+            answer = interrupted_report(base, work, config.timeout)
     save(trial / "worker.json", answer)
     job["worker_report"] = answer["report"][:5000]
     job["state"] = "testing"
@@ -236,6 +267,7 @@ def process(job, folder, base, evidence_dir, chief, config, publish):
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         passed = False
         save(trial / "tests.json", {"ok": False, "reason": str(exc)[:400]})
+    job["tests_passed"] = passed
     job["state"] = "reviewing"
     publish()
     review = chief(folder, f"Bağımsız şef olarak plan.json ve attempt-{attempt}/ altındaki worker.json, "

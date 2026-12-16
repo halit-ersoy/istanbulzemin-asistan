@@ -23,7 +23,7 @@ class ImprovementSettings(BaseModel):
     effort: Literal["low", "medium", "high"] = "medium"
     hour: int = Field(default=1, ge=0, le=6)
     attempts: int = Field(default=2, ge=1, le=4)
-    timeout: int = Field(default=180, ge=30, le=600)
+    timeout: int = Field(default=3600, ge=30, le=3600)
 
 
 def storage(database):
