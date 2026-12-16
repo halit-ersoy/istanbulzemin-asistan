@@ -192,6 +192,8 @@ def process(job, folder, base, evidence_dir, chief, config, publish):
     if not work.exists():
         shutil.copytree(base, work)
     if not job.get("plan"):
+        job["state"] = "diagnosing"
+        publish()
         save(folder / "issue.json", {"issue": job["title"]})
         result = chief(folder, "issue.json maddesini incele. project/ altında kodu ve evidence/ altında soru, "
                        "çıktı ile kaynakları karşılaştır. Sorunu tespit et, olası nedenleri ve ölçülebilir "
@@ -220,13 +222,15 @@ def process(job, folder, base, evidence_dir, chief, config, publish):
         (work / "assignment.json").unlink(missing_ok=True)
     save(trial / "worker.json", answer)
     job["worker_report"] = answer["report"][:5000]
-    job["state"] = "reviewing"
+    job["state"] = "testing"
     publish()
     try:
         passed = verify(base, work, trial)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         passed = False
         save(trial / "tests.json", {"ok": False, "reason": str(exc)[:400]})
+    job["state"] = "reviewing"
+    publish()
     review = chief(folder, f"Bağımsız şef olarak plan.json ve attempt-{attempt}/ altındaki worker.json, "
                    "tests.json, XML ve yamayı project/ ile karşılaştır. Sorunu gerçekten çözüyor mu? "
                    "Testler gerçek davranışı ölçüyor mu? Eksik kanıt, yan etki veya başarısız test varsa reddet "
@@ -240,7 +244,7 @@ def process(job, folder, base, evidence_dir, chief, config, publish):
 
 
 
-def execute(database, home, git, now):
+def execute(database, home, git, now, *, manual=False):
     config = settings(database)
     directory = storage(database)
     save(directory / "worker.json", {"checked": now.isoformat(timespec="minutes")})
@@ -254,25 +258,49 @@ def execute(database, home, git, now):
                 save(models_file, models)
         except (OSError, subprocess.SubprocessError):
             save(directory / "worker.json", {"checked":now.isoformat(timespec="minutes"), "error":"model_list"})
-    if config.mode == "off" or not config.hour <= now.hour < 7:
+    def requested():
+        path = directory / "control.json"
+        if not path.exists():
+            return ""
+        data = json.loads(path.read_bytes())
+        if data.get("action") == "stop" and data.get("day") != str(now.date()):
+            return ""
+        return data.get("action", "")
+
+    if config.mode == "off" or (not manual and not config.hour <= now.hour < 7) or requested() in ("pause", "stop"):
         return
     today = str(now.date())
     state = home / "state.json"
     queue = json.loads(state.read_bytes()) if state.exists() else {"seen": [], "batches": []}
-    if queue.get("done") == today:
+    if not manual and queue.get("done") == today:
         return
+    queue.pop("done", None)
     queue.update(night=today, used=0)
     started = datetime.now(IST)
     before = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if manual and requested() == "start":
+        before = now
+    deadline = started + timedelta(hours=6) if manual else started + (now.replace(hour=7, minute=0, second=0, microsecond=0) - now)
     active = config.model or "gemini-4-neon-medium"
-    report = {"day": str(before.date() - timedelta(days=1)), "model": active, "mode": config.mode,
+    report = {"day": str((before - timedelta(microseconds=1)).date()), "manual": manual, "phase": "inventory", "model": active, "mode": config.mode,
               "status": "planning", "counts": {}, "issues": []}
 
     def publish():
         report["issues"] = [job for batch in queue["batches"] for job in batch["issues"]]
+        report["updated"] = datetime.now(IST).isoformat(timespec="seconds")
+        report["processed"] = sum("limitations" in item for b in queue["batches"] for item in b["items"])
+        report["total"] = sum(len(b["items"]) for b in queue["batches"])
         save(state, queue)
         save(directory / "latest.json", report)
         save(home / ("report-" + today + ".json"), report)
+
+    def interrupted():
+        command = requested()
+        if command in {"pause", "stop"} or settings(database).mode == "off" or datetime.now(IST) >= deadline:
+            report["status"] = {"pause": "paused", "stop": "stopped"}.get(command, "pending")
+            publish()
+            return True
+        return False
 
     def chief(where, message, shape):
         nonlocal active
@@ -305,8 +333,7 @@ def execute(database, home, git, now):
             for index, item in enumerate(batch["items"]):
                 if "limitations" in item:
                     continue
-                if (now + (datetime.now(IST) - started)).hour >= 7 or settings(database).mode == "off":
-                    publish()
+                if interrupted():
                     return
                 where = root / f"input-{index:04d}"
                 record = evidence(database, item, where)
@@ -317,6 +344,7 @@ def execute(database, home, git, now):
                                              "id": f"{batch['id']}-{len(batch['issues'])+1:04d}"})
                 publish()
             save(root / "inventory.json", batch)
+        report["phase"] = "repairs"
         report["sessions"] = sum(len(b["items"]) for b in queue["batches"])
         report["limitations"] = [i["limitations"] for b in queue["batches"] for i in b["items"] if i["limitations"]]
         publish()
@@ -330,9 +358,10 @@ def execute(database, home, git, now):
                 if not (folder / "evidence").exists():
                     shutil.copytree(source, folder / "evidence")
                 while job["state"] != "approved":
+                    if interrupted():
+                        return
                     if config.mode == "auto":
-                        if (queue["used"] >= config.attempts or settings(database).mode != "auto"
-                                or (now + (datetime.now(IST) - started)).hour >= 7):
+                        if (queue["used"] >= config.attempts or settings(database).mode != "auto"):
                             report["status"] = "pending"
                             publish()
                             return
@@ -357,5 +386,14 @@ if __name__ == "__main__":
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--git", type=Path, required=True)
+    parser.add_argument("--manual", action="store_true")
     args = parser.parse_args()
-    execute(args.database.resolve(), args.home.resolve(), args.git.resolve(), datetime.now(IST))
+    with (args.home / "runner.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                sys.exit(0)
+        execute(args.database.resolve(), args.home.resolve(), args.git.resolve(), datetime.now(IST), manual=args.manual)

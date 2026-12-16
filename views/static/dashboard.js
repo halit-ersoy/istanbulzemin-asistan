@@ -1663,10 +1663,11 @@ async function handleLogoutClick(){
  }
 }
 function switchAdminTab(tabName){
- const valid=['users','chats','feedback','oauth'].includes(tabName)?tabName:'users';
+ const valid=['users','chats','feedback','development','oauth'].includes(tabName)?tabName:'users';
  const map={
   users:{btn:$('admin-tab-users-btn'),panel:$('admin-panel-users')},
   chats:{btn:$('admin-tab-chats-btn'),panel:$('admin-panel-chats')},
+  development:{btn:$('admin-tab-development-btn'),panel:$('admin-panel-development')},
   feedback:{btn:$('admin-tab-feedback-btn'),panel:$('admin-panel-feedback')},
   oauth:{btn:$('admin-tab-oauth-btn'),panel:$('admin-panel-oauth')}
  };
@@ -5525,6 +5526,7 @@ async function runForm(event,action){event.preventDefault();const button=event.t
    message_id:Number($('review-message').value)||null});}finally{button.disabled=false;}
  });
  $('admin-tab-feedback-btn').addEventListener('click',()=>loadIssues());
+ $('admin-tab-development-btn').addEventListener('click',()=>switchAdminTab('development'));
  $('nightly-panel').addEventListener('toggle',()=>{if($('nightly-panel').open)loadNightly();});
  $('nightly-form').addEventListener('submit',async event=>{
   event.preventDefault();

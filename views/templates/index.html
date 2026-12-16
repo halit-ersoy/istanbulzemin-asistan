@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="tr">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>İstanbulzemin AI — Sistem Yönetim Merkezi</title><meta name="theme-color" content="#090911"><link rel="manifest" href="/static/app.webmanifest"><link rel="icon" href="/static/app-192.png"><link rel="apple-touch-icon" href="/static/app-192.png"><script src="/static/install.js" defer></script><link rel="stylesheet" href="/static/dashboard.css"><script src="/static/dashboard.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>İstanbulzemin AI — Sistem Yönetim Merkezi</title><meta name="theme-color" content="#090911"><link rel="manifest" href="/static/app.webmanifest"><link rel="icon" href="/static/app-192.png"><link rel="apple-touch-icon" href="/static/app-192.png"><script src="/static/install.js" defer></script><link rel="stylesheet" href="/static/dashboard.css"><script src="/static/dashboard.js" defer></script><link rel="stylesheet" href="/static/development.css"><script src="/static/development.js" defer></script></head>
 <body class="is-booting" data-screen="research" data-theme="obsidian">
 <div id="app-splash" class="app-splash" data-state="loading">
   <div class="app-splash-inner">
@@ -1151,6 +1151,7 @@
     <button type="button" id="admin-tab-users-btn" class="admin-tab-btn is-active" role="tab" aria-selected="true" aria-controls="admin-panel-users">Kullanıcılar</button>
     <button type="button" id="admin-tab-chats-btn" class="admin-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-panel-chats">Tüm Sohbetler</button>
     <button type="button" id="admin-tab-feedback-btn" class="admin-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-panel-feedback">Sorun kayıtları</button>
+    <button type="button" id="admin-tab-development-btn" class="admin-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-panel-development">Geliştirme</button>
     <button type="button" id="admin-tab-oauth-btn" class="admin-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-panel-oauth">Google e-posta</button>
   </div>
   <div class="management-content">
@@ -1264,6 +1265,47 @@
       <p id="admin-feedback-result" class="auth-feedback" role="status" hidden></p>
       <div id="admin-feedback-list" class="admin-feedback-list" aria-live="polite"></div>
       <button id="admin-feedback-more" class="button secondary" type="button" hidden>Daha fazla göster</button>
+    </section>
+    <section id="admin-panel-development" class="admin-tab-panel" role="tabpanel" aria-labelledby="admin-tab-development-btn" hidden>
+      <div class="dc-line dc-title">
+        <h3>Otonom Geliştirme Merkezi</h3>
+        <div class="dc-actions">
+          <select id="dc-day" aria-label="Çalışma geçmişi"><option value="">Canlı görünüm</option></select>
+          <button id="dc-settings" class="button secondary" type="button">Ayarlar</button>
+        </div>
+      </div>
+      <p id="dc-alert" role="status" hidden></p>
+      <div class="dc-overview">
+        <div class="dc-main">
+          <div class="dc-line"><span id="dc-badge">Bağlanıyor</span><small id="dc-clock"></small></div>
+          <div class="dc-line dc-progress"><span>İncelenen gruplar</span><strong id="dc-count">—</strong></div>
+          <progress id="dc-progress" aria-label="İncelenen kayıt grupları" max="100" value="0"></progress>
+          <div class="dc-line"><span id="dc-totals"></span><span id="dc-percent"></span></div>
+          <div class="dc-actions" id="dc-actions">
+            <button type="button" class="button primary" id="dc-start" disabled>Başlat</button>
+            <button type="button" class="button secondary" id="dc-pause" disabled>Duraklat</button>
+            <button type="button" class="button secondary" id="dc-stop" disabled>Durdur</button>
+          </div>
+          <small id="dc-control-note"></small>
+        </div>
+        <div class="dc-models">
+          <div><div class="dc-line"><b>Şef</b><span id="dc-chief"></span></div><p id="dc-chief-work"></p></div>
+          <div><div class="dc-line"><b>İşçi</b><span id="dc-worker"></span></div><p id="dc-worker-work"></p></div>
+          <div id="dc-usage"><div class="dc-line"><b>Kalan Gemini kotası</b><small id="dc-quota-time"></small></div>
+            <div class="dc-line dc-quota"><span id="dc-hours"></span><span id="dc-week"></span></div>
+          </div>
+        </div>
+      </div>
+      <div class="dc-grid">
+        <div class="dc-queue">
+          <div class="dc-line"><h4 id="dc-queue-title">Sorun sırası</h4>
+            <select id="dc-filter" aria-label="Sorunları filtrele"><option value="">Tümü</option><option value="pending">Tekrar denenecek</option><option value="approved">Onaylanan</option><option value="queued">Sırada</option></select>
+          </div>
+          <div id="dc-list"></div>
+        </div>
+        <article id="dc-detail" aria-label="Sorun ayrıntıları"></article>
+      </div>
+      <details id="dc-limitations" hidden><summary>İnceleme sınırlamaları</summary><div id="dc-limits"></div></details>
     </section>
     <section id="admin-panel-oauth" class="admin-tab-panel" role="tabpanel" aria-labelledby="admin-tab-oauth-btn" hidden>
       <article class="admin-card">

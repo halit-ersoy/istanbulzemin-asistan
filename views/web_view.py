@@ -36,6 +36,7 @@ from services.answer_feedback_service import AnswerFeedbackService, FeedbackAlre
 from services.improvement_service import ImprovementSettings, save as save_improvement, settings as improvement_settings, storage as improvement_storage
 from services.chat_incident_service import ChatIncidentService
 from services.review_archive import ManualIssue, manual
+from services import development_center as center
 from services.partial_followup import continuation_question, find_partial_turn, partial_actions
 from viewmodels.main_viewmodel import MainViewModel
 
@@ -1243,7 +1244,7 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
         template_path = Path(__file__).parent / "templates" / "index.html"
         static_dir = Path(__file__).parent / "static"
         if template_path.exists():
-            asset_names = ("dashboard.css", "dashboard.js", "install.js")
+            asset_names = ("dashboard.css", "dashboard.js", "install.js", "development.js", "development.css")
             sig_parts: list[tuple[str, int, int]] = []
             for p in (template_path, *(static_dir / name for name in asset_names)):
                 if p.exists():
@@ -2683,6 +2684,32 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
             raise HTTPException(status_code=403, detail="Geliştirme ayarları için oturum koruması gerekli.")
         _require_admin(request)
         return Path(main_vm.engine.catalog.db_path)
+
+    @app.get("/api/admin/development")
+    def development_status(request: Request, day: Optional[str] = None):
+        try:
+            return center.snapshot(_nightly_db(request), day)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/admin/development/{job_id}/{attempt}")
+    def development_attempt(request: Request, job_id: str, attempt: int):
+        try:
+            return center.inspect_attempt(_nightly_db(request), job_id, attempt)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/admin/development")
+    def development_control(request: Request, payload: center.Control):
+        db = _nightly_db(request)
+        if request.headers.get("sec-fetch-site") == "cross-site" or not request.headers.get("content-type", "").startswith("application/json"):
+            raise HTTPException(status_code=403, detail="Bu istek kabul edilmedi.")
+        try:
+            return center.control(db, payload.action)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HTTPException(status_code=503, detail="Zamanlayıcıya erişilemedi.") from exc
 
     @app.get("/api/admin/nightly/issues")
     def nightly_issues(request: Request):
