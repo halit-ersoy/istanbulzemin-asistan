@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 from services.improvement_service import IST, save, settings, storage
 from services.review_archive import capture
 from scripts.review_queue import inbox, evidence
+from scripts.review_bulk import digest, inventory, InventoryError
 
 BRANCH = "fix/iyilestirme-plani"
 ALLOWED = ("models", "services", "views", "viewmodels", "workers", "scripts", "tests", "main.py", "pytest.ini")
@@ -33,6 +34,13 @@ def schema(**fields):
 
 
 class Unavailable(RuntimeError):
+    pass
+
+
+LOGIN_MESSAGE = "Yakup'ta Antigravity oturumu gerekli. agy login --no-browser ile giriş yapın."
+
+
+class LoginRequired(RuntimeError):
     pass
 
 
@@ -58,7 +66,19 @@ def invoke(model, cwd, prompt, shape, timeout, edit=False):
         result = subprocess.run(command + ["-p", rule + prompt + " Son yanıtın yalnız şu şemaya uygun ham JSON nesnesi olsun: " + json.dumps(shape)], cwd=cwd, stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=timeout + 25)
         if result.returncode:
-            raise Unavailable("CLI request failed")
+            raw = (result.stderr + result.stdout).lower()
+            if any(key in raw for key in (b"please sign in", b"not signed in", b"invalid_grant", b"unauthenticated",
+                                           b"auth timed out", b"not authenticated", b"not logged in")):
+                raise LoginRequired(LOGIN_MESSAGE)
+            if b"resource_exhausted" in raw or b"rate limit" in raw:
+                raise Unavailable("CLI istek sınırına ulaşıldı.")
+            try:
+                probe = subprocess.run([command[0], "usage"], capture_output=True, timeout=15)
+                if b"please sign in" in (probe.stderr + probe.stdout).lower():
+                    raise LoginRequired(LOGIN_MESSAGE)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            raise Unavailable(f"CLI isteği başarısız (kod {result.returncode}).")
         data = json.loads(result.stdout)
         if data.get("status") != "SUCCESS":
             raise Unavailable("CLI did not complete")
@@ -173,19 +193,6 @@ def verify(base, work, folder):
     return result["ok"]
 
 
-def classify(chief, evidence_dir, record):
-    result = chief(evidence_dir, "evidence.json içindeki konuşma, işlemler, kaynaklar, bildirimler ve çıktı dosyalarını "
-                   "oku. Dosya kopyalarını karşılaştır. İnceleyemediğin dosyaları belirt. Her bağımsız somut sorunu "
-                   "ayrı, açıklayıcı bir madde olarak yaz. Hata yoksa boş liste döndür. Kullanıcı bildirimini atlama.",
-                   schema(issues={"type": "array", "items": TEXT}, limitations=TEXT))
-    issues = [v[:1200] for v in result["issues"] if isinstance(v, str) and v.strip()]
-    if not issues and (record.get("manual") or record.get("incidents") or record.get("feedback")):
-        issues = [record.get("manual", {}).get("description") or "Kayıtlı hata bildirimini yeniden incele."]
-    if not issues and any(t.get("status") in {"partial", "failed", "running"} for t in record.get("tasks", [])):
-        issues = ["Tamamlanmamış görevleri işlem adımlarıyla karşılaştır ve nedenini araştır."]
-    return issues, result["limitations"]
-
-
 def process(job, folder, base, evidence_dir, chief, config, publish):
     work = folder / "project"
     folder.mkdir(parents=True, exist_ok=True)
@@ -194,9 +201,9 @@ def process(job, folder, base, evidence_dir, chief, config, publish):
     if not job.get("plan"):
         job["state"] = "diagnosing"
         publish()
-        save(folder / "issue.json", {"issue": job["title"]})
+        save(folder / "issue.json", {"issue": job["title"], "previous": job.get("previous"), "groups": [n+1 for n in job.get("inputs", [job["input"]])]})
         result = chief(folder, "issue.json maddesini incele. project/ altında kodu ve evidence/ altında soru, "
-                       "çıktı ile kaynakları karşılaştır. Sorunu tespit et, olası nedenleri ve ölçülebilir "
+                       "çıktı ile kaynakları her grup için karşılaştır. Tekrarlarda önceki çözümün eksiklerini araştır. Sorunu tespit et, olası nedenleri ve ölçülebilir "
                        "kabul kriterleriyle çözüm planını yaz. Kanıtı olmayan iddiaları ayır.",
                        schema(diagnosis=TEXT, plan=TEXT, criteria=TEXT))
         if not all(v.strip() for v in result.values()):
@@ -233,7 +240,7 @@ def process(job, folder, base, evidence_dir, chief, config, publish):
     publish()
     review = chief(folder, f"Bağımsız şef olarak plan.json ve attempt-{attempt}/ altındaki worker.json, "
                    "tests.json, XML ve yamayı project/ ile karşılaştır. Sorunu gerçekten çözüyor mu? "
-                   "Testler gerçek davranışı ölçüyor mu? Eksik kanıt, yan etki veya başarısız test varsa reddet "
+                   "Testler evidence/ altındaki tüm örnekleri kapsıyor mu? Eksik kanıt, yan etki veya başarısız test varsa reddet "
                    "ve işçiye açık düzeltme adımları yaz.", schema(approved=FLAG, explanation=TEXT))
     save(trial / "review.json", review)
     approved = passed and review["approved"] and bool(review["explanation"].strip())
@@ -288,7 +295,8 @@ def execute(database, home, git, now, *, manual=False):
     def publish():
         report["issues"] = [job for batch in queue["batches"] for job in batch["issues"]]
         report["updated"] = datetime.now(IST).isoformat(timespec="seconds")
-        report["processed"] = sum("limitations" in item for b in queue["batches"] for item in b["items"])
+        report["processed"] = sum(sum("limitations" in item for item in b["items"]) +
+                                  sum(part["count"] for part in b.get("partial", [])) for b in queue["batches"])
         report["total"] = sum(len(b["items"]) for b in queue["batches"])
         save(state, queue)
         save(directory / "latest.json", report)
@@ -316,7 +324,7 @@ def execute(database, home, git, now, *, manual=False):
 
     try:
         capture(database)
-        incoming = inbox(database, before, set(queue["seen"]))
+        incoming = [] if manual and queue.pop("existing_only", False) else inbox(database, before, set(queue["seen"]))
         if incoming:
             batch = {"id": f"{today}-{len(queue['batches'])+1:04d}", "items": incoming, "issues": []}
             queue["batches"].append(batch)
@@ -330,23 +338,34 @@ def execute(database, home, git, now, *, manual=False):
             if not batch.get("sha"):
                 batch["sha"] = snapshot(home, git, base)
                 publish()
-            for index, item in enumerate(batch["items"]):
-                if "limitations" in item:
-                    continue
-                if interrupted():
-                    return
-                where = root / f"input-{index:04d}"
-                record = evidence(database, item, where)
-                titles, limitations = classify(chief, where, record)
-                item.update(limitations=limitations, messages=len(record["messages"]), files=len(record["files"]))
-                for title in titles:
-                    batch["issues"].append({"title": title, "input": index, "state": "queued",
-                                             "id": f"{batch['id']}-{len(batch['issues'])+1:04d}"})
-                publish()
+            if batch.get("consolidated") or all("limitations" in item for item in batch["items"]):
+                continue
+            report["phase"] = "preparing"
+            publish()
+            summaries = root / "summaries.json"
+            if summaries.exists():
+                rows = json.loads(summaries.read_bytes())
+            else:
+                rows = []
+                for index, item in enumerate(batch["items"]):
+                    if interrupted():
+                        return
+                    where = root / f"input-{index:04d}"
+                    record = evidence(database, item, where)
+                    prior = [j["title"] for j in batch["issues"] if j["input"] == index]
+                    rows.append(digest(index+1, record, prior))
+                    item.update(messages=len(record["messages"]), files=len(record["files"]))
+                save(summaries, rows)
+            previous = {j["id"]: {"title": j["title"], "plan": j.get("plan", "")[:600]}
+                        for group in queue["batches"] for j in group["issues"] if j["state"] == "approved"}
+            report["phase"] = "bulk"
+            publish()
+            if not inventory(chief, root, rows, previous, batch, publish, interrupted):
+                return
             save(root / "inventory.json", batch)
         report["phase"] = "repairs"
         report["sessions"] = sum(len(b["items"]) for b in queue["batches"])
-        report["limitations"] = [i["limitations"] for b in queue["batches"] for i in b["items"] if i["limitations"]]
+        report["limitations"] = [note for b in queue["batches"] for note in b.get("notes", [])] + [i["limitations"] for b in queue["batches"] for i in b["items"] if i["limitations"]]
         publish()
         for batch in queue["batches"]:
             root = home / "batches" / batch["id"]
@@ -355,7 +374,18 @@ def execute(database, home, git, now, *, manual=False):
                     continue
                 folder = root / job["id"]
                 source = root / ("input-%04d" % job["input"])
-                if not (folder / "evidence").exists():
+                if interrupted():
+                    return
+                if "inputs" in job:
+                    for idx in job["inputs"]:
+                        target = folder / "evidence" / f"group-{idx+1}"
+                        if not (target / "evidence.json").exists():
+                            shutil.copytree(root / f"input-{idx:04d}", target, dirs_exist_ok=True)
+                    if job.get("previous"):
+                        previous = next(j for group in queue["batches"] for j in group["issues"]
+                                        if j["id"] == job["previous"])
+                        save(folder / "evidence" / "previous.json", previous)
+                elif not (folder / "evidence").exists():
                     shutil.copytree(source, folder / "evidence")
                 while job["state"] != "approved":
                     if interrupted():
@@ -376,7 +406,8 @@ def execute(database, home, git, now, *, manual=False):
         queue["done"] = today
         publish()
     except Exception as exc:
-        report.update(status="blocked", error=type(exc).__name__)
+        reason = str(exc) if isinstance(exc, (Unavailable, LoginRequired, InventoryError)) else ""
+        report.update(status="blocked", error=type(exc).__name__, reason=reason)
         publish()
         raise
 

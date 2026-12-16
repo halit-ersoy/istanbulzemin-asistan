@@ -6,7 +6,7 @@
  const labels={queued:'Sırada',approved:'Onaylandı',pending:'Tekrar denenecek',working:'Kod yazılıyor',
   reviewing:'Şef inceliyor',diagnosing:'Teşhis',testing:'Test ediliyor',planned:'Plan hazır',planning:'İnceleniyor',
   blocked:'Engellendi',failed:'Başarısız',no_incidents:'Sorun bulunmadı',empty:'Rapor yok',complete:'Tamamlandı',
-  paused:'Duraklatıldı',stopped:'Durduruldu',idle:'Bekliyor',inventory:'Kayıtlar inceleniyor',repairs:'Düzeltmeler sürüyor'};
+  paused:'Duraklatıldı',stopped:'Durduruldu',idle:'Bekliyor',preparing:'Kayıtlar hazırlanıyor',bulk:'Toplu analiz',inventory:'Kayıtlar inceleniyor',repairs:'Düzeltmeler sürüyor'};
  const date=(s,options={hour:'2-digit',minute:'2-digit',second:'2-digit'})=>s?new Date(s).toLocaleString('tr-TR',{timeZone:'Europe/Istanbul',...options}):'—';
  const txt=(id,v)=>{get(id).textContent=v;};
  const node=(tag,value,cls)=>{const n=document.createElement(tag);if(value!=null)n.textContent=value;if(cls)n.className=cls;return n;};
@@ -57,8 +57,11 @@
   signature=key;sequence++;area.replaceChildren();area.scrollTop=0;
   if(!job){area.append(node('h4','Sorun ayrıntıları'),node('p','Gösterilecek sorun yok.'));return;}
   const row=node('div',null,'dc-line');
-  row.append(node('small','Sorun '+(current.issues.indexOf(job)+1)+' · Grup '+(job.input+1)),node('b',labels[job.state]||job.state));
+  const groups=job.inputs||[job.input];
+  row.append(node('small','Sorun '+(current.issues.indexOf(job)+1)+' · '+groups.length+' grup'),node('b',labels[job.state]||job.state));
   area.append(row,node('h4',job.title));
+  area.append(node('p','Kaynak grupları · '+groups.map(i=>i+1).join(', ')));
+  if(job.previous)area.append(node('p','Tekrarlanan sorun · '+job.previous,'dc-warning'));
   if(job.tests_passed===false)area.append(node('p','Bağımsız testler geçmedi. Yama kabul edilmedi.','dc-warning'));
   section(area,'Teşhis',job.diagnosis);
   section(area,'Çözüm planı',job.plan);
@@ -71,6 +74,9 @@
    area.append(select,container);attempt(job,job.attempts,container);
   }else if(!job.plan)area.append(node('p','Şef henüz çözüm planı hazırlamadı.'));
  }
+ function jobPriority(j){
+  return j.priority?' · '+['','Kritik','Yüksek','Orta','Düşük'][j.priority]+' · '+j.inputs.length+' grup':'';
+ }
  function queue(){
   if(!current)return;
   const jobs=current.issues,filter=get('filter').value;
@@ -78,14 +84,15 @@
   const active=rows.find(x=>x.id===selection)||rows.find(x=>x.id===current.active)||rows[0];
   txt('queue-title','Sorun sırası · '+rows.length);
   const list=get('list');
-  const key=JSON.stringify(rows.map(j=>[j.id,j.title,j.state]));
+  const key=JSON.stringify(rows.map(j=>[j.id,j.title,j.state,j.priority,j.inputs]));
   if(list.dataset.key!==key){
    list.dataset.key=key;
    const scroll=list.scrollTop;
    list.replaceChildren();
    for(const j of rows){
     const b=node('button');b.type='button';b.dataset.job=j.id;
-    b.append(node('small',String(jobs.indexOf(j)+1).padStart(2,'0')+'  ·  '+(labels[j.state]||j.state)),node('span',j.title));
+    const rank=jobPriority(j);
+    b.append(node('small',String(jobs.indexOf(j)+1).padStart(2,'0')+'  ·  '+(labels[j.state]||j.state)+rank),node('span',j.title));
     b.title=j.title;b.addEventListener('click',()=>{selection=j.id;queue();});
     list.append(b);
    }
@@ -122,10 +129,11 @@
   txt('worker',data.worker);
   const index=job?data.issues.indexOf(job)+1:null;
   txt('chief-work',history?'Rapor kaydı':!running?'Bekliyor':job?(['reviewing','diagnosing'].includes(job.state)?labels[job.state]+' · Sorun '+index:'İşçi sonucunu bekliyor'):
+   data.phase==='bulk'?'Gruplar birlikte inceleniyor ve tekrarlar birleştiriliyor':data.phase==='preparing'?'Kanıtlar hazırlanıyor':
    data.phase==='inventory'&&total>done?'Grup '+(done+1)+' inceleniyor':'Sıradaki sorun hazırlanıyor');
   txt('worker-work',running&&job&&['working','testing'].includes(job.state)?labels[job.state]+' · Sorun '+index:'Bekliyor');
   get('usage').hidden=history;
-  txt('quota-time',date(data.quota.checked));
+  txt('quota-time',(data.quota.error?'Son geçerli ölçüm · ':'')+(data.quota.checked?date(data.quota.checked):'—'));
   for(const [id,title] of [['hours','5 saatlik'],['week','Haftalık']]){
    const info=data.quota[id];
    txt(id,title+' · '+(info?'%'+info.left:'Veri yok'));
@@ -144,7 +152,7 @@
   const warnings=data.limitations||[];
   get('limitations').hidden=!warnings.length;
   txt('limits',warnings.join('\n\n'));
-  message(data.run_error?'Çalışma kesildi · '+(data.reason||data.run_error):'');
+  message(data.run_error?'Çalışma kesildi · '+(data.reason||data.run_error):!history&&data.quota.error==='login_required'?'Kota okunamadı. Yakup üzerinde Antigravity oturumunu kontrol edin.':'');
   queue();
  }
  async function refresh(){

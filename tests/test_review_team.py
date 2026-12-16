@@ -81,7 +81,7 @@ def test_order_rejection_and_retry(tmp_path, monkeypatch):
             key = shape["required"][0]
             calls.append(key)
             if key == "issues":
-                return {"issues": ["fix"], "limitations": ""}
+                return {"issues": [{"title": f"fix {i}", "priority": 2, "groups": [i]} for i in (1,2)], "clear": [], "limitations": ""}
             if key == "diagnosis":
                 return {"diagnosis":"cause", "plan":"change", "criteria":"OK"}
             if edit:
@@ -93,7 +93,7 @@ def test_order_rejection_and_retry(tmp_path, monkeypatch):
         monkeypatch.setattr(team, "verify", lambda *a: False)
         day = (datetime.now(team.IST) + timedelta(days=1)).replace(hour=1)
         team.execute(db, home, None, day)
-        assert calls[:3] == ["issues","issues","diagnosis"]
+        assert calls[:2] == ["issues","diagnosis"] and calls.count("issues") == 1
         queue = json.loads((home / "state.json").read_bytes())
         jobs = queue["batches"][0]["issues"]
         assert jobs[0]["state"] == "pending" and jobs[0]["attempts"] == 2

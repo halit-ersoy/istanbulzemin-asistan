@@ -12,7 +12,7 @@ URL = "/api/admin/development"
 def sample(db):
     folder = storage(db)
     job = {"title": "Excel özeti oluşturulamadı", "id": "2026-12-16-0001-0001", "input": 0,
-           "state": "approved", "attempts": 1, "plan": "Dosya teslimini doğrula.", "diagnosis": "Model akışı kesildi."}
+           "inputs": [0,3], "priority": 1, "state": "approved", "attempts": 1, "plan": "Dosya teslimini doğrula.", "diagnosis": "Model akışı kesildi."}
     report = {"status": "planning", "day": "2026-12-15", "processed": 5, "total": 44,
               "model": "gemini-4-neon-medium", "issues": [job, {"id": "2026-12-16-0001-0002", "input": 2,
               "title": "İlgisiz belge sonuçları", "state": "queued"}]}
@@ -77,6 +77,8 @@ def test_development_browser(tmp_path,monkeypatch):
             b.eval_js("$('admin-dialog').showModal();$('admin-tab-development-btn').click()")
             assert b.wait_for("$('dc-detail').innerText.includes('Testler geçti')"), b.exceptions
             assert b.eval_js("$('dc-count').textContent") == "5 / 44"
+            assert "Kaynak grupları · 1, 4" in b.eval_js("$('dc-detail').innerText")
+            assert "Kritik" in b.eval_js("$('dc-list').innerText")
             assert not b.eval_js("!!document.querySelector('#dc-detail pre b')")
             b.eval_js("$('dc-list').lastChild.click()")
             report["processed"]=6

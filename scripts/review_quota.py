@@ -1,6 +1,7 @@
 """Refresh the dashboard's usage snapshot under the worker's Windows identity."""
 from datetime import datetime
 from pathlib import Path
+import json
 import re
 import subprocess
 import sys
@@ -21,12 +22,27 @@ def parse_usage(text):
     return quota
 
 
-if __name__ == "__main__":
-    target = storage(sys.argv[1]) / "quota.json"
-    cli = Path.home() / "AppData/Local/agy/bin/agy.exe"
+def refresh(target, cli):
+    now = datetime.now(IST).isoformat(timespec="seconds")
+    error = "unavailable"
     try:
-        usage = subprocess.run([str(cli), "usage"], capture_output=True, check=True, timeout=45)
-        data = parse_usage(usage.stdout.decode("utf-8", errors="replace"))
+        usage = subprocess.run([str(cli), "usage"], capture_output=True, timeout=45)
+        raw = (usage.stdout + b"\n" + usage.stderr).decode("utf-8", errors="replace")
+        data = parse_usage(raw)
+        if not usage.returncode and "hours" in data and "week" in data:
+            save(target, {**data, "checked": now})
+            return
+        if "please sign in" in raw.lower():
+            error = "login_required"
     except (subprocess.SubprocessError, OSError):
-        data = {}
-    save(target, {**data, "checked": datetime.now(IST).isoformat(timespec="seconds")})
+        pass
+    try:
+        previous = json.loads(target.read_bytes())
+    except (OSError, ValueError):
+        previous = {}
+    cached = previous if "hours" in previous and "week" in previous else {}
+    save(target, {**cached, "error": error, "attempted": now})
+
+
+if __name__ == "__main__":
+    refresh(storage(sys.argv[1]) / "quota.json", Path.home() / "AppData/Local/agy/bin/agy.exe")
