@@ -32,12 +32,25 @@ from models.catalog_model import normalize_turkish
 from models.engine_model import EngineModel
 from models.schemas import ConfidentialityLevel
 from services.answer_validation import (
+    _extract_case_person_and_context,
+    _extract_davalar_person_from_path,
+    _extract_folder_path,
+    _extract_target_site_info,
+    _has_only_short_tender_evidence,
+    _is_hq_address_only_site_mismatch,
+    _is_lawsuit_query_text,
+    _is_short_tender_form_entry,
+    _names_match_folded,
     answer_indicates_missing_info,
     build_verified_person_table_markdown,
+    detect_case_and_person_attribution_errors,
     detect_entity_amount_mismatches,
     detect_person_profile_attribution_errors,
     detect_person_request_coverage_issues,
     detect_person_row_attribution_errors,
+    detect_procedural_completion_contradictions,
+    detect_site_attribution_errors,
+    detect_uncited_or_ungrounded_doc_claims,
     prune_supporting_citations,
     verify_answer_claims,
     verify_question_grounding,
@@ -340,6 +353,113 @@ class GeneralAssistantService:
             return False
         except Exception:
             return False
+
+    def _resolve_hit_sha256_map(self, hits: Sequence[Any]) -> dict[int, Optional[str]]:
+        """Arama sonuçları için belge SHA-256 özetlerini güvenli biçimde çözümler."""
+        sha_map: dict[int, Optional[str]] = {}
+        missing_dids: set[int] = set()
+        for h in hits:
+            did_raw = getattr(h, "doc_id", None)
+            if did_raw is None:
+                continue
+            try:
+                did = int(did_raw)
+            except (TypeError, ValueError):
+                continue
+            direct_sha = getattr(h, "sha256", None)
+            if direct_sha:
+                sha_map[did] = str(direct_sha)
+            elif did not in sha_map:
+                missing_dids.add(did)
+        if not missing_dids:
+            return sha_map
+        cat = getattr(getattr(self, "engine", None), "catalog", None)
+        if cat is None:
+            return sha_map
+        conn = getattr(cat, "_conn", None)
+        if conn is not None:
+            try:
+                ordered_dids = sorted(missing_dids)
+                ph = ",".join("?" for _ in ordered_dids)
+                rows = conn.execute(
+                    f"""
+                    SELECT d.id AS doc_id, d.sha256 AS doc_sha256, v.sha256 AS ver_sha256
+                    FROM documents d
+                    LEFT JOIN document_versions v
+                      ON v.doc_id = d.id
+                     AND (
+                         (d.searchable_version_id IS NOT NULL AND v.id = d.searchable_version_id)
+                         OR (d.searchable_version_id IS NULL AND v.is_active = 1)
+                     )
+                    WHERE d.id IN ({ph})
+                    """,
+                    tuple(ordered_dids),
+                ).fetchall()
+                for r in rows:
+                    s_val = r["ver_sha256"] or r["doc_sha256"]
+                    if s_val:
+                        sha_map[int(r["doc_id"])] = str(s_val)
+                return sha_map
+            except Exception:
+                pass
+        get_doc = getattr(cat, "get_document_by_id", None)
+        if callable(get_doc):
+            for did in missing_dids:
+                try:
+                    d_row = get_doc(did)
+                    if isinstance(d_row, dict) and d_row.get("sha256"):
+                        sha_map[did] = str(d_row["sha256"])
+                except Exception:
+                    pass
+        return sha_map
+
+    @staticmethod
+    def _resolve_target_person_and_site(
+        question: str,
+        prepared_context: Optional[Any],
+        query: str = "",
+    ) -> tuple[str, str, list[str], set[int]]:
+        """Sorgu ve oturum bağlamından hedef kişiyi, hedef şantiyeyi ve hariç tutulan doc_id'leri çözer."""
+        q_case = _extract_case_person_and_context(f"{query} {question}".strip())
+        target_person = str(q_case.get("person") or "").strip()
+        excluded_ids: set[int] = set()
+        if prepared_context is not None:
+            for ed in (getattr(prepared_context, "excluded_doc_ids", None) or ()):
+                try:
+                    excluded_ids.add(int(ed))
+                except (TypeError, ValueError):
+                    pass
+            ctx_u = getattr(prepared_context, "context_used", None) or {}
+            sess_sum = getattr(prepared_context, "session_summary", None) or ctx_u.get("session_summary") or {}
+            ents = sess_sum.get("entities") or {}
+            if not target_person:
+                res_p = ctx_u.get("resolved_persons") or ents.get("resolved_persons") or []
+                if res_p:
+                    target_person = str(res_p[0]).strip()
+                elif ents.get("active_person"):
+                    target_person = str(ents["active_person"]).strip()
+                elif ents.get("person_history") and _is_lawsuit_query_text(f"{query} {question}"):
+                    target_person = str(ents["person_history"][-1].get("value") or "").strip()
+        target_site, site_tokens = _extract_target_site_info(
+            f"{question} {query}".strip(),
+            prepared_context=prepared_context,
+        )
+        return target_person, target_site, site_tokens, excluded_ids
+
+    @staticmethod
+    def _sync_contract_response_tier(contract: dict[str, Any]) -> None:
+        """status ve coverage.verified düşürüldüğünde response_tier alanını senkronize tutar."""
+        st = str(contract.get("status") or "").strip().lower()
+        cov = contract.setdefault("coverage", {})
+        if st in {"failed", "cancelled"}:
+            cov["verified"] = False
+            cov["response_tier"] = "failed"
+        elif st != "completed" or not cov.get("verified"):
+            if st == "completed" and not cov.get("verified"):
+                contract["status"] = "partial"
+            cov["response_tier"] = "partial"
+        else:
+            cov["response_tier"] = "verified"
 
     def _inspect_archive_hits_for_qualifier(
         self,
@@ -1988,6 +2108,11 @@ class GeneralAssistantService:
             '- İstek birden fazla bağımsız alt soru/hedef içeriyorsa (ör. saat + arşiv/web sorusu, kurumsal kod + kamusal bilgi, veya iki farklı müze) ilk adımda her hedef için gereken araçları aynı JSON dizisinde çağır veya araç sonucu geldikten sonra henüz sorgulanmamış hedef için sıradaki aracı çağır; aracı çalıştırmadan hiçbir hedef için "bulunamadı/bilinmiyor" deme.',
             '- Kullanıcı açıkça "yalnız arşivden bak" veya "internete çıkma" dediyse asla `web_search` çağırma. Bunun dışında internetten veya kamusal web sitelerinden bilgi gerektiğinde ya da kullanıcı web/internet araştırması istediğinde `web_search` aracını herhangi bir konu/kelime sınırı olmadan çağırabilir, doğrudan `url` ile site ve alt sayfalarını okuyabilirsin. Kullanıcı mevcut bir kurumsal belgeyi veya kaydı arıyorsa yetkili arşiv araçlarını kullan.',
             '- Araç sonuçları gelmeden veya araç çalıştırmadan kesin bilgi/dosya üretildi/kurumsal kayıt iddia etme. Farklı kişilerin veya farklı belgelerin kimlik/numara/tutar verilerini asla birbirine karıştırma. Kanıt eksikse uydurma; ek aramaya rağmen bulunamayan alanı açıkça "belgelerde bulunamadı" olarak belirt.',
+            '- Dava ve kişi sorularında yalnızca belge metnine değil, tam klasör yoluna (`DAVALAR/<Kişi Adı>/...`), mahkeme adına ve esas numarasına bak; farklı kişiye ait klasördeki veya farklı mahkeme/esas numaralı tutanağı (ör. `Ali Beyazit` / `12. İş Mahkemesi`) asla hedef kişiye (`Hasan Yazar` / `3. İş Mahkemesi`) atfetme ve farklı kişiye ait olduğunu açıkça reddet.',
+            '- Maaş dekontu, hakediş, şantiye metraj/mazot tablosu, jeoteknik rapor veya kısa ihale beyanı (Form No.2 / teklif sahibinin dava geçmişi özeti) gibi dolaylı belgelerden davalı taraf, bilirkişi raporu veya tam dava dosyası özeti çıkarma; `citations` listesinde yer almayan belgelere dayanarak metin içi ek iddia üretme.',
+            '- Kısa ihale/dava özeti formunu asla tam dava dosyası veya duruşma tutanağı gibi sunma; eldeki belgenin kapsamını, karakter/sayfa sınırını ve arşivde bulunmayan tam dava dosyası, bilirkişi raporu, karar metni veya SGK kapanış belgelerini açıkça bildir.',
+            '- Duruşma tutanağında bekleyen talimat, cevapsız müzekkere veya ertelenen duruşma tarihi varsa asla "tanık dinlemeleri tamamlandı" veya "sonuçlandı" deme; bekleyen işlemi ve yeni duruşma tarihini tutanağa sadık kalarak yaz.',
+            '- Şirketin kendi merkez/antet adresi (`Mahmutbey Mah. 2471 Sk. No:18 Bağcılar/İSTANBUL`) eşleşmelerini şantiye konumuyla karıştırma; klasör yolu veya adı farklı bir şantiye/merkeze (`Göktürk - İnter Yapı`, `Merkez`, `Mika`, `Taşkınlar`) ait SGK/vergi belgelerini hedef şantiyeye (ör. `Talu Tekstil`) atfetme.',
             '- Belgede `has_more=True` ve `next_cursor` varsa tamamını okumuş gibi davranma.',
             '- Belgede sorulan niceliğin doğrudan değeri veya açık karşılığı (ör. X = değer) varsa ek türetme katsayısı arayıp "bulunamadı" deme.',
             '- Araştırma tamamlandığında nihai yanıtı açık, düzenli Türkçe Markdown olarak yaz ve Markdown kod bloğuna alma. Arayüz kullanılan belgeleri Kanıtlar bölümünde gösterir. Kullanıcı özellikle bir kaynak listesi isterse "İstenen kaynaklar" başlığıyla yanıtla. Belge adı, sürüm veya sayfa bilgisi sonucu anlamak ya da çelişkiyi açıklamak için gerekliyse ilgili cümlede kısaca belirt.',
@@ -2082,10 +2207,22 @@ class GeneralAssistantService:
                 ctx_lines.append("Hedef belgeler: " + ", ".join(pairs))
             if not topic_shifted and getattr(prepared_context, "active_filters", None):
                 ctx_lines.append("Etkin filtreler: " + json.dumps(prepared_context.active_filters, ensure_ascii=False))
+            if ctx_u.get("resolved_query") and str(ctx_u["resolved_query"]).strip() != str(question or "").strip():
+                ctx_lines.append(f"Çözümlenen istek: {ctx_u['resolved_query']}")
+            if ctx_u.get("resolved_list_item"):
+                rli = ctx_u["resolved_list_item"]
+                ctx_lines.append(
+                    f"Çözümlenen liste maddesi ({rli.get('index')}. madde): {rli.get('title')}"
+                )
             if ctx_u.get("active_place"):
                 ctx_lines.append(f"Etkin yer/konu: {ctx_u['active_place']}")
             if ctx_u.get("resolved_persons"):
                 ctx_lines.append("Hedef kişiler: " + ", ".join(str(p) for p in ctx_u["resolved_persons"]))
+            if getattr(prepared_context, "excluded_doc_ids", None):
+                ctx_lines.append(
+                    "Hariç tutulan (ilgisiz/farklı taraf) belgeler: doc_id="
+                    + ", ".join(str(x) for x in prepared_context.excluded_doc_ids)
+                )
             if ctx_u.get("requires_archive_reverification"):
                 ctx_lines.append("Önceki yanıttaki bilgiyi arşivden yeniden doğrulama sinyali algılandı; `recall_session_history` (`reverify_claim`) veya `read_archive_document` kullanabilirsin.")
             if getattr(prepared_context, "needs_clarification", False):
@@ -2100,6 +2237,12 @@ class GeneralAssistantService:
                 if ent.get("initial_project") or ent.get("current_project"):
                     ctx_lines.append(
                         f"Proje: İlk='{ent.get('initial_project') or '-'}' -> Güncel='{ent.get('current_project') or '-'}'"
+                    )
+                if ent.get("active_case"):
+                    ac = ent["active_case"]
+                    ctx_lines.append(
+                        f"Aktif dava bağlamı: kişi={ac.get('person') or '-'}, "
+                        f"mahkeme={ac.get('court') or '-'}, esas={ac.get('docket_no') or '-'}"
                     )
                 if sess_sum.get("corrections"):
                     ctx_lines.append("Düzeltmeler: " + json.dumps(sess_sum["corrections"], ensure_ascii=False))
@@ -4687,15 +4830,71 @@ class GeneralAssistantService:
                 if automatic
                 else page_size
             )
-            hits = self.engine.search_hybrid_rrf(query, top_k=fetch_k)
+            target_person, target_site, target_site_tokens, excluded_ids = self._resolve_target_person_and_site(
+                question, prepared_context, query=query
+            )
+            effective_query = query
+            if prepared_context is not None:
+                _ctx_u_s = getattr(prepared_context, "context_used", None) or {}
+                _used_srcs_s = list(_ctx_u_s.get("used_sources") or [])
+                _q_low_norm = normalize_turkish(query.lower())
+                if (
+                    target_site
+                    and target_site_tokens
+                    and any(
+                        str(us).startswith(("numbered_item=", "active_place="))
+                        for us in _used_srcs_s
+                    )
+                    and not all(t in _q_low_norm for t in target_site_tokens)
+                ):
+                    effective_query = f"{target_site} {effective_query}".strip()
+                if (
+                    target_person
+                    and any(str(us).startswith("case_person=") for us in _used_srcs_s)
+                    and not _names_match_folded(target_person, query)
+                    and _is_lawsuit_query_text(f"{question} {query}")
+                ):
+                    effective_query = f"{target_person} {effective_query}".strip()
+
+            hits = self.engine.search_hybrid_rrf(effective_query, top_k=fetch_k)
             if not hits:
-                return f"Arşivde '{query}' ile eşleşen belge bulunamadı.", new_sources, False
+                return f"Arşivde '{effective_query}' ile eşleşen belge bulunamadı.", new_sources, False
+
+            wrong_party_notices: list[str] = []
+            filtered_hits: list[Any] = []
+            for h in hits:
+                h_did = int(getattr(h, "doc_id", 0) or 0)
+                if h_did in excluded_ids:
+                    continue
+                if target_person:
+                    dp = _extract_davalar_person_from_path(str(getattr(h, "file_path", "") or ""))
+                    if dp and not _names_match_folded(target_person, dp):
+                        h_fn = str(getattr(h, "file_name", f"doc_{h_did}"))
+                        h_fld = _extract_folder_path(str(getattr(h, "file_path", "") or ""), tail_parts=4)
+                        wrong_party_notices.append(f"{h_fn} (doc_id={h_did}, klasör={h_fld})")
+                        if tool_meta_out is not None:
+                            prev_rej = list(tool_meta_out.get("archive_namesake_files") or [])
+                            if h_fn not in prev_rej:
+                                prev_rej.append(h_fn)
+                            tool_meta_out["archive_namesake_files"] = prev_rej
+                        continue
+                filtered_hits.append(h)
+
+            if not filtered_hits:
+                if wrong_party_notices:
+                    return (
+                        f"Arşivde hedef kişi '{target_person}' ile uyuşan dava belgesi bulunamadı. "
+                        f"Dönen kayıtlar farklı taraf klasörüne (DAVALAR/<Başka Kişi>) ait olduğu için aday dışına ayrıldı: "
+                        + "; ".join(wrong_party_notices[:5])
+                    ), new_sources, False
+                return f"Arşivde '{effective_query}' ile eşleşen belge bulunamadı.", new_sources, False
+            hits = filtered_hits
 
             req_qual = str(args.get("qualifier") or "").strip()
             req_core = str(args.get("core_entity") or "").strip()
             kept_hits, rejected_namesakes, ambig_candidates = self._inspect_archive_hits_for_qualifier(
                 list(hits),
-                query=query,
+                query=effective_query,
                 qualifier=req_qual,
                 core_entity=req_core,
             )
@@ -4710,15 +4909,71 @@ class GeneralAssistantService:
                     tool_meta_out["ambiguous_candidates"] = ambig_candidates
 
             if not kept_hits and rejected_namesakes:
-                t_ent = req_core or query
-                t_qual = req_qual or query.split()[0]
+                t_ent = req_core or effective_query
+                t_qual = req_qual or effective_query.split()[0]
                 return (
                     f"Arşivde adaş kayıt bulundu ({', '.join(rejected_namesakes)}), ancak istenen '{t_qual}' niteleyicisiyle eşleşmediği "
                     f"için '{t_ent}' adına kanıt olarak aktarılmadı."
                 ), new_sources, False
 
-            hits = self._merge_and_curate_archive_hits(kept_hits, query=query)
+            hits = self._merge_and_curate_archive_hits(kept_hits, query=effective_query)
+
+            # Merkez adresi / farklı şantiye ayrımı ve SHA-256 kopya tekilleştirme
+            sha_map = self._resolve_hit_sha256_map(hits)
+            site_mismatch_dids: set[int] = set()
+            if target_site_tokens:
+                q_site_norm = normalize_turkish(f"{effective_query} {question}".lower())
+                for h in hits:
+                    h_did = int(getattr(h, "doc_id", 0) or 0)
+                    if _is_hq_address_only_site_mismatch(
+                        {
+                            "file_name": getattr(h, "file_name", ""),
+                            "file_path": getattr(h, "file_path", ""),
+                            "text": getattr(h, "snippet", ""),
+                        },
+                        target_site_tokens,
+                        query_norm=q_site_norm,
+                    ):
+                        site_mismatch_dids.add(h_did)
+                if site_mismatch_dids:
+                    hits = sorted(
+                        hits,
+                        key=lambda h: 1 if int(getattr(h, "doc_id", 0) or 0) in site_mismatch_dids else 0,
+                    )
+
+            sha_primary_doc: dict[str, int] = {}
+            dup_copies_by_sha: dict[str, list[dict[str, Any]]] = {}
+            seen_dup_dids_by_sha: dict[str, set[int]] = {}
+            deduped_hits: list[Any] = []
+            for h in hits:
+                h_did = int(getattr(h, "doc_id", 0) or 0)
+                sha_val = sha_map.get(h_did)
+                if sha_val:
+                    if sha_val not in sha_primary_doc:
+                        sha_primary_doc[sha_val] = h_did
+                        deduped_hits.append(h)
+                    elif sha_primary_doc[sha_val] == h_did:
+                        deduped_hits.append(h)
+                    else:
+                        seen_d = seen_dup_dids_by_sha.setdefault(sha_val, set())
+                        if h_did not in seen_d:
+                            seen_d.add(h_did)
+                            dup_copies_by_sha.setdefault(sha_val, []).append({
+                                "doc_id": h_did,
+                                "file_name": str(getattr(h, "file_name", "") or ""),
+                                "folder": _extract_folder_path(str(getattr(h, "file_path", "") or ""), tail_parts=4),
+                            })
+                else:
+                    deduped_hits.append(h)
+            hits = deduped_hits
+
             lines = []
+            if wrong_party_notices:
+                lines.append(
+                    f"[FARKLI TARAF FİLTRESİ: '{target_person}' dışı DAVALAR klasörü belgeleri aday dışına ayrıldı: "
+                    + ", ".join(wrong_party_notices[:4])
+                    + "]"
+                )
             if len(ambig_candidates) >= 2:
                 opts_lbl = ", ".join(str(c.get("entity") or c.get("label")) for c in ambig_candidates[:5])
                 lines.append(
@@ -4771,11 +5026,29 @@ class GeneralAssistantService:
             for idx, h in enumerate(hits, start=1):
                 snip_txt = clip(str(h.snippet), snippet_limit) if bounded else str(h.snippet)[:snippet_limit]
                 page_label = str(h.page_number) if h.page_number is not None else "bilinmiyor"
-                folder_parts = [p for p in Path(str(h.file_path or "")).parent.parts if p and p not in (".", "/", "\\")]
-                folder_hint = "/".join(folder_parts[-2:]) if folder_parts else ""
+                folder_hint = _extract_folder_path(str(h.file_path or ""), tail_parts=4)
+                folder_full = _extract_folder_path(str(h.file_path or ""))
                 folder_part = f" | klasör={folder_hint}" if folder_hint else ""
+                h_did = int(h.doc_id)
+                sha_val = sha_map.get(h_did)
+                is_site_mm = h_did in site_mismatch_dids
+                mm_note = (
+                    f" | UYARI=Düşük öncelikli/ilgisiz (farklı şantiye/merkez veya yalnızca merkez adresi eşleşmesi; hedef='{target_site}')"
+                    if is_site_mm
+                    else ""
+                )
+                dup_list = dup_copies_by_sha.get(sha_val) if sha_val else None
+                dup_line = (
+                    f"\nKopya konumları (aynı sha256={sha_val[:12]}): "
+                    + ", ".join(
+                        f"doc_id={d['doc_id']} ({d['folder'] or d['file_name']})"
+                        for d in dup_list[:6]
+                    )
+                    if dup_list
+                    else ""
+                )
                 lines.append(
-                    f"[Arşiv {idx}] doc_id={h.doc_id} | dosya={h.file_name}{folder_part} | sayfa={page_label} | skor={h.score:.3f}\n"
+                    f"[Arşiv {idx}] doc_id={h.doc_id} | dosya={h.file_name}{folder_part} | sayfa={page_label} | skor={h.score:.3f}{mm_note}{dup_line}\n"
                     f"{snip_txt}"
                 )
                 if evidence_entries is not None and snip_txt:
@@ -4783,12 +5056,18 @@ class GeneralAssistantService:
                         "source_type": "archive",
                         "doc_id": h.doc_id,
                         "file_name": h.file_name,
+                        "file_path": h.file_path,
+                        "folder_path": folder_full,
+                        "sha256": sha_val,
+                        "site_mismatch": is_site_mm,
                         "page_number": h.page_number,
                         "section_id": h.section_title or "",
                         "version_id": getattr(h, "version_id", None),
                         "chunk_index": h.chunk_index,
                         "text": snip_txt,
                     })
+                if is_site_mm:
+                    continue
                 key = f"doc:{h.doc_id}:{h.chunk_index}"
                 if key not in seen_source_keys:
                     seen_source_keys.add(key)
@@ -4796,6 +5075,7 @@ class GeneralAssistantService:
                         "doc_id": h.doc_id,
                         "file_name": h.file_name,
                         "file_path": h.file_path,
+                        "sha256": sha_val,
                         "page_number": h.page_number,
                         "section_title": h.section_title or "Arşiv belgesi",
                         "chunk_index": h.chunk_index,
@@ -4833,14 +5113,20 @@ class GeneralAssistantService:
                 f"Klasör yolu ve dosya adında '{query}' için {len(found_docs)} belge bulundu. "
                 "İçeriğini doğrulamak için ilgili `doc_id` ile `read_archive_document` çağır:"
             ]
+            tgt_p_find, _, _, _ = self._resolve_target_person_and_site(question, prepared_context, query=query)
             for idx, d in enumerate(found_docs, start=1):
-                f_parts = [p for p in Path(str(d.get("file_path") or "")).parent.parts if p and p not in (".", "/", "\\")]
-                f_hint = "/".join(f_parts[-3:]) if f_parts else "-"
+                f_hint = _extract_folder_path(str(d.get("file_path") or ""), tail_parts=4) or "-"
                 pg_cnt = d.get("page_or_sheet_count")
                 pg_txt = str(pg_cnt) if pg_cnt is not None else "?"
                 idx_txt = "evet" if d.get("is_indexed") else "hayır"
+                dp_f = _extract_davalar_person_from_path(str(d.get("file_path") or "")) if tgt_p_find else None
+                party_warn = (
+                    f" | UYARI=FARKLI TARAF ({dp_f})"
+                    if dp_f and tgt_p_find and not _names_match_folded(tgt_p_find, dp_f)
+                    else ""
+                )
                 out_lines.append(
-                    f"[Belge {idx}] doc_id={d['doc_id']} | dosya={d['file_name']} | klasör={f_hint} | sayfa={pg_txt} | indeksli={idx_txt}"
+                    f"[Belge {idx}] doc_id={d['doc_id']} | dosya={d['file_name']} | klasör={f_hint} | sayfa={pg_txt} | indeksli={idx_txt}{party_warn}"
                 )
             return "\n".join(out_lines), new_sources, False
 
@@ -4907,6 +5193,8 @@ class GeneralAssistantService:
                         "doc_id": did,
                         "version_id": vid,
                         "file_name": fname,
+                        "file_path": fpath,
+                        "folder_path": _extract_folder_path(fpath),
                         "page_number": None,
                         "section_id": f"{sh}#satir:{ridx}",
                         "sheet_name": sh,
@@ -4969,6 +5257,7 @@ class GeneralAssistantService:
                 summary += f" Filtreler: {', '.join(applied_filters)}."
             source = {
                 "doc_id": doc_id, "file_name": doc["file_name"], "file_path": doc["file_path"],
+                "folder_path": _extract_folder_path(str(doc.get("file_path") or "")),
                 "section_title": table.sheet_name, "version_id": version, "source_type": "archive",
                 "sheet_name": table.sheet_name,
                 "cell_address": cells[0]["cell_address"] if cells else None,
@@ -5030,6 +5319,27 @@ class GeneralAssistantService:
                 return "Bu belgenin içeriğine yerel modelle erişilebilir.", new_sources, False
 
             did = int(doc_row["id"])
+            tgt_p_read, _, _, excluded_ids_read = self._resolve_target_person_and_site(question, prepared_context)
+            if did in excluded_ids_read:
+                return (
+                    f"BELGE REDDEDİLDİ (HARİÇ TUTULAN): '{doc_row['file_name']}' (doc_id={did}) "
+                    "önceki kapsam veya taraf filtresiyle hariç tutulduğu için okunmadı."
+                ), new_sources, False
+            doc_fp_read = str(doc_row.get("file_path") or "")
+            dp_read = _extract_davalar_person_from_path(doc_fp_read)
+            if tgt_p_read and dp_read and not _names_match_folded(tgt_p_read, dp_read):
+                if tool_meta_out is not None:
+                    prev_rej = list(tool_meta_out.get("archive_namesake_files") or [])
+                    fn_rej = str(doc_row.get("file_name") or "")
+                    if fn_rej and fn_rej not in prev_rej:
+                        prev_rej.append(fn_rej)
+                    tool_meta_out["archive_namesake_files"] = prev_rej
+                fld_rej = _extract_folder_path(doc_fp_read) or "-"
+                return (
+                    f"BELGE REDDEDİLDİ (FARKLI TARAF): '{doc_row['file_name']}' (doc_id={did}) "
+                    f"belgesi '{fld_rej}' ({dp_read}) klasörüne aittir ve hedef kişi '{tgt_p_read}' ile "
+                    "uyuşmadığı için kanıt olarak okunmadı."
+                ), new_sources, False
             raw_vid = args.get("version_id")
             req_vid: Optional[int] = None
             if raw_vid is not None:
@@ -5121,7 +5431,12 @@ class GeneralAssistantService:
                     "source_type": "archive",
                     "doc_id": did,
                     "version_id": resolved_vid,
+                    "sha256": resolved_sha,
                     "file_name": doc_row["file_name"],
+                    "file_path": doc_row.get("file_path"),
+                    "folder_path": _extract_folder_path(str(doc_row.get("file_path") or "")),
+                    "total_chars": total_chars,
+                    "page_or_sheet_count": doc_row.get("page_or_sheet_count"),
                     "page_number": real_page,
                     "section_id": range_res.get("section_id") or section_label,
                     "char_start": char_start,
@@ -5149,10 +5464,32 @@ class GeneralAssistantService:
                 sources.append(src)
                 new_sources.append(src)
             page_txt = str(real_page) if real_page is not None else "bilinmiyor"
+            raw_fp_disp = str(doc_row.get("file_path") or "-")
+            folder_disp = _extract_folder_path(raw_fp_disp) or "-"
+            pg_cnt_val = doc_row.get("page_or_sheet_count")
+            pg_cnt_txt = str(pg_cnt_val) if pg_cnt_val is not None else "?"
+            short_ev_proxy = {
+                "file_name": doc_row.get("file_name"),
+                "file_path": raw_fp_disp,
+                "text": full_text,
+                "total_chars": total_chars,
+            }
+            scope_warn_line = ""
+            if _is_short_tender_form_entry(short_ev_proxy):
+                scope_warn_line = (
+                    f"\nUYARI: Bu belge yalnızca {total_chars} karakterlik kısa bir özet/ihale formudur; "
+                    "tam dava dosyası, duruşma tutanağı veya karar metni değildir. Eksik bilgileri varmış gibi sunma."
+                )
+            elif 0 < total_chars < 1000:
+                scope_warn_line = (
+                    f"\nNOT: Kısa belge ({total_chars} karakter, {pg_cnt_txt} sayfa); kapsamı yalnız okunan metinle sınırlıdır."
+                )
             return (
                 f"BELGE: {doc_row['file_name']} (doc_id={did}, version_id={resolved_vid}, kaynak={source_kind})\n"
+                f"KLASÖR: klasör={folder_disp} | yol={raw_fp_disp}\n"
                 f"KAPSAM: {coverage_label} | aralık={char_start}–{char_end} / {total_chars} karakter | "
-                f"sayfa={page_txt} | has_more={has_more} | next_cursor={next_cursor or '-'}\n\n"
+                f"sayfa={page_txt} | toplam_sayfa={pg_cnt_txt} | has_more={has_more} | next_cursor={next_cursor or '-'}"
+                f"{scope_warn_line}\n\n"
                 f"{full_text or '(Boş belge)'}"
             ), new_sources, False
 
@@ -5176,11 +5513,18 @@ class GeneralAssistantService:
                         if evidence_entries is not None and c.get("doc_id") is not None:
                             rng = self.engine.catalog.read_document_range(doc_id=int(c["doc_id"]), offset=0, limit=4000)
                             if rng and rng.get("text"):
+                                c_fp_rev = str(c.get("file_path") or rng.get("file_path") or "")
+                                if not c_fp_rev:
+                                    d_rev_row = self.engine.catalog.get_document_by_id(int(c["doc_id"]))
+                                    c_fp_rev = str((d_rev_row or {}).get("file_path") or "")
                                 evidence_entries.append({
                                     "source_type": "archive",
                                     "doc_id": c.get("doc_id"),
                                     "version_id": c.get("version_id"),
+                                    "sha256": c.get("sha256") or rng.get("sha256"),
                                     "file_name": c.get("file_name"),
+                                    "file_path": c_fp_rev,
+                                    "folder_path": _extract_folder_path(c_fp_rev),
                                     "page_number": c.get("page_number"),
                                     "text": str(rng["text"]),
                                 })
@@ -6560,6 +6904,7 @@ class GeneralAssistantService:
                 result, evidence, _ = timings.call("document_read", self._run_tool,
                     "read_archive_document", {**read, "limit": 3200}, False, True, sources, seen_source_keys,
                     executed_scripts, created_pdfs, evidence_entries=evidence_entries,
+                    question=question, prepared_context=prepared_context,
                     doc_coverage_tracker=doc_coverage_tracker, tool_meta_out=tool_meta,
                 )
                 archive_tool_called = True
@@ -8905,6 +9250,24 @@ class GeneralAssistantService:
                     for err_item in detect_entity_amount_mismatches(ans_txt, evidence_entries):
                         if err_item not in errs:
                             errs.append(err_item)
+                    for err_item in detect_case_and_person_attribution_errors(
+                        ans_txt, evidence_entries, question=question, prepared_context=prepared_context,
+                    ):
+                        if err_item not in errs:
+                            errs.append(err_item)
+                    for err_item in detect_site_attribution_errors(
+                        ans_txt, evidence_entries, question=question, prepared_context=prepared_context,
+                    ):
+                        if err_item not in errs:
+                            errs.append(err_item)
+                    for err_item in detect_uncited_or_ungrounded_doc_claims(
+                        ans_txt, evidence_entries, citations=sources, question=question,
+                    ):
+                        if err_item not in errs:
+                            errs.append(err_item)
+                    for err_item in detect_procedural_completion_contradictions(ans_txt, evidence_entries):
+                        if err_item not in errs:
+                            errs.append(err_item)
                 return errs
 
             def _strip_accidental_conflict_sections(txt: str) -> str:
@@ -9088,6 +9451,8 @@ class GeneralAssistantService:
                         calculations=calculations,
                         knowledge_type=knowledge_type,
                         question=question,
+                        citations=sources,
+                        prepared_context=prepared_context,
                     )
                     if (knowledge_type != "general" and evidence_entries)
                     else None
@@ -9260,6 +9625,7 @@ class GeneralAssistantService:
                     knowledge_type=knowledge_type,
                     executed_tools=tool_meta_acc["executed_tools"],
                     model_subgoals=model_subgoals,
+                    prepared_context=prepared_context,
                 )
                 whole_abstained = bool(grounding_res.get("whole_abstained"))
                 if whole_abstained:
@@ -9401,6 +9767,32 @@ class GeneralAssistantService:
                     if not clarification_requested
                     else []
                 )
+                if (
+                    knowledge_type != "general"
+                    and evidence_entries
+                    and not interactive_cards
+                    and not clarification_requested
+                ):
+                    _archive_evs = [
+                        e for e in evidence_entries
+                        if isinstance(e, dict)
+                        and str(e.get("source_type") or "archive") not in {"web", "clock", "email", "vault"}
+                    ]
+                    if (
+                        _archive_evs
+                        and _is_lawsuit_query_text(question)
+                        and _has_only_short_tender_evidence(_archive_evs)
+                    ):
+                        _scope_warn = (
+                            "Yalnızca kısa ihale/dava özeti formu bulundu; tam dava dosyası, "
+                            "duruşma tutanağı veya karar metni arşiv kanıtlarında doğrulanamadı."
+                        )
+                        if _scope_warn not in warnings:
+                            warnings.append(_scope_warn)
+                        missing_evidence = True
+                        verified = False
+                        semantic_verified = False
+
                 cov_res = _check_delegated_person_coverage()
                 if delegated_person_records and pre_attr_errors:
                     if cov_res:
@@ -9424,6 +9816,8 @@ class GeneralAssistantService:
                         calculations=calculations,
                         knowledge_type=knowledge_type,
                         question=question,
+                        citations=sources,
+                        prepared_context=prepared_context,
                     )
                     if pre_attr_errors:
                         for pae in pre_attr_errors:
@@ -9485,6 +9879,8 @@ class GeneralAssistantService:
                                 calculations=calculations,
                                 knowledge_type=knowledge_type,
                                 question=question,
+                                citations=sources,
+                                prepared_context=prepared_context,
                             )
                             recheck_attr = _collect_attribution_errors(resolved_draft)
                             for r_ae in recheck_attr:
@@ -9603,6 +9999,7 @@ class GeneralAssistantService:
                     sources,
                     evidence_entries,
                     rejected_namesakes=tool_meta_acc.get("archive_namesake_files") or (),
+                    prepared_context=prepared_context,
                 )
                 if delegated_citation_keys:
                     kept_keys = {_source_dedup_key(c) for c in pruned_sources if isinstance(c, dict)}
@@ -9861,6 +10258,7 @@ class GeneralAssistantService:
         ):
             contract["status"] = "partial"
             contract["coverage"]["verified"] = False
+        self._sync_contract_response_tier(contract)
 
         if may_try_live_archive and contract["status"] in {"partial", "failed"}:
             deadline = time.monotonic() + min(12.0, 180.0 - (time.perf_counter() - run_started_t))
@@ -9938,6 +10336,7 @@ class GeneralAssistantService:
                                 evidence_char_count=sum(len(str(e.get("text") or "")) for e in [*evidence_entries, *live_evidence]),
                                 extra_coverage={**extra_coverage, "live_archive_search": live_info},
                             )
+                            self._sync_contract_response_tier(contract)
                             yield {"type": "sources", "sources": contract["citations"]}
                             emitted_sources = True
                 contract["coverage"]["live_archive_search"] = live_info

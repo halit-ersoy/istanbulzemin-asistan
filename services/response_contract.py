@@ -43,7 +43,7 @@ def enrich_citations(
             placeholders = ",".join("?" for _ in doc_ids)
             rows = conn.execute(
                 f"""
-                SELECT d.id AS doc_id, d.file_name AS file_name, d.sha256 AS doc_sha256,
+                SELECT d.id AS doc_id, d.file_name AS file_name, d.file_path AS file_path, d.sha256 AS doc_sha256,
                        v.id AS version_id, v.sha256 AS version_sha256
                 FROM documents d
                 LEFT JOIN document_versions v
@@ -59,6 +59,7 @@ def enrich_citations(
             for r in rows:
                 doc_meta_cache[int(r["doc_id"])] = {
                     "file_name": str(r["file_name"] or ""),
+                    "file_path": str(r["file_path"] or ""),
                     "version_id": int(r["version_id"]) if r["version_id"] is not None else None,
                     "sha256": r["version_sha256"] or r["doc_sha256"],
                 }
@@ -156,6 +157,8 @@ def enrich_citations(
                 d_meta = doc_meta_cache.get(did, {})
                 if not item.get("file_name") and d_meta.get("file_name"):
                     item["file_name"] = d_meta["file_name"]
+                if not item.get("file_path") and d_meta.get("file_path"):
+                    item["file_path"] = d_meta["file_path"]
                 if item.get("version_id") is None and d_meta.get("version_id") is not None:
                     item["version_id"] = d_meta["version_id"]
                 if not item.get("sha256") and d_meta.get("sha256"):
@@ -356,6 +359,7 @@ def build_structured_chat_sections(
                 "version_id": c.get("version_id"),
                 "sha256": c.get("sha256"),
                 "file_name": c.get("file_name") or c.get("title") or c.get("url") or "Kaynak",
+                "file_path": c.get("file_path"),
                 "source_type": c.get("source_type") or "archive",
                 "page_number": c.get("page_number"),
                 "section_id": c.get("section_id"),

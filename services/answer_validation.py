@@ -670,6 +670,15 @@ _POLARITY_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
         re.compile(r"\bzorunlu\s+degil\w*\b|\bgerekmez\b|\bgerekli\s+degil\w*\b|\btutulmaz\b|\byapilmaz\b"),
         re.compile(r"\bzorunlu(?:dur)?\b|\bgereklidir\b|\bgerekir\b|\btutul(?:ur|acaktir|malidir)\b"),
     ),
+    (
+        "surec_tamamlanma",
+        re.compile(
+            r"\b(?:beklenmesine|bekleniyor|beklenmektedir|cevap\s+yok\w*|cevap\s+gelme\w*|donus\w*\s+beklen\w*|"
+            r"ertelendi\w*|ertelenmistir|birakildigi\s+goruldu|birakilmistir|"
+            r"tamamlanmadi\w*|tamamlanmamis\w*|sonuclanmadi\w*|sonuclanmamis\w*)\b"
+        ),
+        re.compile(r"\b(?:tamamlandi\w*|tamamlanmistir|sonuclandi\w*|sonuclanmistir|bitirildi\w*)\b"),
+    ),
 )
 
 _POLARITY_STOPWORDS = {
@@ -681,6 +690,9 @@ _POLARITY_STOPWORDS = {
     "not", "aciklama", "bilgi", "kural", "sozlesme", "onay", "onaylandi", "onaylanmadi",
     "onaylanmistir", "onaylanmamistir", "kabul", "reddedildi", "reddedilmistir",
     "zorunlu", "zorunludur", "gerekli", "gereklidir", "gerekmez", "tutulur", "tutulacaktır",
+    "tamamlandi", "tamamlanmistir", "tamamlanmadi", "tamamlanmamistir",
+    "sonuclandi", "sonuclanmistir", "sonuclanmadi", "beklenmesine", "bekleniyor",
+    "ertelendi", "birakildigi", "goruldu",
 }
 
 
@@ -3216,6 +3228,8 @@ def verify_answer_claims(
     calculations: Optional[Sequence[dict[str, Any]]] = None,
     knowledge_type: str = "archive",
     question: str = "",
+    citations: Optional[Sequence[dict[str, Any]]] = None,
+    prepared_context: Optional[Any] = None,
 ) -> ValidationReport:
     """Yanıtı sayısal dayanak, varlık-tutar eşleşmesi ve koşul kutupluluğu açısından denetler."""
     if not answer or not answer.strip():
@@ -3235,7 +3249,7 @@ def verify_answer_claims(
 
     source_blob = "\n".join(
         f"{e.get('text') or e.get('content') or e.get('snippet') or ''}\n"
-        f"| {e.get('file_name') or ''} | {e.get('doc_id') or ''} | {e.get('section_id') or ''} "
+        f"| {e.get('file_name') or ''} | {e.get('file_path') or ''} | {e.get('doc_id') or ''} | {e.get('section_id') or ''} "
         f"| {e.get('section_title') or ''} | {e.get('page_number') or ''} "
         f"| {e.get('sheet_name') or ''} | {e.get('cell_address') or ''} | {e.get('doc_period') or ''} | {e.get('source_value') or ''}"
         for e in evidence_entries
@@ -3251,10 +3265,37 @@ def verify_answer_claims(
     bad_nums = unsupported_numbers(answer, source_blob, calculations=calculations)
     attr_errs = detect_entity_amount_mismatches(answer, evidence_entries, calculations=calculations)
     attr_errs.extend(detect_person_profile_attribution_errors(answer, evidence_entries))
+    attr_errs.extend(
+        detect_case_and_person_attribution_errors(
+            answer,
+            evidence_entries,
+            question=question,
+            prepared_context=prepared_context,
+        )
+    )
+    attr_errs.extend(
+        detect_site_attribution_errors(
+            answer,
+            evidence_entries,
+            question=question,
+            prepared_context=prepared_context,
+        )
+    )
+    attr_errs.extend(
+        detect_uncited_or_ungrounded_doc_claims(
+            answer,
+            evidence_entries,
+            citations=citations,
+            question=question,
+        )
+    )
     if question:
         attr_errs.extend(detect_contradicted_missing_info_claims(answer, evidence_entries, question))
+    attr_errs = list(dict.fromkeys(attr_errs))
     pol_errs = detect_polarity_inversions(answer, source_blob)
     pol_errs.extend(detect_sign_inversions(answer, evidence_entries, calculations=calculations))
+    pol_errs.extend(detect_procedural_completion_contradictions(answer, evidence_entries))
+    pol_errs = list(dict.fromkeys(pol_errs))
 
     warnings: list[str] = []
     if bad_nums:
@@ -3273,6 +3314,737 @@ def verify_answer_claims(
         polarity_errors=pol_errs,
         warnings=warnings,
     )
+
+
+_FOLDER_PERSON_SKIP = frozenset({
+    "genel", "arsiv", "diger", "sablon", "ortak", "ihale", "teklif", "ornek", "tum",
+})
+
+_CASE_PERSON_STOPWORDS = frozenset({
+    "dava", "davasi", "davasini", "davasinda", "davada", "davaya", "davanin",
+    "dosya", "dosyasi", "dosyasini", "dosyasinda", "dosyada",
+    "durusma", "durusmada", "durusmanin", "durusmasi", "tutanak", "tutanagi",
+    "bilirkisi", "bilir", "kisi", "davali", "davalilar", "davalilari", "davaci",
+    "mahkeme", "mahkemesi", "mahkemesinde", "sgk", "sicil",
+    "santiye", "santiyesi", "santiyede", "proje", "projesi", "projede",
+    "ihale", "teklif", "sahibi", "sahibinin", "gecmisi", "form", "formu",
+    "rapor", "raporu", "karar", "kararlar", "hangi", "neler", "nedir",
+    "ozet", "ozetle", "ozetlermisin", "listele", "bul", "getir",
+    "bana", "lutfen", "icin", "adina", "adli", "isimli", "hakkinda",
+    "ile", "ve", "veya", "bu", "su", "o", "son", "ilk", "yeni", "eski",
+    "tum", "butun", "acaba", "peki", "onceki", "ilgili",
+    "bagcilar", "mahmutbey", "talu", "tekstil", "gokturk", "inter", "yapi",
+    "merkez", "mika", "taskinlar", "istanbul", "bakirkoy", "osmaniye",
+    "beykoz", "atakoy", "alibeykoy", "dilovasi", "zambak",
+    "madde", "maddedeki", "siradaki", "sonraki", "kapanis", "kapandi",
+    "tarih", "tarihi", "tarihte", "duzenlendimi", "duzenlendi", "alindi",
+})
+
+_HQ_ADDRESS_RE = re.compile(
+    r"mahmutbey\s+mah(?:allesi|\.)?\s*2471\.?\s*(?:sk\.?|sok\.?|sokak)\s*"
+    r"(?:no\s*[:.]?\s*18(?:\s*/\s*\d+)?)?(?:\s*bagcilar(?:\s*/\s*istanbul)?)?|"
+    r"2471\.?\s*(?:sk\.?|sok\.?|sokak)\s*(?:no\s*[:.]?\s*18(?:\s*/\s*\d+)?)?"
+    r"(?:\s*bagcilar(?:\s*/\s*istanbul)?)?",
+    re.IGNORECASE,
+)
+
+_SITE_GENERIC_WORDS = frozenset({
+    "bagcilar", "mahmutbey", "istanbul", "santiye", "santiyesi", "santiyede",
+    "proje", "projesi", "projede", "mah", "mahalle", "ada", "parsel",
+    "sgk", "dosya", "dosyasi", "kapandi", "kapanis", "madde", "maddedeki",
+    "tarih", "tarihi", "tarihte", "hangi", "nedir", "ve", "ile", "vergi",
+    "borcu", "yoktur", "hizmet", "fisi", "belge", "belgesi",
+})
+
+_KNOWN_OTHER_SITE_MARKERS = (
+    "gokturk", "inter yapi", "merkez", "mika", "taskinlar",
+    "beykoz", "atakoy", "alibeykoy", "zambak", "dilovasi", "catalca",
+)
+
+_INDIRECT_NON_LAWSUIT_CUES = (
+    "dekont", "maas", "ucret", "bordro", "hakedis", "metraj", "mazot",
+    "geoteknik", "zemin etud", "presiyometre", "sondaj", "kuyu",
+)
+
+_CASE_COURT_RE = re.compile(
+    r"\b([A-Za-zÇĞİÖŞÜçğıöşü]{3,25}(?:\s+\d{1,2}\.)?\s+"
+    r"(?:İş|Is|Asliye\s+Hukuk|Asliye\s+Ticaret|Sulh\s+Hukuk|Ağır\s+Ceza|Agir\s+Ceza|Asliye\s+Ceza|İdare|Idare|Vergi)\s+"
+    r"Mahkeme(?:si(?:'?[a-zçğıöşü]{1,4})?|sine|sinde|since|si)?)\b",
+    re.IGNORECASE,
+)
+
+_CASE_DOCKET_RE = re.compile(
+    r"\b((?:19|20)\d{2}\s*/\s*\d{1,6})\s*(?:E\.?|Esas(?:\s*No)?)?\b",
+    re.IGNORECASE,
+)
+
+
+def _tr_title_word(word: str) -> str:
+    if not word:
+        return ""
+    head = word[0]
+    if head == "i":
+        head_u = "İ"
+    elif head == "ı":
+        head_u = "I"
+    else:
+        head_u = head.upper()
+    rest = word[1:].replace("İ", "i").replace("I", "ı").lower()
+    return head_u + rest
+
+
+def _tr_title_display(phrase: str) -> str:
+    return " ".join(_tr_title_word(w) for w in str(phrase or "").split() if w)
+
+
+def _extract_folder_path(file_path: str, *, tail_parts: int = 0) -> str:
+    """Dosya yolundan klasör yolunu (veya son N anlamlı klasör bileşenini) çıkarır."""
+    raw = str(file_path or "").strip()
+    if not raw:
+        return ""
+    parts = [p for p in re.split(r"[\\/]+", raw) if p and p != "."]
+    if len(parts) < 2:
+        return ""
+    parent_parts = parts[:-1]
+    if tail_parts > 0:
+        return "/".join(parent_parts[-tail_parts:])
+    stripped = re.sub(r"[\\/][^\\/]+$", "", raw).strip()
+    return stripped or "/".join(parent_parts)
+
+
+def _extract_davalar_person_from_path(file_path: str) -> Optional[str]:
+    """`DAVALAR/<Kişi Adı>/...` klasör yapısından dava tarafı kişi adını çıkarır."""
+    raw = str(file_path or "").strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in re.split(r"[\\/]+", raw) if p.strip() and p.strip() != "."]
+    for idx, part in enumerate(parts[:-1]):
+        p_fold = _fold_tr(part)
+        if p_fold in {"davalar", "dava dosyalari", "davalarimiz"}:
+            if idx + 1 < len(parts):
+                cand = parts[idx + 1].strip()
+                if not cand or re.search(r"\.[a-z0-9]{2,5}$", cand, re.IGNORECASE):
+                    continue
+                cand_clean = re.sub(r"\s*\([^)]*\)$", "", cand).strip(" _-")
+                cand_fold = _fold_tr(cand_clean)
+                if not cand_fold or cand_fold in _FOLDER_PERSON_SKIP:
+                    continue
+                alpha_toks = [t for t in re.findall(r"[a-z]+", cand_fold) if len(t) >= 2]
+                if len(alpha_toks) >= 2:
+                    return _tr_title_display(cand_clean)
+    return None
+
+
+def _names_match_folded(name_a: str, name_b: str) -> bool:
+    """İki kişi adının Türkçe katlama sonrası aynı kişiyi gösterip göstermediğini denetler."""
+    toks_a = [
+        t for t in re.findall(r"[a-z]+", _fold_tr(name_a))
+        if len(t) >= 2 and t not in _CASE_PERSON_STOPWORDS
+    ]
+    toks_b = [
+        t for t in re.findall(r"[a-z]+", _fold_tr(name_b))
+        if len(t) >= 2 and t not in _CASE_PERSON_STOPWORDS
+    ]
+    if len(toks_a) < 2 or len(toks_b) < 2:
+        return False
+    set_a, set_b = set(toks_a), set(toks_b)
+    if set_a == set_b:
+        return True
+    return all(t in set_b for t in set_a) or all(t in set_a for t in set_b)
+
+
+def _is_lawsuit_query_text(text: str) -> bool:
+    """Sorunun veya ifadenin dava / duruşma / bilirkişi / davalı bağlamında olup olmadığını belirler."""
+    norm = _fold_tr(text or "")
+    if not norm:
+        return False
+    return bool(
+        re.search(
+            r"\b(?:da?ava\w*|durusma\w*|mahkeme\w*|bilirkisi\w*|bilir\s*kisi\w*|"
+            r"davali\w*|davaci\w*|tutanak\w*|tutanag\w*|esas\s*no|tahkikat\w*|talimat\w*|tanik\w*)\b",
+            norm,
+        )
+    )
+
+
+def _extract_case_person_and_context(text: str) -> dict[str, Any]:
+    """Metinden küçük harfli kişi adlarını ve mahkeme/esas no dava bağlamını çıkarır."""
+    raw = " ".join(str(text or "").split())
+    if not raw:
+        return {"person": None, "court": None, "docket_no": None}
+
+    court: Optional[str] = None
+    m_court = _CASE_COURT_RE.search(raw)
+    if m_court:
+        c_raw = m_court.group(1).strip()
+        c_fold = _fold_tr(c_raw)
+        if not c_fold.startswith(("ilgili ", "yetkili ", "gorevli ", "bir ", "is ")):
+            c_clean = re.sub(r"mahkeme\w*$", "Mahkemesi", c_raw, flags=re.IGNORECASE)
+            court = " ".join(c_clean.split())
+
+    docket_no: Optional[str] = None
+    if court or _is_lawsuit_query_text(raw) or "esas" in _fold_tr(raw):
+        m_doc = _CASE_DOCKET_RE.search(raw)
+        if m_doc:
+            docket_no = re.sub(r"\s+", "", m_doc.group(1))
+
+    person: Optional[str] = None
+    patterns = (
+        r"(?:davac[ıi]|daval[ıi]|personel|ad[ıi]\s*soyad[ıi]|ki[şs]i)\s*[:\-]\s*"
+        r"([A-Za-zÇĞİÖŞÜçğıöşü]{2,20}(?:\s+[A-Za-zÇĞİÖŞÜçğıöşü]{2,20}){1,2})",
+        r"\b([A-Za-zÇĞİÖŞÜçğıöşü]{2,20}(?:\s+[A-Za-zÇĞİÖŞÜçğıöşü]{2,20}){1,2})"
+        r"(?:['’]?(?:[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|d[ae]|t[ae]))?\s+"
+        r"(?:dava\s*dosyas\w*|davas\w*|da?ava\b|durusma\w*|tutanag\w*|tutanağ\w*|"
+        r"bilirkisi\w*|bilir\s*kisi\w*|davali\w*|davalı\w*|davaci\w*|davacı\w*|"
+        r"sgk\b|sicil\b|bordro\w*|maas\w*|maaş\w*|ad[ıi]na|adina|i[çc]in|icin|isimli|adl[ıi]|adli|hakk[ıi]nda|hakkinda)\b",
+        r"\b([A-Za-zÇĞİÖŞÜçğıöşü]{2,20}(?:\s+[A-Za-zÇĞİÖŞÜçğıöşü]{2,20}){1,2})['’](?:[ıiuü]n|n[ıiuü]n)\s+"
+        r"(?=.{0,65}\b(?:mahkeme\w*|da?ava\w*|durusma\w*|bilirkisi\w*|bilir\s*kisi\w*|tutanak\w*|dosya\w*|davali\w*|davaci\w*)\b)",
+    )
+    for pat in patterns:
+        for m in re.finditer(pat, raw, flags=re.IGNORECASE):
+            cand = m.group(1).strip()
+            toks = [t for t in re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü]+", cand)]
+            while toks and _fold_tr(toks[0]) in _CASE_PERSON_STOPWORDS:
+                toks.pop(0)
+            while toks and _fold_tr(toks[-1]) in _CASE_PERSON_STOPWORDS:
+                toks.pop()
+            if not (2 <= len(toks) <= 3):
+                continue
+            if any(_fold_tr(t) in _CASE_PERSON_STOPWORDS or len(t) < 2 for t in toks):
+                continue
+            person = _tr_title_display(" ".join(toks))
+            break
+        if person:
+            break
+
+    return {"person": person, "court": court, "docket_no": docket_no}
+
+
+def _is_short_tender_form_entry(ev: dict[str, Any]) -> bool:
+    """Kanıtın kısa ihale / dava geçmişi özeti formu (Form No.2 vb.) olup olmadığını saptar."""
+    if not isinstance(ev, dict):
+        return False
+    fn_fp = _fold_tr(f"{ev.get('file_name') or ''} {ev.get('file_path') or ''} {ev.get('folder_path') or ''}")
+    txt = str(ev.get("text") or ev.get("content") or ev.get("snippet") or ev.get("excerpt") or "").strip()
+    txt_f = _fold_tr(txt)
+    total_chars = int(ev.get("total_chars") or len(txt) or 0)
+    if total_chars >= 1500 and any(k in txt_f for k in ("durusma", "tutanak", "tahkikat", "geregi dusunuldu")):
+        return False
+    if any(k in fn_fp or k in txt_f for k in ("form no.2", "form no 2", "teklif sahibinin dava gecmisi", "dava gecmisi")):
+        return True
+    if 0 < total_chars < 1000 and any(k in fn_fp or k in txt_f for k in ("ihale", "teklif", "antrepo", "form")):
+        return True
+    return False
+
+
+def _has_only_short_tender_evidence(evidence_entries: Sequence[dict[str, Any]]) -> bool:
+    arch = [
+        e for e in (evidence_entries or ())
+        if isinstance(e, dict) and str(e.get("source_type") or "archive") not in {"web", "clock", "email", "vault"}
+    ]
+    return bool(arch) and all(_is_short_tender_form_entry(e) for e in arch)
+
+
+def _extract_target_site_info(
+    question: str,
+    prepared_context: Optional[Any] = None,
+) -> tuple[str, list[str]]:
+    """Sorgu veya oturum bağlamından hedef şantiye/proje adını ve ayırt edici belirteçlerini çıkarır."""
+    candidates: list[str] = []
+    if prepared_context is not None:
+        ctx_u = getattr(prepared_context, "context_used", None) or {}
+        sess_sum = getattr(prepared_context, "session_summary", None) or ctx_u.get("session_summary") or {}
+        ents = sess_sum.get("entities") or {}
+        act_filters = getattr(prepared_context, "active_filters", None) or ctx_u.get("active_filters") or {}
+        for val in (
+            ctx_u.get("active_place"),
+            ents.get("current_project"),
+            act_filters.get("project_name"),
+            act_filters.get("place"),
+        ):
+            s = str(val or "").strip()
+            if s:
+                candidates.append(s)
+
+    raw_q = str(question or "").strip()
+    if raw_q:
+        m_site = re.search(
+            r"\b([A-Za-zÇĞİÖŞÜçğıöşü0-9]+(?:\s*[-–]\s*[A-Za-zÇĞİÖŞÜçğıöşü0-9]+)+(?:\s+[A-Za-zÇĞİÖŞÜçğıöşü0-9]+){0,3})\b",
+            raw_q,
+        )
+        if m_site:
+            candidates.append(m_site.group(1).strip())
+        m_proj = re.search(
+            r"\b([A-Za-zÇĞİÖŞÜçğıöşü0-9]+(?:\s+[A-Za-zÇĞİÖŞÜçğıöşü0-9]+){0,3})\s+(?:şantiyesi|santiyesi|şantiyesinde|santiyesinde|projesi|projesinde)\b",
+            raw_q,
+            flags=re.IGNORECASE,
+        )
+        if m_proj:
+            cand_p = m_proj.group(1).strip()
+            if not any(w in _fold_tr(cand_p) for w in ("maddedeki", "siradaki", "numarali", "nolu")):
+                candidates.append(cand_p)
+
+    for cand in candidates:
+        cand_f = _fold_tr(cand)
+        toks = [
+            t for t in re.findall(r"[a-z0-9]{3,}", cand_f)
+            if t not in _SITE_GENERIC_WORDS and not t.isdigit()
+        ]
+        if toks:
+            return cand, list(dict.fromkeys(toks))
+    return "", []
+
+
+def _is_hq_address_only_site_mismatch(
+    ev: dict[str, Any],
+    target_site_tokens: Sequence[str],
+    query_norm: str = "",
+) -> bool:
+    """Kanıtın yalnızca şirket merkez adresi üzerinden eşleşen farklı şantiye/merkez belgesi olup olmadığını saptar."""
+    if not target_site_tokens:
+        return False
+    ev_path_f = _fold_tr(f"{ev.get('file_path') or ''} {ev.get('folder_path') or ''} {ev.get('file_name') or ''}")
+    ev_txt_f = _fold_tr(str(ev.get("text") or ev.get("content") or ev.get("snippet") or ev.get("excerpt") or ""))
+    ev_full_f = f"{ev_path_f} {ev_txt_f}"
+    # Hedef şantiyenin ayırt edici belirteçleri geçiyorsa farklı şantiye sayma
+    if all(t in ev_full_f for t in target_site_tokens):
+        return False
+    if any(t in ev_path_f for t in target_site_tokens if len(t) >= 4):
+        return False
+
+    has_hq = bool(_HQ_ADDRESS_RE.search(ev_txt_f))
+    txt_no_hq = _HQ_ADDRESS_RE.sub(" ", ev_txt_f)
+    hq_only_bagcilar = False
+    if has_hq and any(loc in query_norm for loc in ("bagcilar", "mahmutbey")):
+        if not any(loc in f"{ev_path_f} {txt_no_hq}" for loc in ("bagcilar", "mahmutbey")):
+            hq_only_bagcilar = True
+
+    has_other_site = any(m in ev_path_f for m in _KNOWN_OTHER_SITE_MARKERS) or (
+        bool(ev_path_f.strip())
+        and any(seg in ev_path_f for seg in ("guncel projeler", "aapasif", "santiye", "sgk", "vergi"))
+        and not any(t in ev_full_f for t in target_site_tokens)
+    )
+    return bool(hq_only_bagcilar or (has_other_site and not any(t in ev_full_f for t in target_site_tokens)))
+
+
+def _is_sentence_disclaiming_attribution(sent_fold: str) -> bool:
+    return any(
+        cue in sent_fold
+        for cue in (
+            "ait degil", "ait olmadig", "baska kisi", "farkli kisi", "farkli taraf",
+            "farkli santiye", "baska santiye", "ilgisiz", "atfedilemez",
+            "eslesmemektedir", "uyusmamaktadir", "uyusmuyor", "reddedil",
+            "dava belgesi degil", "yalnizca merkez adresi", "sirket merkez adresi",
+            "cikarim yapilamaz", "dayanak olamaz", "dayanak degil",
+        )
+    )
+
+
+def detect_procedural_completion_contradictions(
+    answer: str,
+    evidence_or_source: Sequence[dict[str, Any]] | str,
+) -> list[str]:
+    """Duruşma tutanağındaki bekleyen talimat/erteleme hükümleriyle çelişen 'tamamlandı/sonuçlandı' iddialarını yakalar."""
+    if not answer or not answer.strip():
+        return []
+    if isinstance(evidence_or_source, str):
+        src_text = evidence_or_source
+    else:
+        src_text = "\n".join(
+            str(e.get("text") or e.get("content") or e.get("snippet") or "")
+            for e in (evidence_or_source or ())
+            if isinstance(e, dict)
+        )
+    src_fold = _fold_tr(src_text)
+    if not src_fold:
+        return []
+
+    pending_re = re.compile(
+        r"\b(?:beklenmesine|bekleniyor|beklenmektedir|cevap\s+yok\w*|cevap\s+gelme\w*|"
+        r"donus\w*\s+beklen\w*|ertelendi\w*|ertelenmistir|birakildigi\s+goruldu|"
+        r"birakilmistir|talimatin\s+donusu\w*|henuz\s+(?:duzenlenmedi|tamamlanmadi|alinmadi))\b"
+    )
+    if not pending_re.search(src_fold):
+        return []
+
+    pos_completion_re = re.compile(
+        r"\b(?:tamamlandi\w*|tamamlanmistir|sonuclandi\w*|sonuclanmistir|bitirildi\w*)\b"
+    )
+    clause_neg_re = re.compile(
+        r"\b(?:tamamlanmadi\w*|tamamlanmamis\w*|sonuclanmadi\w*|sonuclanmamis\w*|"
+        r"bitirilmedi\w*|degildir|degil|olmadigi|henuz|beklenmektedir|bekleniyor|"
+        r"yapilmadi\w*|duzenlenmedi\w*|bulunamadi|bulunmamaktadir|yoktur|kullanilamaz|aksine)\b"
+    )
+    proc_domain_re = re.compile(
+        r"\b(?:tanik\w*|dinleme\w*|beyan\w*|talimat\w*|bilirkisi\w*|durusma\w*|tahkikat\w*|rapor\w*|islem\w*)\b"
+    )
+
+    src_clauses = [c.strip() for c in re.split(r"[\n\r.;!?]+", src_fold) if c.strip()]
+    errors: list[str] = []
+    seen: set[str] = set()
+
+    for raw_line in str(answer).splitlines():
+        line_clean = re.sub(r"^\s*(?:[-*•#]+|\d+[.)])\s*", "", raw_line).strip()
+        if not line_clean:
+            continue
+        for cl in re.split(r"[.;!?]+", line_clean):
+            cl_f = _fold_tr(cl.strip())
+            if not cl_f or not pos_completion_re.search(cl_f):
+                continue
+            # Cümle/madde düzeyinde olumsuzlama varsa ("tamamlanmadı", "henüz tamamlanmamıştır", "bekleniyor") çelişki sayma
+            if clause_neg_re.search(cl_f) or _is_sentence_disclaiming_attribution(cl_f):
+                continue
+            if not proc_domain_re.search(cl_f):
+                continue
+            cl_stems = {
+                w[:5] for w in re.findall(r"[a-z]{4,}", cl_f)
+                if w not in _POLARITY_STOPWORDS
+            }
+            # Kaynakta aynı konuda olumlu tamamlanma var mı?
+            src_has_matching_pos = any(
+                pos_completion_re.search(sc)
+                and not clause_neg_re.search(sc)
+                and (not cl_stems or any(st in sc for st in cl_stems))
+                for sc in src_clauses
+            )
+            if src_has_matching_pos:
+                continue
+            msg = (
+                "Süreç durumu çelişkisi: Tutanak/kanıt metni bekleyen talimat, cevapsız müzekkere veya erteleme içerirken "
+                f"yanıt tamamlandığını iddia etti ('{cl.strip()[:140]}')."
+            )
+            if msg not in seen:
+                seen.add(msg)
+                errors.append(msg)
+    return errors
+
+
+def detect_case_and_person_attribution_errors(
+    answer: str,
+    evidence_entries: Sequence[dict[str, Any]],
+    *,
+    question: str = "",
+    prepared_context: Optional[Any] = None,
+) -> list[str]:
+    """Kişi/dava aidiyetini, mahkeme/esas tutarlılığını, kısa form abartısını ve dolaylı belge çıkarımını denetler."""
+    if not answer or not answer.strip() or not evidence_entries:
+        return []
+
+    ans_body = _strip_markdown_sources_footer(answer)
+    ans_fold = _fold_tr(ans_body)
+    q_fold = _fold_tr(question or "")
+
+    q_case = _extract_case_person_and_context(question)
+    ans_case = _extract_case_person_and_context(ans_body)
+
+    target_person = q_case.get("person")
+    target_court = q_case.get("court")
+    target_docket = q_case.get("docket_no")
+
+    if prepared_context is not None:
+        ctx_u = getattr(prepared_context, "context_used", None) or {}
+        sess_sum = getattr(prepared_context, "session_summary", None) or ctx_u.get("session_summary") or {}
+        ents = sess_sum.get("entities") or {}
+        act_case = ents.get("active_case") or {}
+        if not target_person:
+            res_p = ctx_u.get("resolved_persons") or ents.get("resolved_persons") or []
+            if res_p:
+                target_person = str(res_p[0])
+            elif ents.get("active_person"):
+                target_person = str(ents["active_person"])
+            elif ents.get("person_history"):
+                target_person = str(ents["person_history"][-1].get("value") or "") or None
+        if not target_court and act_case.get("court"):
+            target_court = str(act_case["court"])
+        if not target_docket and act_case.get("docket_no"):
+            target_docket = str(act_case["docket_no"])
+
+    if not target_person and ans_case.get("person") and _is_lawsuit_query_text(f"{question} {ans_body}"):
+        # Yanıtta geçen ilk pozitif kişi adını hedef al (eğer feragat cümlesi değilse)
+        target_person = ans_case["person"]
+
+    # Hedef kişiye ait kısa form/evraktan mahkeme adı öğren
+    if target_person and not target_court:
+        for ev in evidence_entries:
+            if not isinstance(ev, dict):
+                continue
+            ev_fp = str(ev.get("file_path") or ev.get("folder_path") or "")
+            dp = _extract_davalar_person_from_path(ev_fp)
+            if dp and not _names_match_folded(target_person, dp):
+                continue
+            ev_txt = str(ev.get("text") or ev.get("content") or ev.get("snippet") or "")
+            if _names_match_folded(target_person, ev_txt) or _fold_tr(target_person) in _fold_tr(ev_txt):
+                ev_c = _extract_case_person_and_context(ev_txt)
+                if ev_c.get("court"):
+                    target_court = ev_c["court"]
+                    if ev_c.get("docket_no") and not target_docket:
+                        target_docket = ev_c["docket_no"]
+                    break
+
+    errors: list[str] = []
+    seen: set[str] = set()
+
+    def _add(msg: str) -> None:
+        if msg not in seen:
+            seen.add(msg)
+            errors.append(msg)
+
+    ans_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", ans_body) if s.strip()]
+    pos_ans_sents = [s for s in ans_sents if not _is_sentence_disclaiming_attribution(_fold_tr(s))]
+    pos_ans_fold = _fold_tr(" ".join(pos_ans_sents))
+
+    # 1. DAVALAR/<Farklı Kişi> aidiyet denetimi
+    if target_person:
+        for ev in evidence_entries:
+            if not isinstance(ev, dict):
+                continue
+            ev_fp = str(ev.get("file_path") or ev.get("folder_path") or "")
+            dp = _extract_davalar_person_from_path(ev_fp)
+            if dp and not _names_match_folded(target_person, dp):
+                dp_fold = _fold_tr(dp)
+                disclaimed = any(
+                    _is_sentence_disclaiming_attribution(_fold_tr(s))
+                    and (dp_fold in _fold_tr(s) or _fold_tr(str(ev.get("file_name") or "")) in _fold_tr(s) or "belge" in _fold_tr(s))
+                    for s in ans_sents
+                )
+                if not disclaimed:
+                    _add(
+                        f"Kişi/dava aidiyet çelişkisi: '{ev.get('file_name') or 'Belge'}' belgesi "
+                        f"('DAVALAR/{dp}') hedef kişi '{target_person}' ile uyuşmuyor."
+                    )
+
+    # 2. Mahkeme / Esas No çelişkisi (olumlu cümlelerde farklı mahkeme/esas no atanması)
+    if target_court and pos_ans_sents:
+        tgt_court_f = _fold_tr(target_court)
+        for s in pos_ans_sents:
+            s_c = _extract_case_person_and_context(s)
+            if s_c.get("court") and _fold_tr(s_c["court"]) != tgt_court_f:
+                _add(
+                    f"Mahkeme/dava çelişkisi: '{target_person or 'Hedef dava'}' için beklenen mahkeme "
+                    f"'{target_court}' iken yanıtta '{s_c['court']}' atfedildi."
+                )
+            if target_docket and s_c.get("docket_no") and s_c["docket_no"] != target_docket:
+                _add(
+                    f"Esas numarası çelişkisi: Hedef dava '{target_docket}' iken yanıtta '{s_c['docket_no']}' kullanıldı."
+                )
+
+    # 3. Kısa ihale / dava geçmişi formunun tam dava dosyası gibi sunulması
+    arch_evs = [
+        e for e in evidence_entries
+        if isinstance(e, dict) and str(e.get("source_type") or "archive") not in {"web", "clock", "email", "vault"}
+    ]
+    if arch_evs and _has_only_short_tender_evidence(arch_evs) and _is_lawsuit_query_text(f"{question} {ans_body}"):
+        non_missing_pos_fold = _fold_tr(
+            " ".join(s for s in pos_ans_sents if not _sentence_indicates_missing_info(_fold_tr(s)))
+        )
+        has_exaggeration = any(
+            k in non_missing_pos_fold
+            for k in (
+                "dava dosyasina ulasilmistir", "dava dosyasi ozeti", "tam dava dosyasi",
+                "durusma tutanagina gore", "bilirkisi raporu duzenlen",
+            )
+        )
+        discloses_short_scope = any(
+            k in ans_fold
+            for k in ("form no", "ihale", "kisa ozet", "dava gecmisi formu", "tam dava dosyasi")
+        ) and any(
+            k in ans_fold
+            for k in ("bulunmamaktadir", "bulunamadi", "mevcut degil", "yer almamaktadir", "yalnizca", "sadece", "sinirli")
+        )
+        if has_exaggeration and not discloses_short_scope:
+            _add(
+                "Belge kapsamı abartısı: Yalnızca kısa ihale/dava geçmişi formu (Form No.2) mevcutken "
+                "tam dava dosyası/tutanağı varmış gibi sunuldu."
+            )
+
+    # 4. Dolaylı belgelerden (dekont/hakediş/metraj/mazot/geoteknik) dava/davalı/bilirkişi çıkarımı
+    if _is_lawsuit_query_text(question) and pos_ans_sents:
+        direct_lawsuit_blob = _fold_tr(
+            " ".join(
+                f"{e.get('file_name') or ''} {e.get('file_path') or ''} {e.get('text') or ''}"
+                for e in arch_evs
+                if not _is_short_tender_form_entry(e)
+                and not any(
+                    ind in _fold_tr(f"{e.get('file_name') or ''} {e.get('file_path') or ''} {e.get('folder_path') or ''}")
+                    for ind in _INDIRECT_NON_LAWSUIT_CUES
+                )
+            )
+        )
+        ans_missing_only = answer_indicates_missing_info(" ".join(pos_ans_sents))
+        tgt_p_toks = set(re.findall(r"[a-z]+", _fold_tr(target_person or "")))
+        for ev in arch_evs:
+            ev_name_fp = _fold_tr(f"{ev.get('file_name') or ''} {ev.get('file_path') or ''} {ev.get('folder_path') or ''}")
+            if not any(ind in ev_name_fp for ind in _INDIRECT_NON_LAWSUIT_CUES):
+                continue
+            ev_raw_txt = f"{ev.get('file_name') or ''} {ev.get('text') or ev.get('content') or ev.get('snippet') or ''}"
+            ev_fn_stem = re.sub(r"\.[a-z0-9]{2,5}$", "", _fold_tr(str(ev.get("file_name") or ""))).strip()
+            used_ind_cue = any(ind in pos_ans_fold for ind in _INDIRECT_NON_LAWSUIT_CUES)
+            used_ev_name = bool(ev_fn_stem and len(ev_fn_stem) >= 5 and ev_fn_stem in pos_ans_fold)
+            # Yanıtta "maaş/dekont/hakediş" kelimesi geçmese bile dolaylı belgeden gelen özel firma/şantiye/kısaltma
+            # (ör. RYS, SONAR, Beykoz, Ataköy) doğrudan dava kanıtı olmadan olumlu iddiada kullanılmışsa yakala
+            acronyms_and_markers = {
+                _fold_tr(tok) for tok in re.findall(r"\b[A-ZÇĞİÖŞÜ]{2,12}\b", ev_raw_txt)
+            } | {
+                m for m in _KNOWN_OTHER_SITE_MARKERS if m in _fold_tr(ev_raw_txt)
+            }
+            dist_markers = {
+                t for t in acronyms_and_markers
+                if len(t) >= 3
+                and t not in _CASE_PERSON_STOPWORDS
+                and t not in _SITE_GENERIC_WORDS
+                and t not in _INDIRECT_NON_LAWSUIT_CUES
+                and t not in tgt_p_toks
+                and t not in q_fold
+                and t not in direct_lawsuit_blob
+                and t not in {
+                    "sgk", "uyap", "form", "kdv", "tckn", "iban", "banka", "sube",
+                    "odeme", "tutar", "toplam", "isveren", "calisan", "personel",
+                    "insaat", "muhendislik", "ticaret", "sanayi", "sirket", "sirketi",
+                    "anonim", "limited", "turkiye", "sayfa", "adres", "hesap",
+                }
+            }
+            used_indirect_entity = bool(
+                not ans_missing_only
+                and any(re.search(rf"\b{re.escape(t)}\b", pos_ans_fold) for t in dist_markers)
+            )
+            if used_ind_cue or used_ev_name or used_indirect_entity:
+                _add(
+                    f"Dolaylı belge çıkarımı: Dava/davalı/bilirkişi yanıtında ilgisiz '{ev.get('file_name')}' "
+                    "belgesinden çıkarım yapılamaz."
+                )
+
+    return errors
+
+
+def detect_site_attribution_errors(
+    answer: str,
+    evidence_entries: Sequence[dict[str, Any]],
+    *,
+    question: str = "",
+    prepared_context: Optional[Any] = None,
+) -> list[str]:
+    """Hedef şantiye ile farklı şantiye/merkez belgelerinin merkez adresi yüzünden karıştırılmasını yakalar."""
+    if not answer or not answer.strip() or not evidence_entries:
+        return []
+    target_site, site_tokens = _extract_target_site_info(question, prepared_context=prepared_context)
+    if not site_tokens:
+        return []
+
+    ans_body = _strip_markdown_sources_footer(answer)
+    ans_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", ans_body) if s.strip()]
+    pos_ans_sents = [s for s in ans_sents if not _is_sentence_disclaiming_attribution(_fold_tr(s))]
+    if not pos_ans_sents:
+        return []
+    pos_ans_fold = _fold_tr(" ".join(pos_ans_sents))
+    q_fold = _fold_tr(question or "")
+
+    errors: list[str] = []
+    seen: set[str] = set()
+    for ev in evidence_entries:
+        if not isinstance(ev, dict):
+            continue
+        if str(ev.get("source_type") or "archive") in {"web", "clock", "email", "vault"}:
+            continue
+        if not _is_hq_address_only_site_mismatch(ev, site_tokens, query_norm=q_fold):
+            continue
+
+        ev_txt_f = _fold_tr(str(ev.get("text") or ev.get("content") or ev.get("snippet") or ""))
+        ev_dates = set(re.findall(r"\b\d{1,2}[./]\d{1,2}[./](?:19|20)\d{2}\b", ev_txt_f))
+        ans_dates = set(re.findall(r"\b\d{1,2}[./]\d{1,2}[./](?:19|20)\d{2}\b", pos_ans_fold))
+        ev_fn_f = _fold_tr(str(ev.get("file_name") or ""))
+        ev_path_f = _fold_tr(str(ev.get("file_path") or ev.get("folder_path") or ""))
+        path_tags = [m for m in _KNOWN_OTHER_SITE_MARKERS if m in f"{ev_fn_f} {ev_path_f}"]
+
+        claims_from_mismatch = bool(
+            (ev_dates & ans_dates)
+            or (ev_fn_f and len(ev_fn_f) >= 6 and ev_fn_f in pos_ans_fold)
+            or any(tag in pos_ans_fold for tag in path_tags)
+            or (
+                any(t in pos_ans_fold for t in site_tokens)
+                and any(k in pos_ans_fold for k in ("kapanis", "kapandi", "sgk", "hizmet fisi", "sicil"))
+                and not answer_indicates_missing_info(" ".join(pos_ans_sents))
+            )
+        )
+        if claims_from_mismatch:
+            msg = (
+                f"Şantiye aidiyet çelişkisi: '{ev.get('file_name')}' (klasör='{ev.get('file_path') or ''}') "
+                f"hedef şantiye '{target_site}' yerine farklı şantiye/merkez kaydına aittir."
+            )
+            if msg not in seen:
+                seen.add(msg)
+                errors.append(msg)
+    return errors
+
+
+def detect_uncited_or_ungrounded_doc_claims(
+    answer: str,
+    evidence_entries: Sequence[dict[str, Any]],
+    *,
+    citations: Optional[Sequence[dict[str, Any]]] = None,
+    question: str = "",
+) -> list[str]:
+    """Citations dışında kalan belgelere veya kanıtlarda geçmeyen olgulara dayanan iddiaları yakalar."""
+    if not answer or not answer.strip():
+        return []
+    ans_body = _strip_markdown_sources_footer(answer)
+    ans_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", ans_body) if s.strip()]
+    pos_ans_sents = [s for s in ans_sents if not _is_sentence_disclaiming_attribution(_fold_tr(s))]
+    if not pos_ans_sents:
+        return []
+    pos_text = "\n".join(pos_ans_sents)
+    pos_fold = _fold_tr(pos_text)
+
+    errors: list[str] = []
+    seen: set[str] = set()
+
+    if citations:
+        cited_dids = {int(c["doc_id"]) for c in citations if isinstance(c, dict) and c.get("doc_id") is not None}
+        cited_names = {
+            _fold_tr(str(c.get("file_name") or ""))
+            for c in citations
+            if isinstance(c, dict) and str(c.get("file_name") or "").strip()
+        }
+        ev_names = {
+            _fold_tr(str(e.get("file_name") or ""))
+            for e in (evidence_entries or ())
+            if isinstance(e, dict) and str(e.get("file_name") or "").strip()
+        }
+        for m_did in re.finditer(r"\bdoc_id\s*=\s*(\d+)\b", pos_text, flags=re.IGNORECASE):
+            did_val = int(m_did.group(1))
+            if did_val not in cited_dids:
+                msg = f"Kaynaksız belge atfı: Yanıtta citations listesinde bulunmayan doc_id={did_val} kullanıldı."
+                if msg not in seen:
+                    seen.add(msg)
+                    errors.append(msg)
+        known_names = cited_names if cited_names else ev_names
+        for m_fn in re.finditer(
+            r"\b([A-Za-zÇĞİÖŞÜçğıöşü0-9_\-. ]{3,60}\.(?:pdf|docx?|xlsx?|csv|txt))\b",
+            pos_text,
+            flags=re.IGNORECASE,
+        ):
+            fn_f = _fold_tr(m_fn.group(1).strip())
+            if fn_f and not any(fn_f == kn or fn_f.endswith(" " + kn) for kn in known_names):
+                msg = f"Kaynaksız belge atfı: Yanıtta citations dışında kalan '{m_fn.group(1).strip()}' belgesine dayalı iddia yer aldı."
+                if msg not in seen:
+                    seen.add(msg)
+                    errors.append(msg)
+
+    # Kısa ihale formunda geçmeyen ekstra saha/görev iddiaları (ör. kaynaksız "formen" notu)
+    arch_evs = [
+        e for e in (evidence_entries or ())
+        if isinstance(e, dict) and str(e.get("source_type") or "archive") not in {"web", "clock", "email", "vault"}
+    ]
+    if arch_evs and _has_only_short_tender_evidence(arch_evs) and _is_lawsuit_query_text(question):
+        src_fold = _fold_tr(" ".join(str(e.get("text") or "") for e in arch_evs))
+        q_fold = _fold_tr(question or "")
+        for ungrounded_cue in ("formen", "kalfa", "santiye sefi", "maas bordro", "icra takibi"):
+            if ungrounded_cue in pos_fold and ungrounded_cue not in src_fold and ungrounded_cue not in q_fold:
+                msg = f"Kaynaksız iddia: '{ungrounded_cue}' ifadesi eldeki kanıt belgesinde yer almıyor."
+                if msg not in seen:
+                    seen.add(msg)
+                    errors.append(msg)
+
+    return errors
 
 
 def _normalize_grounding_passage(text: str) -> str:
@@ -4320,6 +5092,23 @@ _CORP_CLAUSE_CUES = (
     "belgemiz",
     "personelimiz",
     "bordro",
+    "dava",
+    "davada",
+    "davasinda",
+    "davasi",
+    "durusma",
+    "bilirkisi",
+    "bilir kisi",
+    "davali",
+    "davaci",
+    "mahkeme",
+    "tutanak",
+    "sgk",
+    "santiye",
+    "santiyede",
+    "santiyesi",
+    "kapanis",
+    "kapandi",
 )
 _INTERNAL_REF_CODE_RE = re.compile(
     r"\b[A-ZÇĞİÖŞÜ]{2,8}-\d{2,6}(?:-[A-ZÇĞİÖŞÜ0-9]+)*\b|\b[A-ZÇĞİÖŞÜ]{2,8}-[A-ZÇĞİÖŞÜ]{2,10}-\d{1,6}\b"
@@ -4489,7 +5278,7 @@ def _evidence_matches_entity(
     if str(ev.get("source_type") or "") == "web" and len(entity_tokens) >= 2:
         return _analyze_web_entity_evidence(ev, entity_tokens, context_norm=context_norm)["matches"]
     blob = _normalize_for_match(
-        f"{ev.get('file_name') or ''} {ev.get('section_id') or ''} {ev.get('text') or ''}"
+        f"{ev.get('file_name') or ''} {ev.get('file_path') or ''} {ev.get('section_id') or ''} {ev.get('text') or ''}"
     )
     matched = 0
     for tok in entity_tokens:
@@ -5142,13 +5931,32 @@ def _claim_matches_location_lines(claim_fold: str, loc_lines: Sequence[str]) -> 
 
 
 
-def _evidence_supports_corporate_clause(ev: dict[str, Any], clause_norm: str, target_tokens: list[str]) -> bool:
+def _evidence_supports_corporate_clause(
+    ev: dict[str, Any],
+    clause_norm: str,
+    target_tokens: list[str],
+    *,
+    target_person: str = "",
+    target_site_tokens: Sequence[str] = (),
+    query_norm: str = "",
+) -> bool:
     if str(ev.get("source_type") or "") not in {"archive", "attached", "email"}:
+        return False
+    ev_fp = str(ev.get("file_path") or ev.get("folder_path") or "")
+    if target_person:
+        dp = _extract_davalar_person_from_path(ev_fp)
+        if dp and not _names_match_folded(target_person, dp):
+            return False
+    if target_site_tokens and _is_hq_address_only_site_mismatch(ev, target_site_tokens, query_norm=query_norm):
+        return False
+    if _is_short_tender_form_entry(ev) and any(
+        k in clause_norm for k in ("bilirkisi", "bilir kisi", "durusma", "tutanak", "karar", "davali", "dava dosyasi")
+    ):
         return False
     pos_lines = _positive_lines_for_evidence(str(ev.get("text") or ""))
     if not pos_lines:
         return False
-    pos_blob = _normalize_for_match(f"{ev.get('file_name') or ''} " + " ".join(pos_lines))
+    pos_blob = _normalize_for_match(f"{ev.get('file_name') or ''} {ev_fp} " + " ".join(pos_lines))
     if target_tokens and not all(t in pos_blob or (len(t) >= 6 and t[:5] in pos_blob) for t in target_tokens):
         return False
     if any(k in clause_norm for k in ("tutar", "fiyat", "bedel", "ucret", "maas", "kac tl")):
@@ -5156,7 +5964,7 @@ def _evidence_supports_corporate_clause(ev: dict[str, Any], clause_norm: str, ta
     return len(pos_blob.strip()) >= 15
 
 
-def _extract_clause_entity(clause: str) -> tuple[str, list[str]]:
+def _extract_clause_entity(clause: str, *, prepared_context: Optional[Any] = None) -> tuple[str, list[str]]:
     cleaned = re.sub(r"['\"“”][^'\"“”]{1,200}['\"“”]", " ", clause.strip())
     # Sondaki soru sözcüklerini at
     cleaned = re.sub(
@@ -5182,6 +5990,36 @@ def _extract_clause_entity(clause: str) -> tuple[str, list[str]]:
             if _normalize_for_match(w) not in {"ve", "ile", "icin"} and len(_normalize_for_match(w)) >= 3
         ]
         return best, ent_toks
+
+    # Küçük harfli kişi/dava veya şantiye hedeflerini yakala
+    case_ctx = _extract_case_person_and_context(clause)
+    if case_ctx.get("person"):
+        p_lbl = str(case_ctx["person"])
+        p_toks = [_normalize_for_match(w) for w in p_lbl.split() if len(_normalize_for_match(w)) >= 2]
+        return p_lbl, p_toks
+
+    site_lbl, site_toks = _extract_target_site_info(clause, prepared_context=prepared_context)
+    if site_lbl and site_toks:
+        return site_lbl, list(site_toks)
+
+    if prepared_context is not None:
+        ctx_u = getattr(prepared_context, "context_used", None) or {}
+        sess_sum = getattr(prepared_context, "session_summary", None) or ctx_u.get("session_summary") or {}
+        ents = sess_sum.get("entities") or {}
+        res_persons = list(ctx_u.get("resolved_persons") or ents.get("resolved_persons") or [])
+        if res_persons:
+            p_lbl = str(res_persons[0])
+            p_toks = [_normalize_for_match(w) for w in p_lbl.split() if len(_normalize_for_match(w)) >= 2]
+            return p_lbl, p_toks
+        if ents.get("active_person"):
+            p_lbl = str(ents["active_person"])
+            p_toks = [_normalize_for_match(w) for w in p_lbl.split() if len(_normalize_for_match(w)) >= 2]
+            return p_lbl, p_toks
+        if ents.get("person_history") and _is_lawsuit_query_text(clause):
+            p_lbl = str(ents["person_history"][-1].get("value") or "").strip()
+            if p_lbl:
+                p_toks = [_normalize_for_match(w) for w in p_lbl.split() if len(_normalize_for_match(w)) >= 2]
+                return p_lbl, p_toks
     return "", []
 
 
@@ -5193,6 +6031,7 @@ def verify_question_grounding(
     knowledge_type: str = "general",
     executed_tools: Sequence[str] = (),
     model_subgoals: Optional[Sequence[Any]] = None,
+    prepared_context: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Kullanıcı isteğindeki her hedef ve sorulan olay/alan türü için yanıt ve kanıt bütünlüğünü denetler.
 
@@ -5317,13 +6156,16 @@ def verify_question_grounding(
                 or any(w in q_unquoted_norm for w in ("internetten", "internet", "webden", "web sitesi", "sitesinden", "cevrimici"))
             )
         )
-        is_corp = bool(
-            not is_mail_mode
-            and not is_vault_mode
-            and not is_explicit_web_clause
-            and (codes or any(c in cl_unquoted_norm for c in _CORP_CLAUSE_CUES))
+        _case_site_cues = (
+            "dava", "davada", "davasinda", "davasi", "durusma", "bilirkisi", "bilir kisi",
+            "davali", "davaci", "mahkeme", "tutanak", "sgk", "santiye", "santiyede",
+            "santiyesi", "kapanis", "kapandi",
         )
-        ent_lbl, ent_toks = _extract_clause_entity(cl)
+        _has_case_site_cue = any(c in cl_unquoted_norm for c in _case_site_cues)
+        _has_legacy_corp_cue = any(
+            c in cl_unquoted_norm for c in _CORP_CLAUSE_CUES if c not in _case_site_cues
+        )
+        ent_lbl, ent_toks = _extract_clause_entity(cl, prepared_context=prepared_context)
         if not ent_lbl and last_entity_label and (
             any(w in cl_norm for w in ("burada", "oraya", "orada", "tarihce", "yaptigimiz", "bu yer"))
             or len(cl_norm.split()) <= 5
@@ -5333,6 +6175,24 @@ def verify_question_grounding(
         elif ent_lbl:
             last_entity_label = ent_lbl
             last_entity_tokens = list(ent_toks)
+
+        _case_site_active = bool(
+            _has_case_site_cue
+            and (
+                knowledge_type != "general"
+                or has_tool_evidence
+                or bool(exec_tool_set & {"search_archive", "read_archive_document", "search_archive_tables", "find_archive_documents"})
+                or prepared_context is not None
+                or bool(ent_lbl)
+                or any(k in cl_norm for k in ("dosya", "kapan", "tutanak", "karar", "listele", "ozet", "madde", "hangi"))
+            )
+        )
+        is_corp = bool(
+            not is_mail_mode
+            and not is_vault_mode
+            and not is_explicit_web_clause
+            and (codes or _has_legacy_corp_cue or _case_site_active)
+        )
 
         wants_opening = any(
             k in cl_norm
@@ -5556,7 +6416,31 @@ def verify_question_grounding(
 
         # Kanıt eşleşmesi ve olay/alan türü denetimi
         if kind == "corporate_archive":
-            corp_evs = [ev for ev in matching_evs if _evidence_supports_corporate_clause(ev, spec["clause_norm"], e_toks)]
+            _ctx_case = _extract_case_person_and_context(raw_q)
+            _tgt_person = _ctx_case.get("person") or ""
+            if not _tgt_person and prepared_context is not None:
+                _cu = getattr(prepared_context, "context_used", None) or {}
+                _ss = getattr(prepared_context, "session_summary", None) or _cu.get("session_summary") or {}
+                _ents = _ss.get("entities") or {}
+                _rp = _cu.get("resolved_persons") or _ents.get("resolved_persons") or []
+                if _rp:
+                    _tgt_person = str(_rp[0])
+                elif _ents.get("active_person"):
+                    _tgt_person = str(_ents["active_person"])
+                elif _ents.get("person_history") and _is_lawsuit_query_text(raw_q):
+                    _tgt_person = str(_ents["person_history"][-1].get("value") or "")
+            _, _tgt_site_toks = _extract_target_site_info(raw_q, prepared_context=prepared_context)
+            corp_evs = [
+                ev for ev in matching_evs
+                if _evidence_supports_corporate_clause(
+                    ev,
+                    spec["clause_norm"],
+                    e_toks,
+                    target_person=_tgt_person,
+                    target_site_tokens=_tgt_site_toks,
+                    query_norm=q_ctx_norm,
+                )
+            ]
             if not corp_evs:
                 target_checks.append({
                     "label": lbl,
@@ -5811,6 +6695,33 @@ def verify_question_grounding(
             "reason": contradicted_claims[0],
         })
 
+    case_site_errs = (
+        detect_case_and_person_attribution_errors(
+            ans_body,
+            evidence_entries,
+            question=raw_q,
+            prepared_context=prepared_context,
+        )
+        + detect_site_attribution_errors(
+            ans_body,
+            evidence_entries,
+            question=raw_q,
+            prepared_context=prepared_context,
+        )
+        + detect_procedural_completion_contradictions(ans_body, evidence_entries)
+    )
+    if case_site_errs:
+        for cse in case_site_errs:
+            if cse not in warnings:
+                warnings.append(cse)
+        unverified_targets.append("Kişi/dava/şantiye aidiyeti")
+        target_checks.append({
+            "label": "Kişi/dava/şantiye aidiyeti",
+            "kind": "attribution",
+            "verified": False,
+            "reason": case_site_errs[0],
+        })
+
     all_verified = (
         not whole_abstained
         and not missing_targets
@@ -5818,7 +6729,7 @@ def verify_question_grounding(
         and (all(tc.get("verified") for tc in target_checks) if target_checks else True)
     )
     return {
-        "applicable": bool(target_specs) or whole_abstained,
+        "applicable": bool(target_specs) or whole_abstained or bool(case_site_errs),
         "all_verified": all_verified,
         "whole_abstained": whole_abstained,
         "target_checks": target_checks,
@@ -5836,20 +6747,67 @@ def prune_supporting_citations(
     evidence_entries: Sequence[dict[str, Any]],
     *,
     rejected_namesakes: Sequence[str] = (),
+    prepared_context: Optional[Any] = None,
 ) -> list[dict[str, Any]]:
     """Nihai yanıttaki iddiaları gerçekten destekleyen atıfları korur, ilgisiz/adaş gürültü atıflarını budar."""
     if not citations:
         return []
 
     rej_names = {_normalize_for_match(str(n)) for n in (rejected_namesakes or ()) if str(n or "").strip()}
-    base_cits = [
-        c for c in citations
-        if _normalize_for_match(str(c.get("file_name") or "")) not in rej_names
-    ]
+    q_norm = _normalize_for_match(question or "")
+    is_lawsuit_q = _is_lawsuit_query_text(question or "")
+    q_case = _extract_case_person_and_context(question or "")
+    target_person = q_case.get("person") or ""
+    if not target_person and prepared_context is not None:
+        _cu = getattr(prepared_context, "context_used", None) or {}
+        _ss = getattr(prepared_context, "session_summary", None) or _cu.get("session_summary") or {}
+        _ents = _ss.get("entities") or {}
+        _rp = _cu.get("resolved_persons") or _ents.get("resolved_persons") or []
+        if _rp:
+            target_person = str(_rp[0])
+        elif _ents.get("active_person"):
+            target_person = str(_ents["active_person"])
+        elif _ents.get("person_history") and is_lawsuit_q:
+            target_person = str(_ents["person_history"][-1].get("value") or "")
+    _, target_site_tokens = _extract_target_site_info(question or "", prepared_context=prepared_context)
+
+    ev_by_doc: dict[int, list[dict[str, Any]]] = {}
+    for ev in evidence_entries:
+        if isinstance(ev, dict) and ev.get("doc_id") is not None:
+            ev_by_doc.setdefault(int(ev["doc_id"]), []).append(ev)
+
+    def _is_mismatched_citation(c: dict[str, Any]) -> bool:
+        fn_s = str(c.get("file_name") or "")
+        fp_s = str(c.get("file_path") or "")
+        if _normalize_for_match(fn_s) in rej_names:
+            return True
+        if c.get("source_type") in {"web", "email", "vault"}:
+            return False
+        doc_evs = ev_by_doc.get(int(c["doc_id"]), []) if c.get("doc_id") is not None else []
+        if not fp_s and doc_evs:
+            fp_s = str(doc_evs[0].get("file_path") or doc_evs[0].get("folder_path") or "")
+        if target_person:
+            dp = _extract_davalar_person_from_path(fp_s)
+            if dp and not _names_match_folded(target_person, dp):
+                return True
+        if is_lawsuit_q:
+            fn_fp_f = _normalize_for_match(f"{fn_s} {fp_s}")
+            if any(ind in fn_fp_f for ind in _INDIRECT_NON_LAWSUIT_CUES) and not any(ind in q_norm for ind in _INDIRECT_NON_LAWSUIT_CUES):
+                return True
+        if target_site_tokens:
+            ev_proxy = {
+                "file_name": fn_s,
+                "file_path": fp_s,
+                "text": "\n".join(str(e.get("text") or "") for e in doc_evs) if doc_evs else str(c.get("snippet") or c.get("excerpt") or ""),
+            }
+            if _is_hq_address_only_site_mismatch(ev_proxy, target_site_tokens, query_norm=q_norm):
+                return True
+        return False
+
+    base_cits = [c for c in citations if isinstance(c, dict) and not _is_mismatched_citation(c)]
     if not base_cits:
         return []
 
-    q_norm = _normalize_for_match(question or "")
     # Toplu belge listeleme sorgularında (örn. 'Tüm fore kazık belgelerini bul') tüm eşleşen belgeleri koru
     is_bulk_list_query = bool(
         any(k in q_norm for k in ("tum ", "butun ", "listele", "dokumanlari bul", "belgelerini bul", "belgeleri bul"))
@@ -5862,9 +6820,10 @@ def prune_supporting_citations(
     ans_norm = _normalize_for_match(ans_clean)
     whole_abstained = answer_indicates_missing_info(ans_clean)
 
-    # Yanıt tamamen "bulunamadı/bilinmiyor" ise ilgisiz web kaynaklarını at
+    # Yanıt tamamen "bulunamadı/bilinmiyor" ise ilgisiz web veya reddedilen kaynakları at
     if whole_abstained:
         kept_abs: list[dict[str, Any]] = []
+        ans_sents_abs = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+|\n+", ans_clean) if s.strip()]
         for c in base_cits:
             fn_norm = _normalize_for_match(str(c.get("file_name") or ""))
             url_low = str(c.get("url") or "").lower()
@@ -5874,7 +6833,14 @@ def prune_supporting_citations(
                     kept_abs.append(c)
                 continue
             if fn_norm and fn_norm in ans_norm:
-                kept_abs.append(c)
+                # Yalnızca ilgisiz/reddedildi diye anılmışsa koruma
+                mentioned_only_in_disclaimer = all(
+                    _is_sentence_disclaiming_attribution(_normalize_for_match(s))
+                    for s in ans_sents_abs
+                    if fn_norm in _normalize_for_match(s)
+                )
+                if not mentioned_only_in_disclaimer:
+                    kept_abs.append(c)
         return kept_abs
 
     # Cevaptaki anlamlı içerik tokenlarını ve sayısal değerleri çıkar

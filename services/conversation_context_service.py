@@ -27,6 +27,14 @@ from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
 from models.catalog_model import CatalogModel, normalize_turkish
+from services.answer_validation import (
+    _SITE_GENERIC_WORDS,
+    _extract_case_person_and_context,
+    _extract_davalar_person_from_path,
+    _extract_folder_path,
+    _is_lawsuit_query_text,
+    _names_match_folded,
+)
 from services.official_document_service import (
     _extract_company_from_text,
     _extract_explicit_company,
@@ -91,6 +99,25 @@ _ORDINAL_PERSON_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
 _NON_PERSON_ORDINAL_NOUN_RE = re.compile(
     r"\b(?:birinci|1\.|ikinci|2\.|ucuncu|3\.|ilk|son)\s+(?:mesaj\w*|soru\w*|istek\w*|isteg\w*|taslak\w*|taslag\w*|yazi\w*|metin\w*|cevap\w*|yanit\w*|paragraf\w*|belge\w*|dosya\w*|sozlesme\w*|rapor\w*|satir\w*|sayfa\w*|adim\w*)\b",
     re.IGNORECASE,
+)
+_ORDINAL_ITEM_WORD_MAP = {
+    "birinci": 1, "ilk": 1, "ikinci": 2, "ucuncu": 3, "dorduncu": 4, "besinci": 5,
+    "altinci": 6, "yedinci": 7, "sekizinci": 8, "dokuzuncu": 9, "onuncu": 10,
+}
+_ORDINAL_LIST_REF_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(\d{1,2})\s*\.\s*(?:madde\w*|sira\w*|secenek\w*|oge\w*|proje\w*|santiye\w*|kalem\w*|kayit\w*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(\d{1,2})\s*(?:numarali|nolu)\s+(?:madde\w*|sira\w*|secenek\w*|oge\w*|proje\w*|santiye\w*|kalem\w*|kayit\w*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(birinci|ikinci|ucuncu|dorduncu|besinci|altinci|yedinci|sekizinci|dokuzuncu|onuncu)\s+"
+        r"(?:madde\w*|sira\w*|secenek\w*|oge\w*|proje\w*|santiye\w*|kalem\w*)\b",
+        re.IGNORECASE,
+    ),
 )
 
 _SAME_YEAR_MARKERS = (
@@ -674,15 +701,103 @@ class ConversationContextService:
         except (TypeError, ValueError):
             return
         fname = str(entry.get("file_name") or "").strip()
+        fpath = str(entry.get("file_path") or "").strip()
         ver_id = entry.get("version_id")
         for existing in pool:
             if existing["doc_id"] == doc_id:
                 if not existing.get("file_name") and fname:
                     existing["file_name"] = fname
+                if not existing.get("file_path") and fpath:
+                    existing["file_path"] = fpath
                 if existing.get("version_id") is None and ver_id is not None:
                     existing["version_id"] = ver_id
                 return
-        pool.append({"doc_id": doc_id, "file_name": fname or f"Belge #{doc_id}", "version_id": ver_id})
+        item_d: dict[str, Any] = {"doc_id": doc_id, "file_name": fname or f"Belge #{doc_id}", "version_id": ver_id}
+        if fpath:
+            item_d["file_path"] = fpath
+        pool.append(item_d)
+
+    @staticmethod
+    def _parse_numbered_list_items(content: str) -> dict[int, dict[str, Any]]:
+        """Asistan yanıtındaki numaralı liste veya tablo maddelerini (1., 2., ..., 5.) ayrıştırır."""
+        items: dict[int, dict[str, Any]] = {}
+        if not content or not str(content).strip():
+            return items
+        lines = str(content).replace("\r\n", "\n").splitlines()
+        cur_num: Optional[int] = None
+        cur_lines: list[str] = []
+
+        def _flush() -> None:
+            nonlocal cur_num, cur_lines
+            if cur_num is None or not cur_lines:
+                cur_num = None
+                cur_lines = []
+                return
+            full_raw = "\n".join(cur_lines).strip()
+            first_ln = cur_lines[0].strip()
+            title = ""
+            m_bold = re.match(r"^\*\*([^*\n]{2,120})\*\*", first_ln)
+            if m_bold:
+                title = m_bold.group(1).strip()
+            if not title:
+                cleaned = re.sub(r"[*_`]", "", first_ln).strip()
+                title = re.split(r"\s*(?:\(|:|—|–|\[|\|)\s*", cleaned, maxsplit=1)[0].strip(" .,-;:")
+            if not title:
+                title = re.sub(r"[*_`]", "", first_ln)[:80].strip()
+            doc_ids = [int(x) for x in re.findall(r"\bdoc_id\s*=\s*(\d+)\b", full_raw, flags=re.IGNORECASE)]
+            items[cur_num] = {
+                "index": cur_num,
+                "title": title,
+                "raw_text": full_raw,
+                "doc_ids": list(dict.fromkeys(doc_ids)),
+            }
+            cur_num = None
+            cur_lines = []
+
+        for ln in lines:
+            m_num = re.match(r"^\s*(?:[-*•]\s*)?(?:#{1,6}\s*)?(?:\*{1,2})?(\d{1,2})[.)]\s+(.+)$", ln)
+            m_tbl = None if m_num else re.match(r"^\s*\|\s*(\d{1,2})\s*\|\s*([^|\n]+?)\s*\|(.*)$", ln)
+            if m_num:
+                _flush()
+                cur_num = int(m_num.group(1))
+                cur_lines = [m_num.group(2).strip()]
+            elif m_tbl:
+                _flush()
+                num_v = int(m_tbl.group(1))
+                c_title = re.sub(r"[*_`]", "", m_tbl.group(2)).strip()
+                rest_c = re.sub(r"[*_`]", "", m_tbl.group(3)).strip()
+                items[num_v] = {
+                    "index": num_v,
+                    "title": c_title,
+                    "raw_text": f"{c_title} {rest_c}".strip(),
+                    "doc_ids": [int(x) for x in re.findall(r"\bdoc_id\s*=\s*(\d+)\b", ln, flags=re.IGNORECASE)],
+                }
+            elif cur_num is not None:
+                if not ln.strip():
+                    _flush()
+                elif ln.startswith(("  ", "\t", "- ", "* ")):
+                    cur_lines.append(ln.strip())
+                else:
+                    _flush()
+        _flush()
+        return items
+
+    @staticmethod
+    def _extract_ordinal_item_ref(norm_q: str) -> Optional[int]:
+        """'5. maddedeki şantiye' gibi numaralı liste/madde sıra referansını çıkarır."""
+        if not norm_q:
+            return None
+        for pat in _ORDINAL_LIST_REF_PATTERNS:
+            m = pat.search(norm_q)
+            if m:
+                raw_tok = m.group(1).strip().lower()
+                if raw_tok.isdigit():
+                    val = int(raw_tok)
+                    if 1 <= val <= 50:
+                        return val
+                elif raw_tok in _ORDINAL_ITEM_WORD_MAP:
+                    return _ORDINAL_ITEM_WORD_MAP[raw_tok]
+        return None
 
     @staticmethod
     def _is_substantive_draft_message(content: str, file_exports: Sequence[dict[str, Any]] = ()) -> bool:
@@ -826,17 +941,38 @@ class ConversationContextService:
                     c for c in (msg.get("citations") or [])
                     if isinstance(c, dict) and (c.get("file_name") or c.get("doc_id"))
                 ]
-                cite_desc = ", ".join(
-                    f"{c.get('file_name') or 'Belge'} (doc_id={c.get('doc_id')}"
-                    + (f", v={c.get('version_id')}" if c.get("version_id") is not None else "")
-                    + ")"
-                    for c in cites[:6]
-                )
-                ctx_info = ((msg.get("coverage") or {}).get("context_used") or {})
+                def _fmt_cite_hist(c: dict[str, Any]) -> str:
+                    parts_m = [f"doc_id={c.get('doc_id')}"]
+                    if c.get("version_id") is not None:
+                        parts_m.append(f"v={c.get('version_id')}")
+                    c_fp = str(c.get("file_path") or "").strip()
+                    if not c_fp and self.catalog is not None and c.get("doc_id") is not None:
+                        try:
+                            d_row_h = self.catalog.get_document_by_id(int(c["doc_id"]))
+                            c_fp = str((d_row_h or {}).get("file_path") or "").strip()
+                        except Exception:
+                            c_fp = ""
+                    folder_h = _extract_folder_path(c_fp, tail_parts=4) if c_fp else ""
+                    if folder_h:
+                        parts_m.append(f"klasör={folder_h}")
+                    return f"{c.get('file_name') or 'Belge'} ({', '.join(parts_m)})"
+
+                cite_desc = ", ".join(_fmt_cite_hist(c) for c in cites[:6])
+                msg_cov_h = msg.get("coverage") if isinstance(msg.get("coverage"), dict) else {}
+                msg_stat_h = str(msg.get("status") or "").strip().lower()
+                ctx_info = (msg_cov_h.get("context_used") or {})
                 filt_desc = ctx_info.get("active_filters") or {}
                 meta_parts: list[str] = []
+                is_unverified_hist = bool(
+                    msg_stat_h in {"failed", "partial", "cancelled"}
+                    or msg_cov_h.get("verified") is False
+                    or str(msg_cov_h.get("response_tier") or "").strip().lower() in {"partial", "failed"}
+                    or msg_cov_h.get("validation_rejected")
+                )
                 if cite_desc:
                     meta_parts.append(f"Dayanak belgeler: {cite_desc}")
+                if is_unverified_hist:
+                    meta_parts.append("Durum: DOĞRULANMAMIŞ/KISMİ TUR — bu turdaki belgeler doğrulanmış kaynak olarak devredilmedi")
                 if filt_desc:
                     meta_parts.append(f"Önceki filtreler: {filt_desc}")
                 meta_parts.append(
@@ -949,6 +1085,8 @@ class ConversationContextService:
         company_history: list[dict[str, Any]] = []
         project_history: list[dict[str, Any]] = []
         person_history: list[dict[str, Any]] = []
+        case_history: list[dict[str, Any]] = []
+        excluded_wrong_party_doc_ids: set[int] = set()
         preferences_state: dict[str, Any] = {}
         card_answers_summary: list[dict[str, Any]] = []
         open_questions_summary: list[dict[str, Any]] = []
@@ -999,10 +1137,30 @@ class ConversationContextService:
                         if not company_history or normalize_turkish(company_history[-1]["value"].lower()) != normalize_turkish(comp_cand.lower()):
                             company_history.append({"message_id": msg_id, "value": comp_cand})
 
-                    pers_cand = _extract_person_name(safe_content)
+                    case_ctx = _extract_case_person_and_context(safe_content)
+                    pers_cand = _extract_person_name(safe_content) or case_ctx.get("person")
                     if pers_cand:
                         if not person_history or normalize_turkish(person_history[-1]["value"].lower()) != normalize_turkish(pers_cand.lower()):
                             person_history.append({"message_id": msg_id, "value": pers_cand})
+                    if case_ctx.get("person") or case_ctx.get("court") or case_ctx.get("docket_no"):
+                        c_pers = pers_cand or (person_history[-1]["value"] if person_history else None)
+                        if (
+                            case_history
+                            and c_pers
+                            and case_history[-1].get("person")
+                            and _names_match_folded(str(case_history[-1]["person"]), c_pers)
+                        ):
+                            if case_ctx.get("court") and not case_history[-1].get("court"):
+                                case_history[-1]["court"] = case_ctx["court"]
+                            if case_ctx.get("docket_no") and not case_history[-1].get("docket_no"):
+                                case_history[-1]["docket_no"] = case_ctx["docket_no"]
+                        else:
+                            case_history.append({
+                                "message_id": msg_id,
+                                "person": c_pers,
+                                "court": case_ctx.get("court"),
+                                "docket_no": case_ctx.get("docket_no"),
+                            })
 
                     # Kişi listesi ve yer/konu takibi + geçmişte konu değişimi sıfırlaması
                     u_pft = parse_explicit_person_field_request(raw_content) or parse_person_profile_request(
@@ -1124,20 +1282,67 @@ class ConversationContextService:
                         )
 
                 cites = [c for c in (msg.get("citations") or []) if isinstance(c, dict)]
+                msg_cov_full = msg.get("coverage") if isinstance(msg.get("coverage"), dict) else {}
+                cov_verified = msg_cov_full.get("verified")
+                cov_tier = str(msg_cov_full.get("response_tier") or "").strip().lower()
+                is_unverified_turn = bool(
+                    msg_status in {"failed", "partial", "cancelled"}
+                    or cov_verified is False
+                    or cov_tier in {"partial", "failed"}
+                    or msg_cov_full.get("validation_rejected")
+                )
+                turn_active_person = person_history[-1]["value"] if person_history else None
                 turn_cited: list[dict[str, Any]] = []
+                turn_has_wrong_party = False
                 for c in cites:
                     if c.get("source_type") == "web" or c.get("doc_id") is None:
                         continue
+                    c_did = int(c["doc_id"])
+                    c_fp = str(c.get("file_path") or "").strip()
+                    if not c_fp and self.catalog is not None:
+                        try:
+                            d_lookup = self.catalog.get_document_by_id(c_did)
+                            c_fp = str((d_lookup or {}).get("file_path") or "").strip()
+                        except Exception:
+                            c_fp = ""
+                    dp = _extract_davalar_person_from_path(c_fp)
+                    if dp and turn_active_person and not _names_match_folded(turn_active_person, dp):
+                        excluded_wrong_party_doc_ids.add(c_did)
+                        turn_has_wrong_party = True
+                        continue
+                    if is_unverified_turn:
+                        continue
                     entry = {
-                        "doc_id": int(c["doc_id"]),
+                        "doc_id": c_did,
                         "file_name": str(c.get("file_name") or ""),
+                        "file_path": c_fp,
                         "version_id": c.get("version_id"),
                     }
                     self._merge_file_entry(session_files, entry)
                     self._merge_file_entry(turn_cited, entry)
                 if turn_cited:
                     last_turn_files = turn_cited
-                msg_cov_full = msg.get("coverage") if isinstance(msg.get("coverage"), dict) else {}
+                if turn_active_person and not turn_has_wrong_party and safe_content:
+                    for asst_ln in re.split(r"(?<=[.!?])\s+|\n+", safe_content):
+                        ln_f = normalize_turkish(asst_ln.lower())
+                        if any(sk in ln_f for sk in ("ait degil", "ait olmadig", "farkli kisi", "farkli taraf")):
+                            continue
+                        if normalize_turkish(turn_active_person.lower()) in ln_f:
+                            a_ctx = _extract_case_person_and_context(asst_ln)
+                            if a_ctx.get("court") or a_ctx.get("docket_no"):
+                                if case_history and case_history[-1].get("person") and _names_match_folded(str(case_history[-1]["person"]), turn_active_person):
+                                    if a_ctx.get("court") and not case_history[-1].get("court"):
+                                        case_history[-1]["court"] = a_ctx["court"]
+                                    if a_ctx.get("docket_no") and not case_history[-1].get("docket_no"):
+                                        case_history[-1]["docket_no"] = a_ctx["docket_no"]
+                                else:
+                                    case_history.append({
+                                        "message_id": msg_id,
+                                        "person": turn_active_person,
+                                        "court": a_ctx.get("court"),
+                                        "docket_no": a_ctx.get("docket_no"),
+                                    })
+                                break
                 cov_ctx = msg_cov_full.get("context_used") or {}
                 prev_filters = cov_ctx.get("active_filters") or {}
                 if prev_filters.get("year") and str(prev_filters["year"]) not in prior_years:
@@ -1348,7 +1553,28 @@ class ConversationContextService:
 
         # Mevcut sorguda yeni bir firma düzeltmesi varsa kaydet (ancak "ilk mesajda hangi firmayı söylemiştim" veya açık kişi listesi değilse)
         is_meta_company_q = any(m in norm_q for m in _FIRST_USER_MSG_MARKERS + _CURRENT_COMPANY_QUESTION_MARKERS)
+        curr_case_ctx = _extract_case_person_and_context(raw_q) if not is_curr_clock_turn else {"person": None, "court": None, "docket_no": None}
         if not is_meta_company_q and not is_curr_clock_turn and parsed_pft is None:
+            if curr_case_ctx.get("person"):
+                cp = str(curr_case_ctx["person"])
+                if not person_history or normalize_turkish(person_history[-1]["value"].lower()) != normalize_turkish(cp.lower()):
+                    person_history.append({"message_id": "current", "value": cp})
+                if not resolved_persons:
+                    resolved_persons = [cp]
+            if curr_case_ctx.get("person") or curr_case_ctx.get("court") or curr_case_ctx.get("docket_no"):
+                c_pers = curr_case_ctx.get("person") or (person_history[-1]["value"] if person_history else None)
+                if case_history and c_pers and case_history[-1].get("person") and _names_match_folded(str(case_history[-1]["person"]), c_pers):
+                    if curr_case_ctx.get("court"):
+                        case_history[-1]["court"] = curr_case_ctx["court"]
+                    if curr_case_ctx.get("docket_no"):
+                        case_history[-1]["docket_no"] = curr_case_ctx["docket_no"]
+                else:
+                    case_history.append({
+                        "message_id": "current",
+                        "person": c_pers,
+                        "court": curr_case_ctx.get("court"),
+                        "docket_no": curr_case_ctx.get("docket_no"),
+                    })
             curr_proj_mention = self._extract_project_mention(raw_q)
             if curr_proj_mention:
                 if not project_history or normalize_turkish(project_history[-1]["value"].lower()) != normalize_turkish(curr_proj_mention.lower()):
@@ -1365,6 +1591,12 @@ class ConversationContextService:
         current_company = company_history[-1]["value"] if company_history else None
         initial_project = project_history[0]["value"] if project_history else None
         current_project = project_history[-1]["value"] if project_history else None
+        active_person_val = (
+            resolved_persons[0]
+            if resolved_persons
+            else (person_history[-1]["value"] if person_history else None)
+        )
+        active_case_val = dict(case_history[-1]) if case_history else None
 
         # ------------------------------------------------------------------
         # 2. Yapılandırılmış Oturum Özeti (`session_summary`) — özgün mesaj kimliklerine bağlı
@@ -1420,6 +1652,9 @@ class ConversationContextService:
                 "current_project": current_project,
                 "project_history": project_history,
                 "person_history": person_history,
+                "active_person": active_person_val,
+                "case_history": case_history,
+                "active_case": active_case_val,
                 "active_person_list": active_person_list,
                 "resolved_persons": resolved_persons,
                 "current_place": active_place,
@@ -1427,7 +1662,12 @@ class ConversationContextService:
             "preferences": preferences_state,
             "corrections": corrections_list,
             "selected_sources": [
-                {"doc_id": sf["doc_id"], "file_name": sf["file_name"], "version_id": sf.get("version_id")}
+                {
+                    "doc_id": sf["doc_id"],
+                    "file_name": sf["file_name"],
+                    "file_path": sf.get("file_path") or "",
+                    "version_id": sf.get("version_id"),
+                }
                 for sf in session_files
             ],
             "card_answers": card_answers_summary,
@@ -1965,6 +2205,7 @@ class ConversationContextService:
         ):
             curr_is_topic_shift = True
 
+        resolved_list_item: Optional[dict[str, Any]] = None
         if is_curr_clock_turn:
             curr_active_place = None
             active_filters: dict[str, Any] = dict(explicit_filters or {})
@@ -2067,8 +2308,9 @@ class ConversationContextService:
                     used_sources.append(f"role={prior_roles[-1]}")
 
             # Document reference resolution
+            ord_item_num = self._extract_ordinal_item_ref(norm_q)
             wants_other_doc = any(m in norm_q for m in _OTHER_DOC_MARKERS)
-            wants_same_doc = (not wants_other_doc) and (
+            wants_same_doc = (not wants_other_doc) and (ord_item_num is None) and (
                 any(m in norm_q for m in _SAME_DOC_MARKERS)
                 or (is_verification_query and bool(last_turn_files or session_files))
             )
@@ -2227,11 +2469,111 @@ class ConversationContextService:
                     active_filters["year"] = prior_years[-1]
                     used_sources.append(f"carried_year={prior_years[-1]}")
 
+            # Numaralı liste öğesi ("5. maddedeki şantiye") ve dava kişi/bağlam takibi çözümlemesi
+            if ord_item_num is not None and not curr_is_topic_shift and assistant_messages:
+                for am in reversed(assistant_messages):
+                    parsed_items = self._parse_numbered_list_items(am.get("content") or "")
+                    if ord_item_num not in parsed_items:
+                        continue
+                    if len(parsed_items) < 2 and not re.search(r"\b(?:madde|sira|santiye|proje)\b", norm_q):
+                        continue
+                    item_info = parsed_items[ord_item_num]
+                    item_title = str(item_info.get("title") or "").strip()
+                    if not item_title:
+                        continue
+                    item_title_norm = normalize_turkish(item_title.lower())
+                    dist_tokens = [
+                        t for t in re.findall(r"[a-z0-9]{3,}", item_title_norm)
+                        if t not in _SITE_GENERIC_WORDS and not t.isdigit()
+                    ]
+                    if not dist_tokens:
+                        dist_tokens = [t for t in re.findall(r"[a-z0-9]{3,}", item_title_norm) if not t.isdigit()]
+                    item_doc_ids_set = set(item_info.get("doc_ids") or [])
+                    matched_item_docs: list[dict[str, Any]] = []
+                    seen_m_ids: set[int] = set()
+                    for c in (am.get("citations") or []):
+                        if not isinstance(c, dict) or c.get("source_type") == "web" or c.get("doc_id") is None:
+                            continue
+                        c_did = int(c["doc_id"])
+                        c_fp = str(c.get("file_path") or "").strip()
+                        if not c_fp and self.catalog is not None:
+                            try:
+                                d_row_i = self.catalog.get_document_by_id(c_did)
+                                c_fp = str((d_row_i or {}).get("file_path") or "").strip()
+                            except Exception:
+                                c_fp = ""
+                        c_blob = normalize_turkish(
+                            f"{c.get('file_name') or ''} {c_fp} {c.get('snippet') or ''} {c.get('excerpt') or ''}".lower()
+                        )
+                        is_match = (c_did in item_doc_ids_set) or (
+                            bool(dist_tokens) and all(t in c_blob for t in dist_tokens)
+                        )
+                        if is_match and c_did not in seen_m_ids:
+                            seen_m_ids.add(c_did)
+                            matched_item_docs.append({
+                                "doc_id": c_did,
+                                "file_name": str(c.get("file_name") or f"Belge #{c_did}"),
+                                "file_path": c_fp,
+                                "version_id": c.get("version_id"),
+                            })
+                    for explicit_did in sorted(item_doc_ids_set):
+                        if explicit_did not in seen_m_ids and self.catalog is not None:
+                            try:
+                                d_row_e = self.catalog.get_document_by_id(explicit_did)
+                                if d_row_e and not d_row_e.get("is_deleted"):
+                                    seen_m_ids.add(explicit_did)
+                                    matched_item_docs.append({
+                                        "doc_id": explicit_did,
+                                        "file_name": str(d_row_e.get("file_name") or f"Belge #{explicit_did}"),
+                                        "file_path": str(d_row_e.get("file_path") or ""),
+                                        "version_id": None,
+                                    })
+                            except Exception:
+                                pass
+
+                    resolved_list_item = {
+                        "index": ord_item_num,
+                        "title": item_title,
+                        "raw_text": item_info.get("raw_text") or item_title,
+                        "doc_ids": [d["doc_id"] for d in matched_item_docs],
+                    }
+                    curr_active_place = item_title
+                    active_filters["project_name"] = item_title
+                    active_filters["place"] = item_title
+                    if not project_history or normalize_turkish(project_history[-1]["value"].lower()) != item_title_norm:
+                        project_history.append({"message_id": am.get("message_id"), "value": item_title})
+                    session_summary["entities"]["current_project"] = item_title
+                    session_summary["entities"]["current_place"] = item_title
+                    session_summary["entities"]["project_history"] = project_history
+                    if matched_item_docs and not target_docs:
+                        target_docs = matched_item_docs
+                    used_sources.append(f"numbered_item={ord_item_num}:{item_title}")
+                    break
+
+            if not curr_case_ctx.get("person") and _is_lawsuit_query_text(raw_q) and person_history and not curr_is_topic_shift:
+                active_case_person = str(person_history[-1]["value"])
+                if not resolved_persons:
+                    resolved_persons = [active_case_person]
+                active_filters["person"] = active_case_person
+                session_summary["entities"]["active_person"] = active_case_person
+                session_summary["entities"]["resolved_persons"] = resolved_persons
+                used_sources.append(f"case_person={active_case_person}")
+            elif curr_case_ctx.get("person"):
+                active_filters["person"] = curr_case_ctx["person"]
+                used_sources.append(f"case_person={curr_case_ctx['person']}")
+
             # Build explicit, unambiguous resolved_query
             resolved_parts: list[str] = []
+            if resolved_list_item and resolved_list_item.get("title"):
+                r_title = str(resolved_list_item["title"])
+                if normalize_turkish(r_title.lower()) not in norm_q:
+                    resolved_parts.append(r_title)
+            if active_filters.get("person") and normalize_turkish(str(active_filters["person"]).lower()) not in norm_q:
+                resolved_parts.append(str(active_filters["person"]))
             if wants_place_followup and curr_active_place:
                 if normalize_turkish(curr_active_place.lower()) not in norm_q:
-                    resolved_parts.append(curr_active_place)
+                    if curr_active_place not in resolved_parts:
+                        resolved_parts.append(curr_active_place)
                 used_sources.append(f"active_place={curr_active_place}")
                 active_filters["place"] = curr_active_place
 
@@ -2298,7 +2640,10 @@ class ConversationContextService:
             )
         if curr_is_topic_shift:
             used_sources.append("topic_shift_reset")
+        if excluded_wrong_party_doc_ids and not curr_is_topic_shift and not is_curr_clock_turn:
+            excluded_doc_ids = sorted(set(excluded_doc_ids) | excluded_wrong_party_doc_ids)
 
+        resolved_list_item_val = resolved_list_item
         applied = bool(
             used_sources
             or overridden_filters
@@ -2306,6 +2651,7 @@ class ConversationContextService:
             or target_docs
             or referenced_messages
             or target_draft is not None
+            or resolved_list_item_val is not None
         )
         context_used = {
             "session_id": session_id,
@@ -2318,6 +2664,7 @@ class ConversationContextService:
             "overridden_filters": overridden_filters,
             "active_place": curr_active_place,
             "resolved_persons": resolved_persons,
+            "resolved_list_item": resolved_list_item_val,
             "ordinal_person_index": ordinal_person_index,
             "topic_shifted": curr_is_topic_shift,
             "is_clock_turn": is_curr_clock_turn,
@@ -2331,6 +2678,9 @@ class ConversationContextService:
             "session_summary": session_summary,
         }
 
+        extra_ents = list(resolved_persons) if not curr_is_topic_shift and not is_curr_clock_turn else []
+        if resolved_list_item_val and resolved_list_item_val.get("title"):
+            extra_ents.append(str(resolved_list_item_val["title"]))
         return PreparedConversationContext(
             session_id=session_id,
             original_query=raw_q,
@@ -2340,7 +2690,7 @@ class ConversationContextService:
             target_doc_ids=[d["doc_id"] for d in target_docs],
             target_file_names=[d["file_name"] for d in target_docs],
             excluded_doc_ids=excluded_doc_ids,
-            resolved_entities=list(dict.fromkeys(curr_codes or ([] if curr_is_topic_shift or is_curr_clock_turn else prior_codes))),
+            resolved_entities=list(dict.fromkeys((curr_codes or ([] if curr_is_topic_shift or is_curr_clock_turn else prior_codes)) + extra_ents)),
             resolved_years=resolved_years,
             active_filters=active_filters,
             context_used=context_used,
