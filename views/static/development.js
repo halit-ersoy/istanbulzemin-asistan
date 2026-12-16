@@ -51,6 +51,7 @@
    if(!container.childNodes.length)container.append(node('p','Bu denemede henüz rapor yok.'));
   }catch(e){if(token===sequence)container.replaceChildren(node('p',e.message));}
  }
+ const releaseLabels={waiting:'Yayın bekliyor',publishing:'Yayımlanıyor',live:'Yayında',failed:'Yayın durdu'};
  function detail(job){
   const area=get('detail'),key=JSON.stringify([get('day').value,job]);
   if(signature===key)return;
@@ -61,6 +62,10 @@
   row.append(node('small','Sorun '+(current.issues.indexOf(job)+1)+' · '+groups.length+' grup'),node('b',labels[job.state]||job.state));
   area.append(row,node('h4',job.title));
   area.append(node('p','Kaynak grupları · '+groups.map(i=>i+1).join(', ')));
+  if(job.release_status){
+   area.append(node('p',(releaseLabels[job.release_status]||job.release_status)+(job.release_sha?' · '+job.release_sha.slice(0,8):'')));
+   if(job.release_error)area.append(node('p',job.release_error,'dc-warning'));
+  }
   if(job.previous)area.append(node('p','Tekrarlanan sorun · '+job.previous,'dc-warning'));
   if(job.tests_passed===false)area.append(node('p','Bağımsız testler geçmedi. Yama kabul edilmedi.','dc-warning'));
   section(area,'Teşhis',job.diagnosis);
@@ -84,7 +89,7 @@
   const active=rows.find(x=>x.id===selection)||rows.find(x=>x.id===current.active)||rows[0];
   txt('queue-title','Sorun sırası · '+rows.length);
   const list=get('list');
-  const key=JSON.stringify(rows.map(j=>[j.id,j.title,j.state,j.priority,j.inputs]));
+  const key=JSON.stringify(rows.map(j=>[j.id,j.title,j.state,j.release_status,j.priority,j.inputs]));
   if(list.dataset.key!==key){
    list.dataset.key=key;
    const scroll=list.scrollTop;
@@ -92,7 +97,7 @@
    for(const j of rows){
     const b=node('button');b.type='button';b.dataset.job=j.id;
     const rank=jobPriority(j);
-    b.append(node('small',String(jobs.indexOf(j)+1).padStart(2,'0')+'  ·  '+(labels[j.state]||j.state)+rank),node('span',j.title));
+    b.append(node('small',String(jobs.indexOf(j)+1).padStart(2,'0')+'  ·  '+(releaseLabels[j.release_status]||labels[j.state]||j.state)+rank),node('span',j.title));
     b.title=j.title;b.addEventListener('click',()=>{selection=j.id;queue();});
     list.append(b);
    }

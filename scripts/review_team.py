@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 from services.improvement_service import IST, save, settings, storage
 from services.review_archive import capture
 from scripts.review_queue import inbox, evidence
+from scripts.review_release import ReleaseError, release
 from scripts.review_bulk import digest, inventory, InventoryError
 
 BRANCH = "fix/iyilestirme-plani"
@@ -285,6 +286,9 @@ def process(job, folder, base, evidence_dir, chief, config, publish):
     approved = passed and review["approved"] and bool(review["explanation"].strip())
     if approved:
         approved = changes(base, work)[0] == (trial / "candidate.patch").read_text(encoding="utf-8")
+    if approved:
+        job.update(approved_digest=hashlib.sha256((trial / "candidate.patch").read_bytes()).hexdigest(),
+                   release_status="waiting")
     job.update(review=review["explanation"], state="approved" if approved else "pending", tests_passed=passed)
     publish()
 
@@ -335,7 +339,46 @@ def cycle_info(queue):
             "next_run": cycle.get("until"), "wait_reason": cycle.get("reason")}
 
 
-def execute(database, home, git, now, *, manual=False):
+def refreshed_base(home, git, root, batch, folder, job):
+    # Every subsequent fix must include earlier releases, without carrying an unapproved diff.
+    live = json.loads((home.parent / "logs/live-state.json").read_bytes())["current_sha"]
+    if not live or len(live) != 40 or not all(c in "0123456789abcdef" for c in live):
+        raise ReleaseError("Canlı sürüm doğrulanamadı.")
+    base = root / ("base" if live == batch["sha"] else "base-" + live)
+    if not base.is_dir():
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            source = Path(tmp) / "source"
+            if snapshot(home, git, source) != live:
+                raise ReleaseError("GitHub ile canlı sürüm eşleşmiyor.")
+            source.rename(base)
+    old = job.get("source_sha", batch["sha"])
+    if old != live:
+        project = folder / "project"
+        if project.is_dir():
+            backup = root / "retired" / job["id"] / (old + "-" + str(time.time_ns()))
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            project.rename(backup)
+        for key in ("diagnosis", "plan", "criteria", "worker_report", "tests_passed"):
+            job.pop(key, None)
+    job["source_sha"] = live
+    return base
+
+
+def ship(home, git, batch, job, persist):
+    root = home / "batches" / batch["id"]
+    folder = root / job["id"]
+    parent = job["source_sha"]
+    base = root / ("base" if parent == batch["sha"] else "base-" + parent)
+    try:
+        current, _ = changes(base, folder / "project")
+        release(home, git, job, folder, parent, current, persist)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, ReleaseError) else "Yayın denetimi başarısız (" + type(exc).__name__ + ")."
+        job.update(release_status="failed", release_error=reason)
+        raise ReleaseError(reason) from exc
+
+
+def execute(database, home, git, now, *, manual=False, publish_live=False):
     config = settings(database)
     directory = storage(database)
     # The previous runner was asked to pause at a safe boundary during the upgrade.
@@ -364,6 +407,27 @@ def execute(database, home, git, now, *, manual=False):
     if config.mode == "plan" and not manual and queue.get("done") == today:
         return
     auto = config.mode == "auto"
+    if auto and publish_live:
+        for batch in queue["batches"]:
+            for job in batch["issues"]:
+                if job["state"] != "approved" or job.get("release_status") == "live":
+                    continue
+                if job.get("release_status") == "failed" and not manual:
+                    return
+                prior = json.loads((directory / "latest.json").read_bytes())
+                def persist_release():
+                    prior["issues"] = [j for b in queue["batches"] for j in b["issues"]]
+                    save(state, queue)
+                    save(directory / "latest.json", prior)
+                    save(home / ("report-" + today + ".json"), prior)
+                try:
+                    ship(home, git, batch, job, persist_release)
+                except ReleaseError as exc:
+                    prior.update(status="blocked", error="ReleaseError", reason=str(exc))
+                    persist_release()
+                    return
+                prior.update(status="cooldown" if prior.get("next_run") else "planning", error="", reason="")
+                persist_release()
     checkpoint = datetime.fromtimestamp(state.stat().st_mtime, IST) if state.exists() else now
     migrating = "cycle" not in queue
     if auto and not begin_cycle(queue, now, config.attempts, checkpoint):
@@ -507,6 +571,9 @@ def execute(database, home, git, now, *, manual=False):
                         save(folder / "evidence" / "previous.json", previous)
                 elif not (folder / "evidence").exists():
                     shutil.copytree(source, folder / "evidence")
+                source_base = root / "base"
+                if auto and publish_live:
+                    source_base = refreshed_base(home, git, root, batch, folder, job)
                 while job["state"] != "approved":
                     if interrupted():
                         return
@@ -519,10 +586,12 @@ def execute(database, home, git, now, *, manual=False):
                             return
                         queue["used"] += 1
                         publish()
-                    process(job, folder, root / "base", source, chief, config, publish)
+                    process(job, folder, source_base, source, chief, config, publish)
                     if job["state"] == "approved":
                         queue["used"] = 0
                         publish()
+                        if auto and publish_live:
+                            ship(home, git, batch, job, publish)
                         if auto and queue["cycle"].get("until"):
                             return
                     elif auto and queue["used"] >= config.attempts:
@@ -535,8 +604,8 @@ def execute(database, home, git, now, *, manual=False):
         queue["done"] = today
         publish()
     except Exception as exc:
-        reason = str(exc) if isinstance(exc, (Unavailable, LoginRequired, InventoryError)) else ""
-        if auto:
+        reason = str(exc) if isinstance(exc, (Unavailable, LoginRequired, InventoryError, ReleaseError)) else ""
+        if auto and not isinstance(exc, ReleaseError):
             rest(queue, clock(), "error")
         report.update(status="blocked", error=type(exc).__name__, reason=reason)
         publish()
@@ -558,4 +627,4 @@ if __name__ == "__main__":
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError:
                 sys.exit(0)
-        execute(args.database.resolve(), args.home.resolve(), args.git.resolve(), datetime.now(IST), manual=args.manual)
+        execute(args.database.resolve(), args.home.resolve(), args.git.resolve(), datetime.now(IST), manual=args.manual, publish_live=True)
