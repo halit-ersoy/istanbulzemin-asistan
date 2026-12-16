@@ -94,6 +94,7 @@ from services.previous_document_service import previous_document_candidates, rea
 from services.python_executor_service import PythonExecutorService
 from services.response_contract import enrich_citations, finalize_contract_fields
 from services.task_registry_service import TaskRegistryService
+from services.tool_schema_validator import TOOL_JSON_SCHEMAS, normalize_tool_name, validate_tool_call
 from services.web_search_service import WebSearchService
 from services.atomic_file_delivery import atomic_deliver_file
 from services.word_edit_service import (
@@ -869,17 +870,68 @@ class GeneralAssistantService:
         return cleaned_history
 
     @staticmethod
+    def _classify_stream_error_reason(
+        error_msg: str,
+        finish_reason: Optional[str] = None,
+        *,
+        truncated: bool = False,
+    ) -> str:
+        """Akış kesilme nedenini standart hata sınıfına (`malformed_function_call`, `length_truncation`, `timeout`) ayırır."""
+        fr = str(finish_reason or "").strip().upper()
+        msg_up = str(error_msg or "").upper()
+        if fr == "MALFORMED_FUNCTION_CALL" or "MALFORMED_FUNCTION_CALL" in msg_up:
+            return "malformed_function_call"
+        msg_low = str(error_msg or "").lower()
+        if (
+            truncated
+            or fr == "MAX_TOKENS"
+            or "max_tokens" in msg_low
+            or "uzunluk" in msg_low
+            or "token sınır" in msg_low
+            or "context_length" in msg_low
+        ):
+            return "length_truncation"
+        return "timeout"
+
+    @staticmethod
+    def validate_tool_call(tool_name: str, args: Any) -> dict[str, Any]:
+        """Araç çağrısını merkezi JSON Schema kaydına göre doğrular."""
+        return validate_tool_call(tool_name, args)
+
+    @staticmethod
+    def get_tool_schemas() -> dict[str, dict[str, Any]]:
+        """Kayıtlı tüm araçların merkezi JSON şema sözlüğünü döndürür."""
+        return copy.deepcopy(TOOL_JSON_SCHEMAS)
+
+    @staticmethod
     def _build_partial_findings_markdown(
         curated_entries: list[dict[str, Any]],
         sources: list[dict[str, Any]],
         *,
         error_detail: str = "",
+        failure_kind: str = "timeout",
+        python_summaries: Optional[list[str]] = None,
     ) -> str:
-        """Son model çağrısı zaman aşımına uğradığında doğrulanan kanıt ve kaynakları kısmi yanıt olarak düzenler."""
+        """Son model çağrısı tamamlanamadığında doğrulanan kanıt ve kaynakları kısmi yanıt olarak düzenler."""
+        if failure_kind == "malformed_function_call":
+            intro = (
+                "Nihai model sentez adımı geçersiz araç çağrısı biçimi (`MALFORMED_FUNCTION_CALL`) nedeniyle "
+                "tamamlanamadı; araçlarla doğrulanan bulgular ve kaynaklar aşağıdadır:"
+            )
+        elif failure_kind == "length_truncation":
+            intro = (
+                "Nihai model sentez adımı yanıt uzunluk/bağlam sınırı nedeniyle tamamlanamadı; "
+                "araçlarla doğrulanan bulgular ve kaynaklar aşağıdadır:"
+            )
+        else:
+            intro = (
+                "Nihai model sentez adımı süre/bağlantı sınırı nedeniyle tamamlanamadı; "
+                "araçlarla doğrulanan bulgular ve kaynaklar aşağıdadır:"
+            )
         lines = [
             "### Kısmi Yanıt — Doğrulanabilen Arşiv Bulguları",
             "",
-            "Nihai model sentez adımı süre/bağlantı sınırı nedeniyle tamamlanamadı; araçlarla doğrulanan bulgular ve kaynaklar aşağıdadır:",
+            intro,
         ]
         if error_detail:
             lines.append(f"*(Durum: {error_detail})*")
@@ -936,6 +988,8 @@ class GeneralAssistantService:
 
         if extra_source_lines:
             lines.extend(["", "#### Korunan Ek Kaynaklar", *extra_source_lines[:12]])
+        if python_summaries:
+            lines.extend(["", "#### Doğrulanan Python Analiz Çıktıları", *[f"- {s}" for s in python_summaries[:6]]])
         return "\n".join(lines).strip()
 
     def _select_single_synthesis_fallback(
@@ -6444,6 +6498,13 @@ class GeneralAssistantService:
         standalone_lookup_or_clock_ran: bool = False
         streamed_raw_tokens: bool = False
         activity_log: list[dict[str, Any]] = []
+        last_finish_reason: Optional[str] = None
+        malformed_recovery_attempts: int = 0
+        raw_max_malformed_rec = getattr(self, "max_malformed_recovery_attempts", 2)
+        try:
+            max_malformed_recovery_attempts: int = max(1, min(3, int(raw_max_malformed_rec)))
+        except (TypeError, ValueError):
+            max_malformed_recovery_attempts = 2
         discovered_doc_ids: set[int] = set()
         inspected_doc_ids: set[int] = set()
         target_doc_id_set: set[int] = set()
@@ -6664,21 +6725,26 @@ class GeneralAssistantService:
                 "web_status": tool_meta_acc["web_status"],
                 "web_error": tool_meta_acc["web_error"],
                 "rejected_namesakes": list(tool_meta_acc["archive_namesake_files"]),
+                "finish_reason": last_finish_reason,
+                "malformed_recovery_attempts": malformed_recovery_attempts,
             }
 
-        def _build_turn_kw(for_final_synth: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+        def _build_turn_kw(for_final_synth: bool = False, is_recovery: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
             okw: dict[str, Any] = {"multi_step": True}
             gkw: dict[str, Any] = {}
             rem_wall = max(8.0, 180.0 - (time.perf_counter() - run_started_t))
+            recovery_budget_s = float(SYNTHESIS_SECONDS)
             if provider_name == "cloud_gemini":
                 if self._accepts_kwarg(cloud_stream, "cancel_event"):
                     gkw["cancel_event"] = effective_cancel_event
                 if self._accepts_kwarg(cloud_stream, "deadline"):
-                    if synthesis_deadline is not None:
+                    if synthesis_deadline is not None and not is_recovery:
                         gkw["deadline"] = synthesis_deadline
-                    elif archive_budget.deadline:
+                    elif archive_budget.deadline and not is_recovery and not for_final_synth:
                         gkw["deadline"] = archive_budget.deadline + SYNTHESIS_SECONDS
-                    elif scope is not None or for_final_synth:
+                    elif is_recovery or for_final_synth:
+                        gkw["deadline"] = time.monotonic() + recovery_budget_s
+                    elif scope is not None:
                         gkw["deadline"] = time.monotonic() + min(SYNTHESIS_SECONDS, max(12.0, rem_wall - 2.0))
             else:
                 if clean_local_model:
@@ -6688,11 +6754,13 @@ class GeneralAssistantService:
                 if shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "cancel_event"):
                     okw["cancel_event"] = effective_cancel_event
                 if shared_choice or self._accepts_kwarg(provider.stream_ollama_api, "deadline"):
-                    if synthesis_deadline is not None:
+                    if synthesis_deadline is not None and not is_recovery:
                         okw["deadline"] = synthesis_deadline
-                    elif archive_budget.deadline and scope is None and not for_final_synth:
+                    elif archive_budget.deadline and scope is None and not for_final_synth and not is_recovery:
                         okw["deadline"] = archive_budget.deadline + SYNTHESIS_SECONDS
-                    elif scope is not None or for_final_synth:
+                    elif is_recovery or for_final_synth:
+                        okw["deadline"] = time.monotonic() + recovery_budget_s
+                    elif scope is not None:
                         okw["deadline"] = time.monotonic() + min(SYNTHESIS_SECONDS, max(12.0, rem_wall - 2.0))
             return gkw, okw
 
@@ -6723,9 +6791,10 @@ class GeneralAssistantService:
             eff_warns = list(step_warn_msgs)
             recovered_cleanly = False
 
+            cont_recovery_started_t = time.perf_counter()
             for cont_idx in range(2):
-                rem_wall = 180.0 - (time.perf_counter() - run_started_t)
-                if rem_wall <= 12.0 or _is_cancelled() or is_cancelled:
+                rem_cont_budget = float(SYNTHESIS_SECONDS) - (time.perf_counter() - cont_recovery_started_t)
+                if rem_cont_budget <= 8.0 or _is_cancelled() or is_cancelled:
                     break
                 yield {
                     "type": "status",
@@ -7134,9 +7203,15 @@ class GeneralAssistantService:
             step_retryable = False
             step_loop_detected = False
             step_warn_msgs: list[str] = []
+            step_finish_reason: Optional[str] = None
             step_has_thinking = False
+            step_malformed_retries = 0
+            step_transient_retries = 0
+            step_recovery_started_t = time.perf_counter()
+            step_recovery_budget_s = float(SYNTHESIS_SECONDS)
+            step_prompt = prompt
 
-            for in_step_attempt in range(2):
+            while True:
                 turn_buf = ""
                 streaming_direct = False
                 is_tool_candidate = False
@@ -7147,14 +7222,16 @@ class GeneralAssistantService:
                 step_retryable = False
                 step_loop_detected = False
                 step_warn_msgs = []
-                gemini_kw, ollama_kw = _build_turn_kw(for_final_synth=False)
+                step_finish_reason = None
+                is_retry_attempt = (step_malformed_retries > 0 or step_transient_retries > 0)
+                gemini_kw, ollama_kw = _build_turn_kw(for_final_synth=final_model_turn, is_recovery=is_retry_attempt)
 
                 archive_budget.pause()
                 try:
                     stream_iter = (
-                        cloud_stream(prompt, **gemini_kw)
+                        cloud_stream(step_prompt, **gemini_kw)
                         if provider_name == "cloud_gemini"
-                        else stream_local_model(prompt, **ollama_kw)
+                        else stream_local_model(step_prompt, **ollama_kw)
                     )
                     for ev in timings.events("model_turn", stream_iter):
                         if _is_cancelled() or ev.get("type") == "cancelled":
@@ -7240,6 +7317,13 @@ class GeneralAssistantService:
                                 step_truncated = True
                             if ev.get("retryable"):
                                 step_retryable = True
+                            ev_fr = str(ev.get("finish_reason") or "").strip().upper() or None
+                            if ev_fr:
+                                step_finish_reason = ev_fr
+                                last_finish_reason = ev_fr
+                            elif "MALFORMED_FUNCTION_CALL" in err_msg.upper():
+                                step_finish_reason = "MALFORMED_FUNCTION_CALL"
+                                last_finish_reason = "MALFORMED_FUNCTION_CALL"
                             step_warn_msgs.append(err_msg)
                 except Exception as exc:
                     exc_msg = f"Seçili model çağrısı başarısız oldu: {exc}"
@@ -7252,14 +7336,163 @@ class GeneralAssistantService:
                     is_cancelled = True
                     break
 
-                rem_wall_retry = 180.0 - (time.perf_counter() - run_started_t)
+                rem_step_recovery = step_recovery_budget_s - (time.perf_counter() - step_recovery_started_t)
+                step_error_kind = (
+                    self._classify_stream_error_reason(turn_error or "", step_finish_reason, truncated=step_truncated)
+                    if turn_error
+                    else ""
+                )
                 if (
-                    in_step_attempt == 0
+                    step_error_kind == "malformed_function_call"
+                    and turn_error
+                    and not turn_tokens
+                    and step_malformed_retries < max_malformed_recovery_attempts
+                    and malformed_recovery_attempts < max(4, max_malformed_recovery_attempts * 2)
+                    and rem_step_recovery > 5.0
+                ):
+                    step_malformed_retries += 1
+                    malformed_recovery_attempts += 1
+                    has_collected_evidence = bool(
+                        evidence_entries
+                        or sources
+                        or any(
+                            sc.get("ok") and not sc.get("retry_blocked_on_partial") and not sc.get("rejected_outputs")
+                            for sc in executed_scripts
+                        )
+                    )
+                    needs_word_tool = bool(word_edit_turn and not word_success and not word_error)
+                    needs_wb_tool = bool(
+                        wb_state
+                        and self._is_workbook_edit_turn(question, wb_state)
+                        and not workbook_edit_succeeded
+                        and not workbook_edit_failed
+                    )
+                    needs_file_tool = bool(
+                        (
+                            explicit_ui_file_request
+                            or (structured_expected_output is not None and not clarification_requested and not delegated_interactive_cards)
+                            or independent_pdf
+                        )
+                        and not created_outputs
+                    )
+                    tool_still_required = bool(needs_word_tool or needs_wb_tool or needs_file_tool or not has_collected_evidence)
+
+                    if has_collected_evidence and not tool_still_required and not independent_pdf:
+                        corr_note = (
+                            "Önceki model adımında geçersiz araç çağrısı (MALFORMED_FUNCTION_CALL) oluştu. "
+                            "Yerleşik functionCall kullanma ve yeni araç çağırma! "
+                            "Şimdiye kadar toplanan araç sonuçlarına dayanarak doğrudan temiz Türkçe Markdown nihai yanıtını yaz."
+                        )
+                        step_prompt = self._build_agent_prompt(
+                            question=question,
+                            history=list(history) + [{"role": "SİSTEM", "content": corr_note}],
+                            allow_web_search=False,
+                            allow_archive_search=allow_archive_search,
+                            conversation_history=conversation_history,
+                            prepared_context=prepared_context,
+                            pending_disambiguation=pending_disambiguation,
+                            final_synthesis_only=True,
+                            attachments=clean_attachments,
+                            allow_official_documents=allow_official_documents,
+                            allow_mail_search=effective_allow_mail,
+                            allow_vault_search=effective_allow_vault,
+                            current_date=pdf_current_date,
+                            workbook_context_info=wb_state,
+                        )
+                        last_prompt_chars = len(step_prompt)
+                        notes.append(
+                            f"{step}. Adım geçersiz araç çağrısı (MALFORMED_FUNCTION_CALL) sonrası araçsız nihai senteze düşürülerek yeniden deneniyor."
+                        )
+                        _record_activity(
+                            "action",
+                            f"{step}. Adım MALFORMED_FUNCTION_CALL sonrası araçsız nihai senteze düşürülüyor",
+                            step_no=step,
+                            status="ok",
+                        )
+                    else:
+                        if needs_word_tool:
+                            corr_note = (
+                                "Önceki adımda geçersiz araç çağrısı (MALFORMED_FUNCTION_CALL) oluştu. "
+                                "Yerleşik functionCall protokolü KESİNLİKLE kullanma. "
+                                "Yalnızca tek bir geçerli düz metin JSON nesnesi döndür; örnek: "
+                                '{"tool":"edit_uploaded_word","args":{"operation":"apply_plan","operations":[{"action":"delete_section","heading_text":"..."}]}}'
+                            )
+                        elif needs_file_tool and getattr(self, "python_executor", None) is not None and not independent_pdf:
+                            if step_malformed_retries >= 2:
+                                corr_note = (
+                                    "Önceki denemelerde geçersiz functionCall/JSON üretildi. JSON veya functionCall KULLANMA! "
+                                    "Python çalıştırmak için kodunu yalnızca `<run_python>...</run_python>` etiketi içinde yaz "
+                                    "veya dosya üretilemiyorsa doğrudan Türkçe Markdown yanıt ver."
+                                )
+                            else:
+                                corr_note = (
+                                    "Önceki adımda geçersiz araç çağrısı (MALFORMED_FUNCTION_CALL) oluştu. "
+                                    "Yerleşik functionCall protokolü kullanma; kod çalıştırmak için yalnızca "
+                                    "`<run_python>...</run_python>` bloğu veya tek satırlık geçerli JSON "
+                                    '`{"tool":"run_python","args":{"code":"..."}}` döndür.'
+                                )
+                        else:
+                            corr_note = (
+                                "Önceki adımda geçersiz araç çağrısı (MALFORMED_FUNCTION_CALL) oluştu. "
+                                "Yerleşik functionCall protokolü KESİNLİKLE kullanma. "
+                                'Araç gerekiyorsa tek bir basit düz metin JSON nesnesi (`{"tool":"...","args":{...}}`) yaz '
+                                "veya araç gerekmiyorsa doğrudan Türkçe Markdown yanıt ver."
+                            )
+                        if independent_pdf:
+                            step_prompt = (
+                                prompt
+                                + f"\n\n[SİSTEM DÜZELTME NOTU — MALFORMED_FUNCTION_CALL]\n{corr_note}"
+                            )
+                        else:
+                            step_prompt = self._build_agent_prompt(
+                                question=question,
+                                history=list(history) + [{"role": "SİSTEM", "content": corr_note}],
+                                allow_web_search=allow_web_search,
+                                allow_archive_search=allow_archive_search,
+                                nudge_python_pdf=nudge_now,
+                                conversation_history=conversation_history,
+                                prepared_context=prepared_context,
+                                pending_disambiguation=pending_disambiguation,
+                                final_synthesis_only=final_model_turn,
+                                attachments=clean_attachments,
+                                allow_official_documents=allow_official_documents,
+                                wide_review=scope is not None and review_coverage is None,
+                                allow_mail_search=effective_allow_mail,
+                                allow_vault_search=effective_allow_vault,
+                                allow_independent_pdf=can_start_independent_pdf and not (
+                                    sources or delegated_results or any(
+                                        entry.get("source_type") != "clock" for entry in evidence_entries
+                                    )
+                                ),
+                                current_date=pdf_current_date,
+                                workbook_context_info=wb_state,
+                            )
+                        last_prompt_chars = len(step_prompt)
+                        notes.append(
+                            f"{step}. Adım geçersiz araç çağrısı (MALFORMED_FUNCTION_CALL) sonrası şema düzeltme yönergesiyle yeniden deneniyor ({step_malformed_retries}/{max_malformed_recovery_attempts})."
+                        )
+                        _record_activity(
+                            "action",
+                            f"{step}. Adım MALFORMED_FUNCTION_CALL sonrası düzeltici istemle yeniden deneniyor",
+                            step_no=step,
+                            status="ok",
+                        )
+                    yield {
+                        "type": "status",
+                        "stage": "auto_retry",
+                        "task_id": active_task_id,
+                        "message": "Geçersiz araç çağrısı biçimi düzeltilerek adım yeniden deneniyor…",
+                    }
+                    continue
+
+                if (
+                    step_transient_retries == 0
                     and turn_error
                     and not turn_tokens
                     and (step_retryable or step_truncated or step_loop_detected)
-                    and rem_wall_retry > 15.0
+                    and rem_step_recovery > 5.0
                 ):
+                    step_transient_retries += 1
                     notes.append(f"{step}. Adım geçici akış hatası sonrası otomatik yeniden deneniyor: {turn_error}")
                     _record_activity("action", f"{step}. Adım geçici hata sonrası otomatik yeniden deneniyor", step_no=step, status="ok")
                     yield {
@@ -7342,9 +7575,46 @@ class GeneralAssistantService:
                 history.append({"role": "ASİSTAN ARAÇ ÇAĞRISI", "content": raw_turn})
 
                 for tool_name, args in parsed_calls:
-                    norm_tool = tool_name.strip().lower()
-                    if norm_tool in {"open_web_page", "read_web_page", "fetch_web_page", "browse_url"}:
-                        norm_tool = "web_search"
+                    norm_tool = normalize_tool_name(tool_name)
+                    schema_check = validate_tool_call(norm_tool, args)
+                    if not schema_check["ok"]:
+                        rej_tool_lbl = norm_tool or str(tool_name).strip()
+                        tool_meta_acc["rejected_tool_calls"].append(
+                            {
+                                "tool": rej_tool_lbl,
+                                "args": args,
+                                "reason": schema_check["error_summary"],
+                                "validation_errors": schema_check["errors"],
+                            }
+                        )
+                        model_actions.append(
+                            {
+                                "step": step,
+                                "action": "tool_call",
+                                "tool": rej_tool_lbl,
+                                "args": args,
+                                "status": "validation_error",
+                                "errors": schema_check["errors"],
+                            }
+                        )
+                        _val_summary = f"Araç şema doğrulama hatası ({rej_tool_lbl}): {schema_check['error_summary']}"
+                        _record_activity("action", _val_summary, step_no=step, tool=rej_tool_lbl, status="error")
+                        yield {
+                            "type": "tool_result",
+                            "task_id": active_task_id,
+                            "step": step,
+                            "tool": rej_tool_lbl,
+                            "status": "error",
+                            "summary": _val_summary,
+                            "phase_timings_ms": timings.snapshot(),
+                        }
+                        history.append(
+                            {
+                                "role": f"ARAÇ DOĞRULAMA HATASI ({tool_name})",
+                                "content": schema_check["feedback"],
+                            }
+                        )
+                        continue
                     if requested_previous_style and not previous_output_read and norm_tool == "render_pdf":
                         history.append({"role": "ARAÇ SONUCU (render_pdf)",
                                         "content": "PDF üretmeden önce seçilen önceki belgeyi read_previous_output ile oku."})
@@ -8591,20 +8861,27 @@ class GeneralAssistantService:
             synth_retryable = False
             synth_loop = False
             synth_warns: list[str] = []
-            for synth_attempt in range(2):
+            synth_finish_reason: Optional[str] = None
+            synth_malformed_retries = 0
+            synth_transient_retries = 0
+            synth_recovery_started_t = time.perf_counter()
+            synth_step_prompt = synth_prompt
+            while True:
                 synth_tokens = []
                 synth_err = None
                 synth_trunc = False
                 synth_retryable = False
                 synth_loop = False
                 synth_warns = []
-                synth_gemini_kw, synth_ollama_kw = _build_turn_kw(for_final_synth=True)
+                synth_finish_reason = None
+                is_synth_retry = (synth_malformed_retries > 0 or synth_transient_retries > 0)
+                synth_gemini_kw, synth_ollama_kw = _build_turn_kw(for_final_synth=True, is_recovery=is_synth_retry)
                 archive_budget.pause()
                 try:
                     synth_iter = (
-                        cloud_stream(synth_prompt, **synth_gemini_kw)
+                        cloud_stream(synth_step_prompt, **synth_gemini_kw)
                         if provider_name == "cloud_gemini"
-                        else stream_local_model(synth_prompt, **synth_ollama_kw)
+                        else stream_local_model(synth_step_prompt, **synth_ollama_kw)
                     )
                     for ev in timings.events("answer_generation", synth_iter):
                         if _is_cancelled() or ev.get("type") == "cancelled":
@@ -8632,6 +8909,13 @@ class GeneralAssistantService:
                                 synth_trunc = True
                             if ev.get("retryable"):
                                 synth_retryable = True
+                            s_fr = str(ev.get("finish_reason") or "").strip().upper() or None
+                            if s_fr:
+                                synth_finish_reason = s_fr
+                                last_finish_reason = s_fr
+                            elif "MALFORMED_FUNCTION_CALL" in err_msg.upper():
+                                synth_finish_reason = "MALFORMED_FUNCTION_CALL"
+                                last_finish_reason = "MALFORMED_FUNCTION_CALL"
                             synth_warns.append(err_msg)
                 except Exception as exc:
                     err_msg = f"Nihai sentez çağrısı başarısız oldu: {exc}"
@@ -8643,14 +8927,54 @@ class GeneralAssistantService:
                 if is_cancelled or _is_cancelled():
                     is_cancelled = True
                     break
-                rem_wall_synth = 180.0 - (time.perf_counter() - run_started_t)
+                rem_synth_budget = float(SYNTHESIS_SECONDS) - (time.perf_counter() - synth_recovery_started_t)
+                synth_err_kind = (
+                    self._classify_stream_error_reason(synth_err or "", synth_finish_reason, truncated=synth_trunc)
+                    if synth_err
+                    else ""
+                )
                 if (
-                    synth_attempt == 0
+                    synth_err_kind == "malformed_function_call"
+                    and synth_err
+                    and not synth_tokens
+                    and synth_malformed_retries < max_malformed_recovery_attempts
+                    and malformed_recovery_attempts < max(4, max_malformed_recovery_attempts * 2)
+                    and rem_synth_budget > 5.0
+                ):
+                    synth_malformed_retries += 1
+                    malformed_recovery_attempts += 1
+                    synth_step_prompt = (
+                        synth_prompt
+                        + "\n\n[SİSTEM KURTARMA NOTU — MALFORMED_FUNCTION_CALL]\n"
+                        "Önceki sentez denemesinde geçersiz araç çağrısı (MALFORMED_FUNCTION_CALL) oluştu. "
+                        "Yerleşik functionCall veya JSON araç çağrısı KESİNLİKLE üretme! "
+                        "Yalnızca toplanan araç sonuçlarına dayanarak doğrudan temiz Türkçe Markdown nihai yanıtını yaz."
+                    )
+                    last_prompt_chars = len(synth_step_prompt)
+                    notes.append(
+                        f"Nihai sentez adımı MALFORMED_FUNCTION_CALL sonrası araçsız düz Markdown talimatıyla yeniden deneniyor ({synth_malformed_retries}/{max_malformed_recovery_attempts})."
+                    )
+                    _record_activity(
+                        "action",
+                        "Nihai sentez MALFORMED_FUNCTION_CALL sonrası yeniden deneniyor",
+                        step_no=step + 1,
+                        status="ok",
+                    )
+                    yield {
+                        "type": "status",
+                        "stage": "auto_retry",
+                        "task_id": active_task_id,
+                        "message": "Nihai yanıt biçimi düzeltilerek yeniden deneniyor…",
+                    }
+                    continue
+                if (
+                    synth_transient_retries == 0
                     and synth_err
                     and not synth_tokens
                     and (synth_retryable or synth_trunc or synth_loop)
-                    and rem_wall_synth > 15.0
+                    and rem_synth_budget > 5.0
                 ):
+                    synth_transient_retries += 1
                     notes.append(f"Nihai sentez adımı geçici akış hatası sonrası otomatik yeniden deneniyor: {synth_err}")
                     yield {
                         "type": "status",
@@ -8708,14 +9032,34 @@ class GeneralAssistantService:
 
         curated_evidence = self._curate_evidence_entries(evidence_entries, query=question, max_items=16) if evidence_entries else []
         partial_timeout_recovery = False
+        partial_findings_recovery = False
+        partial_failure_kind = ""
         fallback_attempted_info: Optional[dict[str, Any]] = None
-        early_python_failed = bool(
-            not created_outputs
-            and any(
-                (not sc.get("ok")) or sc.get("retry_blocked_on_partial") or sc.get("rejected_outputs")
-                for sc in executed_scripts
+        last_py_pre = executed_scripts[-1] if executed_scripts else None
+        last_py_failed_pre = bool(
+            last_py_pre is not None
+            and (
+                (not last_py_pre.get("ok"))
+                or last_py_pre.get("retry_blocked_on_partial")
+                or last_py_pre.get("rejected_outputs")
             )
         )
+        any_py_succeeded_pre = any(
+            sc.get("ok") and not sc.get("retry_blocked_on_partial") and not sc.get("rejected_outputs")
+            for sc in executed_scripts
+        )
+        early_python_failed = bool(
+            not created_outputs
+            and (last_py_failed_pre or (executed_scripts and not any_py_succeeded_pre))
+        )
+        python_summaries_for_partial = [
+            clip(str(sc.get("stdout") or "").strip().replace("\n", " | "), 280)
+            for sc in executed_scripts
+            if sc.get("ok")
+            and not sc.get("retry_blocked_on_partial")
+            and not sc.get("rejected_outputs")
+            and str(sc.get("stdout") or "").strip()
+        ]
         if (
             (turn_error or stream_error or stream_truncated)
             and (
@@ -8729,12 +9073,16 @@ class GeneralAssistantService:
             and not clarification_requested
             and not delegated_interactive_cards
             and delegated_explicit_cancelled is None
-            and (curated_evidence or sources)
+            and (curated_evidence or sources or any_py_succeeded_pre)
         ):
             preserved_partial_answer = final_answer_text
             final_answer_text = ""
-            total_turn_budget_s = 180.0
-            remaining_wall_s = max(0.0, total_turn_budget_s - (time.perf_counter() - run_started_t))
+            recovery_budget_s = float(SYNTHESIS_SECONDS)
+            primary_failure_kind = self._classify_stream_error_reason(
+                str(turn_error or ""),
+                last_finish_reason,
+                truncated=stream_truncated,
+            )
             fb_cand = self._select_single_synthesis_fallback(
                 provider=provider,
                 provider_name=provider_name,
@@ -8743,7 +9091,7 @@ class GeneralAssistantService:
                 evidence_entries=curated_evidence or evidence_entries,
                 sources=sources,
                 question=question,
-                remaining_wall_s=remaining_wall_s,
+                remaining_wall_s=recovery_budget_s,
             )
             if fb_cand is not None:
                 fallback_attempted_info = {
@@ -8799,7 +9147,7 @@ class GeneralAssistantService:
                     "task_id": active_task_id,
                     "message": f"Birincil model yanıt veremedi; yedek sağlayıcı ({fb_cand['label']}) bir kez deneniyor…",
                 }
-                fb_deadline = time.monotonic() + min(45.0, max(15.0, remaining_wall_s - 2.0))
+                fb_deadline = time.monotonic() + min(45.0, max(15.0, recovery_budget_s - 2.0))
                 fb_tokens: list[str] = []
                 fb_err: Optional[str] = None
                 fb_trunc = False
@@ -8861,9 +9209,14 @@ class GeneralAssistantService:
                         model_selected_provider = str(fb_cand.get("provider_used") or model_selected_provider)
                         fallback_attempted_info["succeeded"] = True
                         model_actions.append({"step": step + 1, "action": "fallback_synthesis", "status": "ok"})
-                        notes.append(
-                            f"Birincil model zaman aşımı/hatası sonrası yedek sağlayıcı ({fb_cand['label']}) ile yanıt tamamlandı."
-                        )
+                        if primary_failure_kind == "malformed_function_call":
+                            notes.append(
+                                f"Birincil model geçersiz araç çağrısı (MALFORMED_FUNCTION_CALL) sonrası yedek sağlayıcı ({fb_cand['label']}) ile yanıt tamamlandı."
+                            )
+                        else:
+                            notes.append(
+                                f"Birincil model zaman aşımı/hatası sonrası yedek sağlayıcı ({fb_cand['label']}) ile yanıt tamamlandı."
+                            )
                         _record_activity("action", f"Yedek sağlayıcı ile yanıt tamamlandı: {fb_cand['label']}", step_no=step + 1, status="ok")
                 if not final_answer_text and fb_err:
                     stream_warnings.append(fb_err)
@@ -8873,15 +9226,40 @@ class GeneralAssistantService:
                 if preserved_partial_answer:
                     final_answer_text = preserved_partial_answer
                 else:
-                    partial_timeout_recovery = True
+                    partial_findings_recovery = True
+                    partial_failure_kind = primary_failure_kind
+                    partial_timeout_recovery = (partial_failure_kind == "timeout")
                     last_step_was_tool = False
                     final_answer_text = self._build_partial_findings_markdown(
                         curated_evidence,
                         sources,
                         error_detail=str(turn_error or ""),
+                        failure_kind=partial_failure_kind,
+                        python_summaries=python_summaries_for_partial if not curated_evidence else None,
                     )
-                    notes.append("Son model çağrısı zaman aşımına uğradığı için doğrulanan bulgular kaynaklarıyla kısmi sonuç olarak korundu.")
-                    _record_activity("action", "Zaman aşımı sonrası doğrulanan bulgular kısmi yanıt olarak korundu", step_no=step + 1, status="partial")
+                    if partial_failure_kind == "malformed_function_call":
+                        notes.append(
+                            "Son model çağrısı geçersiz araç çağrısı (MALFORMED_FUNCTION_CALL) nedeniyle tamamlanamadığı için doğrulanan bulgular kaynaklarıyla kısmi sonuç olarak korundu."
+                        )
+                        _record_activity(
+                            "action",
+                            "Geçersiz araç çağrısı (MALFORMED_FUNCTION_CALL) sonrası doğrulanan bulgular kısmi yanıt olarak korundu",
+                            step_no=step + 1,
+                            status="partial",
+                        )
+                    elif partial_failure_kind == "length_truncation":
+                        notes.append(
+                            "Son model çağrısı uzunluk sınırına ulaştığı için doğrulanan bulgular kaynaklarıyla kısmi sonuç olarak korundu."
+                        )
+                        _record_activity(
+                            "action",
+                            "Uzunluk sınırı sonrası doğrulanan bulgular kısmi yanıt olarak korundu",
+                            step_no=step + 1,
+                            status="partial",
+                        )
+                    else:
+                        notes.append("Son model çağrısı zaman aşımına uğradığı için doğrulanan bulgular kaynaklarıyla kısmi sonuç olarak korundu.")
+                        _record_activity("action", "Zaman aşımı sonrası doğrulanan bulgular kısmi yanıt olarak korundu", step_no=step + 1, status="partial")
 
         budget_exceeded = bool(
             step >= max_steps
@@ -9218,14 +9596,28 @@ class GeneralAssistantService:
                 yield {"type": "token", "delta": final_answer_text}
                 streamed_raw_tokens = True
                 self.task_registry.fail_step(active_task_id, "validate", err_detail[:400])
-        elif partial_timeout_recovery:
+        elif partial_findings_recovery:
             verified = False
             is_fallback = False
             abstained = False
+            if partial_timeout_recovery:
+                validate_out = {"verified": False, "partial_timeout_recovery": True}
+            elif partial_failure_kind == "malformed_function_call":
+                validate_out = {
+                    "verified": False,
+                    "partial_malformed_recovery": True,
+                    "finish_reason": last_finish_reason or "MALFORMED_FUNCTION_CALL",
+                }
+            else:
+                validate_out = {
+                    "verified": False,
+                    "partial_truncation_recovery": True,
+                    "finish_reason": last_finish_reason or "MAX_TOKENS",
+                }
             self.task_registry.complete_step(
                 active_task_id,
                 "validate",
-                output_data={"verified": False, "partial_timeout_recovery": True},
+                output_data=validate_out,
             )
         else:
             yield {"type": "status", "stage": "validate", "phase": "verification", "task_id": active_task_id,
@@ -9987,7 +10379,7 @@ class GeneralAssistantService:
             if isinstance(doc_id, int) and isinstance(version_id, int):
                 reviewed_versions.setdefault(doc_id, set()).add(version_id)
         if sources and not is_cancelled and not model_failed:
-            if partial_timeout_recovery:
+            if partial_findings_recovery:
                 enriched_kept = enrich_citations(sources, self.engine.catalog)
                 if enriched_kept != sources:
                     sources = enriched_kept
@@ -10135,8 +10527,18 @@ class GeneralAssistantService:
             extra_coverage["text_clarification"] = True
         if fallback_attempted_info is not None:
             extra_coverage["synthesis_fallback"] = fallback_attempted_info
+        if last_finish_reason is not None:
+            extra_coverage["finish_reason"] = last_finish_reason
+        if malformed_recovery_attempts > 0:
+            extra_coverage["malformed_recovery_attempts"] = malformed_recovery_attempts
         if partial_timeout_recovery:
             extra_coverage["sources_preserved_on_timeout"] = True
+        elif partial_findings_recovery:
+            extra_coverage["partial_recovery_reason"] = partial_failure_kind
+            if partial_failure_kind == "malformed_function_call":
+                extra_coverage["sources_preserved_on_malformed_call"] = True
+            else:
+                extra_coverage["sources_preserved_on_truncation"] = True
         if review_coverage is not None:
             extra_coverage["archive_review"] = review_coverage
             if not is_cancelled and not needs_clarification:
@@ -10250,7 +10652,7 @@ class GeneralAssistantService:
             contract["status"] = "failed"
         elif (
             (
-                partial_timeout_recovery
+                partial_findings_recovery
                 or delegated_has_partial or archive_budget.limited or archive_budget.hits_limited
                 or (review_coverage is not None and not review_coverage["complete"])
             )

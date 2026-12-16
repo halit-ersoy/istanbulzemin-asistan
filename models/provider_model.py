@@ -690,36 +690,65 @@ class ProviderModel:
             "message": f"Bağlantı başarısız: {err}",
         }
 
+    @staticmethod
+    def _build_gemini_rest_payload(prompt: str, *, corrective_note: str = "") -> dict[str, Any]:
+        """Gemini REST API için systemInstruction, toolConfig ve contents ayrımını kurar."""
+        base_sys = (
+            "Yanıtını yalnızca düz metin (Türkçe Markdown) veya istenen düz metin JSON sözleşmesiyle üret. "
+            "Yerleşik functionCall / tool_use protokolü kullanma."
+        )
+        sys_text = f"{base_sys}\n\n{corrective_note}" if corrective_note else base_sys
+        user_text = f"{prompt}\n\n{corrective_note}" if corrective_note else prompt
+        return {
+            "systemInstruction": {"parts": [{"text": sys_text}]},
+            "toolConfig": {"functionCallingConfig": {"mode": "NONE"}},
+            "contents": [{"parts": [{"text": user_text}]}],
+        }
+
     def _call_gemini_rest(self, prompt: str, key: str, model: Optional[str] = None) -> Optional[str]:
         """Google Gemini API üzerinden (v1beta REST) cevap üretir."""
         target_model = _normalize_gemini_rest_model(model or self.gemini_model, default=self.gemini_model)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={key}"
-        try:
-            resp = httpx.post(
-                url,
-                json={"contents": [{"parts": [{"text": prompt}]}]},
-                timeout=30.0,
-                trust_env=False,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                candidates = data.get("candidates", [])
-                if candidates:
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    if parts:
+        corrective_note = ""
+        for attempt in range(2):
+            try:
+                resp = httpx.post(
+                    url,
+                    json=self._build_gemini_rest_payload(prompt, corrective_note=corrective_note),
+                    timeout=30.0,
+                    trust_env=False,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    candidates = data.get("candidates", [])
+                    if candidates:
+                        cand0 = candidates[0]
+                        finish_reason = str(cand0.get("finishReason") or "").strip().upper()
+                        parts = cand0.get("content", {}).get("parts", [])
                         non_thought = "".join(
                             str(p.get("text") or "")
                             for p in parts
                             if not p.get("thought")
                         ).strip()
+                        if finish_reason == "MALFORMED_FUNCTION_CALL":
+                            self.last_cloud_error = "REST yanıtı tamamlanamadan kesildi (MALFORMED_FUNCTION_CALL)."
+                            if attempt == 0:
+                                corrective_note = (
+                                    "[SİSTEM NOTU: Yerleşik functionCall protokolü kullanma; "
+                                    "araç çağrısı gerekiyorsa SADECE düz metin JSON veya normal Türkçe yanıt yaz.]"
+                                )
+                                continue
+                            return None
                         text = non_thought or "".join(str(p.get("text") or "") for p in parts).strip()
                         if text:
                             self.last_cloud_backend = "gemini_rest_api"
                             self.last_cloud_error = None
                             return text
-            self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
-        except Exception as exc:
-            self.last_cloud_error = f"REST hatası: {type(exc).__name__}"
+                self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
+                break
+            except Exception as exc:
+                self.last_cloud_error = f"REST hatası: {type(exc).__name__}"
+                break
         return None
 
     def _dispatch_gemini(
@@ -1103,6 +1132,7 @@ class ProviderModel:
         cancel_event: Optional[threading.Event] = None,
         deadline: Optional[float] = None,
         model: Optional[str] = None,
+        max_malformed_retries: Optional[int] = None,
     ) -> Iterator[dict[str, Any]]:
         """Bulut yanıtını doğrudan API (harici sağlayıcı veya Gemini REST API SSE) üzerinden akışla üretir."""
         if cancel_event is not None and cancel_event.is_set():
@@ -1124,7 +1154,8 @@ class ProviderModel:
             }
             return
 
-        emitted_delta = False
+        emitted_token = False
+        emitted_thinking = False
         target_model = _normalize_gemini_rest_model(model, default=self.gemini_model)
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -1149,16 +1180,25 @@ class ProviderModel:
             time.sleep(delay)
             return True
 
-        effective_prompt = prompt
-        for attempt in range(2):
+        raw_m_limit = max_malformed_retries if max_malformed_retries is not None else getattr(self, "gemini_malformed_retries", 2)
+        try:
+            malformed_retry_limit = max(0, min(3, int(raw_m_limit)))
+        except (TypeError, ValueError):
+            malformed_retry_limit = 2
+
+        corrective_note = ""
+        transient_retries = 0
+        malformed_retries = 0
+        while True:
             timeout = min(60.0, max(0.1, deadline - time.monotonic())) if deadline is not None else 60.0
-            emitted_delta = False
+            emitted_token = False
+            emitted_thinking = False
             should_retry = False
             try:
                 with httpx.stream(
                     "POST",
                     url,
-                    json={"contents": [{"parts": [{"text": effective_prompt}]}]},
+                    json=self._build_gemini_rest_payload(prompt, corrective_note=corrective_note),
                     timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
                     trust_env=False,
                 ) as resp:
@@ -1209,8 +1249,9 @@ class ProviderModel:
                                     msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
                                     is_len = self._is_length_truncation_message(msg)
                                     is_transient = self._is_transient_cloud_error(msg)
-                                    if attempt == 0 and not emitted_delta and is_transient and _can_retry_transient():
+                                    if transient_retries < 1 and not emitted_token and is_transient and _can_retry_transient():
                                         self.last_cloud_error = f"Bulut akış hatası: {msg}"
+                                        transient_retries += 1
                                         should_retry = True
                                         break
                                     yield {
@@ -1227,10 +1268,11 @@ class ProviderModel:
                                         txt = str(p.get("text") or "")
                                         if not txt:
                                             continue
-                                        emitted_delta = True
                                         if p.get("thought"):
+                                            emitted_thinking = True
                                             yield {"type": "thinking", "delta": txt}
                                         else:
+                                            emitted_token = True
                                             yield {"type": "token", "delta": txt}
                                     fr = str(cands[0].get("finishReason") or "").strip().upper()
                                     if fr and fr not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
@@ -1245,15 +1287,24 @@ class ProviderModel:
                                 continue
                             if (
                                 saw_bad_finish == "MALFORMED_FUNCTION_CALL"
-                                and attempt == 0
-                                and not emitted_delta
+                                and malformed_retries < malformed_retry_limit
+                                and not emitted_token
                                 and _can_retry_transient()
                             ):
+                                malformed_retries += 1
                                 self.last_cloud_error = f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish})."
-                                effective_prompt = (
-                                    prompt
-                                    + "\n\n[SİSTEM NOTU: Yerleşik functionCall protokolü kullanma; araç çağrısı gerekiyorsa SADECE düz metin JSON (`{\"tool\":\"...\",\"args\":{...}}`) veya normal Türkçe yanıt yaz.]"
-                                )
+                                if malformed_retries == 1:
+                                    corrective_note = (
+                                        "[SİSTEM NOTU: Yerleşik functionCall protokolü kullanma; "
+                                        "araç çağrısı gerekiyorsa SADECE düz metin JSON (`{\"tool\":\"...\",\"args\":{...}}`) "
+                                        "veya normal Türkçe yanıt yaz.]"
+                                    )
+                                else:
+                                    corrective_note = (
+                                        "[SİSTEM NOTU (SON KURTARMA): Önceki denemelerde geçersiz functionCall üretildi. "
+                                        "KESİNLİKLE yerleşik functionCall/tool_use kullanma; yalnızca tek bir geçerli düz metin JSON "
+                                        "(`{\"tool\":\"...\",\"args\":{...}}`) ya da araçsız doğrudan Türkçe Markdown yanıt ver.]"
+                                    )
                                 if not _wait_before_retry():
                                     yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
                                     return
@@ -1264,6 +1315,8 @@ class ProviderModel:
                                     "truncated": saw_bad_finish == "MAX_TOKENS",
                                     "retryable": saw_bad_finish in {"MAX_TOKENS", "OTHER", "RECITATION", "MALFORMED_FUNCTION_CALL"},
                                     "finish_reason": saw_bad_finish,
+                                    "malformed_retries": malformed_retries,
+                                    "emitted_thinking": emitted_thinking,
                                     "message": f"Bulut akışı tamamlanamadan kesildi ({saw_bad_finish}).",
                                 }
                             return
@@ -1276,10 +1329,11 @@ class ProviderModel:
                             return
                         self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
                         if (
-                            attempt == 0
+                            transient_retries < 1
                             and self._is_transient_cloud_error(self.last_cloud_error or "", status_code=resp.status_code)
                             and _can_retry_transient()
                         ):
+                            transient_retries += 1
                             should_retry = True
                     finally:
                         stream_done.set()
@@ -1291,11 +1345,12 @@ class ProviderModel:
                     return
                 self.last_cloud_error = f"REST akış hatası: {type(exc).__name__}"
                 if (
-                    attempt == 0
-                    and not emitted_delta
+                    transient_retries < 1
+                    and not emitted_token
                     and self._is_transient_cloud_error(f"{type(exc).__name__} {exc}")
                     and _can_retry_transient()
                 ):
+                    transient_retries += 1
                     should_retry = True
             if should_retry:
                 if not _wait_before_retry():
@@ -1311,7 +1366,7 @@ class ProviderModel:
         yield {
             "type": "error",
             "truncated": False,
-            "retryable": bool(is_transient_err or emitted_delta),
+            "retryable": bool(is_transient_err or emitted_token),
             "message": self.last_cloud_error or "Bulut akışı tamamlanamadı.",
         }
 
