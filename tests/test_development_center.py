@@ -84,6 +84,9 @@ def test_development_browser(tmp_path,monkeypatch):
             report["processed"]=6
             save(storage(db)/"latest.json",report)
             assert b.wait_for("$('dc-count').textContent==='6 / 44'")
+            report.update(status="cooldown", round_approved=2, wait_reason="approved", next_run="2099-01-02T11:15:00+03:00")
+            save(storage(db)/"latest.json", report)
+            assert b.wait_for("$('dc-control-note').innerText.includes('2/2') && $('dc-control-note').innerText.includes('11:15')")
             assert "İlgisiz" in b.eval_js("$('dc-detail').innerText")
             b.eval_js("$('dc-day').selectedIndex=1;$('dc-day').dispatchEvent(new Event('change'))")
             assert b.wait_for("$('dc-actions').hidden && $('dc-count').textContent==='5 / 44'")

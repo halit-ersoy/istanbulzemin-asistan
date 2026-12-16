@@ -171,6 +171,11 @@ def pytest_run(path, targets, output):
     result = subprocess.run(cmd, cwd=path, capture_output=True, timeout=360,
                             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
     if not output.exists() or result.returncode not in (0, 1):
+        if output.exists() and output.name == "before.xml":
+            errors = ElementTree.parse(output).findall(".//error")
+            if any("ImportError:" in (node.text or "") for node in errors):
+                raise ValueError("Eski sürümde testler içe aktarma hatası nedeniyle toplanamadı. "
+                                 "before.xml kaydını incele. Yeni işlevleri modül düzeyinde içe aktarma.")
         raise ValueError("test infrastructure failed")
     cases = ElementTree.parse(output).findall(".//testcase")
     verdicts = {str(c.get("classname")) + "." + str(c.get("name")):
@@ -250,7 +255,9 @@ def process(job, folder, base, evidence_dir, chief, config, publish):
         try:
             answer = invoke(WORKER, work, "İşçi olarak assignment.json içindeki planı uygula. Yalnız proje kodunu "
                             "düzenle, mevcut testlere dokunma. tests/test_*.py biçiminde yeni bir pytest dosyası ekle. "
-                            "Test eski kodda başarısız, yeni kodda başarılı olmalı. Yaptığın değişiklikleri ve "
+                            "Test eski kodda da toplanmalı, eski davranışta başarısız, yeni kodda başarılı olmalı. "
+                            "Önceki denemelerde eklediğin testler dahil tüm yeni testlerde modül düzeyinde "
+                            "yalnız eski sürümde de olan isimleri içe aktar. Yaptığın değişiklikleri ve "
                             "sınırları raporla. Testleri bağımsız sistem çalıştıracak.", schema(report=TEXT), config.timeout, True)
         except (PrintTimeout, subprocess.TimeoutExpired):
             answer = None
@@ -283,9 +290,102 @@ def process(job, folder, base, evidence_dir, chief, config, publish):
 
 
 
+REST = timedelta(hours=5)
+
+
+def has_backlog(queue):
+    return any((not b.get("consolidated") and any("limitations" not in item for item in b["items"]))
+               or any(j["state"] != "approved" for j in b["issues"]) for b in queue["batches"])
+
+
+def approvals(queue):
+    return sum(j["state"] == "approved" for b in queue["batches"] for j in b["issues"])
+
+
+def begin_cycle(queue, now, attempts, last_checkpoint):
+    # An existing v63 queue may still be finishing its first pair.
+    if "cycle" not in queue:
+        queue["cycle"] = {"base": max(0, approvals(queue) - 2)}
+        if approvals(queue) >= 2:
+            rest(queue, last_checkpoint, "approved")
+        elif queue.get("used", 0) >= attempts:
+            rest(queue, last_checkpoint, "attempts")
+    cycle = queue["cycle"]
+    if cycle.get("until"):
+        if now < datetime.fromisoformat(cycle["until"]):
+            return False
+        if cycle["reason"] == "approved":
+            cycle["base"] = approvals(queue)
+        cycle.pop("until")
+        cycle.pop("reason")
+        queue["used"] = 0
+    queue.setdefault("used", 0)
+    return True
+
+
+def rest(queue, at, reason):
+    cycle = queue["cycle"]
+    if not cycle.get("until"):
+        cycle.update(until=(at + REST).isoformat(), reason=reason)
+
+
+def cycle_info(queue):
+    cycle = queue["cycle"]
+    return {"round_approved": approvals(queue) - cycle["base"],
+            "next_run": cycle.get("until"), "wait_reason": cycle.get("reason")}
+
+
 def execute(database, home, git, now, *, manual=False):
     config = settings(database)
     directory = storage(database)
+    # The previous runner was asked to pause at a safe boundary during the upgrade.
+    # Only the successor holding runner.lock may acknowledge that handover.
+    path = directory / "control.json"
+    if path.exists():
+        command = json.loads(path.read_bytes())
+        if command.get("action") == "pause" and command.get("resume_after_checkpoint"):
+            save(path, {"action": "resume", "day": str(now.date()), "at": now.isoformat()})
+
+    def requested():
+        if not path.exists():
+            return ""
+        data = json.loads(path.read_bytes())
+        if data.get("action") == "stop" and data.get("day") != str(now.date()):
+            return ""
+        return data.get("action", "")
+
+    if config.mode == "off" or requested() in ("pause", "stop"):
+        return
+    if config.mode == "plan" and not manual and not config.hour <= now.hour < 7:
+        return
+    today = str(now.date())
+    state = home / "state.json"
+    queue = json.loads(state.read_bytes()) if state.exists() else {"seen": [], "batches": []}
+    if config.mode == "plan" and not manual and queue.get("done") == today:
+        return
+    auto = config.mode == "auto"
+    checkpoint = datetime.fromtimestamp(state.stat().st_mtime, IST) if state.exists() else now
+    migrating = "cycle" not in queue
+    if auto and not begin_cycle(queue, now, config.attempts, checkpoint):
+        if migrating:
+            latest = directory / "latest.json"
+            prior = json.loads(latest.read_bytes()) if latest.exists() else {"issues": [
+                j for b in queue["batches"] for j in b["issues"]]}
+            prior.update(cycle_info(queue), status="cooldown")
+            save(state, queue)
+            save(directory / "latest.json", prior)
+            save(home / ("report-" + today + ".json"), prior)
+        return
+    if auto and not manual and queue.get("scan_after") and now < datetime.fromisoformat(queue["scan_after"]) and not has_backlog(queue):
+        return
+    queue.pop("done", None)
+    queue.pop("scan_after", None)
+    queue.update(night=today)
+    started = datetime.now(IST)
+    def clock():
+        return now + (datetime.now(IST) - started)
+    before = now if auto or manual else now.replace(hour=0, minute=0, second=0, microsecond=0)
+    deadline = started + timedelta(hours=6) if auto or manual else started + (now.replace(hour=7, minute=0, second=0, microsecond=0) - now)
     save(directory / "worker.json", {"checked": now.isoformat(timespec="minutes")})
     models_file = directory / "models.json"
     if not models_file.exists() or now.timestamp() - models_file.stat().st_mtime > 86400:
@@ -297,36 +397,19 @@ def execute(database, home, git, now, *, manual=False):
                 save(models_file, models)
         except (OSError, subprocess.SubprocessError):
             save(directory / "worker.json", {"checked":now.isoformat(timespec="minutes"), "error":"model_list"})
-    def requested():
-        path = directory / "control.json"
-        if not path.exists():
-            return ""
-        data = json.loads(path.read_bytes())
-        if data.get("action") == "stop" and data.get("day") != str(now.date()):
-            return ""
-        return data.get("action", "")
-
-    if config.mode == "off" or (not manual and not config.hour <= now.hour < 7) or requested() in ("pause", "stop"):
-        return
-    today = str(now.date())
-    state = home / "state.json"
-    queue = json.loads(state.read_bytes()) if state.exists() else {"seen": [], "batches": []}
-    if not manual and queue.get("done") == today:
-        return
-    queue.pop("done", None)
-    queue.update(night=today, used=0)
-    started = datetime.now(IST)
-    before = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    if manual and requested() == "start":
-        before = now
-    deadline = started + timedelta(hours=6) if manual else started + (now.replace(hour=7, minute=0, second=0, microsecond=0) - now)
     active = config.model or "gemini-4-neon-medium"
     report = {"day": str((before - timedelta(microseconds=1)).date()), "manual": manual, "phase": "inventory", "model": active, "mode": config.mode,
               "status": "planning", "counts": {}, "issues": []}
 
     def publish():
         report["issues"] = [job for batch in queue["batches"] for job in batch["issues"]]
-        report["updated"] = datetime.now(IST).isoformat(timespec="seconds")
+        if auto:
+            if approvals(queue) - queue["cycle"]["base"] >= 2:
+                rest(queue, clock(), "approved")
+            if queue["cycle"].get("until") and report["status"] != "blocked":
+                report["status"] = "cooldown"
+            report.update(cycle_info(queue))
+        report["updated"] = clock().isoformat(timespec="seconds")
         report["processed"] = sum(sum("limitations" in item for item in b["items"]) +
                                   sum(part["count"] for part in b.get("partial", [])) for b in queue["batches"])
         report["total"] = sum(len(b["items"]) for b in queue["batches"])
@@ -355,8 +438,13 @@ def execute(database, home, git, now, *, manual=False):
             return invoke(active, where, message, shape, config.timeout)
 
     try:
-        capture(database)
-        incoming = [] if manual and queue.pop("existing_only", False) else inbox(database, before, set(queue["seen"]))
+        incoming = []
+        if not (auto and has_backlog(queue)) and not (manual and queue.pop("existing_only", False)):
+            capture(database)
+            incoming = inbox(database, before, set(queue["seen"]))
+            if auto and not incoming:
+                queue["scan_after"] = (clock() + REST).isoformat()
+                report["scan_after"] = queue["scan_after"]
         if incoming:
             batch = {"id": f"{today}-{len(queue['batches'])+1:04d}", "items": incoming, "issues": []}
             queue["batches"].append(batch)
@@ -423,7 +511,9 @@ def execute(database, home, git, now, *, manual=False):
                     if interrupted():
                         return
                     if config.mode == "auto":
-                        if (queue["used"] >= config.attempts or settings(database).mode != "auto"):
+                        if queue["used"] >= config.attempts or settings(database).mode != "auto":
+                            if queue["used"] >= config.attempts:
+                                rest(queue, clock(), "attempts")
                             report["status"] = "pending"
                             publish()
                             return
@@ -432,6 +522,13 @@ def execute(database, home, git, now, *, manual=False):
                     process(job, folder, root / "base", source, chief, config, publish)
                     if job["state"] == "approved":
                         queue["used"] = 0
+                        publish()
+                        if auto and queue["cycle"].get("until"):
+                            return
+                    elif auto and queue["used"] >= config.attempts:
+                        rest(queue, clock(), "attempts")
+                        publish()
+                        return
                     if config.mode == "plan":
                         break
         report["status"] = "complete" if report["issues"] else "no_incidents"
@@ -439,6 +536,8 @@ def execute(database, home, git, now, *, manual=False):
         publish()
     except Exception as exc:
         reason = str(exc) if isinstance(exc, (Unavailable, LoginRequired, InventoryError)) else ""
+        if auto:
+            rest(queue, clock(), "error")
         report.update(status="blocked", error=type(exc).__name__, reason=reason)
         publish()
         raise

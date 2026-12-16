@@ -67,10 +67,14 @@ def control(database, action):
             if running:
                 raise ValueError("Bir çalışma zaten sürüyor.")
             if settings(database).mode == "off":
-                raise ValueError("Önce gece geliştirme ayarlarından çalışma modunu açın.")
+                raise ValueError("Önce geliştirme ayarlarından çalışma modunu açın.")
+            until = read(storage(database) / "latest.json", {}).get("next_run")
+            if action == "start" and until and datetime.now(IST) < datetime.fromisoformat(until):
+                raise ValueError("Bekleme süresi henüz dolmadı.")
             if (action == "resume") != paused:
                 raise ValueError("Durum değişti. Ekranı yenileyin.")
-        elif not running and not (paused and action == "stop"):
+        elif not running and not (paused and action == "stop") and not (
+                action == "pause" and read(storage(database) / "latest.json", {}).get("next_run")):
             raise ValueError("Çalışan görev yok.")
         save(path, {"action": action, "day": today, "at": datetime.now(IST).isoformat()})
         try:
@@ -112,6 +116,8 @@ def snapshot(database, day=None):
     phase = report.get("phase") or ("inventory" if total and (scanned or 0) < total else "planning")
     return {"history": days, "day": report.get("day"), "status": report.get("status", "empty"),
             "phase": phase, "updated": report.get("updated"), "scanned": scanned, "total": total,
+            "round_approved": report.get("round_approved", min(2, sum(j["state"] == "approved" for j in issues))), "next_run": report.get("next_run"),
+            "wait_reason": report.get("wait_reason"), "scan_after": report.get("scan_after"),
             "active": active and active["id"], "running": running, "control": state.get("action"),
             "chief": report.get("fallback_used") or report.get("model") or cfg.model,
             "fallback": report.get("fallback_used"), "worker": "gemini-4-hydrogen-high",

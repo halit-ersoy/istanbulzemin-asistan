@@ -1216,24 +1216,24 @@
           <label>Beklenen sonuç<textarea id="review-expected" maxlength="4000" rows="2"></textarea></label>
           <div class="admin-feedback-actions">
             <label>Mesaj numarası (isteğe bağlı) <input type="number" min="1" id="review-message"></label>
-            <button class="button primary" type="submit">Gece sırasına ekle</button>
+            <button class="button primary" type="submit">Geliştirme sırasına ekle</button>
           </div>
         </form>
         <p id="review-status" role="status"></p>
         <details><summary>Son bildirimler</summary><ol id="review-list"></ol></details>
       </article>
       <details class="admin-card" id="nightly-panel">
-        <summary><strong>Gece geliştirme · Antigravity CLI</strong></summary>
-        <p>Şef sorunları sıralar ve her biri için plan hazırlar. Hydrogen High ayrı kopyada düzeltir. Reddedilen madde onaylanana kadar sırada kalır. Test sonuçlarını ve kodu şef inceler. Canlı yayın yapılmaz.</p>
+        <summary><strong>Otomatik geliştirme · Antigravity CLI</strong></summary>
+        <p>Şef sorunları sıralar ve her biri için plan hazırlar. Hydrogen High ayrı kopyada düzeltir. Reddedilen madde onaylanana kadar sırada kalır. Test sonuçlarını ve kodu şef inceler. Yeni kayıtlar mevcut liste bitince topluca incelenir. Deneme sınırına ulaşılırsa aynı madde 5 saat sonra tekrar denenir. Canlı yayın yapılmaz.</p>
         <form id="nightly-form">
           <fieldset id="nightly-fields" disabled>
-            <legend>Önceki günün kayıtları · İstanbul saati</legend>
+            <legend>İki şef onayından sonra 5 saat ara · İstanbul saati</legend>
             <div class="admin-feedback-actions">
               <label>Çalışma modu <select id="nightly-mode"><option value="off">Kapalı</option><option value="plan">Yalnızca plan</option><option value="auto">Tam otomatik düzelt ve test et</option></select></label>
               <label>Şef modeli <select id="nightly-model"><option value="">CLI varsayılanı</option></select></label>
               <label>Yedek şef <select id="nightly-fallback"><option value="">Kullanma</option></select></label>
               <label>Akıl yürütme <select id="nightly-effort"><option value="low">Düşük</option><option value="medium">Orta</option><option value="high">Yüksek</option></select></label>
-              <label>Başlangıç saati (0–6) <input id="nightly-hour" type="number" min="0" max="6" required></label>
+              <label>Yalnızca plan modunun başlangıç saati (0–6) <input id="nightly-hour" type="number" min="0" max="6" required></label>
               <label>Moladan önce deneme sayısı <input id="nightly-attempts" type="number" min="1" max="4" required></label>
               <label>CLI çağrısı başına süre (sn, en fazla 1 saat) <input id="nightly-timeout" type="number" min="30" max="3600" required></label>
               <button class="button primary" type="submit">Kaydet</button>

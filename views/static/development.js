@@ -3,7 +3,7 @@
  const el=id=>document.getElementById(id), get=id=>el('dc-'+id);
  const panel=el('admin-panel-development'), dialog=el('admin-dialog');
  const url='/api/admin/development';
- const labels={queued:'Sırada',approved:'Onaylandı',pending:'Tekrar denenecek',working:'Kod yazılıyor',
+ const labels={cooldown:'5 saatlik ara',queued:'Sırada',approved:'Onaylandı',pending:'Tekrar denenecek',working:'Kod yazılıyor',
   reviewing:'Şef inceliyor',diagnosing:'Teşhis',testing:'Test ediliyor',planned:'Plan hazır',planning:'İnceleniyor',
   blocked:'Engellendi',failed:'Başarısız',no_incidents:'Sorun bulunmadı',empty:'Rapor yok',complete:'Tamamlandı',
   paused:'Duraklatıldı',stopped:'Durduruldu',idle:'Bekliyor',preparing:'Kayıtlar hazırlanıyor',bulk:'Toplu analiz',inventory:'Kayıtlar inceleniyor',repairs:'Düzeltmeler sürüyor'};
@@ -141,14 +141,20 @@
   }
   get('actions').hidden=history;
   const disabled=busy||data.running===null||history;
-  get('start').disabled=disabled||running||data.mode==='off';
+  const waiting=data.next_run&&Date.parse(data.next_run)>Date.now();
+  const next=waiting?data.next_run:data.scan_after;
+  const resumeAt=next?date(next,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'';
+  const why={approved:'İki onay tamamlandı',attempts:'Deneme sınırına ulaşıldı',error:'Çalışma kesildi'};
+  get('start').disabled=!!(disabled||running||data.mode==='off'||(waiting&&!paused));
   txt('start',paused?'Devam et':'Başlat');
-  get('pause').disabled=disabled||!running||paused||stopped;
+  get('pause').disabled=disabled||(!running&&!waiting)||paused||stopped;
   get('stop').disabled=disabled||(!running&&!paused)||stopped;
   txt('control-note',history?'Çalışma gününe ait son rapor':data.running===null?'Görev denetimi kullanılamıyor.':
-   data.mode==='off'?'Otomatik geliştirme kapalı.':paused?'Devam edene kadar gece görevi de bekler.':
+   data.mode==='off'?'Otomatik geliştirme kapalı.':paused?'Devam edene kadar otomatik çalışma bekler.':
    data.running.includes('legacy')?'Gündüz görevi · Kesinti halinde son kayıtlı gruptan devam edilir.':
-   'Gece başlangıcı '+String(data.hour).padStart(2,'0')+'.00 · '+(data.updated?'Son kayıt '+date(data.updated):'İstanbul saati'));
+   data.mode==='auto'?('Bu tur '+data.round_approved+'/2 onay · '+(waiting?
+    (why[data.wait_reason]||'Bekleniyor')+' · Devam '+resumeAt:next?'Yeni kayıt taraması '+resumeAt:'İki onaydan sonra 5 saat ara')):
+   'Plan başlangıcı '+String(data.hour).padStart(2,'0')+'.00 · '+(data.updated?'Son kayıt '+date(data.updated):'İstanbul saati'));
   const warnings=data.limitations||[];
   get('limitations').hidden=!warnings.length;
   txt('limits',warnings.join('\n\n'));
@@ -174,7 +180,7 @@
  }
  async function command(action){
   if(busy||!live()||get('day').value)return;
-  if(action==='stop'&&!confirm('Bu çalışmayı durdurmak istiyor musunuz? Kayıtlı ilerleme korunur. Sonraki gece görevi kendi saatinde başlar.'))return;
+  if(action==='stop'&&!confirm('Bu çalışmayı durdurmak istiyor musunuz? Kayıtlı ilerleme korunur. Otomatik çalışma yarına kadar bekler.'))return;
   if(action==='pause'&&current.running?.includes('legacy')&&!confirm('Son kaydedilmemiş adım tekrarlanabilir. Duraklatılsın mı?'))return;
   busy=true;for(const b of get('actions').querySelectorAll('button'))b.disabled=true;
   try{await api(url,{action});await new Promise(resolve=>setTimeout(resolve,850));}

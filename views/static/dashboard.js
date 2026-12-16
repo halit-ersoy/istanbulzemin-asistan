@@ -1809,7 +1809,7 @@ async function loadNightly(){
   model.onchange();
   fields.disabled=false;
   $('nightly-result').textContent=worker?'Son görev kontrolü · '+worker.checked:'Zamanlayıcı henüz doğrulanmadı.';
-  const labels={planning:'Plan hazırlanıyor',testing:'Sınanıyor',complete:'Tamamlandı',failed:'Çalışma hatası',
+  const labels={cooldown:'5 saatlik ara',planning:'Plan hazırlanıyor',testing:'Sınanıyor',complete:'Tamamlandı',failed:'Çalışma hatası',
    no_incidents:'Kayıt yok',no_reproduction:'Hata yeniden üretilemedi',review:'Yama incelemeye hazır',
    planned:'Plan hazır',rejected:'Yama reddedildi',not_reproduced:'Hata yeniden üretilemedi'};
   Object.assign(labels,{queued:'Sırada',approved:'Şef onayladı',pending:'Tekrar denenecek',reviewing:'Şef inceliyor',working:'İşçi çalışıyor',planned:'Plan hazır',blocked:'İnceleme gerekiyor'});
