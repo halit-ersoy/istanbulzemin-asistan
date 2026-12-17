@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Optional, Sequence
 
+from services.password_vault_service import has_vault_sources
+
 STATUS_COMPLETED = "completed"
 STATUS_PARTIAL = "partial"
 STATUS_FAILED = "failed"
@@ -390,8 +392,9 @@ def build_structured_chat_sections(
 
     # §12.4 & §12.5: Başarısız/iptal durumundaki veya yapısal doğrulamadan kalmış dosyaları indirme eylemine koyma
     norm_status = normalize_status(status)
+    vault_blocked = has_vault_sources(coverage=coverage, citations=citations)
     verified_exports: list[dict[str, Any]] = []
-    if norm_status not in {STATUS_FAILED, STATUS_CANCELLED}:
+    if not vault_blocked and norm_status not in {STATUS_FAILED, STATUS_CANCELLED}:
         for f in file_exports:
             if not isinstance(f, dict) or not f.get("download_url"):
                 continue
@@ -425,7 +428,7 @@ def build_structured_chat_sections(
         },
         "actions": {
             "can_open_source": any(bool(e.get("doc_id") or e.get("url")) for e in evidence_items),
-            "can_export_report": norm_status not in {STATUS_FAILED, STATUS_CANCELLED} and bool(clean_answer),
+            "can_export_report": (not vault_blocked) and norm_status not in {STATUS_FAILED, STATUS_CANCELLED} and bool(clean_answer),
             "verified_exports": verified_exports,
         },
         "technical_details": {
@@ -464,7 +467,11 @@ def finalize_contract_fields(
     enriched_cites = enrich_citations(citations, catalog=catalog)
     clean_warnings = list(dict.fromkeys(str(w).strip() for w in (warnings or []) if str(w).strip()))
     clean_calcs = [dict(c) for c in (calculations or []) if isinstance(c, dict)]
-    clean_exports = [dict(f) for f in (file_exports or []) if isinstance(f, dict)]
+    clean_exports = (
+        []
+        if has_vault_sources(coverage=extra_coverage, citations=enriched_cites, knowledge_type=knowledge_type)
+        else [dict(f) for f in (file_exports or []) if isinstance(f, dict)]
+    )
 
     status = resolve_response_status(
         has_answer=bool((answer_text or "").strip()),

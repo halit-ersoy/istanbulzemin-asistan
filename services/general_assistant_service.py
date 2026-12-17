@@ -68,7 +68,12 @@ from services.conversation_context_service import (
     shorten_paragraph_deterministically,
 )
 from services.mail_assistant_service import MailAssistantService
-from services.password_vault_service import PasswordVaultService
+from services.password_vault_service import (
+    PasswordVaultService,
+    has_vault_sources,
+    redact_vault_obj,
+    redact_vault_secrets,
+)
 from services.official_document_service import (
     OfficialDocumentService,
     detect_tc_preference,
@@ -1003,10 +1008,23 @@ class GeneralAssistantService:
         sources: list[dict[str, Any]],
         question: str,
         remaining_wall_s: float,
+        vault_tool_called: bool = False,
     ) -> Optional[dict[str, Any]]:
         """Mevcut ayarlarda kullanılabilir ve gizlilik politikasına uygun tek bir yedek sağlayıcı seçer."""
         if remaining_wall_s < 15.0:
             return None
+
+        has_vault_evidence = bool(
+            vault_tool_called
+            or any(
+                isinstance(item, dict)
+                and (
+                    str(item.get("source_type") or "").strip().lower() == "vault"
+                    or bool(item.get("vault_entry_id"))
+                )
+                for item in [*(evidence_entries or []), *(sources or [])]
+            )
+        )
 
         doc_pairs: list[tuple[int, str]] = []
         raw_texts: list[str] = []
@@ -1039,15 +1057,18 @@ class GeneralAssistantService:
                 except Exception:
                     pass
 
-        sel_fn = getattr(provider, "_select_provider", None)
-        if callable(sel_fn):
-            try:
-                sel_p, _ = sel_fn(question, raw_texts, doc_pairs, doc_conf, prefer_cloud=True)
-                cloud_ok = (sel_p == "cloud_gemini")
-            except Exception:
-                cloud_ok = (provider_name == "cloud_gemini")
+        if has_vault_evidence:
+            cloud_ok = False
         else:
-            cloud_ok = (provider_name == "cloud_gemini")
+            sel_fn = getattr(provider, "_select_provider", None)
+            if callable(sel_fn):
+                try:
+                    sel_p, _ = sel_fn(question, raw_texts, doc_pairs, doc_conf, prefer_cloud=True)
+                    cloud_ok = (sel_p == "cloud_gemini")
+                except Exception:
+                    cloud_ok = (provider_name == "cloud_gemini")
+            else:
+                cloud_ok = (provider_name == "cloud_gemini")
 
         if cloud_ok:
             api_settings_fn = getattr(provider, "api_model_settings", None)
@@ -1962,6 +1983,7 @@ class GeneralAssistantService:
         wide_review: bool = False,
         allow_mail_search: bool = False,
         allow_vault_search: bool = False,
+        vault_cloud_blocked: bool = False,
         allow_independent_pdf: bool = False,
         current_date: str = "",
         workbook_context_info: Optional[dict[str, Any]] = None,
@@ -1969,12 +1991,13 @@ class GeneralAssistantService:
         """Seçili modele kullanıcının özgün mesajını, sohbet bağlamını ve yalnızca izin/uygunluk temelli araç sözleşmelerini iletir."""
         today_str = time.strftime("%d/%m/%Y")
         blank_date_str = f"...../...../{time.strftime('%Y')}"
+        eff_vault_prompt = bool(allow_vault_search and not vault_cloud_blocked)
 
         tools_doc: list[str] = [
             '- `get_current_time` — Güncel sistem saatini ve tarihini döndürür (Türkiye\'nin tüm şehirleri dahil varsayılan zaman dilimi `Europe/Istanbul` kullanılır). '
             'Çağrı: `{"tool": "get_current_time", "args": {"timezone": "Europe/Istanbul"}}`',
         ]
-        if allow_vault_search:
+        if eff_vault_prompt:
             tools_doc.append(
                 '- `search_password_vault` — Kullanıcının yetkili olduğu Şifre Yöneticisi (kendi şifreleri + ekip içi paylaşımlı şifreler) kayıtlarında belge, portal, sistem, e-posta veya uygulama şifrelerini arar ve doğrulanmış kimlik/parola bilgisini döndürür '
                 '(`query`: belge/sistem/başlık anahtar kelimeleri; "tüm şifrelerimi listele" için boş bırakılabilir, `category`: isteğe bağlı `document`/`web`/`email`/`server`/`software`/`other`, `target_name`: ilgili belge/sistem adı, `limit`: 1–20 arası varsayılan 8). '
@@ -2152,8 +2175,14 @@ class GeneralAssistantService:
                 '- Şifre, parola, PIN, giriş bilgisi veya bir belge/dosyanın açılış şifresi sorulduğunda mutlaka `search_password_vault` aracını çağır; '
                 'araç sonucu kayıt döndürdüğünde şifreyi (ve varsa kullanıcı adı / ilgili belge veya bağlantı bilgisini) doğrudan, eksiksiz ve birebir yaz. '
                 'Kayıt bulunamazsa durumu açıkça söyle; Şifre Kasası için asla uydurma şifre üretme veya `search_archive` ile tahminde bulunma.'
-                if allow_vault_search
-                else '- Şifre Yöneticisi (Kasa) erişimi bu oturumda kapalıdır veya kullanıcı anonimdir. Kullanıcı kayıtlı şifrelerini/belge şifrelerini sorarsa oturum açması gerektiğini açıkça söyle ve bunun yerine `search_archive` ile arama YAPMA.'
+                if eff_vault_prompt
+                else (
+                    '- Şifre Yöneticisi (Kasa) verileri güvenlik gereği hiçbir koşulda bulut modeline aktarılamaz; bu araç bulut sağlayıcı aktifken kapalıdır. '
+                    'Kullanıcı kayıtlı şifre, parola, PIN veya belge şifresi sorarsa, yerel ya da paylaşılan bir model seçmesini veya Şifre Yöneticisi sekmesini kullanmasını açıkça söyle; '
+                    'kesinlikle uydurma şifre yazma veya bunun yerine `search_archive` ile arama YAPMA.'
+                    if vault_cloud_blocked
+                    else '- Şifre Yöneticisi (Kasa) erişimi bu oturumda kapalıdır veya kullanıcı anonimdir. Kullanıcı kayıtlı şifrelerini/belge şifrelerini sorarsa oturum açması gerektiğini açıkça söyle ve bunun yerine `search_archive` ile arama YAPMA.'
+                )
             ),
             (
                 '- Posta kutusuna/e-postalara ilişkin sorularda ("Son gelen e-posta ne?", "En yeni 3 mail", "X firmasından gelen teklif maili") `list_inbox_emails` veya `search_emails` aracını kullan; '
@@ -4507,16 +4536,18 @@ class GeneralAssistantService:
                     False,
                 )
 
-            sec_policy = getattr(self.engine, "security_policy", None)
-            if not local_table_access and sec_policy is not None and not sec_policy.can_send_to_cloud(ConfidentialityLevel.INTERNAL):
+            if not local_table_access:
                 if tool_meta_out is not None:
                     tool_meta_out.setdefault("rejected_tool_calls", []).append(
-                        {"tool": tname, "args": args, "reason": "Bulut veri aktarımı güvenlik politikası gereği şifre kasası kapalı"}
+                        {
+                            "tool": tname,
+                            "args": args,
+                            "reason": "Şifre kasası verileri güvenlik gereği hiçbir koşulda bulut modeline aktarılamaz; yalnızca yerel/paylaşılan modelle işlenebilir.",
+                        }
                     )
                 return (
-                    "REDDEDİLDİ: Güvenlik politikası (`allow_cloud_for_internal=False`) gereği "
-                    "şifre kasası verileri bulut modeline aktarılamıyor. "
-                    "Lütfen yerel/paylaşılan model seçin veya Şifre Yöneticisi sekmesinden görüntüleyin.",
+                    "REDDEDİLDİ: Şifre Kasası (Yöneticisi) verileri güvenlik gereği hiçbir koşulda bulut modeline aktarılamaz. "
+                    "Lütfen yerel veya paylaşılan bir model seçin ya da Şifre Yöneticisi sekmesinden görüntüleyin.",
                     new_sources,
                     False,
                 )
@@ -4559,6 +4590,11 @@ class GeneralAssistantService:
             total_acc = int(vault_res.get("total_accessible") or 0)
             if tool_meta_out is not None:
                 tool_meta_out["vault_count"] = len(matches)
+                tool_meta_out["_vault_secrets"] = [
+                    str(it.get("password") or "")
+                    for it in matches
+                    if str(it.get("password") or "")
+                ]
             if total_acc == 0:
                 return (
                     "Şifre Yöneticisi'nde sizin adınıza veya paylaşımlı olarak kayıtlı hiçbir şifre bulunmamaktadır. "
@@ -6812,6 +6848,9 @@ class GeneralAssistantService:
         web_tool_called = False
         mail_tool_called = False
         vault_tool_called = False
+        retrieved_vault_secrets: list[str] = []
+        vault_cloud_blocked = bool(effective_allow_vault and provider_name == "cloud_gemini")
+        prompt_allow_vault = bool(effective_allow_vault and provider_name != "cloud_gemini")
         is_cancelled = False
         clarification_requested = False
         disambig_card: Optional[dict[str, Any]] = None
@@ -6833,6 +6872,16 @@ class GeneralAssistantService:
         for done_step_name in ("search", "read", "calculate"):
             step_out = resumed_completed.get(done_step_name)
             if not isinstance(step_out, dict):
+                continue
+            if provider_name == "cloud_gemini" and (
+                step_out.get("vault_tool_called")
+                or str(step_out.get("tool_name") or "").strip().lower() == "search_password_vault"
+                or has_vault_sources(citations=step_out.get("sources"))
+                or any(
+                    isinstance(ev_it, dict) and str(ev_it.get("source_type") or "").strip().lower() == "vault"
+                    for ev_it in (step_out.get("evidence_entries") or ())
+                )
+            ):
                 continue
             for src in step_out.get("sources") or []:
                 if not isinstance(src, dict):
@@ -7228,7 +7277,8 @@ class GeneralAssistantService:
                     attachments=clean_attachments,
                     allow_official_documents=allow_official_documents,
                     allow_mail_search=effective_allow_mail,
-                    allow_vault_search=effective_allow_vault,
+                    allow_vault_search=prompt_allow_vault,
+                    vault_cloud_blocked=vault_cloud_blocked,
                 )
                 last_prompt_chars = len(cont_prompt)
                 c_gkw, c_okw = _build_turn_kw(for_final_synth=True)
@@ -7518,9 +7568,14 @@ class GeneralAssistantService:
             data_absent = bool(
                 final_answer_text and not claimed_without_file and answer_indicates_missing_info(final_answer_text)
             )
+            has_vault_ctx = bool(
+                vault_tool_called
+                or any(isinstance(e, dict) and e.get("source_type") == "vault" for e in evidence_entries)
+            )
             expected_file_pending = bool(
                 (explicit_ui_file_request or (structured_expected_output is not None and not clarification_requested and not delegated_interactive_cards))
                 and not created_outputs
+                and not has_vault_ctx
             )
             nudge_now = bool(
                 (claimed_without_file or (expected_file_pending and not data_absent))
@@ -7561,7 +7616,8 @@ class GeneralAssistantService:
                     allow_official_documents=allow_official_documents,
                     wide_review=scope is not None and review_coverage is None,
                     allow_mail_search=effective_allow_mail,
-                    allow_vault_search=effective_allow_vault,
+                    allow_vault_search=prompt_allow_vault,
+                    vault_cloud_blocked=vault_cloud_blocked,
                     allow_independent_pdf=can_start_independent_pdf and not (
                         sources or delegated_results or any(
                             entry.get("source_type") != "clock" for entry in evidence_entries
@@ -7805,7 +7861,8 @@ class GeneralAssistantService:
                             attachments=clean_attachments,
                             allow_official_documents=allow_official_documents,
                             allow_mail_search=effective_allow_mail,
-                            allow_vault_search=effective_allow_vault,
+                            allow_vault_search=prompt_allow_vault,
+                            vault_cloud_blocked=vault_cloud_blocked,
                             current_date=pdf_current_date,
                             workbook_context_info=wb_state,
                         )
@@ -7868,7 +7925,8 @@ class GeneralAssistantService:
                                 allow_official_documents=allow_official_documents,
                                 wide_review=scope is not None and review_coverage is None,
                                 allow_mail_search=effective_allow_mail,
-                                allow_vault_search=effective_allow_vault,
+                                allow_vault_search=prompt_allow_vault,
+                                vault_cloud_blocked=vault_cloud_blocked,
                                 allow_independent_pdf=can_start_independent_pdf and not (
                                     sources or delegated_results or any(
                                         entry.get("source_type") != "clock" for entry in evidence_entries
@@ -8611,6 +8669,11 @@ class GeneralAssistantService:
                             independent_pdf=independent_pdf,
                         )
 
+                    _step_vault_secrets = turn_tool_meta.pop("_vault_secrets", None) or []
+                    for _vs in _step_vault_secrets:
+                        if _vs and _vs not in retrieved_vault_secrets:
+                            retrieved_vault_secrets.append(_vs)
+
                     for _ddid in (turn_tool_meta.get("discovered_doc_ids") or []):
                         try:
                             discovered_doc_ids.add(int(_ddid))
@@ -8892,10 +8955,14 @@ class GeneralAssistantService:
                             else:
                                 notes.append(f"YZ internet araması yaptı: {_w_lbl}")
                         elif norm_tool == "search_password_vault":
-                            vault_tool_called = True
                             if was_rejected:
-                                notes.append("YZ Şifre Yöneticisi erişim denemesi reddedildi (oturum gerekli).")
+                                notes.append(
+                                    "YZ Şifre Yöneticisi erişim denemesi reddedildi (bulut modelinde kasa erişimi kapalı)."
+                                    if provider_name == "cloud_gemini"
+                                    else "YZ Şifre Yöneticisi erişim denemesi reddedildi (oturum gerekli)."
+                                )
                             else:
+                                vault_tool_called = True
                                 notes.append(f"YZ Şifre Yöneticisi araması yaptı: {args.get('query') or args.get('target_name') or 'tümü'}")
                         elif norm_tool in {"list_inbox_emails", "search_emails", "manage_mail_style"}:
                             mail_tool_called = True
@@ -9188,9 +9255,14 @@ class GeneralAssistantService:
                 and not self._claims_file_created(final_answer_text)
                 and answer_indicates_missing_info(final_answer_text)
             )
+            has_vault_ctx_end = bool(
+                vault_tool_called
+                or any(isinstance(e, dict) and e.get("source_type") == "vault" for e in evidence_entries)
+            )
             final_expected_pending = bool(
                 (explicit_ui_file_request or (structured_expected_output is not None and not clarification_requested and not delegated_interactive_cards))
                 and not created_outputs
+                and not has_vault_ctx_end
             )
             word_needs_nudge = bool(
                 word_edit_turn
@@ -9209,6 +9281,7 @@ class GeneralAssistantService:
                     and not nudged_for_file
                     and not workbook_edit_failed
                     and not clarification_requested
+                    and not has_vault_ctx_end
                     and step < max_steps
                 )
             )
@@ -9254,7 +9327,8 @@ class GeneralAssistantService:
                 attachments=clean_attachments,
                 allow_official_documents=allow_official_documents,
                 allow_mail_search=effective_allow_mail,
-                allow_vault_search=effective_allow_vault,
+                allow_vault_search=prompt_allow_vault,
+                vault_cloud_blocked=vault_cloud_blocked,
             )
             last_prompt_chars = len(synth_prompt)
             yield {
@@ -9502,6 +9576,7 @@ class GeneralAssistantService:
                 sources=sources,
                 question=question,
                 remaining_wall_s=recovery_budget_s,
+                vault_tool_called=vault_tool_called,
             )
             if fb_cand is not None:
                 fallback_attempted_info = {
@@ -9535,6 +9610,7 @@ class GeneralAssistantService:
                         "role": "ARAÇ SONUCU (curated_evidence)",
                         "content": "\n\n".join(fb_ev_lines),
                     })
+                fb_cloud = (fb_cand.get("kind") == "cloud_gemini")
                 fb_prompt = self._build_agent_prompt(
                     question=question,
                     history=fb_history,
@@ -9547,7 +9623,8 @@ class GeneralAssistantService:
                     attachments=clean_attachments,
                     allow_official_documents=allow_official_documents,
                     allow_mail_search=effective_allow_mail,
-                    allow_vault_search=effective_allow_vault,
+                    allow_vault_search=effective_allow_vault and not fb_cloud,
+                    vault_cloud_blocked=effective_allow_vault and fb_cloud,
                 )
                 last_prompt_chars = len(fb_prompt)
                 yield {
@@ -9818,6 +9895,12 @@ class GeneralAssistantService:
             verified = False
             missing_evidence = True
 
+        is_vault_response = bool(
+            knowledge_type == "vault"
+            or has_vault_ev
+            or vault_tool_called
+            or has_vault_sources(citations=sources)
+        )
         pdf_expected = bool(
             (
                 export_pdf
@@ -9827,6 +9910,7 @@ class GeneralAssistantService:
             )
             and not needs_clarification
             and not interactive_cards
+            and not is_vault_response
         )
         is_hybrid_doc_request = bool(
             created_outputs
@@ -10834,32 +10918,51 @@ class GeneralAssistantService:
                     rejected_namesakes=tool_meta_acc.get("archive_namesake_files") or (),
                     prepared_context=prepared_context,
                 )
-                if delegated_citation_keys:
+                if delegated_citation_keys or (has_vault_ev and not abstained):
                     kept_keys = {_source_dedup_key(c) for c in pruned_sources if isinstance(c, dict)}
                     for orig_s in sources:
-                        if isinstance(orig_s, dict) and _source_dedup_key(orig_s) in delegated_citation_keys:
-                            if _source_dedup_key(orig_s) not in kept_keys:
-                                pruned_sources.append(orig_s)
-                                kept_keys.add(_source_dedup_key(orig_s))
+                        if not isinstance(orig_s, dict):
+                            continue
+                        s_key = _source_dedup_key(orig_s)
+                        is_vault_cit = (
+                            str(orig_s.get("source_type") or "").strip().lower() == "vault"
+                            or bool(orig_s.get("vault_entry_id"))
+                        )
+                        if (s_key in delegated_citation_keys or (has_vault_ev and not abstained and is_vault_cit)) and s_key not in kept_keys:
+                            pruned_sources.append(orig_s)
+                            kept_keys.add(s_key)
                 enriched_pruned = enrich_citations(pruned_sources, self.engine.catalog)
                 if enriched_pruned != sources:
                     sources = enriched_pruned
                     yield {"type": "sources", "sources": list(sources)}
 
         # Eğer PDF istendiyse (veya export_pdf/save_to_desktop açıksa) ve başarısız/reddedilen Python üretimi yoksa yedek oluştur
-        pdf_info: Optional[dict[str, Any]] = (
-            next((p for p in reversed(created_pdfs) if p.get("desktop_path")), created_pdfs[-1])
-            if created_pdfs
-            else None
+        is_vault_response = bool(
+            is_vault_response
+            or has_vault_sources(citations=sources, knowledge_type=knowledge_type)
         )
+        if is_vault_response:
+            created_outputs.clear()
+            created_pdfs.clear()
+            pdf_info = None
+            if export_pdf or save_to_desktop:
+                notes.append("Şifre Kasası kaynaklı yanıtlar güvenlik gereği PDF veya dosya olarak dışa aktarılamaz.")
+        else:
+            pdf_info = (
+                next((p for p in reversed(created_pdfs) if p.get("desktop_path")), created_pdfs[-1])
+                if created_pdfs
+                else None
+            )
         inferred_pdf_wanted = bool(
             structured_expected_output == "pdf"
             and not answer_indicates_missing_info(final_answer_text)
             and not needs_clarification
             and not interactive_cards
+            and not is_vault_response
         )
         if (
             pdf_info is None
+            and not is_vault_response
             and not (independent_pdf or explicit_example_pdf)
             and not is_cancelled
             and not had_failed_python
@@ -10919,7 +11022,7 @@ class GeneralAssistantService:
                 notes.append(f"PDF oluşturulamadı: {exc}")
                 self.task_registry.fail_step(active_task_id, "produce", f"PDF oluşturulamadı: {exc}")
 
-        if pdf_expected and not abstained and not model_failed:
+        if pdf_expected and not abstained and not model_failed and not is_vault_response:
             pdf_valid_on_disk = False
             if isinstance(pdf_info, dict) and pdf_info.get("file_path"):
                 pdf_path_obj = Path(str(pdf_info["file_path"]))
@@ -11232,6 +11335,16 @@ class GeneralAssistantService:
             if contract["status"] == "needs_clarification"
             else contract["status"]
         )
+        safe_answer_preview = (
+            redact_vault_secrets(final_answer_text or "", secrets=retrieved_vault_secrets)
+            if (is_vault_response or retrieved_vault_secrets)
+            else (final_answer_text or "")
+        )[:500]
+        safe_source_versions = (
+            redact_vault_obj(contract["citations"], secrets=retrieved_vault_secrets)
+            if (is_vault_response or retrieved_vault_secrets)
+            else contract["citations"]
+        )
         self.task_registry.finish_task(
             active_task_id,
             status=reg_finish_status,
@@ -11240,9 +11353,9 @@ class GeneralAssistantService:
                 "status": contract["status"],
                 "provider_used": effective_provider_used,
                 "file_exports": contract["file_exports"],
-                "answer_preview": (final_answer_text or "")[:500],
+                "answer_preview": safe_answer_preview,
             },
-            source_versions=contract["citations"],
+            source_versions=safe_source_versions,
             metrics={
                 "elapsed_ms": elapsed_ms,
                 "steps_executed": step,

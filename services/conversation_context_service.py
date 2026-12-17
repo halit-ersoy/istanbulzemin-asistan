@@ -47,6 +47,12 @@ from services.official_document_service import (
     is_forbidden_issuing_company,
     redact_tc_numbers_in_text,
 )
+from services.password_vault_service import (
+    PasswordVaultService,
+    extract_vault_entry_ids,
+    has_vault_sources,
+    redact_vault_secrets,
+)
 from services.person_field_table_service import (
     _format_display_person_name,
     _looks_like_explicit_person_entry,
@@ -1163,6 +1169,16 @@ class ConversationContextService:
             role = str(msg.get("role") or "user").lower()
             raw_content = str(msg.get("content") or "").strip()
             safe_content = redact_tc_numbers_in_text(raw_content)
+            if has_vault_sources(coverage=msg.get("coverage"), citations=msg.get("citations")):
+                v_secrets: list[str] = []
+                if self.catalog is not None:
+                    try:
+                        v_ids = extract_vault_entry_ids(coverage=msg.get("coverage"), citations=msg.get("citations"))
+                        if v_ids:
+                            v_secrets = PasswordVaultService(self.catalog).resolve_entry_secrets(v_ids)
+                    except Exception:
+                        v_secrets = []
+                safe_content = redact_vault_secrets(safe_content, secrets=v_secrets)
 
             if role == "user":
                 user_entry = {

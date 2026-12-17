@@ -90,6 +90,10 @@ class SecurityPolicy:
             return self.allow_cloud_for_internal
         return True
 
+    def can_send_vault_to_cloud(self) -> bool:
+        """Şifre Kasası verileri için aşılamaz yerel-zorunlu kural: hiçbir koşulda buluta gönderilemez."""
+        return False
+
     @staticmethod
     def wrap_untrusted_document(doc_id: str, source_path: str, content: str) -> str:
         """OWASP RAG Prompt Injection koruması: Belge metnini güvenilmeyen veri olarak sarmalar."""

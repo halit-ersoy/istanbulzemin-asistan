@@ -4717,7 +4717,13 @@ function startNewChat({focus=true}={}){
   if(providerUsed&&!effCoverage.provider_used)effCoverage.provider_used=providerUsed;
   const rawCards=Array.isArray(interactiveCards)?interactiveCards:[];
   const hasPendingCard=normStatus==='needs_clarification'||rawCards.some(c=>c&&String(c.status||'pending').toLowerCase()!=='answered');
-  const canExport=normStatus!=='failed'&&normStatus!=='cancelled'&&!hasPendingCard;
+  const hasVaultSource=Boolean(
+   effCoverage.knowledge_type==='vault'
+   ||Number(effCoverage.vault_sources_count||0)>0
+   ||(Array.isArray(sources)&&sources.some(s=>s&&(s.source_type==='vault'||s.vault_entry_id)))
+  );
+  const contractCanExport=effCoverage.response_sections?.actions?.can_export_report;
+  const canExport=normStatus!=='failed'&&normStatus!=='cancelled'&&!hasPendingCard&&contractCanExport!==false&&!hasVaultSource;
   const taskId=effCoverage.task_id||null;
   const head=document.createElement('div');head.className='chat-turn-head';
   const who=document.createElement('span');who.textContent=createdAt?`Asistan · ${formatShortTime(createdAt)}`:'Asistan';

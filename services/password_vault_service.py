@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 import uuid
 from datetime import datetime, timezone
@@ -16,6 +17,161 @@ from typing import Any, Optional, Sequence
 from models.catalog_model import CatalogModel, normalize_turkish
 
 logger = logging.getLogger("istanbulzemin.vault")
+
+VAULT_MASK = "••••••••"
+
+_VAULT_WRAPPED_SECRET_RE = re.compile(
+    r"(?i)(\b(?:şifre(?:si|niz|m)?|parola(?:sı|nız|m)?|password|passcode|pin(?:\s+kodu)?)\b(?:\s*\*\*)?\s*:\s*(?:\*\*)?\s*)"
+    r"(?:`([^`\n]+)`|\"([^\"\n]+)\"|'([^'\n]+)'|\*\*([^*\n]+)\*\*)"
+)
+_VAULT_PLAIN_SECRET_RE = re.compile(
+    r"(?i)(\b(?:şifre(?:si|niz|m)?|parola(?:sı|nız|m)?|password|passcode|pin(?:\s+kodu)?)\b(?:\s*\*\*)?\s*:\s*(?:\*\*)?\s*)"
+    r"([^\s`*\"'•\n][^\s\n]*)"
+)
+_VAULT_NON_SECRET_WORDS = frozenset(
+    {
+        "bulunamadı",
+        "bulunamadi",
+        "yok",
+        "yoktur",
+        "mevcut",
+        "kapalı",
+        "kapali",
+        "reddedildi",
+        "bilinmiyor",
+        "gizli",
+        "maskelendi",
+    }
+)
+
+
+def has_vault_sources(
+    coverage: Optional[dict[str, Any]] = None,
+    citations: Optional[Sequence[Any]] = None,
+    knowledge_type: Optional[str] = None,
+) -> bool:
+    """Kasa kaynağı (knowledge_type=='vault', vault_sources_count>0 veya source_type=='vault') olup olmadığını döner."""
+    if str(knowledge_type or "").strip().lower() == "vault":
+        return True
+    if isinstance(coverage, dict):
+        if str(coverage.get("knowledge_type") or "").strip().lower() == "vault":
+            return True
+        try:
+            if int(coverage.get("vault_sources_count") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+        resp_secs = coverage.get("response_sections")
+        if isinstance(resp_secs, dict):
+            scope_gaps = resp_secs.get("scope_and_gaps")
+            if isinstance(scope_gaps, dict) and str(scope_gaps.get("knowledge_type") or "").strip().lower() == "vault":
+                return True
+            for ev in resp_secs.get("evidence") or ():
+                if isinstance(ev, dict) and (
+                    str(ev.get("source_type") or "").strip().lower() == "vault"
+                    or bool(ev.get("vault_entry_id"))
+                ):
+                    return True
+    for cit in citations or ():
+        if isinstance(cit, dict) and (
+            str(cit.get("source_type") or "").strip().lower() == "vault"
+            or bool(cit.get("vault_entry_id"))
+        ):
+            return True
+    return False
+
+
+def extract_vault_entry_ids(
+    coverage: Optional[dict[str, Any]] = None,
+    citations: Optional[Sequence[Any]] = None,
+) -> list[str]:
+    """Atıflar ve kapsama yapısındaki benzersiz vault_entry_id değerlerini çıkarır."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    candidates: list[Any] = list(citations or ())
+    if isinstance(coverage, dict):
+        resp_secs = coverage.get("response_sections")
+        if isinstance(resp_secs, dict):
+            candidates.extend(resp_secs.get("evidence") or ())
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        vid = str(item.get("vault_entry_id") or "").strip()
+        if vid and vid not in seen:
+            seen.add(vid)
+            ids.append(vid)
+    return ids
+
+
+def redact_vault_secrets(
+    text: str,
+    secrets: Optional[Sequence[str]] = None,
+    *,
+    mask: str = VAULT_MASK,
+) -> str:
+    """Kasa parolalarını ve 'Şifre:' / 'Parola:' kalıplarını kalıcı kayıtlarda maskeler."""
+    if not text:
+        return text
+    out = str(text)
+    exact_tokens: set[str] = set()
+    for raw_s in secrets or ():
+        s_val = str(raw_s or "")
+        if len(s_val) >= 2:
+            exact_tokens.add(s_val)
+        s_trim = s_val.strip()
+        if len(s_trim) >= 2:
+            exact_tokens.add(s_trim)
+    for tok in sorted(exact_tokens, key=len, reverse=True):
+        if tok in out:
+            out = out.replace(tok, mask)
+
+    def _replace_wrapped(m: re.Match[str]) -> str:
+        prefix = m.group(1)
+        inner = m.group(2) or m.group(3) or m.group(4) or m.group(5) or ""
+        if not inner or inner.strip() == mask:
+            return m.group(0)
+        full_val = m.group(0)[len(prefix):]
+        if full_val.startswith("`"):
+            return f"{prefix}`{mask}`"
+        if full_val.startswith("**"):
+            return f"{prefix}**{mask}**"
+        if full_val.startswith('"'):
+            return f'{prefix}"{mask}"'
+        if full_val.startswith("'"):
+            return f"{prefix}'{mask}'"
+        return f"{prefix}{mask}"
+
+    def _replace_plain(m: re.Match[str]) -> str:
+        prefix = m.group(1)
+        val = m.group(2)
+        if not val or val == mask or mask in val:
+            return m.group(0)
+        if val.lower().rstrip(".,;:!?)") in _VAULT_NON_SECRET_WORDS:
+            return m.group(0)
+        return f"{prefix}{mask}"
+
+    out = _VAULT_WRAPPED_SECRET_RE.sub(_replace_wrapped, out)
+    out = _VAULT_PLAIN_SECRET_RE.sub(_replace_plain, out)
+    return out
+
+
+def redact_vault_obj(
+    obj: Any,
+    secrets: Optional[Sequence[str]] = None,
+    *,
+    mask: str = VAULT_MASK,
+) -> Any:
+    """Sözlük/liste yapılarındaki tüm metin alanlarını kopya üzerinde maskeler."""
+    if isinstance(obj, str):
+        return redact_vault_secrets(obj, secrets=secrets, mask=mask)
+    if isinstance(obj, list):
+        return [redact_vault_obj(item, secrets=secrets, mask=mask) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(redact_vault_obj(item, secrets=secrets, mask=mask) for item in obj)
+    if isinstance(obj, dict):
+        return {k: redact_vault_obj(v, secrets=secrets, mask=mask) for k, v in obj.items()}
+    return obj
+
 
 VAULT_CATEGORIES: dict[str, str] = {
     "document": "Belge Şifresi",
@@ -731,3 +887,26 @@ class PasswordVaultService:
             "matches": matches,
             "total_accessible": len(rows),
         }
+
+    def resolve_entry_secrets(self, entry_ids: Sequence[str]) -> list[str]:
+        """Verilen kasa kayıt ID'lerinin çözülmüş parolalarını yalnız maskeleme amacıyla döndürür."""
+        clean_ids = [str(eid or "").strip() for eid in (entry_ids or ()) if str(eid or "").strip()]
+        if not clean_ids:
+            return []
+        placeholders = ",".join("?" for _ in clean_ids)
+        try:
+            rows = self.catalog._conn.execute(
+                f"SELECT encrypted_secret FROM password_vault_entries WHERE id IN ({placeholders})",
+                tuple(clean_ids),
+            ).fetchall()
+        except Exception:
+            return []
+        resolved: list[str] = []
+        for r in rows:
+            try:
+                plain = self.cipher.decrypt(str(r["encrypted_secret"] or ""))
+            except Exception:
+                continue
+            if plain and plain not in resolved:
+                resolved.append(plain)
+        return resolved

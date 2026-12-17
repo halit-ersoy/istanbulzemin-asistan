@@ -17,6 +17,7 @@ import time
 from typing import Any, Optional
 
 from models.catalog_model import normalize_turkish
+from services.password_vault_service import redact_vault_secrets
 
 
 _TC_DIGITS_RE = re.compile(r"(?<!\d)\d{11}(?!\d)")
@@ -396,11 +397,12 @@ class ChatTitleService:
 
         def _bg_worker() -> None:
             try:
+                safe_summary = redact_vault_secrets(output_summary or output_title) if shared_model else ""
                 # Bulut başlığı için yalnızca kullanıcı isteğini kullan.
                 llm_title = self.generate_title_with_model(
                     initial_request=eff_initial,
                     latest_edits=eff_edits,
-                    output_summary=(output_summary or output_title) if shared_model else "",
+                    output_summary=safe_summary,
                     document_fields=document_fields if shared_model else None,
                     model=shared_model,
                     cloud_model=None if shared_model else cloud_model,

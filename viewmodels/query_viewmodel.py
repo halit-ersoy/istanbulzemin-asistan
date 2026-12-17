@@ -20,6 +20,13 @@ from services.conversation_context_service import (
     PreparedConversationContext,
 )
 from services.general_assistant_service import GeneralAssistantService
+from services.password_vault_service import (
+    PasswordVaultService,
+    extract_vault_entry_ids,
+    has_vault_sources,
+    redact_vault_obj,
+    redact_vault_secrets,
+)
 
 SESSION_LOCK_WAIT_TIMEOUT_SEC = 20.0
 
@@ -532,23 +539,54 @@ class QueryViewModel:
         warnings = payload.get("warnings") if isinstance(payload.get("warnings"), list) else []
         raw_cards = payload.get("interactive_cards")
         interactive_cards: list[Any] = list(raw_cards) if isinstance(raw_cards, list) else []
+
+        vault_used = has_vault_sources(coverage=coverage, citations=citations)
+        persisted_content = content
+        persisted_thinking = thinking
+        persisted_citations = citations
+        persisted_notes = notes
+        persisted_scripts = executed_scripts
+        persisted_exports = file_exports
+        persisted_coverage = coverage
+        persisted_calculations = calculations
+        persisted_warnings = warnings
+        if vault_used:
+            vault_secrets: list[str] = []
+            try:
+                vault_svc = getattr(getattr(self, "assistant_service", None), "vault_service", None)
+                if vault_svc is None:
+                    vault_svc = PasswordVaultService(self.engine.catalog)
+                entry_ids = extract_vault_entry_ids(coverage=coverage, citations=citations)
+                vault_secrets = vault_svc.resolve_entry_secrets(entry_ids)
+            except Exception:
+                vault_secrets = []
+            persisted_content = redact_vault_secrets(content, secrets=vault_secrets)
+            persisted_thinking = redact_vault_secrets(thinking, secrets=vault_secrets)
+            persisted_citations = redact_vault_obj(citations, secrets=vault_secrets)
+            persisted_notes = redact_vault_obj(notes, secrets=vault_secrets)
+            persisted_scripts = redact_vault_obj(executed_scripts, secrets=vault_secrets)
+            persisted_exports = []
+            persisted_coverage = redact_vault_obj(coverage, secrets=vault_secrets)
+            persisted_calculations = redact_vault_obj(calculations, secrets=vault_secrets)
+            persisted_warnings = redact_vault_obj(warnings, secrets=vault_secrets)
+
         saved_msg = self.engine.catalog.append_chat_message(
             session_id=session_id,
             role="assistant",
-            content=content,
+            content=persisted_content,
             mode=mode,
             meta=meta_label,
             provider_used=provider_used,
-            thinking=thinking,
-            citations=citations,
-            notes=notes,
-            executed_scripts=executed_scripts,
-            file_exports=file_exports,
+            thinking=persisted_thinking,
+            citations=persisted_citations,
+            notes=persisted_notes,
+            executed_scripts=persisted_scripts,
+            file_exports=persisted_exports,
             model_name=model_name,
             status=status,
-            coverage=coverage,
-            calculations=calculations,
-            warnings=warnings,
+            coverage=persisted_coverage,
+            calculations=persisted_calculations,
+            warnings=persisted_warnings,
             interactive_cards=interactive_cards,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
@@ -583,7 +621,11 @@ class QueryViewModel:
                     except Exception:
                         pass
         shared_title_model = title_model or model_name
-        cloud_title_model = title_cloud_model if provider_used in {"cloud_gemini", "cloud_api"} else None
+        cloud_title_model = (
+            None
+            if vault_used
+            else (title_cloud_model if provider_used in {"cloud_gemini", "cloud_api"} else None)
+        )
         has_title_model = bool(shared_title_model and shared_title_model.startswith("shared:")) or cloud_title_model is not None
         if (
             (status == "completed" and not interactive_cards and not payload.get("session_title"))
@@ -595,8 +637,8 @@ class QueryViewModel:
                     sess_msgs = self.engine.catalog.get_session_context_messages(session_id, limit_messages=None)
                     user_msgs = [str(m.get("content") or "") for m in sess_msgs if m.get("role") == "user"]
                     doc_title_hint = ""
-                    if file_exports and isinstance(file_exports[0], dict):
-                        doc_title_hint = str(file_exports[0].get("title") or file_exports[0].get("file_name") or "")
+                    if persisted_exports and isinstance(persisted_exports[0], dict):
+                        doc_title_hint = str(persisted_exports[0].get("title") or persisted_exports[0].get("file_name") or "")
                     new_title = self.assistant_service.chat_title_service.schedule_session_title_refresh(
                         session_id,
                         initial_request=(
@@ -605,8 +647,8 @@ class QueryViewModel:
                         ),
                         latest_edits=[] if cloud_title_model is not None else user_msgs[1:][-3:],
                         output_title=doc_title_hint,
-                        output_summary=content[:500],
-                        document_type=str(payload.get("document_type") or ("pdf" if file_exports else "")),
+                        output_summary=persisted_content[:500],
+                        document_type=str(payload.get("document_type") or ("pdf" if persisted_exports else "")),
                         model=shared_title_model,
                         cloud_model=cloud_title_model,
                     )
@@ -2101,6 +2143,27 @@ class QueryViewModel:
             enforce_scope=enforce_scope,
         )
 
+    def _task_has_vault_sources(self, task_id: Optional[str]) -> bool:
+        tid = str(task_id or "").strip()
+        if not tid:
+            return False
+        try:
+            task_rec = self._get_task_registry().get_task(tid)
+        except Exception:
+            task_rec = None
+        if not isinstance(task_rec, dict):
+            return False
+        if has_vault_sources(citations=task_rec.get("source_versions")):
+            return True
+        t_payload = task_rec.get("payload")
+        if isinstance(t_payload, dict) and has_vault_sources(
+            coverage=t_payload.get("coverage"),
+            citations=t_payload.get("citations"),
+            knowledge_type=t_payload.get("knowledge_type"),
+        ):
+            return True
+        return False
+
     def export_pdf(
         self,
         title: str,
@@ -2134,6 +2197,9 @@ class QueryViewModel:
         form_template_requires_date: Optional[bool] = None,
         document_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        eff_cov_task_id = task_id or (str(coverage.get("task_id") or "").strip() if isinstance(coverage, dict) else "")
+        if has_vault_sources(coverage=coverage, citations=citations) or self._task_has_vault_sources(eff_cov_task_id):
+            raise PermissionError("Şifre Kasası kaynaklı yanıtlar güvenlik gereği PDF olarak dışa aktarılamaz.")
         norm_st = str(status or "completed").strip().lower()
         if enforce_verified and norm_st != "completed":
             raise ValueError("Doğrulanmamış veya kısmi sonuç nihai kurumsal rapor olarak yayımlanamaz.")
@@ -2250,6 +2316,13 @@ class QueryViewModel:
         import uuid
         from services.excel_formatter import build_corporate_excel_report
         from services.pdf_export_service import sanitize_pdf_filename
+
+        eff_cov_task_id = (
+            (task_id or "").strip()
+            or (str(coverage.get("task_id") or "").strip() if isinstance(coverage, dict) else "")
+        )
+        if has_vault_sources(coverage=coverage, citations=citations) or self._task_has_vault_sources(eff_cov_task_id):
+            raise PermissionError("Şifre Kasası kaynaklı yanıtlar güvenlik gereği Excel olarak dışa aktarılamaz.")
 
         norm_st = str(status or "completed").strip().lower()
         if enforce_verified and norm_st != "completed":

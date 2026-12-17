@@ -38,6 +38,7 @@ from services.chat_incident_service import ChatIncidentService
 from services.review_archive import ManualIssue, manual
 from services import development_center as center
 from services.partial_followup import continuation_question, find_partial_turn, partial_actions
+from services.password_vault_service import has_vault_sources
 from viewmodels.main_viewmodel import MainViewModel
 
 
@@ -2850,6 +2851,9 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.post("/api/export/pdf")
     def export_answer_pdf(req: PdfExportRequest, request: Request) -> dict[str, Any]:
         _require_user(request)
+        eff_tid = req.task_id or (req.coverage.get("task_id") if isinstance(req.coverage, dict) else None)
+        if has_vault_sources(coverage=req.coverage, citations=req.citations) or main_vm.query_vm._task_has_vault_sources(eff_tid):
+            raise HTTPException(status_code=403, detail="Şifre Kasası kaynaklı yanıtlar güvenlik gereği PDF olarak dışa aktarılamaz.")
         return main_vm.query_vm.export_pdf(
             title=req.title,
             markdown_text=req.markdown_text,
@@ -2885,6 +2889,9 @@ def create_app(main_vm: MainViewModel, *, enforce_auth: Optional[bool] = None) -
     @app.post("/api/export/excel")
     def export_answer_excel(req: ExcelExportRequest, request: Request) -> dict[str, Any]:
         _require_user(request)
+        eff_tid = req.task_id or (req.coverage.get("task_id") if isinstance(req.coverage, dict) else None)
+        if has_vault_sources(coverage=req.coverage, citations=req.citations) or main_vm.query_vm._task_has_vault_sources(eff_tid):
+            raise HTTPException(status_code=403, detail="Şifre Kasası kaynaklı yanıtlar güvenlik gereği Excel olarak dışa aktarılamaz.")
         return main_vm.query_vm.export_excel(
             title=req.title,
             project_name=req.project_name,
