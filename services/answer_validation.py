@@ -6776,12 +6776,48 @@ def prune_supporting_citations(
         if isinstance(ev, dict) and ev.get("doc_id") is not None:
             ev_by_doc.setdefault(int(ev["doc_id"]), []).append(ev)
 
+    active_att_ids: set[str] = set()
+    if prepared_context is not None:
+        for att_item in getattr(prepared_context, "_current_attachments", None) or ():
+            if isinstance(att_item, dict):
+                aid_val = str(att_item.get("attachment_id") or att_item.get("id") or "").strip()
+                if aid_val:
+                    active_att_ids.add(aid_val)
+        wb_st_ctx = getattr(prepared_context, "_workbook_state", None)
+        if isinstance(wb_st_ctx, dict):
+            act_wb = wb_st_ctx.get("active_attachment")
+            if isinstance(act_wb, dict):
+                aid_val = str(act_wb.get("attachment_id") or act_wb.get("id") or "").strip()
+                if aid_val:
+                    active_att_ids.add(aid_val)
+        word_st_ctx = getattr(prepared_context, "_word_state", None)
+        if isinstance(word_st_ctx, dict) and word_st_ctx.get("active_id"):
+            active_att_ids.add(str(word_st_ctx["active_id"]).strip())
+        _cu_ctx = getattr(prepared_context, "context_used", None) or {}
+        for tid in _cu_ctx.get("target_attachment_ids") or ():
+            if str(tid or "").strip():
+                active_att_ids.add(str(tid).strip())
+        if not _cu_ctx.get("topic_shifted"):
+            for s_att in getattr(prepared_context, "session_attachments", None) or ():
+                if isinstance(s_att, dict):
+                    aid_val = str(s_att.get("attachment_id") or s_att.get("id") or "").strip()
+                    if aid_val:
+                        active_att_ids.add(aid_val)
+
+    def _is_active_attached(c: dict[str, Any]) -> bool:
+        if c.get("source_type") != "attached":
+            return False
+        aid = str(c.get("attachment_id") or c.get("id") or "").strip()
+        if not active_att_ids:
+            return True
+        return (aid in active_att_ids) if aid else True
+
     def _is_mismatched_citation(c: dict[str, Any]) -> bool:
         fn_s = str(c.get("file_name") or "")
         fp_s = str(c.get("file_path") or "")
         if _normalize_for_match(fn_s) in rej_names:
             return True
-        if c.get("source_type") in {"web", "email", "vault"}:
+        if c.get("source_type") in {"web", "email", "vault", "attached"}:
             return False
         doc_evs = ev_by_doc.get(int(c["doc_id"]), []) if c.get("doc_id") is not None else []
         if not fp_s and doc_evs:
@@ -6825,6 +6861,9 @@ def prune_supporting_citations(
         kept_abs: list[dict[str, Any]] = []
         ans_sents_abs = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+|\n+", ans_clean) if s.strip()]
         for c in base_cits:
+            if _is_active_attached(c):
+                kept_abs.append(c)
+                continue
             fn_norm = _normalize_for_match(str(c.get("file_name") or ""))
             url_low = str(c.get("url") or "").lower()
             if c.get("source_type") == "web":
@@ -6909,9 +6948,9 @@ def prune_supporting_citations(
 
     max_score = max((sc for sc, _ in scored), default=0)
     if max_score >= 2:
-        # En az 2 ortak içerik tokeni (veya açık dosya/URL/sayı eşleşmesi) olanları koru
+        # En az 2 ortak içerik tokeni (veya açık dosya/URL/sayı eşleşmesi) olanları koru; aktif ekli kaynakları silme
         threshold = 2 if max_score < 6 else max(2, max_score // 3)
-        filtered = [c for sc, c in scored if sc >= threshold]
+        filtered = [c for sc, c in scored if sc >= threshold or _is_active_attached(c)]
         if filtered:
             return filtered
 

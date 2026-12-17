@@ -2091,6 +2091,14 @@ class GeneralAssistantService:
                 for a in (attachments or [])
                 if isinstance(a, dict)
             )
+            or (
+                not bool((getattr(prepared_context, "context_used", None) or {}).get("topic_shifted"))
+                and any(
+                    str(a.get("extension") or Path(str(a.get("file_name") or "")).suffix).lower() in SUPPORTED_WORKBOOK_EXTENSIONS
+                    for a in (getattr(prepared_context, "session_attachments", None) or [])
+                    if isinstance(a, dict)
+                )
+            )
         )
         previous_outputs = getattr(prepared_context, "_previous_outputs", []) or []
         if previous_outputs:
@@ -2191,6 +2199,10 @@ class GeneralAssistantService:
                 '- Kullanıcı sohbete yüklenen `.xls`/`.xlsx`/`.xlsm` çalışma kitabını düzeltmek, formüllerini uzatmak, biçimini korumak veya dışarı aktarmak istediğinde SADECE `edit_uploaded_workbook` aracını yapılandırılmış değişiklik planıyla çağır (`run_python` ile yeni dosya veya `.xlsx` dönüşümü YAPMA). '
                 'Diğer ekli dosyalarda analiz gerekirse önce "EKLİ KULLANICI DOSYALARI" bölümünü incele.'
             )
+        if has_wb_ctx:
+            rules_lines.append(
+                '- Mevcut turda veya aktif oturumda ekli bir Excel çalışma kitabı (`.xls`/`.xlsx`/`.xlsm`) varken kullanıcı hesaplama, formül veya içerik sorusu sorduğunda, `search_archive` veya diğer arşiv araçlarını çağırmadan ÖNCE ekli çalışma kitabını incele (`edit_uploaded_workbook` ile `operation="inspect"` veya salt okunur inceleme yap; "EKLİ KULLANICI DOSYALARI" önizlemesiyle yetinmeyip hücre ve formülleri doğrula). Ekli dosyayı incelemeden ilgisiz arşiv belgelerinden tahmini yanıt üretme.'
+            )
 
         tools_section = (
             "ARAÇLAR: Bu son sentez adımında yeni araç çağrısı devre dışıdır; yalnızca toplanan araç sonuçlarına dayanarak nihai Türkçe Markdown yanıtını yaz."
@@ -2213,11 +2225,28 @@ class GeneralAssistantService:
 
         extra = ""
         if nudge_python_pdf:
-            extra = (
-                "\n\n[SİSTEM HATIRLATMASI]\n"
-                "Kullanıcı dosya (Excel/PDF/Word/CSV) istedi ancak henüz run_python ile dosya üretmedin. "
-                "Veri yeterliyse istenen dosyayı üret; eksikse kullanıcıya sor."
-            )
+            if getattr(prepared_context, "_word_edit_turn", False) or (word_state.get("candidates") and word_state.get("active_id")):
+                extra = (
+                    "\n\n[SİSTEM HATIRLATMASI]\n"
+                    "Kullanıcı yüklü Word belgesinde değişiklik istiyor ancak henüz `edit_uploaded_word` ile doğrulanmış bir düzenleme ve dışa aktarım yapmadın. "
+                    "Şimdi `edit_uploaded_word` çağır; doğrulanmış dosya çıktısı üretilmeden 'güncellendi/silindi/indirebilirsiniz' yazma."
+                )
+            elif has_wb_ctx and self._is_workbook_edit_turn(
+                question,
+                workbook_context_info,
+                inherited_question=getattr(prepared_context, "_inherited_retry_question", None),
+            ):
+                extra = (
+                    "\n\n[SİSTEM HATIRLATMASI]\n"
+                    "Kullanıcı yüklü çalışma kitabında düzenleme veya dışa aktarım istiyor ancak henüz `edit_uploaded_workbook` ile doğrulanmış bir çıktı üretmedin. "
+                    "Şimdi `edit_uploaded_workbook` çağır; doğrulanmış dosya çıktısı üretilmeden 'hazır/güncellendi/indirebilirsiniz' yazma."
+                )
+            else:
+                extra = (
+                    "\n\n[SİSTEM HATIRLATMASI]\n"
+                    "Kullanıcı dosya (Excel/PDF/Word/CSV) istedi ancak henüz doğrulanan bir dosya çıktısı üretilmedi. "
+                    "Veri yeterliyse `run_python`, `render_pdf` veya ilgili düzenleme aracıyla istenen dosyayı üret; eksikse kullanıcıya sor ve çıktı üretilmeden 'oluşturuldu/güncellendi/indirebilirsiniz' yazma."
+                )
         elif final_synthesis_only:
             extra = (
                 "\n\n[SON ADIM — ARAÇ ÇAĞIRMA, NİHAİ YANITI YAZ]\n"
@@ -2370,12 +2399,52 @@ class GeneralAssistantService:
             )
             if word_state.get("active_id"):
                 ctx_lines.append(f"SABİTLENEN WORD EKİ: {word_state['active_id']}")
+        inherited_retry_q = getattr(prepared_context, "_inherited_retry_question", None) if prepared_context is not None else None
+        if inherited_retry_q:
+            ctx_lines.append(f"DEVRALINAN ÖNCEKİ İSTEK (kısmi/başarısız adım tekrarı): {inherited_retry_q}")
+
+        session_atts = list(getattr(prepared_context, "session_attachments", None) or []) if prepared_context is not None else []
+        active_sess_att_id = (
+            str(((workbook_context_info or {}).get("active_attachment") or {}).get("attachment_id") or "")
+            or str(word_state.get("active_id") or "")
+            or (str((ctx_u.get("target_attachment_ids") or [""])[0]) if ctx_u.get("target_attachment_ids") else "")
+            or (str(session_atts[-1].get("attachment_id") or "") if session_atts else "")
+        )
+        if session_atts and not topic_shifted:
+            ctx_lines.append(
+                "OTURUMDAKİ EKLİ KULLANICI DOSYALARI: "
+                + json.dumps(
+                    [
+                        {
+                            "attachment_id": a.get("attachment_id") or a.get("id"),
+                            "file_name": a.get("file_name"),
+                            "extension": a.get("extension"),
+                            "sha256": str(a.get("sha256") or "")[:12],
+                            "health_status": a.get("health_status") or "healthy",
+                            "upload_order": a.get("upload_order") or idx,
+                            "active": bool((a.get("attachment_id") or a.get("id")) == active_sess_att_id),
+                        }
+                        for idx, a in enumerate(session_atts, start=1)
+                        if isinstance(a, dict)
+                    ],
+                    ensure_ascii=False,
+                )
+            )
+
+        prompt_attachments = list(attachments or ())
+        if not prompt_attachments and session_atts and not topic_shifted:
+            active_sess_atts = [
+                a for a in session_atts
+                if isinstance(a, dict) and str(a.get("attachment_id") or a.get("id") or "") == active_sess_att_id
+            ]
+            prompt_attachments = active_sess_atts or [dict(session_atts[-1])]
+
         att_block = ""
-        if attachments:
+        if prompt_attachments:
             att_sections: list[str] = []
             total_budget = 28_000
-            per_file_cap = max(4_000, total_budget // max(1, len(attachments)))
-            for idx, att in enumerate(attachments, start=1):
+            per_file_cap = max(4_000, total_budget // max(1, len(prompt_attachments)))
+            for idx, att in enumerate(prompt_attachments, start=1):
                 if not isinstance(att, dict):
                     continue
                 fname = str(att.get("file_name") or f"ek_{idx}")
@@ -2383,7 +2452,7 @@ class GeneralAssistantService:
                 size_b = int(att.get("size_bytes") or 0)
                 status = str(att.get("health_status") or "healthy")
                 spath = str(att.get("stored_path") or "")
-                body = str(att.get("extracted_text") or "").strip()
+                body = str(att.get("extracted_text") or att.get("preview") or "").strip()
                 take = min(len(body), per_file_cap, max(800, total_budget))
                 if take < len(body):
                     snippet = body[:take].rstrip() + f"\n[... Dosyanın ilk {take} karakteri gösterildi; tam yol: {spath}]"
@@ -3097,9 +3166,172 @@ class GeneralAssistantService:
         norm = normalize_turkish((text or "").lower())
         if not norm:
             return False
-        has_action = any(k in norm for k in ("olusturuldu", "kaydedildi", "hazirlandi", "disa aktarildi"))
-        has_file_ref = any(k in norm for k in (".xlsx", ".pdf", ".docx", ".csv", "excel dosyasi", "pdf dosyasi", "masaustu"))
-        return has_action and has_file_ref
+        if re.search(r"(?:olusturulamadi|guncellenemedi|kaydedilemedi|hazirlanamadi|duzenlenemedi|hazir\s+degil)", norm):
+            # Negatif hata cümlelerinde pozitif iddia ile birlikte geçmiyorsa erken çıkma; aşağıda pozitif fiil eşleşmesine bak.
+            pass
+        has_action = any(
+            k in norm
+            for k in (
+                "olusturuldu",
+                "olusturulmustur",
+                "kaydedildi",
+                "kaydedilmistir",
+                "hazirlandi",
+                "hazirlanmistir",
+                "disa aktarildi",
+                "disari aktarildi",
+                "guncellendi",
+                "guncellenmistir",
+                "duzenlendi",
+                "duzenlenmistir",
+                "silindi",
+                "silinmistir",
+                "silinmis",
+                "degistirildi",
+                "degistirilmistir",
+                "indirebilirsiniz",
+                "dosyaniz hazir",
+                "belgeniz hazir",
+                "raporunuz hazir",
+            )
+        )
+        if not has_action:
+            return False
+        has_file_ref = any(
+            k in norm
+            for k in (
+                ".docx",
+                ".xlsx",
+                ".xls",
+                ".pdf",
+                ".csv",
+                "excel dosyasi",
+                "pdf dosyasi",
+                "word dosyasi",
+                "masaustu",
+                "dosyaniz",
+                "belgeniz",
+                "raporunuz",
+            )
+        )
+        if has_file_ref:
+            return True
+        if "indirebilirsiniz" in norm and any(
+            k in norm for k in ("dosya", "belge", "rapor", "arayuz", "baglanti", "link")
+        ):
+            return True
+        return False
+
+    _claims_file_created_or_updated = _claims_file_created
+
+    @staticmethod
+    def _is_retry_or_continue_query(text: str) -> bool:
+        norm = normalize_turkish((text or "").lower()).strip(" .!?,:;")
+        if not norm:
+            return False
+        return bool(
+            re.search(
+                r"\b(?:tekrar\s*dene\w*|yeniden\s*dene\w*|tekrar\s*yap\w*|yeniden\s*yap\w*|devam\s*et\w*|aynen\s*uygula\w*|ayni\s*sekilde\s*(?:uygula|yap|dene)\w*)\b",
+                norm,
+            )
+        )
+
+    @staticmethod
+    def _normalize_session_attachment_summaries(
+        items: Optional[Sequence[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for idx, raw in enumerate(items or (), start=1):
+            if not isinstance(raw, dict):
+                continue
+            aid = str(raw.get("attachment_id") or raw.get("id") or "").strip()
+            fname = str(raw.get("file_name") or "").strip()
+            key = aid or f"name:{fname}:{idx}"
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            ext = str(raw.get("extension") or Path(fname).suffix.lower())
+            if ext and not ext.startswith("."):
+                ext = f".{ext}"
+            out.append(
+                {
+                    "attachment_id": aid,
+                    "id": aid,
+                    "session_id": raw.get("session_id"),
+                    "file_name": fname,
+                    "extension": ext,
+                    "sha256": str(raw.get("sha256") or ""),
+                    "stored_path": str(raw.get("stored_path") or ""),
+                    "preview": str(raw.get("preview") or ""),
+                    "health_status": str(raw.get("health_status") or "healthy"),
+                    "size_bytes": int(raw.get("size_bytes") or 0),
+                    "page_or_sheet_count": int(raw.get("page_or_sheet_count") or 0),
+                    "upload_order": int(raw.get("upload_order") or idx),
+                    "created_at": str(raw.get("created_at") or ""),
+                    "extracted_text": str(raw.get("extracted_text") or ""),
+                }
+            )
+        return out
+
+    def _resolve_retry_inherited_question(
+        self,
+        question: str,
+        *,
+        session_id: Optional[str],
+        prepared_context: Optional[Any],
+        conversation_history: Optional[Sequence[dict[str, str]]] = None,
+        word_state: Optional[dict[str, Any]] = None,
+        wb_state: Optional[dict[str, Any]] = None,
+    ) -> Optional[str]:
+        if not self._is_retry_or_continue_query(question):
+            return None
+        ctx_u = dict(getattr(prepared_context, "context_used", None) or {}) if prepared_context is not None else {}
+        ctx_inherited = str(ctx_u.get("inherited_retry_query") or "").strip()
+        if ctx_inherited:
+            return ctx_inherited
+        cat = getattr(self.engine, "catalog", None)
+        sid = (session_id or "").strip() or None
+        if sid and cat is not None and hasattr(cat, "get_session_context_messages"):
+            try:
+                msgs = list(cat.get_session_context_messages(sid, limit_messages=None) or [])
+            except Exception:
+                msgs = []
+            if msgs:
+                norm_cur = normalize_turkish((question or "").lower()).strip()
+                while msgs and str(msgs[-1].get("role") or "").lower() == "user":
+                    last_u_norm = normalize_turkish(str(msgs[-1].get("content") or "").lower()).strip()
+                    if last_u_norm == norm_cur or str(msgs[-1].get("status") or "").lower() == "pending":
+                        msgs.pop()
+                    else:
+                        break
+                last_asst = next((m for m in reversed(msgs) if str(m.get("role") or "").lower() == "assistant"), None)
+                last_user = next((m for m in reversed(msgs) if str(m.get("role") or "").lower() == "user"), None)
+                asst_status = str((last_asst or {}).get("status") or "").lower()
+                user_status = str((last_user or {}).get("status") or "").lower()
+                if asst_status in {"partial", "failed"} or user_status in {"partial", "failed"}:
+                    for m in reversed(msgs):
+                        if str(m.get("role") or "").lower() != "user":
+                            continue
+                        u_txt = str(m.get("content") or "").strip()
+                        if u_txt and not self._is_retry_or_continue_query(u_txt):
+                            return u_txt
+        # DB mesajı yoksa ve aktif edit bağlamında doğrulanmış export yoksa geçmiş kullanıcı niyetine bak
+        w_ctx = (word_state or {}).get("context") or {}
+        wb_ctx = (wb_state or {}).get("edit_context") or {}
+        has_incomplete_ctx = bool(
+            w_ctx.get("last_error")
+            or wb_ctx.get("last_error")
+            or (word_state and word_state.get("candidates") and not w_ctx.get("last_verified_export"))
+            or (wb_state and wb_state.get("active_attachment") and not wb_ctx.get("last_verified_export"))
+        )
+        if has_incomplete_ctx:
+            for turn in reversed(list(conversation_history or ())):
+                if str(turn.get("role") or "").lower() == "user":
+                    u_txt = str(turn.get("content") or "").strip()
+                    if u_txt and not self._is_retry_or_continue_query(u_txt):
+                        return u_txt
+        return None
 
     @staticmethod
     def _infer_expected_output_type(question: str) -> Optional[str]:
@@ -3345,25 +3577,51 @@ class GeneralAssistantService:
                 break
         return None
 
-    def _is_workbook_edit_turn(self, question: str, wb_state: Optional[dict[str, Any]]) -> bool:
+    def _is_workbook_edit_turn(
+        self,
+        question: str,
+        wb_state: Optional[dict[str, Any]],
+        *,
+        inherited_question: Optional[str] = None,
+    ) -> bool:
         if not wb_state:
             return False
-        if not (wb_state.get("active_attachment") or wb_state.get("ambiguous_files")):
-            return False
-        norm = normalize_turkish((question or "").lower())
         edit_ctx = wb_state.get("edit_context") or {}
-        if edit_ctx.get("pending_clarification") and (
-            any(k in norm for k in ("disari aktar", "aktar", "rapor", "satir", "sutun", "formul", "uzat", "duzelt", "sekli", "bicim", "gorunum", "onceki"))
-            or re.search(r"[a-z]{1,2}\d{1,6}\s*:\s*[a-z]{1,2}\d{1,6}", norm)
-        ):
-            return True
-        return bool(
-            re.search(
-                r"(?:duzelt|formul|uzat|bicim\w*|gorunum\w*|sekli\s*degis|onceki\s+gibi|"
-                r"disari\s*aktar|excele?\s*aktar|\.xls\b|\.xlsx\b|rapor\s+sayfa|sutun\w*)",
-                norm,
+        has_wb_ctx = bool(wb_state.get("active_attachment") or wb_state.get("ambiguous_files") or edit_ctx)
+        if not has_wb_ctx:
+            return False
+
+        def _matches_wb_text(raw_q: str) -> bool:
+            norm = normalize_turkish((raw_q or "").lower())
+            if not norm:
+                return False
+            if edit_ctx.get("pending_clarification") and (
+                any(
+                    k in norm
+                    for k in (
+                        "disari aktar", "aktar", "rapor", "satir", "sutun",
+                        "formul", "uzat", "duzelt", "sekli", "sekil",
+                        "bicim", "gorunum", "onceki",
+                    )
+                )
+                or re.search(r"[a-z]{1,2}\d{1,6}\s*:\s*[a-z]{1,2}\d{1,6}", norm)
+                or self._is_retry_or_continue_query(norm)
+            ):
+                return True
+            return bool(
+                re.search(
+                    r"(?:duzelt|formul|uzat|bicim\w*|gorunum\w*|sekil\w*\s*degis|sekli\s*degis|onceki\s+gibi|"
+                    r"disari\s*aktar|excele?\s*aktar|\.xls\b|\.xlsx\b|rapor\s+sayfa|sutun\w*|"
+                    r"tekrar\s*dene\w*|yeniden\s*dene\w*|devam\s*et\w*|aynen\s*uygula\w*)",
+                    norm,
+                )
             )
-        )
+
+        if _matches_wb_text(question):
+            return True
+        if inherited_question and _matches_wb_text(inherited_question):
+            return True
+        return False
 
     def _resolve_word_state(self, session_id, current_attachments, prepared_context):
         catalog = self.engine.catalog
@@ -3506,7 +3764,20 @@ class GeneralAssistantService:
         lines.extend(["", f"[{file_name}]({download_url})"])
         return "\n".join(lines)
 
-    def _run_word_edit(self, args, word_state, session_id, active_task_id, created_outputs, tool_meta):
+    def _run_word_edit(
+        self,
+        args,
+        word_state,
+        session_id,
+        active_task_id,
+        created_outputs,
+        tool_meta,
+        *,
+        sources: Optional[list[dict[str, Any]]] = None,
+        new_sources: Optional[list[dict[str, Any]]] = None,
+        seen_source_keys: Optional[set[str]] = None,
+        evidence_entries: Optional[list[dict[str, Any]]] = None,
+    ):
         def failure(message):
             tool_meta["word_edit_error"] = message
             return message, False
@@ -3528,6 +3799,30 @@ class GeneralAssistantService:
                 attachment.get("sha256"), context.get("active_attachment_sha256") if same_source else None,
             )):
                 return failure("Yüklenen Word dosyasının bütünlük özeti eşleşmiyor.")
+            att_id = str(attachment.get("attachment_id") or attachment.get("id") or requested)
+            att_fname = str(attachment.get("file_name") or source.name)
+            s_key = f"att:{att_id}"
+            src_entry = {
+                "source_type": "attached",
+                "attachment_id": att_id,
+                "file_name": att_fname,
+                "file_path": str(source),
+                "section_title": "Yüklenen Word belgesi (salt okunur kaynak)",
+                "sha256": source_sha,
+                "snippet": f"attachment_id={att_id} | sha256={source_sha[:12]}...",
+                "excerpt": f"Yüklenen Word belgesi: {att_fname} (SHA-256: {source_sha})",
+            }
+            if sources is not None and (seen_source_keys is None or s_key not in seen_source_keys):
+                if seen_source_keys is not None:
+                    seen_source_keys.add(s_key)
+                sources.append(src_entry)
+                if new_sources is not None:
+                    new_sources.append(src_entry)
+            if evidence_entries is not None and not any(e.get("attachment_id") == att_id for e in evidence_entries):
+                evidence_entries.append({
+                    **src_entry,
+                    "text": f"Dosya: {att_fname} | attachment_id={att_id} | sha256={source_sha}",
+                })
             if operation == "inspect":
                 q_str = str(args.get("query") or "")[:500]
                 offset_val = max(0, int(args.get("offset") or 0))
@@ -3850,6 +4145,30 @@ class GeneralAssistantService:
                     tool_meta_out["workbook_failure_reason"] = str(exc)
                 return f"HATA (Çalışma Kitabı İncelenemedi): {exc}", False
             snap = insp.get("snapshot") or {}
+            if evidence_entries is not None:
+                focus_snap = snap.get("focus_sheet") or {}
+                row_lines: list[str] = []
+                for br in (focus_snap.get("band_rows") or [])[:45]:
+                    cells = br.get("non_empty") or []
+                    if not cells:
+                        continue
+                    cell_parts = [
+                        f"{c.get('address') or c.get('cell')}: "
+                        + (f"{c['formula']} (={c.get('text')})" if c.get("formula") else str(c.get("text") or ""))
+                        for c in cells[:16]
+                    ]
+                    if cell_parts:
+                        row_lines.append(f"Satır {br.get('row')}: " + " | ".join(cell_parts))
+                if row_lines:
+                    evidence_entries.append({
+                        "source_type": "attached",
+                        "attachment_id": att_id,
+                        "file_name": file_name,
+                        "file_path": str(stored_path),
+                        "section_title": f"Sayfa: {focus_snap.get('sheet_name') or 'Çalışma Sayfası'}",
+                        "sha256": src_sha,
+                        "text": f"Çalışma Kitabı İncelemesi ({file_name}):\n" + "\n".join(row_lines),
+                    })
             return json.dumps(
                 {
                     "attachment_id": att_id,
@@ -3872,7 +4191,7 @@ class GeneralAssistantService:
             or (
                 not has_explicit_args
                 and not (parsed_cmd and parsed_cmd.get("explicit"))
-                and any(k in norm_q for k in ("disari aktar", "sekli degis", "onceki gibi yap", "yeniden aktar"))
+                and any(k in norm_q for k in ("disari aktar", "sekli degis", "sekil degis", "onceki gibi yap", "yeniden aktar"))
             )
         )
 
@@ -5604,10 +5923,31 @@ class GeneralAssistantService:
                 if eff_sid and getattr(self.engine, "catalog", None) is not None
                 else []
             )
+            sess_atts_raw = list(getattr(prepared_context, "session_attachments", None) or []) if prepared_context is not None else []
+            if (
+                not sess_atts_raw
+                and eff_sid
+                and getattr(self.engine, "catalog", None) is not None
+                and hasattr(self.engine.catalog, "list_session_chat_attachments")
+            ):
+                try:
+                    sess_atts_raw = list(self.engine.catalog.list_session_chat_attachments(eff_sid) or [])
+                except Exception:
+                    sess_atts_raw = []
+            safe_session_attachments = [
+                {
+                    "attachment_id": str(a.get("attachment_id") or a.get("id") or ""),
+                    "file_name": str(a.get("file_name") or ""),
+                    "extension": str(a.get("extension") or Path(str(a.get("file_name") or "")).suffix.lower()),
+                }
+                for a in sess_atts_raw
+                if isinstance(a, dict) and (a.get("attachment_id") or a.get("id") or a.get("file_name"))
+            ]
             return json.dumps(
                 {
                     "session_summary": sess_sum,
                     "referenced_messages": ref_msgs,
+                    "session_attachments": safe_session_attachments,
                     "messages_preview": [
                         {"message_id": m.get("id") or m.get("message_id"), "role": m.get("role"), "content": str(m.get("content") or "")[:600]}
                         for m in all_msgs[:12]
@@ -5697,6 +6037,10 @@ class GeneralAssistantService:
                 args, getattr(prepared_context, "_word_state", {}) or {},
                 session_id, active_task_id, created_outputs,
                 tool_meta_out if tool_meta_out is not None else {},
+                sources=sources,
+                new_sources=new_sources,
+                seen_source_keys=seen_source_keys,
+                evidence_entries=evidence_entries,
             )
             return word_text, new_sources, made
 
@@ -5727,7 +6071,8 @@ class GeneralAssistantService:
         if tname == "run_python":
             if prepared_context is not None and getattr(prepared_context, "_workbook_state", None):
                 wb_st = getattr(prepared_context, "_workbook_state", None)
-                if self._is_workbook_edit_turn(question, wb_st):
+                inh_q = getattr(prepared_context, "_inherited_retry_question", None)
+                if self._is_workbook_edit_turn(question, wb_st, inherited_question=inh_q):
                     if tool_meta_out is not None:
                         tool_meta_out.setdefault("rejected_tool_calls", []).append(
                             {"tool": "run_python", "reason": "workbook_in_place_edit_requires_edit_uploaded_workbook"}
@@ -5750,6 +6095,10 @@ class GeneralAssistantService:
                 extra_env["IZ_USER_REQUEST"] = str(question)[:1500]
                 extra_env["IZ_PDF_DOCUMENT_TYPE"] = str(detect_pdf_layout_preferences(question)["document_type"])
             curr_atts = getattr(prepared_context, "_current_attachments", None) or []
+            if not curr_atts and prepared_context is not None:
+                _ctx_u_py = dict(getattr(prepared_context, "context_used", None) or {})
+                if not _ctx_u_py.get("topic_shifted"):
+                    curr_atts = list(getattr(prepared_context, "session_attachments", None) or [])
             if curr_atts:
                 att_manifest = [
                     {
@@ -6288,6 +6637,18 @@ class GeneralAssistantService:
         clean_attachments: list[dict[str, Any]] = [
             dict(a) for a in (attachments or []) if isinstance(a, dict)
         ]
+        raw_session_attachments: list[dict[str, Any]] = []
+        cat_ref = getattr(self.engine, "catalog", None)
+        if session_id and cat_ref is not None and hasattr(cat_ref, "list_session_chat_attachments"):
+            try:
+                raw_session_attachments = list(cat_ref.list_session_chat_attachments(session_id) or [])
+            except Exception:
+                raw_session_attachments = []
+        if not raw_session_attachments and prepared_context is not None:
+            raw_session_attachments = list(getattr(prepared_context, "session_attachments", None) or [])
+        session_attachments = self._normalize_session_attachment_summaries(
+            [*raw_session_attachments, *clean_attachments]
+        )
         previous_outputs = []
         if not clean_attachments and (
             provider_name != "cloud_gemini" or policy.can_send_to_cloud(ConfidentialityLevel.CONFIDENTIAL)
@@ -6305,7 +6666,7 @@ class GeneralAssistantService:
             question=question,
             persist_new_pin=not word_state.get("current"),
         )
-        if prepared_context is None and (previous_outputs or clean_attachments or word_state.get("candidates") or wb_state.get("active_attachment") or wb_state.get("ambiguous_files")):
+        if prepared_context is None and (previous_outputs or clean_attachments or session_attachments or word_state.get("candidates") or wb_state.get("active_attachment") or wb_state.get("ambiguous_files")):
             from types import SimpleNamespace
             prepared_context = SimpleNamespace(
                 session_id=session_id,
@@ -6329,40 +6690,77 @@ class GeneralAssistantService:
                 draft_versions=[],
                 target_draft=None,
                 active_workbook_edit=wb_state.get("edit_context"),
-                session_attachments=wb_state.get("candidate_files") or [],
+                session_attachments=session_attachments or wb_state.get("candidate_files") or [],
             )
+        inherited_retry_q = self._resolve_retry_inherited_question(
+            question,
+            session_id=session_id,
+            prepared_context=prepared_context,
+            conversation_history=conversation_history,
+            word_state=word_state,
+            wb_state=wb_state,
+        )
         if prepared_context is not None:
+            if session_attachments:
+                setattr(prepared_context, "session_attachments", session_attachments)
             setattr(prepared_context, "_current_attachments", clean_attachments)
             setattr(prepared_context, "_workbook_state", wb_state)
             setattr(prepared_context, "_word_state", word_state)
             setattr(prepared_context, "_previous_outputs", previous_outputs)
+            setattr(prepared_context, "_inherited_retry_question", inherited_retry_q)
         previous_output_read = False
         requested_previous_style = bool(previous_outputs and re.search(
             r"\b(?:benzer\w*|ornek\s+al\w*|baz\s+al\w*|referans\s+al\w*)\b",
             normalize_turkish(question.lower()),
         ))
-        norm_word_q = normalize_turkish(question.lower())
+        effective_word_q = inherited_retry_q or question
+        norm_word_q = normalize_turkish(effective_word_q.lower())
         word_edit_turn = bool(
             word_state.get("candidates")
-            and (word_state.get("current") or word_state.get("context") or re.search(r"\b(?:word|docx)\b", norm_word_q))
+            and (
+                word_state.get("current")
+                or word_state.get("context")
+                or (inherited_retry_q and word_state.get("active_id"))
+                or re.search(r"\b(?:word|docx)\b", norm_word_q)
+            )
             and re.search(
                 r"degistir|duzenle|duzelt|guncelle|kisalt|genislet|disari aktar|ekle|numaralandir|bicimlendir|baslik|tablo|gorsel|koru|sil|kaldir|cikar|temizle|hata.{0,20}gider|icindek\w*|icinek\w*|icerik\s*tablosu|\btoc\b|\byap\b|olustur\w*|yenile\w*|sirala\w*",
                 norm_word_q,
             )
             and not re.search(r"\b(?:excel|xls[xm]?)\b", norm_word_q)
-            and (word_state.get("current") or not re.search(r"\byeni\s+(?:bir\s+)?(?:dosya|belge|word|rapor)\b", norm_word_q))
+            and (
+                word_state.get("current")
+                or inherited_retry_q
+                or not re.search(r"\byeni\s+(?:bir\s+)?(?:dosya|belge|word|rapor)\b", norm_word_q)
+            )
+        )
+        wb_edit_turn = self._is_workbook_edit_turn(
+            question,
+            wb_state,
+            inherited_question=inherited_retry_q,
         )
         if prepared_context is not None:
             setattr(prepared_context, "_word_edit_turn", word_edit_turn)
+            setattr(prepared_context, "_wb_edit_turn", wb_edit_turn)
         word_error = ""
         word_success = ""
         workbook_edit_failed = False
         workbook_edit_succeeded = False
         workbook_editor_unavailable = False
         workbook_failure_reasons: list[str] = []
-        if clean_attachments:
-            notes.append(f"Kullanıcı tarafından eklenen {len(clean_attachments)} dosya bağlama eklendi.")
-            for att in clean_attachments:
+        targeted_att_ids = set(str(x) for x in (ctx_used.get("target_attachment_ids") or []) if x)
+        atts_to_register = clean_attachments
+        if not atts_to_register and session_attachments and not bool(ctx_used.get("topic_shifted")) and targeted_att_ids:
+            atts_to_register = [
+                a for a in session_attachments
+                if str(a.get("attachment_id") or a.get("id") or "") in targeted_att_ids
+            ]
+        if atts_to_register:
+            if clean_attachments:
+                notes.append(f"Kullanıcı tarafından eklenen {len(clean_attachments)} dosya bağlama eklendi.")
+            else:
+                notes.append(f"Oturumdaki {len(atts_to_register)} ekli dosya takip bağlamına taşındı.")
+            for att in atts_to_register:
                 att_id = str(att.get("attachment_id") or att.get("id") or att.get("file_name") or "").strip()
                 fname = str(att.get("file_name") or "Ekli dosya").strip()
                 spath = str(att.get("stored_path") or "").strip()
@@ -7195,7 +7593,15 @@ class GeneralAssistantService:
             streaming_direct = False
             is_tool_candidate = False
             defer_step_tokens = bool(
-                nudge_now or delegated_results or evidence_entries or scope is not None or (word_edit_turn and not word_success)
+                nudge_now
+                or delegated_results
+                or evidence_entries
+                or scope is not None
+                or (word_edit_turn and not word_success)
+                or (wb_edit_turn and not workbook_edit_succeeded)
+                or (explicit_ui_file_request and not created_outputs)
+                or (structured_expected_output is not None and not created_outputs)
+                or (bool(clean_attachments or session_attachments) and not created_outputs)
             )
             turn_tokens: list[str] = []
             turn_error = None
@@ -7363,7 +7769,11 @@ class GeneralAssistantService:
                     needs_word_tool = bool(word_edit_turn and not word_success and not word_error)
                     needs_wb_tool = bool(
                         wb_state
-                        and self._is_workbook_edit_turn(question, wb_state)
+                        and self._is_workbook_edit_turn(
+                            question,
+                            wb_state,
+                            inherited_question=inherited_retry_q,
+                        )
                         and not workbook_edit_succeeded
                         and not workbook_edit_failed
                     )
@@ -9526,6 +9936,37 @@ class GeneralAssistantService:
             elif failed_step_name not in final_answer_text:
                 final_answer_text = f"{final_answer_text.rstrip()}\n\n{failure_report_md}"
             self.task_registry.fail_step(active_task_id, "validate", diag_summary)
+        elif (
+            final_answer_text
+            and not created_outputs
+            and not clarification_requested
+            and not interactive_cards
+            and self._claims_file_created(final_answer_text)
+            and not (
+                not (independent_pdf or explicit_example_pdf)
+                and not had_failed_python
+                and not model_failed
+                and (not requested_previous_style or previous_output_read)
+                and ((export_pdf or save_to_desktop) or (structured_expected_output == "pdf" and not answer_indicates_missing_info(final_answer_text)))
+                and not any(
+                    k in normalize_turkish(final_answer_text.lower())
+                    for k in (".docx", ".xlsx", ".xls", ".csv", "word dosyasi", "excel dosyasi", "dosyaniz", "belgeniz", "guncellendi", "guncellenmistir", "silindi", "silinmis")
+                )
+            )
+        ):
+            verified = False
+            is_fallback = True
+            validation_rejected = True
+            stream_error = True
+            reject_msg = (
+                "Doğrulanmış bir dosya üretilmediği veya dışa aktarılmadığı için işlem tamamlanamadı; "
+                "herhangi bir indirme bağlantısı oluşturulmadı."
+            )
+            warn_msg = "Yanıt doğrulanmış çıktı olmadan dosya oluşturulduğu/güncellendiği/indirilebileceği iddiası taşıdığı için reddedildi."
+            if warn_msg not in warnings:
+                warnings.append(warn_msg)
+            final_answer_text = reject_msg
+            self.task_registry.fail_step(active_task_id, "validate", warn_msg)
         elif workbook_edit_succeeded and not archive_tool_called:
             verified = True
             numeric_verified = True
@@ -10490,8 +10931,13 @@ class GeneralAssistantService:
                 is_fallback = True
                 stream_error = True
                 pdf_info = None
-                if (independent_pdf or explicit_example_pdf) and self._claims_file_created(final_answer_text):
-                    final_answer_text = "Örnek belge için doğrulanmış bir PDF üretilemedi."
+                if not created_outputs and self._claims_file_created(final_answer_text):
+                    validation_rejected = True
+                    final_answer_text = (
+                        "Örnek belge için doğrulanmış bir PDF üretilemedi."
+                        if (independent_pdf or explicit_example_pdf)
+                        else "Beklenen dosya üretilemedi veya doğrulanamadı; herhangi bir indirme bağlantısı oluşturulmadı."
+                    )
                 missing_pdf_warn = "Beklenen PDF dosyası üretilemedi veya yapısal doğrulamadan geçemedi."
                 if missing_pdf_warn not in warnings:
                     warnings.append(missing_pdf_warn)

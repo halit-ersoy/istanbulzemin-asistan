@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from models.catalog_model import CatalogModel, normalize_turkish
@@ -196,6 +197,15 @@ _ARCHIVE_REVERIFY_MARKERS = (
     "bu tutar dogru",
     "tutar dogru mu",
     "rakam dogru mu",
+)
+
+_ATTACHED_DOC_REF_RE = re.compile(
+    r"\b(?:belge(?:m|mde|mdeki|mi|min)?|dosya(?:m|mda|mdaki|mi|min)?|(?:ekli|ekteki)\s+(?:dosya|belge|rapor|tablo)\w*)\b",
+    re.IGNORECASE,
+)
+_RETRY_QUERY_RE = re.compile(
+    r"\b(?:tekrar\s*dene\w*|yeniden\s*dene\w*|tekrar\s*yap\w*|yeniden\s*yap\w*|devam\s*et\w*|aynen\s*uygula\w*|ayni\s*sekilde\s*(?:uygula|yap|dene)\w*)\b",
+    re.IGNORECASE,
 )
 
 _FIRST_USER_MSG_MARKERS = (
@@ -996,6 +1006,44 @@ class ConversationContextService:
                 out.append({"role": "assistant", "content": combined})
         return out
 
+    @staticmethod
+    def _normalize_attachment_summaries(
+        items: Optional[Sequence[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for idx, raw in enumerate(items or (), start=1):
+            if not isinstance(raw, dict):
+                continue
+            aid = str(raw.get("attachment_id") or raw.get("id") or "").strip()
+            fname = str(raw.get("file_name") or "").strip()
+            key = aid or f"name:{fname}:{idx}"
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            ext = str(raw.get("extension") or Path(fname).suffix.lower())
+            if ext and not ext.startswith("."):
+                ext = f".{ext}"
+            out.append(
+                {
+                    "attachment_id": aid,
+                    "id": aid,
+                    "session_id": raw.get("session_id"),
+                    "file_name": fname,
+                    "extension": ext,
+                    "sha256": str(raw.get("sha256") or ""),
+                    "stored_path": str(raw.get("stored_path") or ""),
+                    "preview": str(raw.get("preview") or ""),
+                    "health_status": str(raw.get("health_status") or "healthy"),
+                    "size_bytes": int(raw.get("size_bytes") or 0),
+                    "page_or_sheet_count": int(raw.get("page_or_sheet_count") or 0),
+                    "upload_order": int(raw.get("upload_order") or idx),
+                    "created_at": str(raw.get("created_at") or ""),
+                    "extracted_text": str(raw.get("extracted_text") or ""),
+                }
+            )
+        return out
+
     def prepare(
         self,
         *,
@@ -1004,25 +1052,39 @@ class ConversationContextService:
         prior_messages: Optional[Sequence[dict[str, Any]]] = None,
         explicit_filters: Optional[dict[str, Any]] = None,
         resolve_archive_names: bool = True,
+        current_attachments: Optional[Sequence[dict[str, Any]]] = None,
+        session_attachments: Optional[Sequence[dict[str, Any]]] = None,
     ) -> PreparedConversationContext:
+        active_edit_ctx: Optional[dict[str, Any]] = None
+        loaded_session_atts: list[dict[str, Any]] = self._normalize_attachment_summaries(session_attachments)
+        if self.catalog is not None and session_id:
+            if hasattr(self.catalog, "get_chat_edit_context"):
+                try:
+                    active_edit_ctx = self.catalog.get_chat_edit_context(session_id)
+                except Exception:
+                    active_edit_ctx = None
+            if not loaded_session_atts and hasattr(self.catalog, "list_session_chat_attachments"):
+                try:
+                    loaded_session_atts = self._normalize_attachment_summaries(
+                        self.catalog.list_session_chat_attachments(session_id)
+                    )
+                except Exception:
+                    loaded_session_atts = []
+        norm_curr_atts = self._normalize_attachment_summaries(current_attachments)
         res = self._prepare_inner(
             session_id=session_id,
             current_query=current_query,
             prior_messages=prior_messages,
             explicit_filters=explicit_filters,
             resolve_archive_names=resolve_archive_names,
+            current_attachments=norm_curr_atts,
+            session_attachments=loaded_session_atts,
+            active_edit_context=active_edit_ctx,
         )
-        if self.catalog is not None and session_id:
-            if hasattr(self.catalog, "get_chat_edit_context"):
-                try:
-                    res.active_workbook_edit = self.catalog.get_chat_edit_context(session_id)
-                except Exception:
-                    res.active_workbook_edit = None
-            if hasattr(self.catalog, "list_session_chat_attachments"):
-                try:
-                    res.session_attachments = self.catalog.list_session_chat_attachments(session_id)
-                except Exception:
-                    res.session_attachments = []
+        if active_edit_ctx is not None and res.active_workbook_edit is None:
+            res.active_workbook_edit = active_edit_ctx
+        if loaded_session_atts and not res.session_attachments:
+            res.session_attachments = loaded_session_atts
         return res
 
     def _prepare_inner(
@@ -1033,6 +1095,9 @@ class ConversationContextService:
         prior_messages: Optional[Sequence[dict[str, Any]]] = None,
         explicit_filters: Optional[dict[str, Any]] = None,
         resolve_archive_names: bool = True,
+        current_attachments: Optional[Sequence[dict[str, Any]]] = None,
+        session_attachments: Optional[Sequence[dict[str, Any]]] = None,
+        active_edit_context: Optional[dict[str, Any]] = None,
     ) -> PreparedConversationContext:
         raw_q = (current_query or "").strip()
         if not raw_q:
@@ -1105,6 +1170,7 @@ class ConversationContextService:
                     "role": "user",
                     "content": safe_content,
                     "created_at": msg.get("created_at"),
+                    "status": str(msg.get("status") or "").strip().lower(),
                 }
                 user_messages.append(user_entry)
                 last_user_msg = user_entry
@@ -2186,7 +2252,7 @@ class ConversationContextService:
         curr_target_ent, _, _ = _SHARED_PLANNER._extract_target_entity_and_qualifier(raw_q)
         if curr_target_ent and (
             _looks_like_explicit_person_entry(curr_target_ent)
-            or any(ext in curr_target_ent.lower() for ext in (".pdf", ".docx", ".xlsx", ".txt", ".md", ".csv"))
+            or any(ext in curr_target_ent.lower() for ext in (".pdf", ".docx", ".xlsx", ".xls", ".xlsm", ".txt", ".md", ".csv"))
         ):
             curr_target_ent = None
 
@@ -2307,21 +2373,99 @@ class ConversationContextService:
                     active_filters["role"] = prior_roles[-1]
                     used_sources.append(f"role={prior_roles[-1]}")
 
-            # Document reference resolution
+            # Document & attachment reference resolution
+            norm_curr_atts = list(current_attachments or ())
+            norm_sess_atts = list(session_attachments or ())
             ord_item_num = self._extract_ordinal_item_ref(norm_q)
             wants_other_doc = any(m in norm_q for m in _OTHER_DOC_MARKERS)
+            has_attached_doc_ref = bool(_ATTACHED_DOC_REF_RE.search(norm_q))
             wants_same_doc = (not wants_other_doc) and (ord_item_num is None) and (
                 any(m in norm_q for m in _SAME_DOC_MARKERS)
-                or (is_verification_query and bool(last_turn_files or session_files))
+                or (
+                    has_attached_doc_ref
+                    and bool(norm_curr_atts or norm_sess_atts or last_turn_files or session_files or target_draft is not None)
+                )
+                or (is_verification_query and bool(last_turn_files or session_files or norm_curr_atts or norm_sess_atts))
             )
 
+            inherited_retry_query: Optional[str] = None
+            if _RETRY_QUERY_RE.search(norm_q):
+                last_asst_status = str(assistant_messages[-1].get("status") or "").lower() if assistant_messages else ""
+                last_user_status = str(user_messages[-1].get("status") or "").lower() if user_messages else ""
+                if last_asst_status in {"partial", "failed"} or last_user_status in {"partial", "failed"}:
+                    for um in reversed(user_messages):
+                        u_txt = str(um.get("content") or "").strip()
+                        if not u_txt:
+                            continue
+                        u_txt_norm = normalize_turkish(u_txt.lower())
+                        if _RETRY_QUERY_RE.fullmatch(u_txt_norm.strip(" .!?,:;")):
+                            continue
+                        inherited_retry_query = u_txt
+                        break
+
             target_docs = []
+            target_attachments: list[dict[str, Any]] = []
             excluded_doc_ids = []
+            active_edit_aid = str((active_edit_context or {}).get("active_attachment_id") or "").strip()
+
+            def _pick_session_attachment() -> list[dict[str, Any]]:
+                if not norm_sess_atts:
+                    return []
+                named_matches = [
+                    a for a in norm_sess_atts
+                    if a.get("file_name") and normalize_turkish(str(a["file_name"]).lower()) in norm_q
+                ]
+                if named_matches:
+                    return [named_matches[-1]]
+                if active_edit_aid:
+                    pinned = [a for a in norm_sess_atts if a.get("attachment_id") == active_edit_aid]
+                    if pinned:
+                        return [pinned[-1]]
+                return [norm_sess_atts[-1]]
+
+            named_sess_atts = (
+                [
+                    a for a in norm_sess_atts
+                    if a.get("file_name") and normalize_turkish(str(a["file_name"]).lower()) in norm_q
+                ]
+                if (norm_sess_atts and not curr_is_topic_shift and not wants_other_doc)
+                else []
+            )
 
             if curr_named_docs and not wants_other_doc:
                 target_docs = curr_named_docs
                 if session_files and {d["doc_id"] for d in session_files} != {d["doc_id"] for d in curr_named_docs}:
                     overridden_filters["documents"] = [d["file_name"] for d in curr_named_docs]
+            elif wants_same_doc and not wants_other_doc and norm_curr_atts:
+                target_attachments = list(norm_curr_atts)
+                used_sources.append(
+                    "current_attachment=" + ",".join(a["file_name"] for a in target_attachments if a.get("file_name"))
+                )
+            elif named_sess_atts:
+                target_attachments = [named_sess_atts[-1]]
+                used_sources.append(
+                    "named_session_attachment=" + str(target_attachments[0].get("file_name") or "")
+                )
+            elif (
+                wants_same_doc
+                and not wants_other_doc
+                and norm_sess_atts
+                and not curr_is_topic_shift
+                and (
+                    has_attached_doc_ref
+                    or not last_turn_files
+                    or bool(active_edit_aid and any(a.get("attachment_id") == active_edit_aid for a in norm_sess_atts))
+                    or bool(
+                        assistant_messages
+                        and any(c.get("source_type") == "attached" for c in (assistant_messages[-1].get("citations") or []))
+                    )
+                )
+            ):
+                target_attachments = _pick_session_attachment()
+                if target_attachments:
+                    used_sources.append(
+                        "session_attachment=" + ",".join(a["file_name"] for a in target_attachments if a.get("file_name"))
+                    )
             elif wants_other_doc:
                 last_ids = {d["doc_id"] for d in last_turn_files}
                 remaining = [d for d in session_files if d["doc_id"] not in last_ids]
@@ -2399,6 +2543,12 @@ class ConversationContextService:
                 elif len(session_files) == 1:
                     target_docs = [session_files[0]]
                     used_sources.append(f"same_doc={session_files[0]['file_name']}")
+                elif norm_sess_atts and not curr_is_topic_shift:
+                    target_attachments = _pick_session_attachment()
+                    if target_attachments:
+                        used_sources.append(
+                            "session_attachment=" + ",".join(a["file_name"] for a in target_attachments if a.get("file_name"))
+                        )
                 else:
                     return PreparedConversationContext(
                         session_id=session_id,
@@ -2424,6 +2574,15 @@ class ConversationContextService:
                         draft_versions=draft_versions,
                         target_draft=target_draft,
                     )
+
+            if not target_attachments and inherited_retry_query and norm_sess_atts and not curr_is_topic_shift and not target_docs:
+                target_attachments = _pick_session_attachment()
+                if target_attachments:
+                    used_sources.append(
+                        "retry_session_attachment=" + ",".join(a["file_name"] for a in target_attachments if a.get("file_name"))
+                    )
+            if inherited_retry_query:
+                used_sources.append("inherited_retry_query")
 
             # Elliptical short follow-up resolution
             meaningful_words = [
@@ -2581,6 +2740,11 @@ class ConversationContextService:
                 doc_names_str = ", ".join(d["file_name"] for d in target_docs)
                 active_filters["documents"] = [d["file_name"] for d in target_docs]
                 resolved_parts.append(f"{doc_names_str}")
+            elif target_attachments:
+                att_names_str = ", ".join(a["file_name"] for a in target_attachments if a.get("file_name"))
+                if att_names_str:
+                    active_filters["attachments"] = [a["file_name"] for a in target_attachments if a.get("file_name")]
+                    resolved_parts.append(att_names_str)
             elif curr_codes:
                 resolved_parts.append(" ".join(curr_codes))
             elif is_short_followup and prior_codes:
@@ -2607,6 +2771,15 @@ class ConversationContextService:
                     explicit_base,
                     flags=re.IGNORECASE,
                 )
+            elif target_attachments and wants_same_doc:
+                att_names_str = ", ".join(a["file_name"] for a in target_attachments if a.get("file_name"))
+                if att_names_str:
+                    explicit_base = re.sub(
+                        r"\b(?:bu|aynı|ayni|o|yukarıdaki|yukaridaki)\s+(?:belge(?:yi|de|nin|si)?|dosya(?:yı|yi|da|nın|nin|sı|si)?|sözleşme(?:yi|de|nin)?|sozlesme(?:yi|de|nin)?|rapor(?:u|da|un)?)\b|\b(?:belge(?:m|mde|mdeki|mi|min)?|dosya(?:m|mda|mdaki|mi|min)?)\b",
+                        att_names_str,
+                        explicit_base,
+                        flags=re.IGNORECASE,
+                    )
             if resolved_years and wants_same_year:
                 explicit_base = re.sub(
                     r"\b(?:aynı|ayni|o)\s+(?:yıl(?:da|ın|ı|a)?|yil(?:da|in|i|a)?|dönem(?:de|in|i)?|donem(?:de|in|i)?|sene(?:de|nin|yi)?)\b",
@@ -2644,11 +2817,16 @@ class ConversationContextService:
             excluded_doc_ids = sorted(set(excluded_doc_ids) | excluded_wrong_party_doc_ids)
 
         resolved_list_item_val = resolved_list_item
+        if is_curr_clock_turn:
+            target_attachments = []
+            inherited_retry_query = None
         applied = bool(
             used_sources
             or overridden_filters
             or resolved_query != raw_q
             or target_docs
+            or target_attachments
+            or inherited_retry_query
             or referenced_messages
             or target_draft is not None
             or resolved_list_item_val is not None
@@ -2660,6 +2838,9 @@ class ConversationContextService:
             "resolved_query": resolved_query,
             "target_doc_ids": [d["doc_id"] for d in target_docs],
             "target_file_names": [d["file_name"] for d in target_docs],
+            "target_attachment_ids": [a["attachment_id"] for a in target_attachments if a.get("attachment_id")],
+            "target_attachment_names": [a["file_name"] for a in target_attachments if a.get("file_name")],
+            "inherited_retry_query": inherited_retry_query,
             "active_filters": active_filters,
             "overridden_filters": overridden_filters,
             "active_place": curr_active_place,
@@ -2701,4 +2882,6 @@ class ConversationContextService:
             referenced_messages=referenced_messages,
             draft_versions=draft_versions,
             target_draft=target_draft,
+            active_workbook_edit=active_edit_context,
+            session_attachments=list(session_attachments or ()),
         )

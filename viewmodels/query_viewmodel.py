@@ -287,11 +287,66 @@ class QueryViewModel:
             anon_token_hash=anon_token_hash,
         )
 
+    def _summarize_session_attachments(
+        self,
+        session_id: Optional[str],
+        *,
+        owner_user_id: Optional[str] = None,
+        anon_token_hash: Optional[str] = None,
+        is_admin: bool = False,
+        enforce_scope: bool = False,
+    ) -> list[dict[str, Any]]:
+        sid = (session_id or "").strip()
+        if not sid:
+            return []
+        catalog = getattr(getattr(self, "engine", None), "catalog", None)
+        list_fn = getattr(catalog, "list_session_chat_attachments", None)
+        if not callable(list_fn):
+            return []
+        try:
+            rows = list_fn(
+                sid,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
+                allow_admin_read=is_admin,
+                enforce_scope=enforce_scope,
+            ) or []
+        except Exception:
+            return []
+        summaries: list[dict[str, Any]] = []
+        for idx, row in enumerate(rows, start=1):
+            if not isinstance(row, dict):
+                continue
+            aid = str(row.get("attachment_id") or row.get("id") or "").strip()
+            fname = str(row.get("file_name") or "").strip()
+            ext = str(row.get("extension") or Path(fname).suffix.lower())
+            summaries.append(
+                {
+                    "attachment_id": aid,
+                    "id": aid,
+                    "session_id": row.get("session_id") or sid,
+                    "file_name": fname,
+                    "extension": ext,
+                    "sha256": str(row.get("sha256") or ""),
+                    "stored_path": str(row.get("stored_path") or ""),
+                    "preview": str(row.get("preview") or ""),
+                    "health_status": str(row.get("health_status") or "healthy"),
+                    "size_bytes": int(row.get("size_bytes") or 0),
+                    "page_or_sheet_count": int(row.get("page_or_sheet_count") or 0),
+                    "upload_order": idx,
+                    "created_at": str(row.get("created_at") or ""),
+                    "extracted_text": str(row.get("extracted_text") or ""),
+                }
+            )
+        return summaries
+
     def _resolve_turn_attachments(
         self,
         question: str,
         attachment_ids: Optional[Sequence[str]],
         *,
+        session_id: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
         is_admin: bool = False,
@@ -306,6 +361,14 @@ class QueryViewModel:
             enforce_scope=enforce_scope,
         )
         lightweight = [self.attachment_service.to_public_dto(r) for r in resolved]
+        if session_id:
+            self._summarize_session_attachments(
+                session_id,
+                owner_user_id=owner_user_id,
+                anon_token_hash=anon_token_hash,
+                is_admin=is_admin,
+                enforce_scope=enforce_scope,
+            )
         clean_q = (question or "").strip()
         if not clean_q and resolved:
             clean_q = (
@@ -323,6 +386,8 @@ class QueryViewModel:
         model_name: Optional[str] = None,
         attachments: Optional[list[dict[str, Any]]] = None,
         *,
+        resolved_attachments: Optional[list[dict[str, Any]]] = None,
+        session_attachments: Optional[list[dict[str, Any]]] = None,
         display_question: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
@@ -335,6 +400,8 @@ class QueryViewModel:
             mode=mode,
             model_name=model_name,
             attachments=attachments,
+            resolved_attachments=resolved_attachments,
+            session_attachments=session_attachments,
             display_question=display_question,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
@@ -351,6 +418,8 @@ class QueryViewModel:
         model_name: Optional[str] = None,
         attachments: Optional[list[dict[str, Any]]] = None,
         *,
+        resolved_attachments: Optional[list[dict[str, Any]]] = None,
+        session_attachments: Optional[list[dict[str, Any]]] = None,
         display_question: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
@@ -384,14 +453,33 @@ class QueryViewModel:
                 is_admin=is_admin,
                 enforce_scope=enforce_scope,
             )
+        sess_atts = self._summarize_session_attachments(
+            sid,
+            owner_user_id=owner_user_id,
+            anon_token_hash=anon_token_hash,
+            is_admin=is_admin,
+            enforce_scope=enforce_scope,
+        )
+        if not sess_atts and session_attachments:
+            sess_atts = [dict(a) for a in session_attachments if isinstance(a, dict)]
+        curr_atts = [
+            dict(a)
+            for a in (resolved_attachments if resolved_attachments is not None else clean_att_meta)
+            if isinstance(a, dict)
+        ]
         prior_context_msgs = self.engine.catalog.get_session_context_messages(sid, limit_messages=None)
         prior_history = self.engine.catalog.get_recent_chat_history(sid, limit_messages=8)
-        prepared_ctx = self.context_service.prepare(
-            session_id=sid,
-            current_query=question,
-            prior_messages=prior_context_msgs,
-            resolve_archive_names=mode not in {"assistant", "assistant_cloud"},
-        )
+        prep_kw: dict[str, Any] = {
+            "session_id": sid,
+            "current_query": question,
+            "prior_messages": prior_context_msgs,
+            "resolve_archive_names": mode not in {"assistant", "assistant_cloud"},
+        }
+        if self._accepts_kwarg(self.context_service.prepare, "current_attachments"):
+            prep_kw["current_attachments"] = curr_atts
+        if self._accepts_kwarg(self.context_service.prepare, "session_attachments"):
+            prep_kw["session_attachments"] = sess_atts
+        prepared_ctx = self.context_service.prepare(**prep_kw)
         msg_res = self.engine.catalog.append_chat_message(
             session_id=sid,
             role="user",
@@ -1000,6 +1088,7 @@ class QueryViewModel:
         think_mode: Optional[bool],
         task_type: str,
         attachments_meta: Optional[list[dict[str, Any]]] = None,
+        resolved_attachments: Optional[list[dict[str, Any]]] = None,
         cancel_event: Optional[threading.Event] = None,
         make_raw_iter: Any,
         continuity_resolver: Any = None,
@@ -1058,6 +1147,7 @@ class QueryViewModel:
                     mode=mode,
                     model_name=used_model,
                     attachments=attachments_meta,
+                    resolved_attachments=resolved_attachments,
                     display_question=display_question,
                     owner_user_id=owner_user_id,
                     anon_token_hash=anon_token_hash,
@@ -1686,6 +1776,7 @@ class QueryViewModel:
         eff_question, resolved_atts, att_meta = self._resolve_turn_attachments(
             question,
             attachment_ids,
+            session_id=session_id,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
             is_admin=is_admin,
@@ -1699,6 +1790,7 @@ class QueryViewModel:
                 mode=mode,
                 model_name=used_model,
                 attachments=att_meta,
+                resolved_attachments=resolved_atts,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
                 is_admin=is_admin,
@@ -1882,6 +1974,7 @@ class QueryViewModel:
         eff_question, resolved_atts, att_meta = self._resolve_turn_attachments(
             question,
             attachment_ids,
+            session_id=clean_sid,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
             is_admin=is_admin,
@@ -1998,6 +2091,7 @@ class QueryViewModel:
             think_mode=think_mode,
             task_type="assistant",
             attachments_meta=att_meta,
+            resolved_attachments=resolved_atts,
             cancel_event=cancel_event,
             make_raw_iter=_make_raw_iter,
             on_done_payload=_on_done,

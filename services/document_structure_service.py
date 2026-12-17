@@ -15,6 +15,7 @@ Faz 1 Gereksinimleri:
 
 from __future__ import annotations
 
+from itertools import zip_longest
 import re
 import time
 from dataclasses import dataclass
@@ -835,6 +836,8 @@ class DocumentStructureService:
 
         wb = None
         cached_wb = None
+        full_wb = None
+        full_cached_wb = None
         try:
             # Keep formulas distinguishable. Uncalculated formulas must not become zero.
             wb = openpyxl.load_workbook(filename=path_str, data_only=False, read_only=True)
@@ -858,19 +861,36 @@ class DocumentStructureService:
             chunk_idx = 0
             char_cursor = 0
 
-            for sheet_idx, sheet_name in enumerate(wb.sheetnames, start=1):
-                ws = wb[sheet_name]
-                col_headers: dict[str, str] = {}
-                table_headers: list[str] = []
-                table_rows: list[list[str]] = []
-                max_r = 0
-                max_c = 0
+            def _reset_sheet_dimensions(sheet_obj: Any) -> None:
+                reset_fn = getattr(sheet_obj, "reset_dimensions", None)
+                if not callable(reset_fn):
+                    return
+                try:
+                    reset_fn(force=True)
+                except TypeError:
+                    reset_fn()
 
-                for r_idx, (row, cached_row) in enumerate(zip(ws.iter_rows(values_only=False), cached_wb[sheet_name].iter_rows(values_only=True)), start=1):
-                    max_r = max(max_r, r_idx)
+            def _read_sheet(ws_obj: Any, cached_ws_obj: Any, s_name: str) -> tuple[
+                dict[str, str], list[str], list[list[str]], int, int, list[ExtractedCell], list[str]
+            ]:
+                col_headers_l: dict[str, str] = {}
+                table_headers_l: list[str] = []
+                table_rows_l: list[list[str]] = []
+                max_r_l = 0
+                max_c_l = 0
+                cells_l: list[ExtractedCell] = []
+                warns_l: list[str] = []
+
+                for r_idx, (row, cached_row) in enumerate(
+                    zip_longest(ws_obj.iter_rows(values_only=False), cached_ws_obj.iter_rows(values_only=True), fillvalue=()),
+                    start=1,
+                ):
+                    if not row:
+                        continue
+                    max_r_l = max(max_r_l, r_idx)
                     row_vals: list[str] = []
                     for c_idx, cell in enumerate(row, start=1):
-                        max_c = max(max_c, c_idx)
+                        max_c_l = max(max_c_l, c_idx)
                         val = cell.value
                         coord = getattr(cell, "coordinate", None) or f"R{r_idx}C{c_idx}"
                         col_letter = "".join(ch for ch in coord if ch.isalpha()) or f"C{c_idx}"
@@ -878,16 +898,16 @@ class DocumentStructureService:
                         if val is not None and str(val).strip() != "":
                             val_str = str(val).strip()
                             if r_idx == 1:
-                                col_headers[col_letter] = val_str
-                                table_headers.append(val_str)
+                                col_headers_l[col_letter] = val_str
+                                table_headers_l.append(val_str)
                             formula = val_str if cell.data_type == "f" else None
-                            cached = cached_row[c_idx-1] if formula else None
+                            cached = cached_row[c_idx - 1] if (formula and c_idx - 1 < len(cached_row)) else None
                             if formula and cached is None:
-                                warnings.append(f"{sheet_name}!{coord}: formülün kaydedilmiş sonucu yok; hesaplanmadı")
-                            header_name = col_headers.get(col_letter, col_letter)
-                            enriched_cells.append(
+                                warns_l.append(f"{s_name}!{coord}: formülün kaydedilmiş sonucu yok; hesaplanmadı")
+                            header_name = col_headers_l.get(col_letter, col_letter)
+                            cells_l.append(
                                 ExtractedCell(
-                                    sheet_name=sheet_name,
+                                    sheet_name=s_name,
                                     cell_address=coord,
                                     row_index=r_idx,
                                     col_index=c_idx,
@@ -901,7 +921,32 @@ class DocumentStructureService:
                             if r_idx > 1:
                                 row_vals.append(f"{header_name} ({coord}): {val_str}")
                     if r_idx > 1 and row_vals:
-                        table_rows.append(row_vals)
+                        table_rows_l.append(row_vals)
+                return col_headers_l, table_headers_l, table_rows_l, max_r_l, max_c_l, cells_l, warns_l
+
+            for sheet_idx, sheet_name in enumerate(wb.sheetnames, start=1):
+                ws = wb[sheet_name]
+                cached_ws = cached_wb[sheet_name]
+                col_headers, table_headers, table_rows, max_r, max_c, sheet_cells, sheet_warns = _read_sheet(
+                    ws, cached_ws, sheet_name
+                )
+                if max_r <= 1:
+                    # Dar <dimension> etiketi read_only iterasyonu erken kesebileceği için boyut sıfırlayıp gerekirse tam okumaya düş
+                    _reset_sheet_dimensions(ws)
+                    _reset_sheet_dimensions(cached_ws)
+                    r_res = _read_sheet(ws, cached_ws, sheet_name)
+                    if r_res[3] > max_r or len(r_res[5]) > len(sheet_cells):
+                        col_headers, table_headers, table_rows, max_r, max_c, sheet_cells, sheet_warns = r_res
+                if max_r <= 1:
+                    if full_wb is None:
+                        full_wb = openpyxl.load_workbook(filename=path_str, data_only=False, read_only=False)
+                        full_cached_wb = openpyxl.load_workbook(filename=path_str, data_only=True, read_only=False)
+                    if sheet_name in full_wb.sheetnames and sheet_name in full_cached_wb.sheetnames:
+                        f_res = _read_sheet(full_wb[sheet_name], full_cached_wb[sheet_name], sheet_name)
+                        if f_res[3] > max_r or len(f_res[5]) > len(sheet_cells):
+                            col_headers, table_headers, table_rows, max_r, max_c, sheet_cells, sheet_warns = f_res
+                enriched_cells.extend(sheet_cells)
+                warnings.extend(sheet_warns)
 
                 excel_schemas.append(
                     ExcelSheetSchema(
@@ -987,16 +1032,12 @@ class DocumentStructureService:
                 status_detail=f"Excel okuma hatası: {exc}",
             )
         finally:
-            if wb is not None:
-                try:
-                    wb.close()
-                except Exception:
-                    pass
-            if cached_wb is not None:
-                try:
-                    cached_wb.close()
-                except Exception:
-                    pass
+            for wb_ref in (wb, cached_wb, full_wb, full_cached_wb):
+                if wb_ref is not None:
+                    try:
+                        wb_ref.close()
+                    except Exception:
+                        pass
 
     def build_section_aware_chunks(self, sections, tables):
         from dataclasses import replace
