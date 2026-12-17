@@ -49,6 +49,7 @@ class LookupBudget:
     calls: int = 0
     limited: bool = False
     hits_limited: bool = False
+    find_limited: bool = False
     shown_hits: set = field(default_factory=set)
     max_calls: int = 8
     max_seconds: float = LOOKUP_SECONDS
@@ -298,5 +299,6 @@ def stream_review(catalog, question, scope, extract, cancelled):
             "discovery_complete": discovery_complete,
             "omitted_findings": omitted_findings,
             "complete": discovery_complete and reviewed == len(candidates) and not omitted_findings,
+            "search_incomplete": not (discovery_complete and reviewed == len(candidates) and not omitted_findings),
         },
     }

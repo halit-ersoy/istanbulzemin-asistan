@@ -84,6 +84,18 @@ _COMMON_SINGLE_HEADINGS = frozenset({
     "TANIMLAR",
     "KISALTMALAR",
 })
+_INVOICE_OR_ADDRESS_UPPER_RE = re.compile(
+    r"\b(?:"
+    r"MAH|MAHALLES[İI]|MH|SOK|SOKAK|SOKA[ĞG]I|SK|CAD|CADDE|CADDES[İI]|CD|BULVAR|BULVARI|BLV|NO|KAPI|DA[İI]RE|KAT|PK|POSTA|"
+    r"BA[ĞG]CILAR|MAHMUTBEY|[İI]STANBUL|ANKARA|[İI]ZM[İI]R|TEL|FAX|FAKS|PBX|GSM|E-?POSTA|WEB|"
+    r"LTD|[ŞS]T[İI]|A\.?[ŞS]|SAN|SANAY[İI]|T[İI]C|T[İI]CARET|L[İI]M[İI]TED|ANON[İI]M|[ŞS][İI]RKET[İI]|M[ÜU]H|[İI]N[ŞS]|"
+    r"VERG[İI]|DA[İI]RES[İI]|VKN|TCKN|"
+    r"MERS[İI]S|S[İI]C[İI]L|SAYIN|ALICI|SATICI|G[ÖO]NDEREN|FATURA|[İI]RSAL[İI]YE|ETTN|SENARYO|"
+    r"MAL\s+H[İI]ZMET|KDV|MATRAH|TEVK[İI]FAT|[İI]SKONTO|[ÖO]DENECEK|GENEL\s+TOPLAM|ARA\s+TOPLAM|"
+    r"BANKA|IBAN|[ŞS]UBE"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -249,6 +261,8 @@ class DocumentStructureService:
             and any(c.isalpha() for c in stripped)
             and 1 <= len(upper_words) <= 10
             and not RE_YEAR_PREFIX.match(stripped)
+            and not _INVOICE_OR_ADDRESS_UPPER_RE.search(stripped)
+            and not re.search(r"\b\d{3,}\b", stripped)
             and (len(upper_words) >= 2 or stripped in _COMMON_SINGLE_HEADINGS)
         ):
             return StructuralElementType.HEADING, 2, stripped

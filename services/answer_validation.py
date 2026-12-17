@@ -8,6 +8,7 @@ import sqlite3
 import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import AbstractSet, Any, Optional, Sequence
 
 _NUMBER = re.compile(r"(?<!\w)\d+(?:[.,]\d+)*(?!\w)")
@@ -3170,6 +3171,16 @@ def detect_contradicted_missing_info_claims(
     if not q_tokens:
         return []
 
+    pos_ans_nums: set[str] = set()
+    pos_ans_parts: list[str] = []
+    for raw_s in re.split(r"(?<=[.!?])\s+|\n+|;\s*", answer):
+        s_clean = raw_s.strip()
+        if s_clean and not _sentence_indicates_missing_info(_normalize_for_match(s_clean)):
+            pos_ans_nums.update(_extract_significant_numbers(s_clean))
+            pos_ans_parts.append(s_clean)
+    pos_ans_norm = _normalize_for_match(" ".join(pos_ans_parts))
+    pos_ans_tokens_all = set(re.findall(r"[a-z0-9]+", pos_ans_norm)) if pos_ans_norm else set()
+
     out: list[str] = []
     seen: set[str] = set()
     for raw_sent in re.split(r"(?<=[.!?])\s+|\n+|;\s*", answer):
@@ -3179,6 +3190,10 @@ def detect_contradicted_missing_info_claims(
         sent_norm = _normalize_for_match(sent)
         if not _sentence_indicates_missing_info(sent_norm):
             continue
+        is_no_additional_disclaimer = any(
+            k in sent_norm
+            for k in ("baska", "haricinde", "disinda", "ek olarak", "ilave", "diger bir")
+        )
         asked = _tokens_overlap(q_tokens, _content_tokens(sent))
         if not asked:
             continue
@@ -3188,7 +3203,21 @@ def detect_contradicted_missing_info_claims(
             ev_text = str(ev.get("text") or ev.get("content") or ev.get("snippet") or "")
             if not ev_text:
                 continue
-            ev_name_tokens = _content_tokens(str(ev.get("file_name") or ""))
+            ev_fname = str(ev.get("file_name") or "")
+            ev_fname_norm = _normalize_for_match(ev_fname)
+            ev_name_tokens = _content_tokens(ev_fname)
+            ev_stem_norm = _normalize_for_match(Path(ev_fname).stem) if ev_fname else ""
+            ev_id_tokens = {
+                t for t in re.findall(r"[a-z0-9]+", ev_fname_norm)
+                if len(t) >= 5 and any(ch.isdigit() for ch in t)
+            }
+            ev_already_mentioned_in_pos = bool(
+                pos_ans_norm
+                and (
+                    (ev_stem_norm and len(ev_stem_norm) >= 4 and ev_stem_norm in pos_ans_norm)
+                    or (ev_id_tokens and bool(ev_id_tokens & pos_ans_tokens_all))
+                )
+            )
             for seg in re.split(r"[\n\r;]+|(?<=[.!?])\s+", ev_text):
                 seg = seg.strip()
                 if not seg:
@@ -3205,7 +3234,13 @@ def detect_contradicted_missing_info_claims(
                 }
                 if not matched:
                     continue
-                if not _extract_significant_numbers(seg):
+                seg_nums = set(_extract_significant_numbers(seg))
+                if not seg_nums:
+                    continue
+                if is_no_additional_disclaimer and (
+                    (pos_ans_nums and (seg_nums & pos_ans_nums))
+                    or ev_already_mentioned_in_pos
+                ):
                     continue
                 label = ", ".join(sorted(matched)[:3])
                 msg = (
@@ -3222,6 +3257,64 @@ def detect_contradicted_missing_info_claims(
     return out
 
 
+_ABSOLUTE_ABSENCE_RE = re.compile(
+    r"\b(?:bulunmamaktad[ıi]r|yer\s+almamaktad[ıi]r|yoktur|mevcut\s+de[ğg]ildir|"
+    r"bulunamad[ıi]|tespit\s+edilemedi|rastlanmad[ıi]|hi[çc]bir\s+kay[ıi]t|"
+    r"kayd[ıi]\s+(?:yok|bulunamad[ıi]|bulunmamaktad[ıi]r))\b",
+    re.IGNORECASE,
+)
+
+
+def _has_unqualified_absolute_absence_claim(answer: str) -> bool:
+    """Kapsam/tarama sınırı varken mutlak yokluk bildiren ifadeleri tespit eder."""
+    body = _strip_markdown_sources_footer(answer or "")
+    if not body:
+        return False
+    for raw_sent in re.split(r"(?<=[.!?\n])\s+|\n+", body):
+        s_clean = raw_sent.strip()
+        if not s_clean:
+            continue
+        s_norm = _fold_tr(s_clean)
+        if _ABSOLUTE_ABSENCE_RE.search(s_norm):
+            # Yalnızca taranan kapsamı açıkça sınırlayan ifadeler muaf olabilir
+            if any(
+                k in s_norm
+                for k in (
+                    "incelenen belgeler",
+                    "incelenen kesitler",
+                    "incelenen dosyalar",
+                    "taranan belgeler",
+                    "taranan kapsam",
+                    "taranan dosyalar",
+                    "okunan belgeler",
+                    "bu dosyalarda",
+                    "bu belgelerde",
+                    "bu kesitlerde",
+                )
+            ):
+                continue
+            return True
+    return False
+
+
+def _is_archive_only_off_topic_or_short(
+    question: str,
+    evidence_entries: Sequence[dict[str, Any]],
+) -> bool:
+    """Arşiv kanıtlarının yalnızca kısa özet formu veya konu dışı/yanlış taraf/HQ-only kayıtlardan oluşup oluşmadığını belirler."""
+    arch = [
+        e for e in (evidence_entries or ())
+        if isinstance(e, dict) and str(e.get("source_type") or "archive") not in {"web", "clock", "vault", "attached"}
+    ]
+    if not arch:
+        return False
+    if _has_only_short_tender_evidence([e for e in arch if str(e.get("source_type") or "archive") != "email"]):
+        return True
+    if not question:
+        return False
+    return all(_is_citation_or_evidence_domain_mismatched(e, question=question) for e in arch)
+
+
 def verify_answer_claims(
     answer: str,
     evidence_entries: Sequence[dict[str, Any]],
@@ -3230,6 +3323,7 @@ def verify_answer_claims(
     question: str = "",
     citations: Optional[Sequence[dict[str, Any]]] = None,
     prepared_context: Optional[Any] = None,
+    search_incomplete: bool = False,
 ) -> ValidationReport:
     """Yanıtı sayısal dayanak, varlık-tutar eşleşmesi ve koşul kutupluluğu açısından denetler."""
     if not answer or not answer.strip():
@@ -3303,8 +3397,20 @@ def verify_answer_claims(
     warnings.extend(attr_errs)
     warnings.extend(pol_errs)
 
+    scope_incomplete_blocked = False
+    if _has_unqualified_absolute_absence_claim(answer) and (
+        search_incomplete or _is_archive_only_off_topic_or_short(question, evidence_entries)
+    ):
+        scope_incomplete_blocked = True
+        scope_warn = (
+            "Tarama kapsamı sınırlı, araç bütçesi/limiti kesilmiş veya yalnızca konu dışı/kısa özet kanıt mevcut "
+            "olduğundan arşiv geneli için mutlak yokluk doğrulanamadı."
+        )
+        if scope_warn not in warnings:
+            warnings.append(scope_warn)
+
     num_ok = not bad_nums
-    sem_ok = (not attr_errs) and (not pol_errs)
+    sem_ok = (not attr_errs) and (not pol_errs) and (not scope_incomplete_blocked)
     return ValidationReport(
         verified=num_ok and sem_ok,
         numeric_verified=num_ok,
@@ -3340,11 +3446,27 @@ _CASE_PERSON_STOPWORDS = frozenset({
     "tarih", "tarihi", "tarihte", "duzenlendimi", "duzenlendi", "alindi",
 })
 
+_HQ_ADDRESS_BRIDGE_RE = (
+    r"(?:[\s,;:/\-|]*(?:"
+    r"34218|"
+    r"(?:d[iı][sş]|i[cç])\s*kap[iı][^\n]{0,30}|"
+    r"(?:kat|blok|daire)\s*[:.]?\s*\d+[^\n]{0,20}|"
+    r"(?:posta\s*kodu|pk)\s*[:.]?[^\n]{0,24}|"
+    r"(?:tel|faks|fax|pbx|gsm|web|e-?posta|mail|ticaret\s*sicil|mersis|vergi(?:\s*dairesi)?|v\.?d\.?|www\.|https?://|info@)[^\n]{0,110}"
+    r")){0,6}"
+)
 _HQ_ADDRESS_RE = re.compile(
-    r"mahmutbey\s+mah(?:allesi|\.)?\s*2471\.?\s*(?:sk\.?|sok\.?|sokak)\s*"
-    r"(?:no\s*[:.]?\s*18(?:\s*/\s*\d+)?)?(?:\s*bagcilar(?:\s*/\s*istanbul)?)?|"
-    r"2471\.?\s*(?:sk\.?|sok\.?|sokak)\s*(?:no\s*[:.]?\s*18(?:\s*/\s*\d+)?)?"
-    r"(?:\s*bagcilar(?:\s*/\s*istanbul)?)?",
+    r"(?:"
+    r"mahmutbey\s*(?:mh\.?|mah(?:allesi|\.)?)?\s*2471\.?\s*"
+    r"(?:sk\.?|sok\.?|sokak|cad\.?|cadde)?\s*"
+    r"(?:d[iı][sş]\s*kap[iı]\s*(?:no\s*)?[:.]?\s*18(?:\s*/\s*\d+)?|no\s*[:.]?\s*18(?:\s*/\s*\d+)?)?"
+    + _HQ_ADDRESS_BRIDGE_RE +
+    r"(?:[\s,/\-]*(?:ba[gğ]c[iı]lar\s*[/,\-]?\s*[iİı]stanbul|[iİı]stanbul\s*[/,\-]?\s*ba[gğ]c[iı]lar|ba[gğ]c[iı]lar))?"
+    r"|"
+    r"2471\.?\s*(?:(?:sk\.?|sok\.?|sokak)\s*(?:d[iı][sş]\s*kap[iı]\s*(?:no\s*)?[:.]?\s*18(?:\s*/\s*\d+)?|no\s*[:.]?\s*18(?:\s*/\s*\d+)?)?|(?:d[iı][sş]\s*kap[iı]\s*(?:no\s*)?[:.]?\s*18(?:\s*/\s*\d+)?|no\s*[:.]?\s*18(?:\s*/\s*\d+)?))"
+    + _HQ_ADDRESS_BRIDGE_RE +
+    r"(?:[\s,/\-]*(?:ba[gğ]c[iı]lar\s*[/,\-]?\s*[iİı]stanbul|[iİı]stanbul\s*[/,\-]?\s*ba[gğ]c[iı]lar|ba[gğ]c[iı]lar))?"
+    r")",
     re.IGNORECASE,
 )
 
@@ -3410,6 +3532,62 @@ def _extract_folder_path(file_path: str, *, tail_parts: int = 0) -> str:
         return "/".join(parent_parts[-tail_parts:])
     stripped = re.sub(r"[\\/][^\\/]+$", "", raw).strip()
     return stripped or "/".join(parent_parts)
+
+
+_ARCHIVE_DOMAIN_ANCHORS = frozenset({
+    "projeler", "guncel projeler", "santiyeler", "aapasif",
+    "davalar", "dava dosyalari", "davalarimiz",
+})
+
+
+def _narrow_archive_rel_path(
+    file_path: str,
+    *,
+    tail_parts: int = 3,
+    is_dir: bool = False,
+) -> str:
+    """Mutlak kök ve geçici test dizinlerini dışlayıp arşiv-içi göreli yolu döndürür."""
+    raw = str(file_path or "").strip()
+    if not raw:
+        return ""
+    parts = [p.strip() for p in re.split(r"[\\/]+", raw) if p.strip() and p.strip() != "."]
+    if not parts:
+        return ""
+    dir_parts = parts if is_dir else parts[:-1]
+
+    for idx in range(len(dir_parts) - 1, -1, -1):
+        if _fold_tr(dir_parts[idx]) in _ARCHIVE_DOMAIN_ANCHORS:
+            return "/".join(parts[idx:])
+
+    for idx in range(len(dir_parts) - 1, -1, -1):
+        if _fold_tr(dir_parts[idx]) in {"archive", "arsiv"}:
+            if idx + 1 < len(parts):
+                return "/".join(parts[idx + 1:])
+            break
+
+    is_abs = bool(re.match(r"^[A-Za-z]:", raw) or raw.startswith(("/", "\\")))
+    if not is_abs:
+        return "/".join(parts)
+
+    clean_dirs: list[str] = []
+    skip_next_test_dir = False
+    for seg in dir_parts:
+        seg_f = _fold_tr(seg)
+        if re.match(r"^[a-z]:$", seg_f) or seg_f in {"users", "tmp", "temp", "appdata", "local"}:
+            continue
+        if seg_f.startswith(("pytest-of-", "pytest-")):
+            clean_dirs.clear()
+            skip_next_test_dir = True
+            continue
+        if skip_next_test_dir and seg_f.startswith("test_"):
+            skip_next_test_dir = False
+            continue
+        skip_next_test_dir = False
+        clean_dirs.append(seg)
+    kept_dirs = clean_dirs[-tail_parts:] if tail_parts > 0 else clean_dirs
+    if is_dir:
+        return "/".join(kept_dirs)
+    return "/".join(kept_dirs + [parts[-1]])
 
 
 def _extract_davalar_person_from_path(file_path: str) -> Optional[str]:
@@ -3601,10 +3779,26 @@ def _is_hq_address_only_site_mismatch(
     query_norm: str = "",
 ) -> bool:
     """Kanıtın yalnızca şirket merkez adresi üzerinden eşleşen farklı şantiye/merkez belgesi olup olmadığını saptar."""
-    if not target_site_tokens:
+    q_f = _fold_tr(query_norm or "")
+    if any(k in q_f for k in ("merkez adres", "sirket adres", "ofis adres", "iletisim adres", "merkez ofis", "adresimiz", "2471")):
         return False
-    ev_path_f = _fold_tr(f"{ev.get('file_path') or ''} {ev.get('folder_path') or ''} {ev.get('file_name') or ''}")
+    raw_fp = str(ev.get("file_path") or "")
+    raw_folder = str(ev.get("folder_path") or "")
+    narrow_fp = _narrow_archive_rel_path(raw_fp) if raw_fp else ""
+    narrow_folder = _narrow_archive_rel_path(raw_folder, is_dir=True) if raw_folder else ""
+    ev_path_f = _fold_tr(f"{narrow_fp} {narrow_folder} {ev.get('file_name') or ''}")
     ev_txt_f = _fold_tr(str(ev.get("text") or ev.get("content") or ev.get("snippet") or ev.get("excerpt") or ""))
+    has_hq = bool(_HQ_ADDRESS_RE.search(ev_txt_f))
+    txt_no_hq = _HQ_ADDRESS_RE.sub(" ", ev_txt_f)
+
+    if not target_site_tokens:
+        if not has_hq:
+            return False
+        loc_hits = [loc for loc in ("bagcilar", "mahmutbey") if loc in q_f]
+        if loc_hits and not any(loc in f"{ev_path_f} {txt_no_hq}" for loc in loc_hits):
+            return True
+        return False
+
     ev_full_f = f"{ev_path_f} {ev_txt_f}"
     # Hedef şantiyenin ayırt edici belirteçleri geçiyorsa farklı şantiye sayma
     if all(t in ev_full_f for t in target_site_tokens):
@@ -3612,10 +3806,8 @@ def _is_hq_address_only_site_mismatch(
     if any(t in ev_path_f for t in target_site_tokens if len(t) >= 4):
         return False
 
-    has_hq = bool(_HQ_ADDRESS_RE.search(ev_txt_f))
-    txt_no_hq = _HQ_ADDRESS_RE.sub(" ", ev_txt_f)
     hq_only_bagcilar = False
-    if has_hq and any(loc in query_norm for loc in ("bagcilar", "mahmutbey")):
+    if has_hq and any(loc in q_f for loc in ("bagcilar", "mahmutbey")):
         if not any(loc in f"{ev_path_f} {txt_no_hq}" for loc in ("bagcilar", "mahmutbey")):
             hq_only_bagcilar = True
 
@@ -3952,7 +4144,14 @@ def detect_site_attribution_errors(
         ev_dates = set(re.findall(r"\b\d{1,2}[./]\d{1,2}[./](?:19|20)\d{2}\b", ev_txt_f))
         ans_dates = set(re.findall(r"\b\d{1,2}[./]\d{1,2}[./](?:19|20)\d{2}\b", pos_ans_fold))
         ev_fn_f = _fold_tr(str(ev.get("file_name") or ""))
-        ev_path_f = _fold_tr(str(ev.get("file_path") or ev.get("folder_path") or ""))
+        raw_ev_fp = str(ev.get("file_path") or "")
+        raw_ev_fld = str(ev.get("folder_path") or "")
+        narrow_ev_fp = (
+            _narrow_archive_rel_path(raw_ev_fp)
+            if raw_ev_fp
+            else (_narrow_archive_rel_path(raw_ev_fld, is_dir=True) if raw_ev_fld else "")
+        )
+        ev_path_f = _fold_tr(narrow_ev_fp)
         path_tags = [m for m in _KNOWN_OTHER_SITE_MARKERS if m in f"{ev_fn_f} {ev_path_f}"]
 
         claims_from_mismatch = bool(
@@ -6740,6 +6939,500 @@ def verify_question_grounding(
     }
 
 
+_HR_IGB_QUERY_RE = re.compile(
+    r"\b(?:igb|isg|isci\s+sagligi|ozluk|personel\w*|ise\s+giris|ayrilis|"
+    r"bordro\w*|puantaj\w*|kimlik\w*|tckn|ikametgah|sabika|zimmet\w*)\b",
+    re.IGNORECASE,
+)
+_GEOTECH_QUERY_CUE_RE = re.compile(
+    r"\b(?:geoteknik|sondaj\w*|zemin\s+etud\w*|zemin\s+etut\w*|veri\s+rapor\w*|"
+    r"presiyometre|inklinometre|inclinometre|deplasman|egilme\s+momenti|moment|"
+    r"fore\s+kazik|iksa|jet\s+grout|temel\s+etud\w*|kuyu\s+log\w*|spt|cpt)\b",
+    re.IGNORECASE,
+)
+_INVOICE_HAKEDIS_QUERY_RE = re.compile(
+    r"\b(?:fatura\w*|hakedis\w*|mizan\w*|matrah\w*|kdv|odeme\w*|irsaliye\w*|ekstre\w*|cari)\b",
+    re.IGNORECASE,
+)
+_HEALTH_INSURANCE_QUERY_RE = re.compile(
+    r"\b(?:tss|tamamlayici\s+saglik|saglik\s+sigorta\w*|ozel\s+saglik|sigorta\s+borsam)\b",
+    re.IGNORECASE,
+)
+_VEHICLE_TRAFFIC_NOISE_RE = re.compile(
+    r"\b(?:trafik\s+sigorta\w*|kasko\w*|arac\s+sigorta\w*|zorunlu\s+mali|plaka\w*|ruhsat\w*)\b",
+    re.IGNORECASE,
+)
+_TR_PLATE_RE = re.compile(r"\b(?:0[1-9]|[1-7]\d|8[01])\s*[A-Za-z]{1,3}\s*\d{2,4}\b")
+_CONSTRUCTION_OFFER_NOISE_RE = re.compile(
+    r"\b(?:fore\s+kazik|jet\s+grout|iksa|ankraj|sondaj\w*|zemin\s+etud\w*|geoteknik|sfinsaat)\b",
+    re.IGNORECASE,
+)
+_ORG_SUFFIX_WORDS = frozenset({
+    "beton", "tekstil", "insaat", "muhendislik", "yapi", "holding", "grup",
+    "sigorta", "borsam", "lojistik", "nakliyat", "makine", "madencilik",
+    "elektrik", "otomotiv", "ticaret", "sanayi", "enerji", "turizm",
+})
+_ORG_MODIFIER_SKIP = frozenset({
+    "bir", "bu", "su", "o", "tum", "butun", "ilgili", "yeni", "eski", "genel",
+    "ozel", "saglik", "trafik", "kasko", "zemin", "fore", "hazir", "kalin",
+    "dokme", "hangi", "neler", "nedir", "ve", "ile", "veya", "icin", "olan",
+    "arac", "kamyon", "otobus", "bina", "temel", "kazik", "santiye", "proje",
+    "rapor", "raporu", "fatura", "faturasi", "teklif", "teklifi", "belge",
+    "dosya", "kayit", "arsiv", "toplam", "bedel", "tutar",
+})
+_STRONG_PROJECT_SITE_STOPWORDS = frozenset({
+    "istanbul", "ankara", "izmir", "turkiye", "santiye", "santiyesi", "santiyesinde",
+    "santiyeleri", "santiyelerdeki", "proje", "projesi", "projesinde", "projeleri",
+    "projelerdeki", "motorin", "mazot", "yakit", "arac", "hakedis",
+    "fatura", "faturalari", "faturasi", "faturalarini", "toplam", "toplami", "tutar", "tutari",
+    "maliyet", "maliyeti", "gider", "gideri", "giderleri", "giderlerini",
+    "odeme", "odemesi", "personel", "dosya", "dosyasi", "dosyalari",
+    "belge", "belgesi", "belgeleri", "rapor", "raporu", "raporlari",
+    "listele", "listesi", "listesini", "dokumu", "dokumunu", "bul", "getir",
+    "nedir", "nelerdir", "neler", "kac", "kactir", "hangi", "nerede",
+    "varsa", "yoksa", "hakkinda", "ilgili", "icin", "deki", "daki", "dekini", "dakini",
+    "bilgisi", "bilgileri", "durumu", "durumunu",
+    "tarih", "tarihi", "kapanis", "kapandi",
+    "igb", "isg", "sgk", "tss", "sigorta", "teklif", "teklifi", "teklifleri",
+    "beton", "arti", "zemin", "etut", "etud", "sondaj", "geoteknik", "kazik",
+    "fore", "iksa", "ankraj", "dava", "davasi", "bilirkisi", "durusma",
+    "kayit", "kaydi", "kayitlar", "kayitlari", "kayitlarini", "takip", "takibi",
+    "tablo", "tablosu", "cetvel", "cetveli", "ikmal", "ikmali",
+    "2020", "2021", "2022", "2023", "2024", "2025", "2026", "2027",
+})
+
+
+def _is_person_hr_query_text(text: str) -> bool:
+    norm = _fold_tr(text or "")
+    if not norm:
+        return False
+    return bool(_HR_IGB_QUERY_RE.search(norm)) and not bool(_GEOTECH_QUERY_CUE_RE.search(norm))
+
+
+def _is_invoice_hakedis_query_text(text: str) -> bool:
+    norm = _fold_tr(text or "")
+    if not norm:
+        return False
+    return bool(_INVOICE_HAKEDIS_QUERY_RE.search(norm)) and not bool(_GEOTECH_QUERY_CUE_RE.search(norm))
+
+
+def _is_insurance_health_query_text(text: str) -> bool:
+    norm = _fold_tr(text or "")
+    if not norm:
+        return False
+    return (
+        bool(_HEALTH_INSURANCE_QUERY_RE.search(norm))
+        and not bool(_VEHICLE_TRAFFIC_NOISE_RE.search(norm))
+        and not bool(_CONSTRUCTION_OFFER_NOISE_RE.search(norm))
+    )
+
+
+def _has_vehicle_insurance_or_construction_noise(text: str) -> bool:
+    raw = str(text or "")
+    norm = _fold_tr(raw)
+    if _VEHICLE_TRAFFIC_NOISE_RE.search(norm) or _TR_PLATE_RE.search(raw):
+        return True
+    if _CONSTRUCTION_OFFER_NOISE_RE.search(norm):
+        return True
+    return False
+
+
+def _extract_multiword_org_phrases(question: str) -> list[tuple[str, str]]:
+    """Sorgudaki bitişik firma/kurum adlarını (ör. 'artı beton', 'sigorta borsam') çıkarır."""
+    norm = _fold_tr(question or "")
+    if not norm:
+        return []
+    tokens = re.findall(r"[a-z0-9]+", norm)
+    phrases: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for idx in range(len(tokens) - 1):
+        w1, w2 = tokens[idx], tokens[idx + 1]
+        if len(w1) < 3 or len(w2) < 3 or w1.isdigit() or w2.isdigit():
+            continue
+        if w2 in _ORG_SUFFIX_WORDS and w1 not in _ORG_MODIFIER_SKIP:
+            pair = (w1, w2)
+            if pair not in seen:
+                seen.add(pair)
+                phrases.append(pair)
+    return phrases
+
+
+def _text_matches_org_phrase(blob_fold: str, phrase: tuple[str, str]) -> bool:
+    w1, w2 = phrase
+    if re.search(rf"\b{re.escape(w1)}[\s\-_.]*{re.escape(w2)}\b", blob_fold):
+        return True
+    return False
+
+
+def _is_geotech_or_indirect_report(fn_fp_f: str, txt_f: str) -> bool:
+    """Belge veya parça içeriğinin jeoteknik/sondaj/deplasman/moment raporu olup olmadığını belirler."""
+    fn_geotech = any(
+        k in fn_fp_f
+        for k in (
+            "geoteknik", "sondaj", "zemin etud", "zemin etut", "veri rapor",
+            "presiyometre", "inklinometre", "inclinometre", "fore kazik", "iksa", "jet grout",
+        )
+    )
+    has_fin_or_legal_doc = any(
+        k in txt_f
+        for k in (
+            "fatura", "ettn", "matrah", "kdv", "odenecek tutar", "mal hizmet",
+            "mahkeme", "davaci", "davali", "bilirkisi", "durusma", "ise giris", "ozluk", "igb",
+        )
+    )
+    if fn_geotech and not has_fin_or_legal_doc:
+        return True
+    txt_geotech = any(
+        k in txt_f
+        for k in (
+            "deplasman", "egilme momenti", "inklinometre", "inclinometre",
+            "presiyometre", "sondaj log", "zemin etudu", "zemin etutu",
+            "geoteknik rapor", "tasima gucu", "yatak katsayisi", "spt darbe",
+        )
+    )
+    if txt_geotech and not has_fin_or_legal_doc:
+        return True
+    return False
+
+
+def _is_empty_header_or_address_chunk(text: str) -> bool:
+    """Parçanın yalnızca kısa adres, ünvan veya boş tablo başlığından oluşup oluşmadığını belirler."""
+    raw = str(text or "").strip()
+    if not raw:
+        return True
+    cleaned = re.sub(r"\[(?:Bölüm|Bolum|Tablo Sütunları|Tablo Sutunlari|Sayfa|Çalışma Sayfası|Calisma Sayfasi)[^\]]*\]", " ", raw, flags=re.IGNORECASE)
+    cleaned = _HQ_ADDRESS_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"[|:\-–—_/]+", " ", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) < 80 and not _extract_significant_numbers(cleaned):
+        return True
+    c_fold = _fold_tr(cleaned)
+    if len(cleaned) < 130 and any(
+        k in c_fold for k in ("mahallesi", "mah.", "sokak", "sok.", "vergi dairesi", "vkn", "tckn", "sayin")
+    ) and not _extract_significant_numbers(cleaned):
+        return True
+    return False
+
+
+def _is_citation_or_evidence_domain_mismatched(
+    item: dict[str, Any],
+    *,
+    question: str = "",
+    target_person: str = "",
+    target_site_tokens: Sequence[str] = (),
+    ev_text: str = "",
+    is_lawsuit_q: Optional[bool] = None,
+) -> bool:
+    """Tek bir atıf veya kanıt kaydının sorgunun kişi/şantiye/e-posta/alan/kurum kapsamıyla çelişip çelişmediğini denetler."""
+    if not isinstance(item, dict):
+        return False
+    stype = str(item.get("source_type") or "archive").strip().lower()
+    if stype in {"web", "vault", "attached", "clock"}:
+        return False
+
+    q_norm = _normalize_for_match(question or "")
+    fn_s = str(item.get("file_name") or "")
+    raw_fp_s = str(item.get("file_path") or "")
+    raw_fld_s = str(item.get("folder_path") or "")
+    fp_s = (
+        _narrow_archive_rel_path(raw_fp_s)
+        if raw_fp_s
+        else (_narrow_archive_rel_path(raw_fld_s, is_dir=True) if raw_fld_s else "")
+    )
+    body_s = str(ev_text or item.get("text") or item.get("content") or item.get("snippet") or item.get("excerpt") or "")
+    fn_fp_f = _normalize_for_match(f"{fn_s} {fp_s}")
+    txt_f = _normalize_for_match(body_s)
+    full_f = f"{fn_fp_f} {txt_f}"
+
+    if stype == "email":
+        sec_f = _normalize_for_match(str(item.get("section_title") or ""))
+        em_blob = f"{fn_fp_f} {sec_f} {txt_f}"
+        if _is_insurance_health_query_text(question):
+            has_health_cue = any(
+                k in em_blob for k in ("tss", "tamamlayici saglik", "saglik sigorta", "ozel saglik", "sigorta borsam")
+            )
+            if not has_health_cue and _has_vehicle_insurance_or_construction_noise(f"{fn_s} {body_s}"):
+                return True
+            if not has_health_cue and "sigorta borsam" in q_norm and "borsam" not in em_blob and "tss" not in em_blob:
+                return True
+        org_phrases = _extract_multiword_org_phrases(question)
+        for phr in org_phrases:
+            if not _text_matches_org_phrase(em_blob, phr):
+                if any(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", em_blob) for tok in phr):
+                    return True
+        return False
+
+    if target_person:
+        dp = _extract_davalar_person_from_path(raw_fp_s or raw_fld_s)
+        if dp and not _names_match_folded(target_person, dp):
+            return True
+
+    lawsuit_flag = _is_lawsuit_query_text(question or "") if is_lawsuit_q is None else bool(is_lawsuit_q)
+    if lawsuit_flag:
+        if any(ind in fn_fp_f for ind in _INDIRECT_NON_LAWSUIT_CUES) and not any(ind in q_norm for ind in _INDIRECT_NON_LAWSUIT_CUES):
+            return True
+        if _is_geotech_or_indirect_report(fn_fp_f, txt_f) and not _GEOTECH_QUERY_CUE_RE.search(q_norm):
+            return True
+
+    if _is_person_hr_query_text(question):
+        if any(ind in fn_fp_f for ind in ("hakedis", "metraj", "mazot", "motorin")) and not any(ind in q_norm for ind in ("hakedis", "metraj", "mazot", "motorin")):
+            return True
+        if _is_geotech_or_indirect_report(fn_fp_f, txt_f):
+            return True
+
+    if _is_invoice_hakedis_query_text(question):
+        if _is_geotech_or_indirect_report(fn_fp_f, txt_f):
+            return True
+
+    if _is_insurance_health_query_text(question):
+        if _has_vehicle_insurance_or_construction_noise(f"{fn_s} {fp_s} {body_s}") and not any(
+            k in full_f for k in ("tss", "tamamlayici saglik", "saglik sigorta", "sigorta borsam")
+        ):
+            return True
+
+    org_phrases = _extract_multiword_org_phrases(question)
+    for phr in org_phrases:
+        if not _text_matches_org_phrase(full_f, phr):
+            if any(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", full_f) for tok in phr):
+                return True
+
+    ev_proxy = {
+        "file_name": fn_s,
+        "file_path": fp_s if raw_fp_s else "",
+        "folder_path": "" if raw_fp_s else fp_s,
+        "text": body_s,
+    }
+    if _is_hq_address_only_site_mismatch(ev_proxy, target_site_tokens, query_norm=q_norm):
+        return True
+
+    # Sorguda belirgin bir proje/şantiye adı (ör. 'Tersane', 'RAMS', 'Ayazağa') varsa farklı şantiye dosyalarını ele
+    if not target_site_tokens and q_norm:
+        proj_q_toks = [
+            t for t in re.findall(r"[a-z0-9]{4,}", q_norm)
+            if t not in _STRONG_PROJECT_SITE_STOPWORDS and not t.isdigit()
+        ]
+        # Sorgu yakıt/şantiye/dosya içerikli olup bilinen başka bir şantiye marker'ı veya proje klasörü taşıyan ama hedef belirtecini taşımayan kaydı ele
+        if proj_q_toks and any(k in q_norm for k in ("mazot", "motorin", "yakit", "santiye", "igb", "personel", "hakedis")):
+            other_markers_in_doc = [
+                m for m in _KNOWN_OTHER_SITE_MARKERS
+                if re.search(rf"(?<![a-z0-9]){re.escape(m)}(?![a-z0-9])", fn_fp_f)
+            ]
+            in_project_folder = any(
+                re.search(rf"(?<![a-z0-9]){re.escape(seg)}(?![a-z0-9])", fn_fp_f)
+                for seg in ("projeler", "guncel projeler", "santiyeler", "aapasif")
+            )
+            if (other_markers_in_doc and not any(m in q_norm for m in other_markers_in_doc)) or in_project_folder:
+                full_tokens = set(re.findall(r"[a-z0-9]+", full_f))
+                has_proj_match = any(
+                    (pt in full_tokens)
+                    or (len(pt) >= 5 and any(ft.startswith(pt) and len(ft) <= len(pt) + 4 for ft in full_tokens))
+                    for pt in proj_q_toks
+                )
+                if not has_proj_match:
+                    return True
+
+    return False
+
+
+def _citation_sha256_loc_key(cit: dict[str, Any]) -> tuple[Any, ...]:
+    if cit.get("sheet_name") or cit.get("row_index") is not None or cit.get("cell_address"):
+        return (
+            "table",
+            str(cit.get("sheet_name") or "").strip(),
+            cit.get("row_index"),
+            str(cit.get("cell_address") or "").strip(),
+        )
+    if cit.get("chunk_index") is not None:
+        try:
+            return ("chunk", int(cit["chunk_index"]))
+        except (TypeError, ValueError):
+            pass
+    if cit.get("section_id"):
+        return ("sec", str(cit["section_id"]).strip(), cit.get("page_number"))
+    if cit.get("page_number") is not None:
+        return ("page", cit.get("page_number"))
+    if cit.get("char_start") is not None:
+        return ("range", cit.get("char_start"), cit.get("char_end"))
+    return ("doc",)
+
+
+def deduplicate_citations_by_sha256(citations: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Aynı SHA-256 ve parça/bölüm/sayfa konumuna sahip mükerrer atıfları tek kanonik atıfta birleştirir."""
+    if not citations:
+        return []
+    deduped: list[dict[str, Any]] = []
+    by_sha_loc: dict[tuple[str, tuple[Any, ...]], dict[str, Any]] = {}
+    for raw in citations:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        sha_val = str(item.get("sha256") or "").strip().lower()
+        if not sha_val or item.get("doc_id") is None:
+            deduped.append(item)
+            continue
+        key = (sha_val, _citation_sha256_loc_key(item))
+        canonical = by_sha_loc.get(key)
+        if canonical is None:
+            by_sha_loc[key] = item
+            deduped.append(item)
+            continue
+
+        # Kanonik atıftaki eksik metadata alanlarını tamamla, farklı doc_id/klasör kopyalarını duplicate_locations'a ekle
+        for field_name in ("snippet", "excerpt", "page_number", "section_id", "chunk_id", "sheet_name", "cell_address", "source_value"):
+            if canonical.get(field_name) in (None, "") and item.get(field_name) not in (None, ""):
+                canonical[field_name] = item[field_name]
+        dup_did = item.get("doc_id")
+        can_did = canonical.get("doc_id")
+        if dup_did != can_did:
+            dups = list(canonical.get("duplicate_locations") or [])
+            known_dup_ids = {d.get("doc_id") for d in dups if isinstance(d, dict)}
+            if dup_did not in known_dup_ids:
+                fp_str = str(item.get("file_path") or "").strip()
+                dups.append({
+                    "doc_id": dup_did,
+                    "file_name": str(item.get("file_name") or ""),
+                    "file_path": fp_str,
+                    "folder": _extract_folder_path(fp_str, tail_parts=4) if fp_str else "",
+                })
+                canonical["duplicate_locations"] = dups
+    return deduped
+
+
+def derive_verified_evidence_calculations(
+    answer: str,
+    evidence_entries: Sequence[dict[str, Any]],
+    existing_calculations: Optional[Sequence[dict[str, Any]]] = None,
+    question: str = "",
+) -> list[dict[str, Any]]:
+    """Yanıtta fatura/hakediş kalemlerinden türetilen kesin toplam/farkları doğrulanmış calculations kaydı olarak çıkarır."""
+    if not answer or not evidence_entries:
+        return []
+    source_blob = "\n".join(
+        f"{e.get('text') or e.get('content') or e.get('snippet') or ''}\n"
+        f"| {e.get('file_name') or ''} | {e.get('source_value') or ''}"
+        for e in evidence_entries
+        if isinstance(e, dict)
+    )
+    if not source_blob.strip():
+        return []
+    bad_nums = unsupported_numbers(answer, source_blob, calculations=existing_calculations)
+    if not bad_nums:
+        return []
+
+    def _collect_dec_map(txt: str) -> dict[Decimal, str]:
+        out_m: dict[Decimal, str] = {}
+        cleaned = _strip_structural_ordinals_and_dates(_strip_written_dates(txt))
+        for m in _UNIT_NUMBER_RE.finditer(cleaned):
+            raw_t = m.group(1)
+            canon = _canonical_num(raw_t)
+            if not canon:
+                continue
+            try:
+                d_val = Decimal(canon)
+            except InvalidOperation:
+                continue
+            full_m = m.group(0).lower()
+            has_unit = any(u in full_m for u in ("tl", "try", "usd", "eur", "₺", "$", "€", "%", "kg"))
+            if not has_unit and "." not in canon and (0 <= d_val <= 20 or 1800 <= d_val <= 2100):
+                continue
+            out_m.setdefault(d_val, raw_t)
+        return out_m
+
+    src_dec_map = _collect_dec_map(source_blob)
+    if not src_dec_map:
+        return []
+
+    ans_dec_map = _collect_dec_map(answer)
+    ans_grounded_ops: list[tuple[Decimal, str]] = [
+        (d, raw) for d, raw in ans_dec_map.items() if d in src_dec_map and d > Decimal("0")
+    ]
+    # Eğer yanıt içinde yeterli sayıda işlenen yoksa fatura/hakediş kanıtlarındaki tutarlardan aday havuzu oluştur
+    ev_ops: list[tuple[Decimal, str]] = list(ans_grounded_ops)
+    for e in evidence_entries:
+        if not isinstance(e, dict):
+            continue
+        e_txt = str(e.get("text") or e.get("content") or e.get("snippet") or "")
+        for d, raw in _collect_dec_map(e_txt).items():
+            if d > Decimal("0") and all(existing_d != d for existing_d, _ in ev_ops):
+                ev_ops.append((d, raw))
+                if len(ev_ops) >= 24:
+                    break
+        if len(ev_ops) >= 24:
+            break
+
+    derived: list[dict[str, Any]] = []
+    already_results = {
+        _canonical_num(str(c.get("result") or c.get("result_value") or ""))
+        for c in (existing_calculations or ())
+        if isinstance(c, dict) and c.get("verified", True) is not False
+    }
+
+    for bad_tok in bad_nums:
+        bad_canon = _canonical_num(bad_tok)
+        if not bad_canon or bad_canon in already_results:
+            continue
+        try:
+            target_dec = Decimal(bad_canon)
+        except InvalidOperation:
+            continue
+        if target_dec <= Decimal("20") and "." not in bad_canon:
+            continue
+
+        matched_op_kind: Optional[str] = None
+        matched_ops: list[tuple[Decimal, str]] = []
+
+        # 1) Öncelik: yanıtta doğrudan anılan kaynaklı sayılar arasında 2..5 öğeli toplam veya 2 öğeli fark
+        pool = ans_grounded_ops if len(ans_grounded_ops) >= 2 else ev_ops
+        for search_pool in ([ans_grounded_ops, ev_ops] if len(ans_grounded_ops) >= 2 else [ev_ops]):
+            n_p = len(search_pool)
+            for i in range(n_p):
+                for j in range(i + 1, n_p):
+                    if search_pool[i][0] + search_pool[j][0] == target_dec:
+                        matched_op_kind = "SUM"
+                        matched_ops = [search_pool[i], search_pool[j]]
+                        break
+                    if abs(search_pool[i][0] - search_pool[j][0]) == target_dec:
+                        matched_op_kind = "SUBTRACT"
+                        hi, lo = (search_pool[i], search_pool[j]) if search_pool[i][0] >= search_pool[j][0] else (search_pool[j], search_pool[i])
+                        matched_ops = [hi, lo]
+                        break
+                if matched_ops:
+                    break
+            if not matched_ops and 3 <= n_p <= 12:
+                from itertools import combinations
+                for sz in range(3, min(6, n_p + 1)):
+                    for comb in combinations(search_pool, sz):
+                        if sum(item[0] for item in comb) == target_dec:
+                            matched_op_kind = "SUM"
+                            matched_ops = list(comb)
+                            break
+                    if matched_ops:
+                        break
+            if matched_ops:
+                break
+
+        if matched_ops and matched_op_kind:
+            sep = " - " if matched_op_kind == "SUBTRACT" else " + "
+            expr = sep.join(raw for _, raw in matched_ops)
+            unit_m = re.search(rf"{re.escape(bad_tok)}\s*(TL|TRY|USD|EUR|₺|\$|€)", answer, re.IGNORECASE)
+            unit_str = unit_m.group(1).upper() if unit_m else ("TL" if "tl" in _fold_tr(answer) or "₺" in answer else "")
+            derived.append({
+                "operation": matched_op_kind,
+                "expression": expr,
+                "operands": [raw for _, raw in matched_ops],
+                "result": bad_canon,
+                "result_value": float(target_dec),
+                "formatted_result": bad_tok,
+                "unit": unit_str,
+                "verified": True,
+                "is_exact_math": True,
+                "summary": f"{expr} = {bad_tok}" + (f" {unit_str}" if unit_str else ""),
+            })
+            already_results.add(bad_canon)
+
+    return derived
+
+
 def prune_supporting_citations(
     question: str,
     answer: str,
@@ -6772,9 +7465,99 @@ def prune_supporting_citations(
     _, target_site_tokens = _extract_target_site_info(question or "", prepared_context=prepared_context)
 
     ev_by_doc: dict[int, list[dict[str, Any]]] = {}
+    ev_text_by_doc: dict[int, str] = {}
+    ev_text_by_doc_chunk: dict[tuple[int, int], str] = {}
+    ev_text_by_doc_sec: dict[tuple[int, str], str] = {}
+    ev_text_by_doc_page: dict[tuple[int, int], str] = {}
+    ev_text_by_url: dict[str, str] = {}
+    ev_text_by_att: dict[str, str] = {}
+    ev_text_by_email: dict[int, str] = {}
+    ev_text_by_vault: dict[str, str] = {}
+
     for ev in evidence_entries:
-        if isinstance(ev, dict) and ev.get("doc_id") is not None:
-            ev_by_doc.setdefault(int(ev["doc_id"]), []).append(ev)
+        if not isinstance(ev, dict):
+            continue
+        txt = str(ev.get("text") or ev.get("content") or ev.get("snippet") or "")
+        if ev.get("doc_id") is not None:
+            did = int(ev["doc_id"])
+            ev_by_doc.setdefault(did, []).append(ev)
+            ev_text_by_doc[did] = (ev_text_by_doc.get(did, "") + "\n" + txt).strip()
+            if ev.get("chunk_index") is not None:
+                try:
+                    ck_key = (did, int(ev["chunk_index"]))
+                    ev_text_by_doc_chunk[ck_key] = (ev_text_by_doc_chunk.get(ck_key, "") + "\n" + txt).strip()
+                except (TypeError, ValueError):
+                    pass
+            if ev.get("section_id"):
+                sc_key = (did, str(ev["section_id"]))
+                ev_text_by_doc_sec[sc_key] = (ev_text_by_doc_sec.get(sc_key, "") + "\n" + txt).strip()
+            if ev.get("page_number") is not None:
+                try:
+                    pg_key = (did, int(ev["page_number"]))
+                    ev_text_by_doc_page[pg_key] = (ev_text_by_doc_page.get(pg_key, "") + "\n" + txt).strip()
+                except (TypeError, ValueError):
+                    pass
+        if ev.get("url"):
+            u = str(ev["url"])
+            ev_text_by_url[u] = (ev_text_by_url.get(u, "") + "\n" + txt).strip()
+        if ev.get("attachment_id"):
+            aid = str(ev["attachment_id"])
+            ev_text_by_att[aid] = (ev_text_by_att.get(aid, "") + "\n" + txt).strip()
+        if ev.get("email_message_id") is not None:
+            eid = int(ev["email_message_id"])
+            ev_text_by_email[eid] = (ev_text_by_email.get(eid, "") + "\n" + txt).strip()
+        if ev.get("vault_entry_id"):
+            vid = str(ev["vault_entry_id"])
+            ev_text_by_vault[vid] = (ev_text_by_vault.get(vid, "") + "\n" + txt).strip()
+
+    def _resolve_citation_chunk_text(c: dict[str, Any]) -> str:
+        did_raw = c.get("doc_id")
+        if did_raw is not None:
+            try:
+                did = int(did_raw)
+            except (TypeError, ValueError):
+                did = None
+            if did is not None:
+                if c.get("chunk_index") is not None:
+                    try:
+                        ck_txt = ev_text_by_doc_chunk.get((did, int(c["chunk_index"])))
+                        if ck_txt:
+                            return ck_txt
+                    except (TypeError, ValueError):
+                        pass
+                if c.get("section_id"):
+                    sc_txt = ev_text_by_doc_sec.get((did, str(c["section_id"])))
+                    if sc_txt:
+                        return sc_txt
+                if c.get("page_number") is not None:
+                    try:
+                        pg_txt = ev_text_by_doc_page.get((did, int(c["page_number"])))
+                        if pg_txt:
+                            return pg_txt
+                    except (TypeError, ValueError):
+                        pass
+                inline_snip = str(c.get("snippet") or c.get("excerpt") or "").strip()
+                if inline_snip:
+                    return inline_snip
+                if did in ev_text_by_doc:
+                    return ev_text_by_doc[did]
+        u = str(c.get("url") or "")
+        if u and u in ev_text_by_url:
+            return ev_text_by_url[u]
+        aid = str(c.get("attachment_id") or "")
+        if aid and aid in ev_text_by_att:
+            return ev_text_by_att[aid]
+        if c.get("email_message_id") is not None:
+            try:
+                eid = int(c["email_message_id"])
+                if eid in ev_text_by_email:
+                    return ev_text_by_email[eid]
+            except (TypeError, ValueError):
+                pass
+        vid = str(c.get("vault_entry_id") or "")
+        if vid and vid in ev_text_by_vault:
+            return ev_text_by_vault[vid]
+        return str(c.get("snippet") or c.get("excerpt") or c.get("section_title") or c.get("file_name") or "")
 
     active_att_ids: set[str] = set()
     if prepared_context is not None:
@@ -6814,43 +7597,32 @@ def prune_supporting_citations(
 
     def _is_mismatched_citation(c: dict[str, Any]) -> bool:
         fn_s = str(c.get("file_name") or "")
-        fp_s = str(c.get("file_path") or "")
         if _normalize_for_match(fn_s) in rej_names:
             return True
-        if c.get("source_type") in {"web", "email", "vault", "attached"}:
+        if c.get("source_type") in {"web", "vault", "attached"}:
             return False
         doc_evs = ev_by_doc.get(int(c["doc_id"]), []) if c.get("doc_id") is not None else []
-        if not fp_s and doc_evs:
-            fp_s = str(doc_evs[0].get("file_path") or doc_evs[0].get("folder_path") or "")
-        if target_person:
-            dp = _extract_davalar_person_from_path(fp_s)
-            if dp and not _names_match_folded(target_person, dp):
-                return True
-        if is_lawsuit_q:
-            fn_fp_f = _normalize_for_match(f"{fn_s} {fp_s}")
-            if any(ind in fn_fp_f for ind in _INDIRECT_NON_LAWSUIT_CUES) and not any(ind in q_norm for ind in _INDIRECT_NON_LAWSUIT_CUES):
-                return True
-        if target_site_tokens:
-            ev_proxy = {
-                "file_name": fn_s,
-                "file_path": fp_s,
-                "text": "\n".join(str(e.get("text") or "") for e in doc_evs) if doc_evs else str(c.get("snippet") or c.get("excerpt") or ""),
-            }
-            if _is_hq_address_only_site_mismatch(ev_proxy, target_site_tokens, query_norm=q_norm):
-                return True
-        return False
+        c_copy = dict(c)
+        if not c_copy.get("file_path") and doc_evs:
+            c_copy["file_path"] = str(doc_evs[0].get("file_path") or doc_evs[0].get("folder_path") or "")
+        chunk_txt = _resolve_citation_chunk_text(c_copy)
+        return _is_citation_or_evidence_domain_mismatched(
+            c_copy,
+            question=question,
+            target_person=target_person,
+            target_site_tokens=target_site_tokens,
+            ev_text=chunk_txt,
+            is_lawsuit_q=is_lawsuit_q,
+        )
 
     base_cits = [c for c in citations if isinstance(c, dict) and not _is_mismatched_citation(c)]
     if not base_cits:
         return []
 
-    # Toplu belge listeleme sorgularında (örn. 'Tüm fore kazık belgelerini bul') tüm eşleşen belgeleri koru
     is_bulk_list_query = bool(
         any(k in q_norm for k in ("tum ", "butun ", "listele", "dokumanlari bul", "belgelerini bul", "belgeleri bul"))
         and len(base_cits) >= 3
     )
-    if is_bulk_list_query:
-        return base_cits
 
     ans_clean = _strip_markdown_sources_footer(answer or "")
     ans_norm = _normalize_for_match(ans_clean)
@@ -6867,12 +7639,10 @@ def prune_supporting_citations(
             fn_norm = _normalize_for_match(str(c.get("file_name") or ""))
             url_low = str(c.get("url") or "").lower()
             if c.get("source_type") == "web":
-                # Yanıt web kaynağını açıkça anmıyorsa veya kaynak yalnızca alakasız içerikse çıkar
                 if (fn_norm and len(fn_norm) >= 6 and fn_norm in ans_norm) or (url_low and url_low in ans_clean.lower()):
                     kept_abs.append(c)
                 continue
             if fn_norm and fn_norm in ans_norm:
-                # Yalnızca ilgisiz/reddedildi diye anılmışsa koruma
                 mentioned_only_in_disclaimer = all(
                     _is_sentence_disclaiming_attribution(_normalize_for_match(s))
                     for s in ans_sents_abs
@@ -6880,80 +7650,84 @@ def prune_supporting_citations(
                 )
                 if not mentioned_only_in_disclaimer:
                     kept_abs.append(c)
-        return kept_abs
+        return deduplicate_citations_by_sha256(kept_abs)
 
     # Cevaptaki anlamlı içerik tokenlarını ve sayısal değerleri çıkar
     ans_words = {
         t for t in re.findall(r"[a-z0-9]{4,}", ans_norm)
         if t not in _POLARITY_STOPWORDS and t not in _GENERIC_ENTITY_SKIP
     }
+    q_words = _content_tokens(question or "")
     ans_nums = set(re.findall(r"\b\d+(?:[.,]\d+)?\b", ans_norm))
+    ans_canon_nums = {
+        cn for cn in (_canonical_num(n) for n in ans_nums)
+        if cn is not None and not (cn.isdigit() and 0 <= int(cn) <= 20)
+    }
+    is_amount_query = bool(_is_invoice_hakedis_query_text(question or "") or any("." in cn or len(cn) >= 4 for cn in ans_canon_nums))
 
-    ev_text_by_doc: dict[int, str] = {}
-    ev_text_by_url: dict[str, str] = {}
-    ev_text_by_att: dict[str, str] = {}
-    ev_text_by_email: dict[int, str] = {}
-    ev_text_by_vault: dict[str, str] = {}
-    for ev in evidence_entries:
-        txt = str(ev.get("text") or "")
-        if ev.get("doc_id") is not None:
-            did = int(ev["doc_id"])
-            ev_text_by_doc[did] = (ev_text_by_doc.get(did, "") + "\n" + txt).strip()
-        if ev.get("url"):
-            u = str(ev["url"])
-            ev_text_by_url[u] = (ev_text_by_url.get(u, "") + "\n" + txt).strip()
-        if ev.get("attachment_id"):
-            aid = str(ev["attachment_id"])
-            ev_text_by_att[aid] = (ev_text_by_att.get(aid, "") + "\n" + txt).strip()
-        if ev.get("email_message_id") is not None:
-            eid = int(ev["email_message_id"])
-            ev_text_by_email[eid] = (ev_text_by_email.get(eid, "") + "\n" + txt).strip()
-        if ev.get("vault_entry_id"):
-            vid = str(ev["vault_entry_id"])
-            ev_text_by_vault[vid] = (ev_text_by_vault.get(vid, "") + "\n" + txt).strip()
-
-    scored: list[tuple[int, dict[str, Any]]] = []
+    scored_entries: list[tuple[int, int, bool, dict[str, Any]]] = []
+    doc_best_content: dict[int, int] = {}
+    doc_cit_count: dict[int, int] = {}
     for c in base_cits:
         fn = str(c.get("file_name") or "")
         fn_norm = _normalize_for_match(fn)
         u = str(c.get("url") or "")
-        aid = str(c.get("attachment_id") or "")
-        vid = str(c.get("vault_entry_id") or "")
-        ev_blob = ""
-        if c.get("doc_id") is not None and int(c["doc_id"]) in ev_text_by_doc:
-            ev_blob = ev_text_by_doc[int(c["doc_id"])]
-        elif u and u in ev_text_by_url:
-            ev_blob = ev_text_by_url[u]
-        elif aid and aid in ev_text_by_att:
-            ev_blob = ev_text_by_att[aid]
-        elif c.get("email_message_id") is not None and int(c["email_message_id"]) in ev_text_by_email:
-            ev_blob = ev_text_by_email[int(c["email_message_id"])]
-        elif vid and vid in ev_text_by_vault:
-            ev_blob = ev_text_by_vault[vid]
-        else:
-            ev_blob = str(c.get("snippet") or c.get("section_title") or fn)
+        ev_blob = _resolve_citation_chunk_text(c)
+        is_empty_frag = _is_empty_header_or_address_chunk(ev_blob)
 
-        ev_norm = _normalize_for_match(f"{fn} {ev_blob}")
-        ev_words = {t for t in re.findall(r"[a-z0-9]{4,}", ev_norm) if t not in _POLARITY_STOPWORDS}
-        ev_nums = set(re.findall(r"\b\d+(?:[.,]\d+)?\b", ev_norm))
+        chunk_norm = _normalize_for_match(ev_blob)
+        chunk_words = {t for t in re.findall(r"[a-z0-9]{4,}", chunk_norm) if t not in _POLARITY_STOPWORDS}
+        chunk_nums = set(re.findall(r"\b\d+(?:[.,]\d+)?\b", chunk_norm))
+        chunk_canon_nums = {cn for cn in (_canonical_num(n) for n in chunk_nums) if cn is not None}
 
-        score = len(ans_words & ev_words) + 3 * len(ans_nums & ev_nums)
-        if fn_norm and len(fn_norm) >= 5 and fn_norm in ans_norm:
+        content_score = len(ans_words & chunk_words) + 4 * len(ans_canon_nums & chunk_canon_nums)
+        if is_bulk_list_query:
+            content_score += 2 * len(q_words & chunk_words)
+
+        score = content_score
+        if not is_empty_frag and fn_norm and len(fn_norm) >= 5 and fn_norm in ans_norm:
             score += 10
         if u and u.lower() in ans_clean.lower():
             score += 10
-        if any(cm in ev_norm for cm in _COMMERCE_NOISE_CUES) and not any(cm in ans_norm for cm in _COMMERCE_NOISE_CUES):
+        if any(cm in chunk_norm for cm in _COMMERCE_NOISE_CUES) and not any(cm in ans_norm for cm in _COMMERCE_NOISE_CUES):
             score = min(score, 0)
-        scored.append((score, c))
+            content_score = min(content_score, 0)
 
-    max_score = max((sc for sc, _ in scored), default=0)
+        did_val = int(c["doc_id"]) if c.get("doc_id") is not None else None
+        if did_val is not None:
+            doc_cit_count[did_val] = doc_cit_count.get(did_val, 0) + 1
+            if content_score > doc_best_content.get(did_val, 0):
+                doc_best_content[did_val] = content_score
+
+        scored_entries.append((score, content_score, is_empty_frag, c))
+
+    # Aynı belgenin tutar/içerik taşıyan parçası varken yalnızca adres/başlık parçalarını ele
+    refined_entries: list[tuple[int, int, bool, dict[str, Any]]] = []
+    for score, content_score, is_empty_frag, c in scored_entries:
+        did_val = int(c["doc_id"]) if c.get("doc_id") is not None else None
+        if did_val is not None and doc_cit_count.get(did_val, 0) >= 2:
+            if is_empty_frag and doc_best_content.get(did_val, 0) > 0:
+                continue
+            if is_amount_query and content_score == 0 and doc_best_content.get(did_val, 0) >= 4:
+                continue
+        if is_amount_query and is_empty_frag and len(scored_entries) > 1 and any(not ef for _, _, ef, _ in scored_entries):
+            continue
+        refined_entries.append((score, content_score, is_empty_frag, c))
+
+    if not refined_entries:
+        refined_entries = scored_entries
+
+    if is_bulk_list_query:
+        return deduplicate_citations_by_sha256([c for _, _, _, c in refined_entries])
+
+    max_score = max((sc for sc, _, _, _ in refined_entries), default=0)
     if max_score >= 2:
         # En az 2 ortak içerik tokeni (veya açık dosya/URL/sayı eşleşmesi) olanları koru; aktif ekli kaynakları silme
         threshold = 2 if max_score < 6 else max(2, max_score // 3)
-        filtered = [c for sc, c in scored if sc >= threshold or _is_active_attached(c)]
+        filtered = [c for sc, _, _, c in refined_entries if sc >= threshold or _is_active_attached(c)]
         if filtered:
-            return filtered
+            return deduplicate_citations_by_sha256(filtered)
 
-    return base_cits
+    return deduplicate_citations_by_sha256([c for _, _, _, c in refined_entries])
 
 

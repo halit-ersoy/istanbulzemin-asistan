@@ -24,6 +24,21 @@ from typing import Any, Optional
 
 from models.catalog_model import CatalogModel, normalize_turkish
 from models.ollama_model import OllamaModel
+from services.answer_validation import (
+    _extract_case_person_and_context,
+    _extract_davalar_person_from_path,
+    _extract_folder_path,
+    _extract_multiword_org_phrases,
+    _fold_tr,
+    _is_geotech_or_indirect_report,
+    _is_hq_address_only_site_mismatch,
+    _is_invoice_hakedis_query_text,
+    _is_lawsuit_query_text,
+    _is_person_hr_query_text,
+    _names_match_folded,
+    _narrow_archive_rel_path,
+    _text_matches_org_phrase,
+)
 from services.retrieval_ranking import document_reference_boosts
 from services.vector_store_service import VectorStoreService
 
@@ -73,6 +88,8 @@ class MultiLevelSearchResult:
         page_number: Optional[int] = None,
         metadata: Optional[dict[str, Any]] = None,
         version_id: Optional[int] = None,
+        sha256: Optional[str] = None,
+        duplicate_locations: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         self.level = level
         self.doc_id = doc_id
@@ -89,9 +106,15 @@ class MultiLevelSearchResult:
         self.version_id: Optional[int] = int(eff_vid) if eff_vid is not None else None
         if self.version_id is not None and self.metadata.get("version_id") is None:
             self.metadata["version_id"] = self.version_id
+        eff_sha = sha256 if sha256 is not None else self.metadata.get("sha256")
+        self.sha256: Optional[str] = str(eff_sha) if eff_sha else None
+        if self.sha256 and not self.metadata.get("sha256"):
+            self.metadata["sha256"] = self.sha256
+        eff_dups = duplicate_locations if duplicate_locations is not None else self.metadata.get("duplicate_locations")
+        self.duplicate_locations: list[dict[str, Any]] = list(eff_dups) if eff_dups else []
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "level": self.level,
             "doc_id": self.doc_id,
             "version_id": self.version_id,
@@ -105,6 +128,11 @@ class MultiLevelSearchResult:
             "page_number": self.page_number,
             "metadata": self.metadata,
         }
+        if self.sha256:
+            out["sha256"] = self.sha256
+        if self.duplicate_locations:
+            out["duplicate_locations"] = list(self.duplicate_locations)
+        return out
 
 
 class RetrievalService:
@@ -646,6 +674,57 @@ class RetrievalService:
 
         return self._rank_multi_level_candidates(query, candidate_scores, candidate_items, top_k, max_per_document)
 
+    def _resolve_candidate_sha256_map(self, items: Any) -> dict[int, str]:
+        sha_map: dict[int, str] = {}
+        missing_dids: set[int] = set()
+        for item in items:
+            did = int(getattr(item, "doc_id", 0) or 0)
+            if not did:
+                continue
+            direct_sha = getattr(item, "sha256", None) or (getattr(item, "metadata", None) or {}).get("sha256")
+            if direct_sha:
+                sha_map[did] = str(direct_sha)
+            elif did not in sha_map:
+                missing_dids.add(did)
+        if not missing_dids or self.catalog is None:
+            return sha_map
+        conn = getattr(self.catalog, "_conn", None)
+        if conn is not None:
+            try:
+                ordered = sorted(missing_dids)
+                ph = ",".join("?" for _ in ordered)
+                rows = conn.execute(
+                    f"""
+                    SELECT d.id AS doc_id, d.sha256 AS doc_sha256, v.sha256 AS ver_sha256
+                    FROM documents d
+                    LEFT JOIN document_versions v
+                      ON v.doc_id = d.id
+                     AND (
+                         (d.searchable_version_id IS NOT NULL AND v.id = d.searchable_version_id)
+                         OR (d.searchable_version_id IS NULL AND v.is_active = 1)
+                     )
+                    WHERE d.id IN ({ph})
+                    """,
+                    tuple(ordered),
+                ).fetchall()
+                for r in rows:
+                    s_val = r["ver_sha256"] or r["doc_sha256"]
+                    if s_val:
+                        sha_map[int(r["doc_id"])] = str(s_val)
+                return sha_map
+            except Exception:
+                pass
+        get_doc = getattr(self.catalog, "get_document_by_id", None)
+        if callable(get_doc):
+            for did in missing_dids:
+                try:
+                    d_row = get_doc(did)
+                    if isinstance(d_row, dict) and d_row.get("sha256"):
+                        sha_map[did] = str(d_row["sha256"])
+                except Exception:
+                    pass
+        return sha_map
+
     def _rank_multi_level_candidates(
         self,
         query: str,
@@ -660,27 +739,83 @@ class RetrievalService:
             if item.level == 3 and item.content:
                 excerpts.append(item.content)
         boosts = document_reference_boosts(query, documents)
+        sha_map = self._resolve_candidate_sha256_map(candidate_items.values())
+        for item in candidate_items.values():
+            s_val = sha_map.get(item.doc_id)
+            if s_val:
+                item.sha256 = s_val
+                item.metadata["sha256"] = s_val
+
+        q_case = _extract_case_person_and_context(query or "")
+        target_person = str(q_case.get("person") or "").strip()
+        is_lawsuit_q = _is_lawsuit_query_text(query or "")
+        is_hr_q = _is_person_hr_query_text(query or "")
+        is_inv_q = _is_invoice_hakedis_query_text(query or "")
+        org_phrases = _extract_multiword_org_phrases(query or "")
+
+        adjusted_scores: list[tuple[str, float]] = []
+        for key, score in candidate_scores.items():
+            item = candidate_items[key]
+            if target_person:
+                dp = _extract_davalar_person_from_path(item.file_path or "")
+                if dp and not _names_match_folded(target_person, dp):
+                    continue
+            eff = score + boosts.get(item.doc_id, 0.0)
+            rel_fp = _narrow_archive_rel_path(item.file_path or "")
+            fn_fp_f = _fold_tr(f"{item.file_name} {rel_fp}")
+            txt_f = _fold_tr(item.content or "")
+            if (is_lawsuit_q or is_hr_q or is_inv_q) and _is_geotech_or_indirect_report(fn_fp_f, txt_f):
+                eff *= 0.2
+            if org_phrases:
+                blob_f = f"{fn_fp_f} {txt_f}"
+                if any(_text_matches_org_phrase(blob_f, phr) for phr in org_phrases):
+                    eff += 0.035
+                elif any(any(tok in blob_f for tok in phr) for phr in org_phrases):
+                    eff *= 0.25
+            adjusted_scores.append((key, eff))
+
         ranked_candidates = sorted(
-            ((key, score + boosts.get(candidate_items[key].doc_id, 0.0)) for key, score in candidate_scores.items()),
+            adjusted_scores,
             key=lambda item: item[1],
             reverse=True,
         )
 
-        # Belge Çeşitliliği (Diversity / Clumping Önleme)
+        # Belge Çeşitliliği & SHA-256 Tekilleştirme (Diversity / Clumping Önleme)
         filtered_results: list[MultiLevelSearchResult] = []
-        doc_counts: dict[int, int] = {}
+        doc_counts: dict[str, int] = {}
+        canonical_doc_by_key: dict[str, int] = {}
+        canonical_items_by_key: dict[str, list[MultiLevelSearchResult]] = {}
 
         for item_key, score in ranked_candidates:
             item = candidate_items[item_key]
-            current_count = doc_counts.get(item.doc_id, 0)
+            sha_val = sha_map.get(item.doc_id)
+            dedup_key = f"sha:{sha_val}" if sha_val else f"doc:{item.doc_id}"
+            canonical_did = canonical_doc_by_key.get(dedup_key)
 
+            if canonical_did is not None and item.doc_id != canonical_did:
+                dup_loc = {
+                    "doc_id": item.doc_id,
+                    "file_name": item.file_name,
+                    "file_path": item.file_path,
+                    "folder": _extract_folder_path(item.file_path or "", tail_parts=4),
+                }
+                for can_item in canonical_items_by_key.get(dedup_key, ()):
+                    known_ids = {d.get("doc_id") for d in can_item.duplicate_locations if isinstance(d, dict)}
+                    if item.doc_id not in known_ids:
+                        can_item.duplicate_locations.append(dup_loc)
+                        can_item.metadata["duplicate_locations"] = list(can_item.duplicate_locations)
+                continue
+
+            current_count = doc_counts.get(dedup_key, 0)
             if current_count < max_per_document:
+                if len(filtered_results) >= top_k:
+                    continue
+                if canonical_did is None:
+                    canonical_doc_by_key[dedup_key] = item.doc_id
                 item.score = score
                 filtered_results.append(item)
-                doc_counts[item.doc_id] = current_count + 1
-
-            if len(filtered_results) >= top_k:
-                break
+                canonical_items_by_key.setdefault(dedup_key, []).append(item)
+                doc_counts[dedup_key] = current_count + 1
 
         return filtered_results
 
@@ -1177,6 +1312,32 @@ class RetrievalService:
                     tit_w = sum(tok_w[t] for t in title_matches.get(cid, set())) / total_w
                     vec_sc = float(chunk_info_map[cid].get("vector_score") or 0.0)
                     combined_scores[cid] += (0.008 * cov_w) + (0.009 * tit_w) + (0.002 * vec_sc)
+
+        if combined_scores:
+            is_lawsuit_l3 = _is_lawsuit_query_text(query or "")
+            is_hr_l3 = _is_person_hr_query_text(query or "")
+            is_inv_l3 = _is_invoice_hakedis_query_text(query or "")
+            org_phrases_l3 = _extract_multiword_org_phrases(query or "")
+            for cid in list(combined_scores.keys()):
+                info = chunk_info_map[cid]
+                if _is_hq_address_only_site_mismatch(
+                    {"file_name": info["file_name"], "file_path": info["file_path"], "text": info["text"]},
+                    [],
+                    query_norm=query,
+                ):
+                    combined_scores.pop(cid, None)
+                    continue
+                rel_fp_l3 = _narrow_archive_rel_path(str(info.get("file_path") or ""))
+                fn_fp_f = _fold_tr(f"{info.get('file_name', '')} {rel_fp_l3}")
+                txt_f = _fold_tr(str(info.get("text") or ""))
+                if (is_lawsuit_l3 or is_hr_l3 or is_inv_l3) and _is_geotech_or_indirect_report(fn_fp_f, txt_f):
+                    combined_scores[cid] *= 0.2
+                if org_phrases_l3:
+                    blob_f = f"{fn_fp_f} {txt_f}"
+                    if any(_text_matches_org_phrase(blob_f, phr) for phr in org_phrases_l3):
+                        combined_scores[cid] += 0.035
+                    elif any(any(tok in blob_f for tok in phr) for phr in org_phrases_l3):
+                        combined_scores[cid] *= 0.25
 
         sorted_chunks = sorted(combined_scores.items(), key=lambda x: x[1], reverse=True)
 

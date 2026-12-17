@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Optional, Sequence
 
+from services.answer_validation import deduplicate_citations_by_sha256
 from services.password_vault_service import has_vault_sources
 
 STATUS_COMPLETED = "completed"
@@ -178,6 +179,8 @@ def enrich_citations(
                             item[k] = c_meta[k]
                     if not item.get("snippet") and c_meta.get("text"):
                         item["snippet"] = str(c_meta["text"])[:400]
+                    if not item.get("excerpt") and c_meta.get("text"):
+                        item["excerpt"] = str(c_meta["text"])[:1200]
                     if item.get("source_id") is None and c_meta.get("chunk_id") is not None:
                         item["source_id"] = c_meta["chunk_id"]
                     if item.get("level") is None and c_meta.get("chunk_id") is not None:
@@ -249,7 +252,7 @@ def enrich_citations(
         item.setdefault("excerpt", str(item.get("snippet") or ""))
         enriched.append(item)
 
-    return enriched
+    return deduplicate_citations_by_sha256(enriched)
 
 
 def build_coverage(

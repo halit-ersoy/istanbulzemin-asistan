@@ -37,6 +37,12 @@ from qdrant_client import models as qdrant_models
 from models.catalog_model import normalize_turkish
 from models.provider_model import ProviderModel
 from models.schemas import ConfidentialityLevel, FileHealthStatus, SecurityPolicy
+from services.answer_validation import (
+    _extract_multiword_org_phrases,
+    _has_vehicle_insurance_or_construction_noise,
+    _is_insurance_health_query_text,
+    _text_matches_org_phrase,
+)
 from services.clock_service import DEFAULT_TIMEZONE, resolve_timezone
 from services.mail_attachment_drive_service import (
     MailAttachmentDriveService,
@@ -4568,9 +4574,17 @@ class MailAssistantService:
             "mail", "maili", "mailler", "mailleri", "eposta", "posta", "ileti", "iletisi",
             "gelen", "giden", "bul", "goster", "getir", "soyle", "listele", "mesaj", "mesaji",
         }
+        generic_offer_terms = {
+            "teklif", "teklifi", "teklifler", "teklifleri", "fiyat", "bilgi", "bilgilendirme",
+            "dosya", "dosyasi", "evrak", "belge", "belgesi", "konu", "hakkinda", "ozet",
+            "rapor", "sigorta", "sigortasi", "police", "policesi",
+        }
         raw_q_toks = [t for t in re.findall(r"[a-z0-9]{2,}", normalize_turkish(clean_q.lower())) if t]
         content_toks = [t for t in raw_q_toks if t not in mail_noise]
         eff_q_toks = content_toks or raw_q_toks
+        distinctive_q_toks = [t for t in eff_q_toks if t not in generic_offer_terms]
+        is_health_ins_q = _is_insurance_health_query_text(clean_q)
+        org_phrases = _extract_multiword_org_phrases(clean_q)
 
         memory_by_id: dict[int, dict[str, Any]] = {}
         if clean_q:
@@ -4594,19 +4608,33 @@ class MailAssistantService:
             mem_score = float(mem.get("score") or 0.0) if mem else 0.0
             reasons = list(mem.get("match_reasons") or []) if mem else []
 
-            hay = normalize_turkish(
-                f"{subj} {d.get('sender_name') or ''} {d.get('sender_email') or ''} {snip} {body}".lower()
-            )
+            raw_hay = f"{subj} {d.get('sender_name') or ''} {d.get('sender_email') or ''} {snip} {body}"
+            hay = normalize_turkish(raw_hay.lower())
+            if is_health_ins_q:
+                has_health_cue = any(
+                    k in hay for k in ("tss", "tamamlayici saglik", "saglik sigorta", "ozel saglik", "sigorta borsam")
+                )
+                if not has_health_cue and _has_vehicle_insurance_or_construction_noise(raw_hay):
+                    continue
+            if org_phrases and any(
+                (not _text_matches_org_phrase(hay, phr)) and any(tok in hay for tok in phr)
+                for phr in org_phrases
+            ):
+                continue
+
             tok_hits = sum(1 for tok in eff_q_toks if tok in hay) if eff_q_toks else 0
+            distinctive_hits = sum(1 for tok in distinctive_q_toks if tok in hay) if distinctive_q_toks else tok_hits
             subj_hits = sum(1 for tok in eff_q_toks if tok in normalize_turkish(subj.lower())) if eff_q_toks else 0
 
             if eff_q_toks:
                 # Açık sorgu varsa en az 1 içerik kelimesi veya anlamsal bellek eşleşmesi bekle
                 if tok_hits == 0 and mem_score <= 0.0:
                     continue
+                if distinctive_q_toks and distinctive_hits == 0 and mem_score <= 0.0:
+                    continue
                 if tok_hits > 0 and "İçerik/konu eşleşmesi" not in reasons:
                     reasons.append("İçerik/konu eşleşmesi")
-                total_score = mem_score + (0.35 * tok_hits) + (0.25 * subj_hits)
+                total_score = mem_score + (0.35 * tok_hits) + (0.45 * distinctive_hits) + (0.25 * subj_hits)
             else:
                 if sender_toks:
                     reasons.append("Gönderen filtresi")

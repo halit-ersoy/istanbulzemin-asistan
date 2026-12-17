@@ -32,17 +32,32 @@ from models.catalog_model import normalize_turkish
 from models.engine_model import EngineModel
 from models.schemas import ConfidentialityLevel
 from services.answer_validation import (
+    _HQ_ADDRESS_RE,
+    _INDIRECT_NON_LAWSUIT_CUES,
     _extract_case_person_and_context,
     _extract_davalar_person_from_path,
     _extract_folder_path,
+    _extract_multiword_org_phrases,
     _extract_target_site_info,
+    _fold_tr,
     _has_only_short_tender_evidence,
+    _has_unqualified_absolute_absence_claim,
+    _has_vehicle_insurance_or_construction_noise,
+    _is_archive_only_off_topic_or_short,
+    _is_citation_or_evidence_domain_mismatched,
+    _is_geotech_or_indirect_report,
     _is_hq_address_only_site_mismatch,
+    _is_insurance_health_query_text,
+    _is_invoice_hakedis_query_text,
     _is_lawsuit_query_text,
+    _is_person_hr_query_text,
     _is_short_tender_form_entry,
     _names_match_folded,
+    _narrow_archive_rel_path,
+    _text_matches_org_phrase,
     answer_indicates_missing_info,
     build_verified_person_table_markdown,
+    derive_verified_evidence_calculations,
     detect_case_and_person_attribution_errors,
     detect_entity_amount_mismatches,
     detect_person_profile_attribution_errors,
@@ -365,14 +380,14 @@ class GeneralAssistantService:
         sha_map: dict[int, Optional[str]] = {}
         missing_dids: set[int] = set()
         for h in hits:
-            did_raw = getattr(h, "doc_id", None)
+            did_raw = h.get("doc_id") if isinstance(h, dict) else getattr(h, "doc_id", None)
             if did_raw is None:
                 continue
             try:
                 did = int(did_raw)
             except (TypeError, ValueError):
                 continue
-            direct_sha = getattr(h, "sha256", None)
+            direct_sha = h.get("sha256") if isinstance(h, dict) else getattr(h, "sha256", None)
             if direct_sha:
                 sha_map[did] = str(direct_sha)
             elif did not in sha_map:
@@ -4495,6 +4510,8 @@ class GeneralAssistantService:
         vault_owner_user_id: Optional[str] = None,
         vault_is_admin: bool = False,
         independent_pdf: bool = False,
+        seen_sha256_docs: Optional[dict[str, int]] = None,
+        seen_sha256_chunks: Optional[set[tuple[str, str]]] = None,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
         tname = tool_name.strip().lower()
@@ -4502,6 +4519,40 @@ class GeneralAssistantService:
             tname = "web_search"
         new_sources: list[dict[str, Any]] = []
         pdf_made = False
+        if seen_sha256_docs is None:
+            seen_sha256_docs = {}
+            for _ex_s in sources:
+                if isinstance(_ex_s, dict) and _ex_s.get("sha256") and _ex_s.get("doc_id") is not None:
+                    try:
+                        seen_sha256_docs.setdefault(str(_ex_s["sha256"]), int(_ex_s["doc_id"]))
+                    except (TypeError, ValueError):
+                        pass
+        if seen_sha256_chunks is None:
+            seen_sha256_chunks = set()
+            for _ex_s in sources:
+                if isinstance(_ex_s, dict) and _ex_s.get("sha256"):
+                    _ex_sha = str(_ex_s["sha256"])
+                    if _ex_s.get("chunk_index") is not None:
+                        seen_sha256_chunks.add((_ex_sha, f"c:{_ex_s['chunk_index']}"))
+                    elif _ex_s.get("sheet_name") or _ex_s.get("row_index") is not None:
+                        seen_sha256_chunks.add((_ex_sha, f"table:{_ex_s.get('sheet_name') or ''}:r{_ex_s.get('row_index')}"))
+                    elif _ex_s.get("char_start") is not None:
+                        seen_sha256_chunks.add((_ex_sha, f"range:{_ex_s.get('char_start')}:{_ex_s.get('char_end')}"))
+
+        def _record_sha256_dup_loc(sha_val: str, dup_did: int, dup_fn: str, dup_fp: str) -> None:
+            if not sha_val:
+                return
+            for _s in sources:
+                if isinstance(_s, dict) and _s.get("sha256") == sha_val and _s.get("doc_id") != dup_did:
+                    _dups = _s.setdefault("duplicate_locations", [])
+                    if not any(isinstance(d, dict) and d.get("doc_id") == dup_did for d in _dups):
+                        _dups.append({
+                            "doc_id": dup_did,
+                            "file_name": dup_fn,
+                            "file_path": dup_fp,
+                            "folder": _extract_folder_path(dup_fp or "", tail_parts=4),
+                        })
+                    break
 
         if tname == "get_current_time":
             tz_req = str(args.get("timezone") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
@@ -4780,6 +4831,18 @@ class GeneralAssistantService:
                     False,
                 )
             items = list(mail_res.get("items") or [])
+            if tname == "search_emails" and items and _is_insurance_health_query_text(question):
+                filtered_mail_items = []
+                for m_item in items:
+                    m_blob = f"{m_item.get('subject') or ''} {m_item.get('sender_name') or ''} {m_item.get('sender_email') or ''} {m_item.get('match_summary') or ''}"
+                    m_fold = _fold_tr(m_blob)
+                    has_health = any(
+                        k in m_fold for k in ("tss", "tamamlayici saglik", "saglik sigorta", "ozel saglik", "sigorta borsam")
+                    )
+                    if not has_health and _has_vehicle_insurance_or_construction_noise(m_blob):
+                        continue
+                    filtered_mail_items.append(m_item)
+                items = filtered_mail_items
             if m_status == "empty" or not items:
                 empty_msg = (
                     "Senkronize edilmiş gelen kutusunda (`inbox`) e-posta kaydı bulunamadı."
@@ -5327,30 +5390,150 @@ class GeneralAssistantService:
 
             hits = self._merge_and_curate_archive_hits(kept_hits, query=effective_query)
 
-            # Merkez adresi / farklı şantiye ayrımı ve SHA-256 kopya tekilleştirme
-            sha_map = self._resolve_hit_sha256_map(hits)
-            site_mismatch_dids: set[int] = set()
-            if target_site_tokens:
-                q_site_norm = normalize_turkish(f"{effective_query} {question}".lower())
+            # Alan/kurum/ifade uyumu: çok kelimeli firma adlarında ('artı beton') ayrışan gürültüyü ve dava/İGB/fatura'da jeoteknik rapor gürültüsünü azalt
+            q_domain_str = f"{question} {effective_query}".strip()
+            org_phrases_sa = _extract_multiword_org_phrases(q_domain_str)
+            if org_phrases_sa and hits:
+                phrase_matched_hits = []
+                for h in hits:
+                    h_rel_fp = _narrow_archive_rel_path(str(getattr(h, "file_path", "") or ""))
+                    h_blob = _fold_tr(
+                        f"{getattr(h, 'file_name', '')} {h_rel_fp} {getattr(h, 'snippet', '')}"
+                    )
+                    if any(_text_matches_org_phrase(h_blob, phr) for phr in org_phrases_sa):
+                        phrase_matched_hits.append(h)
+                if phrase_matched_hits:
+                    hits = phrase_matched_hits
+                else:
+                    # Bitişik ifade hiç geçmiyorsa, yalnızca 'beton'/'artı' gibi ayrık kelimeyle eşleşen alakasız teknik şartnameleri ele
+                    non_split_hits = []
+                    for h in hits:
+                        h_rel_fp = _narrow_archive_rel_path(str(getattr(h, "file_path", "") or ""))
+                        h_blob = _fold_tr(
+                            f"{getattr(h, 'file_name', '')} {h_rel_fp} {getattr(h, 'snippet', '')}"
+                        )
+                        split_only = any(
+                            (not _text_matches_org_phrase(h_blob, phr)) and any(tok in h_blob for tok in phr)
+                            for phr in org_phrases_sa
+                        )
+                        if not split_only:
+                            non_split_hits.append(h)
+                    hits = non_split_hits
+                    if not hits:
+                        return f"Arşivde '{effective_query}' ifadesiyle tam eşleşen belge bulunamadı.", new_sources, False
+
+            is_lawsuit_sa = _is_lawsuit_query_text(q_domain_str)
+            is_domain_filtered_q = (
+                is_lawsuit_sa
+                or _is_person_hr_query_text(q_domain_str)
+                or _is_invoice_hakedis_query_text(q_domain_str)
+            )
+            geotech_noise_dids: set[int] = set()
+            if is_domain_filtered_q and hits:
+                q_domain_fold = _fold_tr(q_domain_str)
+                non_geo_hits = []
                 for h in hits:
                     h_did = int(getattr(h, "doc_id", 0) or 0)
-                    if _is_hq_address_only_site_mismatch(
-                        {
-                            "file_name": getattr(h, "file_name", ""),
-                            "file_path": getattr(h, "file_path", ""),
-                            "text": getattr(h, "snippet", ""),
-                        },
-                        target_site_tokens,
-                        query_norm=q_site_norm,
+                    h_rel_fp = _narrow_archive_rel_path(str(getattr(h, "file_path", "") or ""))
+                    fn_fp_f = _fold_tr(f"{getattr(h, 'file_name', '')} {h_rel_fp}")
+                    txt_f = _fold_tr(str(getattr(h, "snippet", "") or ""))
+                    is_ind_lawsuit = (
+                        is_lawsuit_sa
+                        and any(ind in fn_fp_f for ind in _INDIRECT_NON_LAWSUIT_CUES)
+                        and not any(ind in q_domain_fold for ind in _INDIRECT_NON_LAWSUIT_CUES)
+                    )
+                    if _is_geotech_or_indirect_report(fn_fp_f, txt_f) or is_ind_lawsuit:
+                        geotech_noise_dids.add(h_did)
+                    else:
+                        non_geo_hits.append(h)
+                if non_geo_hits:
+                    hits = non_geo_hits
+                    geotech_noise_dids.clear()
+
+            if hits:
+                non_domain_hits = []
+                for h in hits:
+                    h_did = int(getattr(h, "doc_id", 0) or 0)
+                    h_proxy = {
+                        "source_type": "archive",
+                        "doc_id": h_did,
+                        "file_name": getattr(h, "file_name", ""),
+                        "file_path": getattr(h, "file_path", ""),
+                        "text": getattr(h, "snippet", ""),
+                    }
+                    if _is_citation_or_evidence_domain_mismatched(
+                        h_proxy,
+                        question=question or effective_query,
+                        target_person=target_person,
+                        target_site_tokens=target_site_tokens,
+                        ev_text=str(getattr(h, "snippet", "") or ""),
+                        is_lawsuit_q=is_lawsuit_sa,
                     ):
+                        continue
+                    non_domain_hits.append(h)
+                if non_domain_hits:
+                    hits = non_domain_hits
+
+            # Merkez adresi / farklı şantiye ayrımı ve uçtan uca SHA-256 kopya tekilleştirme
+            sha_map = self._resolve_hit_sha256_map(hits)
+            q_site_norm = normalize_turkish(f"{effective_query} {question}".lower())
+            hq_only_dids: set[int] = set()
+            site_mismatch_dids: set[int] = set()
+            for h in hits:
+                h_did = int(getattr(h, "doc_id", 0) or 0)
+                ev_proxy = {
+                    "file_name": getattr(h, "file_name", ""),
+                    "file_path": getattr(h, "file_path", ""),
+                    "text": getattr(h, "snippet", ""),
+                }
+                if not target_site_tokens:
+                    if _is_hq_address_only_site_mismatch(ev_proxy, [], query_norm=q_site_norm):
+                        hq_only_dids.add(h_did)
+                else:
+                    if _is_hq_address_only_site_mismatch(ev_proxy, target_site_tokens, query_norm=q_site_norm):
                         site_mismatch_dids.add(h_did)
-                if site_mismatch_dids:
+            if hq_only_dids:
+                hits = [h for h in hits if int(getattr(h, "doc_id", 0) or 0) not in hq_only_dids]
+            if not hits:
+                return f"Arşivde '{effective_query}' ile eşleşen belge bulunamadı (yalnızca merkez adresi altbilgisi içeren kayıtlar elendi).", new_sources, False
+
+            if site_mismatch_dids:
+                non_mm_hits = [h for h in hits if int(getattr(h, "doc_id", 0) or 0) not in site_mismatch_dids]
+                if non_mm_hits:
+                    hits = non_mm_hits
+                    site_mismatch_dids.clear()
+                else:
+                    q_non_loc = [
+                        t for t in re.findall(r"[a-z0-9]{3,}", normalize_turkish(effective_query.lower()))
+                        if t not in {"bagcilar", "mahmutbey", "istanbul", "santiye", "santiyesi", "proje", "projesi", "dosya", "belge"}
+                    ]
+                    strictly_hq_dids: set[int] = set()
+                    for h in hits:
+                        h_did = int(getattr(h, "doc_id", 0) or 0)
+                        ev_txt_no_hq = _HQ_ADDRESS_RE.sub(" ", _fold_tr(str(getattr(h, "snippet", "") or "")))
+                        ev_rel_fp = _narrow_archive_rel_path(str(getattr(h, "file_path", "") or ""))
+                        ev_fp_f = _fold_tr(f"{ev_rel_fp} {getattr(h, 'file_name', '')}")
+                        if q_non_loc and not any(t in f"{ev_fp_f} {ev_txt_no_hq}" for t in q_non_loc):
+                            strictly_hq_dids.add(h_did)
+                    if strictly_hq_dids:
+                        hits = [h for h in hits if int(getattr(h, "doc_id", 0) or 0) not in strictly_hq_dids]
+                    if not hits:
+                        return f"Arşivde '{effective_query}' ile eşleşen belge bulunamadı.", new_sources, False
                     hits = sorted(
                         hits,
                         key=lambda h: 1 if int(getattr(h, "doc_id", 0) or 0) in site_mismatch_dids else 0,
                     )
 
-            sha_primary_doc: dict[str, int] = {}
+            hit_doc_ids = {int(getattr(h, "doc_id", 0) or 0) for h in hits}
+            sourced_doc_ids = {
+                int(s["doc_id"])
+                for s in sources
+                if isinstance(s, dict) and s.get("doc_id") is not None
+            }
+            sha_primary_doc: dict[str, int] = dict(seen_sha256_docs)
+            for _s_val, _p_did in list(sha_primary_doc.items()):
+                if _p_did not in hit_doc_ids and _p_did not in sourced_doc_ids:
+                    sha_primary_doc.pop(_s_val, None)
             dup_copies_by_sha: dict[str, list[dict[str, Any]]] = {}
             seen_dup_dids_by_sha: dict[str, set[int]] = {}
             deduped_hits: list[Any] = []
@@ -5358,20 +5541,27 @@ class GeneralAssistantService:
                 h_did = int(getattr(h, "doc_id", 0) or 0)
                 sha_val = sha_map.get(h_did)
                 if sha_val:
+                    c_sig = f"c:{getattr(h, 'chunk_index', None)}" if getattr(h, "chunk_index", None) is not None else f"p:{getattr(h, 'page_number', None)}"
                     if sha_val not in sha_primary_doc:
                         sha_primary_doc[sha_val] = h_did
+                        seen_sha256_docs[sha_val] = h_did
                         deduped_hits.append(h)
                     elif sha_primary_doc[sha_val] == h_did:
-                        deduped_hits.append(h)
+                        if (sha_val, c_sig) not in seen_sha256_chunks:
+                            deduped_hits.append(h)
                     else:
                         seen_d = seen_dup_dids_by_sha.setdefault(sha_val, set())
                         if h_did not in seen_d:
                             seen_d.add(h_did)
+                            dup_fn = str(getattr(h, "file_name", "") or "")
+                            dup_fp = str(getattr(h, "file_path", "") or "")
                             dup_copies_by_sha.setdefault(sha_val, []).append({
                                 "doc_id": h_did,
-                                "file_name": str(getattr(h, "file_name", "") or ""),
-                                "folder": _extract_folder_path(str(getattr(h, "file_path", "") or ""), tail_parts=4),
+                                "file_name": dup_fn,
+                                "file_path": dup_fp,
+                                "folder": _extract_folder_path(dup_fp, tail_parts=4),
                             })
+                            _record_sha256_dup_loc(sha_val, h_did, dup_fn, dup_fp)
                 else:
                     deduped_hits.append(h)
             hits = deduped_hits
@@ -5440,11 +5630,15 @@ class GeneralAssistantService:
                 folder_part = f" | klasör={folder_hint}" if folder_hint else ""
                 h_did = int(h.doc_id)
                 sha_val = sha_map.get(h_did)
+                if sha_val:
+                    c_sig_rec = f"c:{getattr(h, 'chunk_index', None)}" if getattr(h, "chunk_index", None) is not None else f"p:{getattr(h, 'page_number', None)}"
+                    seen_sha256_chunks.add((sha_val, c_sig_rec))
                 is_site_mm = h_did in site_mismatch_dids
+                is_geo_noise = h_did in geotech_noise_dids
                 mm_note = (
                     f" | UYARI=Düşük öncelikli/ilgisiz (farklı şantiye/merkez veya yalnızca merkez adresi eşleşmesi; hedef='{target_site}')"
                     if is_site_mm
-                    else ""
+                    else (" | UYARI=Konu dışı jeoteknik/sondaj raporu adayı" if is_geo_noise else "")
                 )
                 dup_list = dup_copies_by_sha.get(sha_val) if sha_val else None
                 dup_line = (
@@ -5475,7 +5669,7 @@ class GeneralAssistantService:
                         "chunk_index": h.chunk_index,
                         "text": snip_txt,
                     })
-                if is_site_mm:
+                if is_site_mm or is_geo_noise:
                     continue
                 key = f"doc:{h.doc_id}:{h.chunk_index}"
                 if key not in seen_source_keys:
@@ -5492,6 +5686,8 @@ class GeneralAssistantService:
                         "score": h.score,
                         "source_type": "archive",
                     }
+                    if dup_list:
+                        src["duplicate_locations"] = list(dup_list)
                     sources.append(src)
                     new_sources.append(src)
             return "\n\n".join(lines), new_sources, False
@@ -5514,6 +5710,37 @@ class GeneralAssistantService:
                     f"Klasör yolları ve dosya adlarında '{query}' ile eşleşen belge bulunamadı. "
                     "Daha kısa veya parçalı anahtar kelimelerle (ör. yalnızca ada/parsel numarası veya ilçe adı) tekrar deneyebilirsiniz."
                 ), new_sources, False
+            find_limit_truncated = len(found_docs) >= req_limit
+            if find_limit_truncated:
+                if tool_meta_out is not None:
+                    tool_meta_out["find_limit_truncated"] = True
+                if archive_budget is not None:
+                    archive_budget.find_limited = True
+            find_sha_map = self._resolve_hit_sha256_map(found_docs)
+            dedup_found: list[dict[str, Any]] = []
+            find_sha_primary: dict[str, int] = dict(seen_sha256_docs)
+            find_dups_by_sha: dict[str, list[dict[str, Any]]] = {}
+            for d in found_docs:
+                d_id = int(d["doc_id"])
+                sha_v = find_sha_map.get(d_id)
+                if sha_v:
+                    if sha_v not in find_sha_primary:
+                        find_sha_primary[sha_v] = d_id
+                        seen_sha256_docs[sha_v] = d_id
+                        dedup_found.append(d)
+                    elif find_sha_primary[sha_v] == d_id:
+                        dedup_found.append(d)
+                    else:
+                        d_fp = str(d.get("file_path") or "")
+                        find_dups_by_sha.setdefault(sha_v, []).append({
+                            "doc_id": d_id,
+                            "file_name": str(d.get("file_name") or ""),
+                            "folder": _extract_folder_path(d_fp, tail_parts=4),
+                        })
+                        _record_sha256_dup_loc(sha_v, d_id, str(d.get("file_name") or ""), d_fp)
+                else:
+                    dedup_found.append(d)
+            found_docs = dedup_found
             if tool_meta_out is not None:
                 tool_meta_out["discovered_doc_ids"] = [int(d["doc_id"]) for d in found_docs if d.get("doc_id") is not None]
                 tool_meta_out["discovered_count"] = len(found_docs)
@@ -5522,6 +5749,10 @@ class GeneralAssistantService:
                 f"Klasör yolu ve dosya adında '{query}' için {len(found_docs)} belge bulundu. "
                 "İçeriğini doğrulamak için ilgili `doc_id` ile `read_archive_document` çağır:"
             ]
+            if find_limit_truncated:
+                out_lines.append(
+                    f"[NOT: Sonuç listesi üst sınır ({req_limit}) nedeniyle kesilmiş olabilir; tam envanter değildir.]"
+                )
             tgt_p_find, _, _, _ = self._resolve_target_person_and_site(question, prepared_context, query=query)
             for idx, d in enumerate(found_docs, start=1):
                 f_hint = _extract_folder_path(str(d.get("file_path") or ""), tail_parts=4) or "-"
@@ -5534,8 +5765,15 @@ class GeneralAssistantService:
                     if dp_f and tgt_p_find and not _names_match_folded(tgt_p_find, dp_f)
                     else ""
                 )
+                d_sha = find_sha_map.get(int(d["doc_id"]))
+                d_dups = find_dups_by_sha.get(d_sha) if d_sha else None
+                dup_hint = (
+                    f" | kopyalar={len(d_dups)} (" + ", ".join(f"doc_id={x['doc_id']}" for x in d_dups[:3]) + ")"
+                    if d_dups
+                    else ""
+                )
                 out_lines.append(
-                    f"[Belge {idx}] doc_id={d['doc_id']} | dosya={d['file_name']} | klasör={f_hint} | sayfa={pg_txt} | indeksli={idx_txt}{party_warn}"
+                    f"[Belge {idx}] doc_id={d['doc_id']} | dosya={d['file_name']} | klasör={f_hint} | sayfa={pg_txt} | indeksli={idx_txt}{party_warn}{dup_hint}"
                 )
             return "\n".join(out_lines), new_sources, False
 
@@ -5585,6 +5823,7 @@ class GeneralAssistantService:
                     f"Sonraki tablo satırları için `search_archive_tables` aracını `offset={tbl_res['next_offset']}` ile çağırabilirsin."
                 )
 
+            tbl_sha_map = self._resolve_hit_sha256_map(rows)
             for idx, r in enumerate(rows, start=1):
                 did = int(r["doc_id"])
                 vid = r.get("version_id")
@@ -5593,6 +5832,16 @@ class GeneralAssistantService:
                 sh = str(r.get("sheet_name") or "")
                 ridx = int(r.get("row_index") or 0)
                 rtxt = str(r.get("text") or "")[:2400]
+                sha_val = tbl_sha_map.get(did)
+                if sha_val:
+                    tbl_sig = f"table:{sh}:r{ridx}"
+                    can_did = seen_sha256_docs.get(sha_val)
+                    if can_did is not None and did != can_did:
+                        _record_sha256_dup_loc(sha_val, did, fname, fpath)
+                    if (sha_val, tbl_sig) in seen_sha256_chunks:
+                        continue
+                    seen_sha256_docs.setdefault(sha_val, did)
+                    seen_sha256_chunks.add((sha_val, tbl_sig))
                 lines.append(
                     f"[Tablo {idx}] doc_id={did} | dosya={fname} | sayfa/sekme={sh} | satır={ridx}\n{rtxt}"
                 )
@@ -5601,6 +5850,7 @@ class GeneralAssistantService:
                         "source_type": "archive",
                         "doc_id": did,
                         "version_id": vid,
+                        "sha256": sha_val,
                         "file_name": fname,
                         "file_path": fpath,
                         "folder_path": _extract_folder_path(fpath),
@@ -5618,6 +5868,7 @@ class GeneralAssistantService:
                         "doc_id": did,
                         "file_name": fname,
                         "file_path": fpath,
+                        "sha256": sha_val,
                         "page_number": None,
                         "section_title": f"{sh} · Satır {ridx}" if sh else f"Satır {ridx}",
                         "sheet_name": sh,
@@ -5796,9 +6047,22 @@ class GeneralAssistantService:
             coverage_label = str(range_res.get("coverage_label") or ("Tam belge" if is_complete else "Kısmi aralık"))
             real_page = range_res.get("page_number")
             resolved_vid = range_res.get("version_id")
-            resolved_sha = range_res.get("sha256")
+            resolved_sha = str(range_res.get("sha256") or doc_row.get("sha256") or "")
             source_kind = str(range_res.get("source_kind") or "snapshot")
             section_label = "Tam belge" if is_complete else str(range_res.get("section_title") or coverage_label)
+            read_range_sig = f"range:{char_start}:{char_end}"
+            is_sha_dup_copy = False
+            if resolved_sha:
+                can_read_did = seen_sha256_docs.get(resolved_sha)
+                if can_read_did is not None and can_read_did != did:
+                    _record_sha256_dup_loc(resolved_sha, did, str(doc_row["file_name"] or ""), str(doc_row.get("file_path") or ""))
+                if (resolved_sha, read_range_sig) in seen_sha256_chunks:
+                    is_sha_dup_copy = True
+                else:
+                    seen_sha256_docs.setdefault(resolved_sha, did)
+                    seen_sha256_chunks.add((resolved_sha, read_range_sig))
+                    if is_complete:
+                        seen_sha256_chunks.add((resolved_sha, "c:0"))
 
             if doc_coverage_tracker is not None:
                 t_key = (did, int(resolved_vid) if resolved_vid is not None else None)
@@ -5835,43 +6099,44 @@ class GeneralAssistantService:
                         else None
                     )
 
-            if evidence_entries is not None and full_text:
-                evidence_entries.append({
-                    "source_type": "archive",
-                    "doc_id": did,
-                    "version_id": resolved_vid,
-                    "sha256": resolved_sha,
-                    "file_name": doc_row["file_name"],
-                    "file_path": doc_row.get("file_path"),
-                    "folder_path": _extract_folder_path(str(doc_row.get("file_path") or "")),
-                    "total_chars": total_chars,
-                    "page_or_sheet_count": doc_row.get("page_or_sheet_count"),
-                    "page_number": real_page,
-                    "section_id": range_res.get("section_id") or section_label,
-                    "char_start": char_start,
-                    "char_end": char_end,
-                    "text": full_text,
-                })
-            key = f"doc:{did}:v{resolved_vid}:range:{char_start}:{char_end}"
-            if key not in seen_source_keys:
-                seen_source_keys.add(key)
-                src = {
-                    "doc_id": did,
-                    "version_id": resolved_vid,
-                    "sha256": resolved_sha,
-                    "file_name": doc_row["file_name"],
-                    "file_path": doc_row["file_path"],
-                    "page_number": real_page,
-                    "section_id": range_res.get("section_id"),
-                    "section_title": section_label,
-                    "char_start": char_start,
-                    "char_end": char_end,
-                    "chunk_index": 0 if is_complete else None,
-                    "score": 1.0,
-                    "source_type": "archive",
-                }
-                sources.append(src)
-                new_sources.append(src)
+            if not is_sha_dup_copy:
+                if evidence_entries is not None and full_text:
+                    evidence_entries.append({
+                        "source_type": "archive",
+                        "doc_id": did,
+                        "version_id": resolved_vid,
+                        "sha256": resolved_sha,
+                        "file_name": doc_row["file_name"],
+                        "file_path": doc_row.get("file_path"),
+                        "folder_path": _extract_folder_path(str(doc_row.get("file_path") or "")),
+                        "total_chars": total_chars,
+                        "page_or_sheet_count": doc_row.get("page_or_sheet_count"),
+                        "page_number": real_page,
+                        "section_id": range_res.get("section_id") or section_label,
+                        "char_start": char_start,
+                        "char_end": char_end,
+                        "text": full_text,
+                    })
+                key = f"doc:{did}:v{resolved_vid}:range:{char_start}:{char_end}"
+                if key not in seen_source_keys:
+                    seen_source_keys.add(key)
+                    src = {
+                        "doc_id": did,
+                        "version_id": resolved_vid,
+                        "sha256": resolved_sha,
+                        "file_name": doc_row["file_name"],
+                        "file_path": doc_row["file_path"],
+                        "page_number": real_page,
+                        "section_id": range_res.get("section_id"),
+                        "section_title": section_label,
+                        "char_start": char_start,
+                        "char_end": char_end,
+                        "chunk_index": 0 if is_complete else None,
+                        "score": 1.0,
+                        "source_type": "archive",
+                    }
+                    sources.append(src)
+                    new_sources.append(src)
             page_txt = str(real_page) if real_page is not None else "bilinmiyor"
             raw_fp_disp = str(doc_row.get("file_path") or "-")
             folder_disp = _extract_folder_path(raw_fp_disp) or "-"
@@ -6857,6 +7122,8 @@ class GeneralAssistantService:
         linked_document_id: Optional[str] = None
         model_subgoals: list[Any] = []
         model_actions: list[dict[str, Any]] = []
+        seen_sha256_docs: dict[str, int] = {}
+        seen_sha256_chunks: set[tuple[str, str]] = set()
         tool_meta_acc: dict[str, Any] = {
             "executed_tools": [],
             "rejected_tool_calls": [],
@@ -6864,6 +7131,7 @@ class GeneralAssistantService:
             "ambiguous_candidates": [],
             "project_folder_choices": [],
             "unreadable_doc_ids": set(),
+            "find_limit_truncated": False,
             "web_status": "not_called",
             "web_error": "",
         }
@@ -8245,6 +8513,9 @@ class GeneralAssistantService:
                             _grace_ok = archive_budget.claim_grace_read()
                         if not _grace_ok:
                             _rej_summary = f"Arşiv arama bütçesi doldu: {norm_tool}"
+                            tool_meta_acc["rejected_tool_calls"].append(
+                                {"tool": norm_tool, "args": args, "reason": _rej_summary}
+                            )
                             _record_activity("action", _rej_summary, step_no=step, tool=norm_tool, status="rejected")
                             yield {
                                 "type": "tool_result",
@@ -8667,6 +8938,8 @@ class GeneralAssistantService:
                             vault_owner_user_id=resolved_vault_owner_id,
                             vault_is_admin=vault_is_admin,
                             independent_pdf=independent_pdf,
+                            seen_sha256_docs=seen_sha256_docs,
+                            seen_sha256_chunks=seen_sha256_chunks,
                         )
 
                     _step_vault_secrets = turn_tool_meta.pop("_vault_secrets", None) or []
@@ -8719,6 +8992,8 @@ class GeneralAssistantService:
                     if turn_tool_meta.get("project_folder_choices") and not tool_meta_acc["project_folder_choices"]:
                         tool_meta_acc["project_folder_choices"] = turn_tool_meta["project_folder_choices"]
                     tool_meta_acc["unreadable_doc_ids"].update(turn_tool_meta.get("unreadable_doc_ids") or [])
+                    if turn_tool_meta.get("find_limit_truncated"):
+                        tool_meta_acc["find_limit_truncated"] = True
                     if turn_tool_meta.get("web_status"):
                         tool_meta_acc["web_status"] = turn_tool_meta["web_status"]
                         tool_meta_acc["web_error"] = turn_tool_meta.get("web_error") or ""
@@ -10727,6 +11002,32 @@ class GeneralAssistantService:
                 ):
                     if cov_res and cov_res.get("omitted_missing_persons"):
                         _apply_omitted_genuinely_missing_note(cov_res)
+                    derived_calcs = derive_verified_evidence_calculations(
+                        final_answer_text,
+                        evidence_entries,
+                        existing_calculations=calculations,
+                        question=question,
+                    )
+                    if derived_calcs:
+                        calculations.extend(derived_calcs)
+                    has_blocking_rej = any(
+                        isinstance(rej, dict)
+                        and not rej.get("validation_errors")
+                        and str(rej.get("tool") or "").strip().lower() in (
+                            LOOKUP_TOOLS | {"search_emails", "list_inbox_emails", "research_person_profiles", "run_bulk_archive_research", "review_archive_scope"}
+                        )
+                        for rej in (tool_meta_acc.get("rejected_tool_calls") or ())
+                    )
+                    run_search_incomplete = bool(
+                        archive_budget.limited
+                        or archive_budget.hits_limited
+                        or archive_budget.find_limited
+                        or tool_meta_acc.get("find_limit_truncated")
+                        or has_blocking_rej
+                        or bool(tool_meta_acc.get("unreadable_doc_ids"))
+                        or (review_coverage is not None and not review_coverage.get("complete"))
+                        or budget_exceeded
+                    )
                     report = verify_answer_claims(
                         final_answer_text,
                         evidence_entries,
@@ -10735,6 +11036,7 @@ class GeneralAssistantService:
                         question=question,
                         citations=sources,
                         prepared_context=prepared_context,
+                        search_incomplete=run_search_incomplete,
                     )
                     if pre_attr_errors:
                         for pae in pre_attr_errors:
@@ -10748,7 +11050,26 @@ class GeneralAssistantService:
                     if not report.semantic_verified:
                         semantic_verified = False
 
-                    if report.verified:
+                    if not report.verified and not report.attribution_errors and not report.polarity_errors and not report.unsupported_numbers:
+                        verified = False
+                        missing_evidence = True
+                        for rw in report.warnings:
+                            if rw not in warnings:
+                                warnings.append(rw)
+                        if _has_unqualified_absolute_absence_claim(final_answer_text):
+                            scope_note_txt = (
+                                "\n\n> **Tarama Kapsamı Notu:** Arşiv taraması bütçe, sonuç sınırı, "
+                                "okunamayan belge veya yalnızca konu dışı/kısa özet kanıtlarla sınırlı kaldığından "
+                                "incelenen kesitler dışında mutlak yokluk doğrulanamamıştır."
+                            )
+                            if "tarama kapsamı" not in (final_answer_text or "").lower():
+                                final_answer_text = f"{final_answer_text.rstrip()}{scope_note_txt}"
+                        self.task_registry.complete_step(
+                            active_task_id,
+                            "validate",
+                            output_data={"verified": False, "search_incomplete": run_search_incomplete},
+                        )
+                    elif report.verified:
                         self.task_registry.complete_step(
                             active_task_id,
                             "validate",
@@ -11072,6 +11393,44 @@ class GeneralAssistantService:
                 "curated_evidence_items": len(curated_evidence),
             },
         }
+        has_blocking_rej_final = any(
+            isinstance(rej, dict)
+            and not rej.get("validation_errors")
+            and str(rej.get("tool") or "").strip().lower() in (
+                LOOKUP_TOOLS | {"search_emails", "list_inbox_emails", "research_person_profiles", "run_bulk_archive_research", "review_archive_scope"}
+            )
+            for rej in (tool_meta_acc.get("rejected_tool_calls") or ())
+        )
+        final_search_incomplete = bool(
+            archive_budget.limited
+            or archive_budget.hits_limited
+            or archive_budget.find_limited
+            or tool_meta_acc.get("find_limit_truncated")
+            or has_blocking_rej_final
+            or bool(tool_meta_acc.get("unreadable_doc_ids"))
+            or (review_coverage is not None and not review_coverage.get("complete"))
+            or budget_exceeded
+        )
+        only_off_topic_or_short_ev = _is_archive_only_off_topic_or_short(question, evidence_entries)
+        if (final_search_incomplete or only_off_topic_or_short_ev) and not is_cancelled and not needs_clarification and _has_unqualified_absolute_absence_claim(final_answer_text):
+            verified = False
+            semantic_verified = False
+            missing_evidence = True
+            inc_warn = (
+                "Tarama kapsamı bütçe/limit veya okunamayan belgeler nedeniyle sınırlı kaldığından "
+                "arşiv geneli için mutlak yokluk doğrulanamadı."
+                if final_search_incomplete
+                else "Yalnızca konu dışı veya kısa özet kanıt mevcut olduğundan arşiv geneli için mutlak yokluk doğrulanamadı."
+            )
+            if inc_warn not in warnings:
+                warnings.append(inc_warn)
+            if "tarama kapsamı" not in (final_answer_text or "").lower():
+                final_answer_text = (
+                    f"{final_answer_text.rstrip()}\n\n"
+                    "> **Tarama Kapsamı Notu:** Arşiv taraması bütçe/limit, erişilemeyen belgeler veya "
+                    "konu dışı/kısa özet kayıtlar nedeniyle tüm arşivi kapsamamıştır; sonuç yalnızca incelenen kesitlerle sınırlıdır."
+                )
+        extra_coverage["search_incomplete"] = final_search_incomplete
         if worksheet_fx is not None and clarification_requested:
             extra_coverage["text_clarification"] = True
         if fallback_attempted_info is not None:
@@ -11203,6 +11562,8 @@ class GeneralAssistantService:
             (
                 partial_findings_recovery
                 or delegated_has_partial or archive_budget.limited or archive_budget.hits_limited
+                or archive_budget.find_limited or tool_meta_acc.get("find_limit_truncated")
+                or final_search_incomplete
                 or (review_coverage is not None and not review_coverage["complete"])
             )
             and not needs_clarification and not is_cancelled and contract["status"] in {"completed", "partial"}
