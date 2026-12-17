@@ -88,9 +88,55 @@ class LookupBudget:
         return True
 
 
+def _summarize_python_output(text: str, max_bytes: int = 900) -> str:
+    raw = str(text or "").strip()
+    if byte_count(raw) <= max_bytes:
+        return raw
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    important_lines: list[str] = []
+    seen: set[str] = set()
+    ref_re = re.compile(
+        r"(durum|status|returncode|hata|error|traceback|uyar|warn|"
+        r"iz_task_dir|dosya|çıktı|cikti|kayded|olustur|oluştur|sayfa|sheet|tablo|toplam|"
+        r"\.(?:xlsx|xls|xlsm|pdf|docx|csv|json|parquet)\b|/api/)",
+        re.IGNORECASE,
+    )
+    for ln in lines:
+        if ref_re.search(ln) and ln not in seen:
+            seen.add(ln)
+            important_lines.append(clip(ln, 220))
+        if len(important_lines) >= 6:
+            break
+    marker = "\n[Önceki run_python çıktısı özetlendi; tam çıktı yalnızca son adımda tutulur.]\n"
+    head = clip(raw, 240)
+    tail_room = 180
+    tail = raw.encode("utf-8")[-tail_room:].decode("utf-8", errors="ignore") if byte_count(raw) > 500 else ""
+    parts = [head]
+    if important_lines:
+        parts.append("Özet referanslar:\n" + "\n".join(important_lines))
+    if tail and tail not in head:
+        parts.append("...\n" + tail)
+    combined = marker.join(parts)
+    if byte_count(combined) > max_bytes:
+        room = max(0, max_bytes - byte_count(marker))
+        combined = clip(clip(head, room // 2) + marker + "\n".join(important_lines), max_bytes)
+    return combined
+
+
 def compact_history(history):
     bounded_roles = {f"araç sonucu ({name})" for name in LOOKUP_TOOLS}
     entries = [entry for entry in history if entry["role"].lower() in bounded_roles]
+    python_result_indices = [
+        idx for idx, entry in enumerate(history)
+        if str(entry.get("role") or "").lower() == "araç sonucu (run_python)"
+    ]
+    last_python_idx = python_result_indices[-1] if python_result_indices else -1
+    earlier_python_set = set(python_result_indices[:-1])
+    earlier_python_call_set: set[int] = set()
+    for p_idx in earlier_python_set:
+        if p_idx > 0 and str(history[p_idx - 1].get("role") or "").upper() == "ASİSTAN ARAÇ ÇAĞRISI":
+            earlier_python_call_set.add(p_idx - 1)
+
     review_bytes = sum(
         byte_count(entry["content"]) for entry in history
         if entry["role"] == "ARAÇ SONUCU (review_archive_scope)"
@@ -104,10 +150,20 @@ def compact_history(history):
         remaining -= allowance
     compacted = []
     marker = "\n[Arşiv sonucu kısaltıldı. Ayrıntı için belge kimliğini kullan.]\n"
-    for entry in history:
+    last_py_cap = 16000
+    for idx, entry in enumerate(history):
         allowance = allocations.get(id(entry))
-        body = entry["content"]
-        if allowance is not None and byte_count(body) > allowance:
+        body = str(entry.get("content") or "")
+        if idx in earlier_python_set:
+            body = _summarize_python_output(body, max_bytes=900)
+        elif idx == last_python_idx and byte_count(body) > last_py_cap:
+            py_marker = "\n[Son run_python çıktısının orta bölümü boyut sınırı nedeniyle kısaltıldı.]\n"
+            room = max(0, last_py_cap - byte_count(py_marker))
+            tail = body.encode("utf-8")[-(room // 3):].decode("utf-8", errors="ignore") if room >= 6 else ""
+            body = clip(clip(body, room - byte_count(tail)) + py_marker + tail, last_py_cap)
+        elif idx in earlier_python_call_set and byte_count(body) > 1200:
+            body = clip(body, 400) + "\n[Önceki run_python betiği kısaltıldı.]"
+        elif allowance is not None and byte_count(body) > allowance:
             room = max(0, allowance - byte_count(marker))
             tail = body.encode("utf-8")[-(room // 4):].decode("utf-8", errors="ignore") if room >= 4 else ""
             body = clip(clip(body, room - byte_count(tail)) + marker + tail, allowance)

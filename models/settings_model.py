@@ -435,6 +435,7 @@ def resolve_runtime_profile(
         "followed_active_profile": followed_active,
         "db_path": resolved_db,
         "qdrant_path": resolved_qdrant,
+        "qdrant_url": (str(selected.get("qdrant_url") or os.getenv("ISTANBULZEMIN_QDRANT_URL") or "").strip() or None),
         "collection_name": resolved_collection,
         "embedding_model": resolved_model,
         "query_format": selected.get("query_format") or model_meta_source.get("query_format"),

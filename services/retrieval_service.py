@@ -507,11 +507,12 @@ class RetrievalService:
             except Exception:
                 pass
 
-        fetch_limit = min(400, target_limit)
+        max_fetch_limit = min(120, max(target_limit * 2, 48))
+        fetch_limit = min(max_fetch_limit, target_limit)
         collected: list[dict[str, Any]] = []
         seen_keys: set[tuple[int, int, int]] = set()
 
-        for _ in range(4):
+        for _ in range(2):
             kwargs: dict[str, Any] = {
                 "level": int(level),
                 "limit": fetch_limit,
@@ -559,9 +560,9 @@ class RetrievalService:
             if not newly_rejected:
                 break
             excluded.update(newly_rejected)
-            if fetch_limit >= 400:
+            if fetch_limit >= max_fetch_limit:
                 break
-            fetch_limit = min(400, max(fetch_limit * 2, target_limit * 4))
+            fetch_limit = min(max_fetch_limit, max(fetch_limit * 2, target_limit * 2))
 
         return collected[:target_limit]
 
@@ -587,15 +588,9 @@ class RetrievalService:
         )
         if priority_ctx is not None:
             with priority_ctx:
-                if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
-                    query_vector = self.ollama.embed_text(query, input_role="query")
-                else:
-                    query_vector = self.ollama.embed_text(query)
-        else:
-            if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
                 query_vector = self.ollama.embed_text(query, input_role="query")
-            else:
-                query_vector = self.ollama.embed_text(query)
+        else:
+            query_vector = self.ollama.embed_text(query, input_role="query")
         query_model = self._infer_query_model(query_vector)
 
         status_snapshot: dict[str, Any] = {

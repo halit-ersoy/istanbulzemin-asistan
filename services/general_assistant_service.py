@@ -1982,6 +1982,132 @@ class GeneralAssistantService:
             f"Sistem tarihi (Europe/Istanbul): {current_date}\n\nKULLANICI İSTEĞİ: {question}{feedback}"
         )
 
+    @staticmethod
+    def _is_simple_chat_query(
+        question: str,
+        *,
+        attachments: Sequence[Any] = (),
+        session_attachments: Sequence[Any] = (),
+        topic_shifted: bool = False,
+        prepared_context: Any = None,
+        previous_outputs: Sequence[Any] = (),
+        continuation_reads: Any = None,
+        resume_task_id: Any = None,
+        export_pdf: bool = False,
+        save_to_desktop: bool = False,
+        explicit_example_pdf: bool = False,
+        word_edit_turn: bool = False,
+        wb_edit_turn: bool = False,
+        direct_market: bool = False,
+        word_pdf_sources: Any = None,
+        pending_disambiguation: Any = None,
+        scope: Any = None,
+        inherited_retry_q: Any = None,
+        resumed_completed: Any = None,
+    ) -> bool:
+        """Araç, ek dosya, arşiv, web, e-posta veya çok adımlı iş gerektirmeyen basit sohbet turlarını tanır."""
+        if (
+            attachments
+            or (session_attachments and not topic_shifted)
+            or previous_outputs
+            or continuation_reads
+            or resume_task_id
+            or export_pdf
+            or save_to_desktop
+            or explicit_example_pdf
+            or word_edit_turn
+            or wb_edit_turn
+            or direct_market
+            or word_pdf_sources is not None
+            or pending_disambiguation
+            or scope is not None
+            or inherited_retry_q
+            or resumed_completed
+        ):
+            return False
+        if prepared_context is not None and not topic_shifted:
+            if (
+                getattr(prepared_context, "target_doc_ids", None)
+                or getattr(prepared_context, "prior_doc_ids", None)
+                or getattr(prepared_context, "needs_clarification", False)
+                or getattr(prepared_context, "target_draft", None)
+            ):
+                return False
+        raw_q = str(question or "").strip()
+        if not raw_q or len(raw_q) > 220:
+            return False
+        low_raw = raw_q.lower()
+        if (
+            "http://" in low_raw
+            or "https://" in low_raw
+            or "www." in low_raw
+            or "doc_id" in low_raw
+            or "/" in raw_q
+            or "\\" in raw_q
+            or re.search(r"\.[a-z0-9]{2,5}\b", low_raw)
+            or re.search(r"\d{3,}", raw_q)
+        ):
+            return False
+        norm_q = normalize_turkish(low_raw)
+        blocked_re = re.compile(
+            r"\b(?:"
+            r"arsiv\w*|belge\w*|dosya\w*|rapor\w*|tablo\w*|excel|word|pdf|python|grafik\w*|"
+            r"mail\w*|eposta\w*|e\s*posta\w*|posta\w*|gelen\s*kutusu|"
+            r"sifre\w*|parola\w*|pin|kasa\w*|"
+            r"saat\w*|tarih\w*|bugun\w*|yarin\w*|dun|hava|"
+            r"dolar|euro|altin|kur|borsa|piyasa|"
+            r"web\w*|internet\w*|arastir\w*|ara|bul|oku\w*|hesapla\w*|toplam\w*|ortalama\w*|kac\w*|"
+            r"tc|tckn|kimlik\w*|maas\w*|bordro\w*|sozlesme\w*|sartname\w*|dava\w*|mahkeme\w*|esas|"
+            r"fatura\w*|dekont\w*|mazot\w*|kazik\w*|zemin\w*|sondaj\w*|jetgrout\w*|"
+            r"ciz\w*|olustur\w*|hazirla\w*|duzenle\w*|guncelle\w*|sil\w*|ekle\w*|cevir\w*|donustur\w*|indir\w*|kaydet\w*|"
+            r"onceki\w*|taslak\w*|firma\w*|sirket\w*|proje\w*|santiye\w*|parsel\w*|ada\w*|belediye\w*|"
+            r"personel\w*|calisan\w*|muhasebe\w*|vergi\w*|kdv|fiyat\w*|tutar\w*|maliyet\w*|tl|usd|eur|"
+            r"iletisim|adres\w*|telefon\w*|kod\w*|script\w*"
+            r")\b"
+        )
+        if blocked_re.search(norm_q):
+            return False
+        simple_re = re.compile(
+            r"\b(?:"
+            r"merhaba|selam\w*|gunaydin|iyi\s+(?:aksamlar|gunler|geceler|calismalar)|"
+            r"nasilsin\w*|naber|ne\s+haber|kolay\s+gelsin|hos\s*geldin\w*|hey|hi|hello|"
+            r"sen\s+kimsin|kimsin|adin\s+ne|ismin\s+ne|nesin|"
+            r"ne\s+ise\s+yariyorsun|neler\s+yapabilirsin|ne\s+yapabilirsin|"
+            r"yeteneklerin\w*|kendini\s+tanit\w*|nasil\s+calisiyorsun|"
+            r"hangi\s+model\w*|nasil\s+yardimci\s+olabilirsin|"
+            r"tesekkur\w*|sag\s*ol\w*|sagol\w*|eyvallah|tamam|anladim|peki|harika|super|guzel|"
+            r"gorusuruz|hosca\s*kal\w*|bye"
+            r")\b"
+        )
+        return bool(simple_re.search(norm_q))
+
+    @staticmethod
+    def _build_simple_chat_prompt(
+        question: str,
+        *,
+        conversation_history: Optional[list[dict[str, str]]] = None,
+    ) -> str:
+        """Basit sohbet turları için <2.000 karakterlik araçsız hafif istem üretir."""
+        system_prompt = (
+            "Sen İstanbulzemin Asistanısın. "
+            "İlk adımda sorunun arşivdeki bir bilgiye ihtiyaç duyup duymadığına sen karar ver. "
+            "Selamlaşma, kendini tanıtma, görevlerini açıklama ve genel sohbet için araç çağırmadan "
+            "doğrudan, net ve kısa Türkçe Markdown yanıt yaz. "
+            "Kuruma özgü belge, kişi, tutar veya tarih uydurma.\n"
+        )
+        conv_blocks: list[str] = []
+        for turn in list(conversation_history or [])[-4:]:
+            raw_role = str(turn.get("role") or "user").lower()
+            t_role = "KULLANICI" if raw_role == "user" else "ASİSTAN"
+            t_content = (turn.get("content") or "").strip()
+            if not t_content:
+                continue
+            if len(t_content) > 260:
+                t_content = t_content[:260].rstrip() + "…"
+            conv_blocks.append(f"[{t_role}]\n{t_content}")
+        conv_text = ("\n\nÖNCEKİ SOHBET:\n" + "\n\n".join(conv_blocks) + "\n") if conv_blocks else ""
+        return f"{system_prompt}{conv_text}\nKULLANICI İSTEĞİ: {question}\n\nYANIT:"
+
     def _build_agent_prompt(
         self,
         question: str,
@@ -5298,7 +5424,7 @@ class GeneralAssistantService:
                 per_doc = 1 if (automatic and offset == 0) else 3
 
             fetch_k = (
-                min(160, max(48, offset + page_size * 2))
+                min(64, max(24, offset + page_size * 2))
                 if automatic
                 else page_size
             )
@@ -5328,7 +5454,19 @@ class GeneralAssistantService:
                 ):
                     effective_query = f"{target_person} {effective_query}".strip()
 
-            hits = self.engine.search_hybrid_rrf(effective_query, top_k=fetch_k)
+            soft_timeout = float(getattr(self, "single_search_timeout_sec", 10.0))
+            if archive_budget is not None and getattr(archive_budget, "deadline", 0.0):
+                rem_budget = max(0.5, float(archive_budget.deadline) - time.monotonic())
+                soft_timeout = min(soft_timeout, rem_budget)
+            if self._accepts_kwarg(self.engine.search_hybrid_rrf, "timeout_sec"):
+                hits = self.engine.search_hybrid_rrf(effective_query, top_k=fetch_k, timeout_sec=soft_timeout)
+            else:
+                hits = self.engine.search_hybrid_rrf(effective_query, top_k=fetch_k)
+            if tool_meta_out is not None and hasattr(self.engine, "get_last_search_timings"):
+                try:
+                    tool_meta_out["archive_search_timings"] = self.engine.get_last_search_timings()
+                except Exception:
+                    pass
             if not hits:
                 return f"Arşivde '{effective_query}' ile eşleşen belge bulunamadı.", new_sources, False
 
@@ -7215,11 +7353,19 @@ class GeneralAssistantService:
         activity_log: list[dict[str, Any]] = []
         last_finish_reason: Optional[str] = None
         malformed_recovery_attempts: int = 0
-        raw_max_malformed_rec = getattr(self, "max_malformed_recovery_attempts", 2)
+        raw_max_malformed_rec = getattr(self, "max_malformed_recovery_attempts", 1)
         try:
-            max_malformed_recovery_attempts: int = max(1, min(3, int(raw_max_malformed_rec)))
+            max_malformed_recovery_attempts: int = max(1, min(2, int(raw_max_malformed_rec)))
         except (TypeError, ValueError):
-            max_malformed_recovery_attempts = 2
+            max_malformed_recovery_attempts = 1
+        archive_search_subtimings_acc: dict[str, Any] = {
+            "calls": 0,
+            "cache_hits": 0,
+            "fts5_ms": 0.0,
+            "embed_ms": 0.0,
+            "qdrant_ms": 0.0,
+            "rerank_ms": 0.0,
+        }
         discovered_doc_ids: set[int] = set()
         inspected_doc_ids: set[int] = set()
         target_doc_id_set: set[int] = set()
@@ -7229,13 +7375,26 @@ class GeneralAssistantService:
             except (TypeError, ValueError):
                 pass
 
-        def _record_activity(kind: str, text: str, *, step_no: int = 0, tool: str = "", status: str = "ok") -> dict[str, Any]:
+        def _record_activity(
+            kind: str,
+            text: str,
+            *,
+            step_no: int = 0,
+            tool: str = "",
+            status: str = "ok",
+            duration_ms: Optional[float] = None,
+            sub_timings: Optional[dict[str, Any]] = None,
+        ) -> dict[str, Any]:
             entry: dict[str, Any] = {
                 "kind": kind,
                 "text": str(text or "").strip(),
                 "step": int(step_no),
                 "elapsed_ms": round((time.perf_counter() - run_started_t) * 1000.0, 1),
             }
+            if duration_ms is not None:
+                entry["duration_ms"] = round(float(duration_ms), 2)
+            if sub_timings:
+                entry["sub_timings"] = dict(sub_timings)
             if tool:
                 entry["tool"] = tool
             if status:
@@ -7444,23 +7603,48 @@ class GeneralAssistantService:
                 "malformed_recovery_attempts": malformed_recovery_attempts,
             }
 
-        def _build_turn_kw(for_final_synth: bool = False, is_recovery: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
-            okw: dict[str, Any] = {"multi_step": True}
+        def _build_turn_kw(
+            for_final_synth: bool = False,
+            is_recovery: bool = False,
+            is_simple_chat: bool = False,
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            okw: dict[str, Any] = {"multi_step": not is_simple_chat}
             gkw: dict[str, Any] = {}
             rem_wall = max(8.0, 180.0 - (time.perf_counter() - run_started_t))
             recovery_budget_s = float(SYNTHESIS_SECONDS)
             if provider_name == "cloud_gemini":
                 if self._accepts_kwarg(cloud_stream, "cancel_event"):
                     gkw["cancel_event"] = effective_cancel_event
+                if self._accepts_kwarg(cloud_stream, "max_malformed_retries"):
+                    gkw["max_malformed_retries"] = 0
+                if self._accepts_kwarg(cloud_stream, "task_mode"):
+                    gkw["task_mode"] = (
+                        "simple_chat" if is_simple_chat
+                        else ("synthesis" if for_final_synth else "planning")
+                    )
+                if self._accepts_kwarg(cloud_stream, "thinking_budget"):
+                    gkw["thinking_budget"] = (
+                        0 if is_simple_chat
+                        else (2048 if for_final_synth else 512)
+                    )
+                if self._accepts_kwarg(cloud_stream, "step_timeout_sec"):
+                    gkw["step_timeout_sec"] = (
+                        15.0 if is_simple_chat
+                        else (float(SYNTHESIS_SECONDS) if for_final_synth else 30.0)
+                    )
                 if self._accepts_kwarg(cloud_stream, "deadline"):
-                    if synthesis_deadline is not None and not is_recovery:
+                    if is_simple_chat:
+                        gkw["deadline"] = time.monotonic() + 15.0
+                    elif synthesis_deadline is not None and not is_recovery:
                         gkw["deadline"] = synthesis_deadline
                     elif archive_budget.deadline and not is_recovery and not for_final_synth:
-                        gkw["deadline"] = archive_budget.deadline + SYNTHESIS_SECONDS
+                        gkw["deadline"] = min(archive_budget.deadline + SYNTHESIS_SECONDS, time.monotonic() + 30.0)
                     elif is_recovery or for_final_synth:
                         gkw["deadline"] = time.monotonic() + recovery_budget_s
                     elif scope is not None:
                         gkw["deadline"] = time.monotonic() + min(SYNTHESIS_SECONDS, max(12.0, rem_wall - 2.0))
+                    else:
+                        gkw["deadline"] = time.monotonic() + 30.0
             else:
                 if clean_local_model:
                     okw["model"] = clean_local_model
@@ -7825,6 +8009,27 @@ class GeneralAssistantService:
                 if word_error:
                     final_answer_text = word_error
                     self.task_registry.fail_step(active_task_id, "produce", word_error)
+        simple_chat_fast_path = self._is_simple_chat_query(
+            question,
+            attachments=clean_attachments,
+            session_attachments=session_attachments,
+            topic_shifted=bool(ctx_used.get("topic_shifted")),
+            prepared_context=prepared_context,
+            previous_outputs=previous_outputs,
+            continuation_reads=continuation_reads,
+            resume_task_id=resume_task_id,
+            export_pdf=export_pdf,
+            save_to_desktop=save_to_desktop,
+            explicit_example_pdf=explicit_example_pdf,
+            word_edit_turn=word_edit_turn,
+            wb_edit_turn=wb_edit_turn,
+            direct_market=direct_market,
+            word_pdf_sources=word_pdf_sources,
+            pending_disambiguation=pending_disambiguation,
+            scope=scope,
+            inherited_retry_q=inherited_retry_q,
+            resumed_completed=resumed_completed,
+        )
         while step < max_steps and word_pdf_sources is None and not direct_market:
             if _is_cancelled():
                 is_cancelled = True
@@ -7861,7 +8066,13 @@ class GeneralAssistantService:
             if (final_archive_turn or review_coverage is not None) and synthesis_deadline is None:
                 synthesis_deadline = time.monotonic() + SYNTHESIS_SECONDS
             final_model_turn = bool(final_archive_turn or (step == max_steps and (last_step_was_tool or evidence_entries)))
-            if independent_pdf:
+            use_simple_chat = bool(simple_chat_fast_path and step == 1 and not history and not nudge_now and not final_model_turn)
+            if use_simple_chat:
+                prompt = self._build_simple_chat_prompt(
+                    question,
+                    conversation_history=conversation_history,
+                )
+            elif independent_pdf:
                 prompt = self._build_independent_pdf_prompt(
                     question,
                     history,
@@ -7899,7 +8110,7 @@ class GeneralAssistantService:
             yield {
                 "type": "status",
                 "stage": "synthesize",
-                "phase": "answer_generation" if final_model_turn else "planning",
+                "phase": "answer_generation" if (final_model_turn or use_simple_chat) else "planning",
                 "phase_timings_ms": timings.snapshot(),
                 "task_id": active_task_id,
                 "message": (
@@ -7954,7 +8165,11 @@ class GeneralAssistantService:
                 step_warn_msgs = []
                 step_finish_reason = None
                 is_retry_attempt = (step_malformed_retries > 0 or step_transient_retries > 0)
-                gemini_kw, ollama_kw = _build_turn_kw(for_final_synth=final_model_turn, is_recovery=is_retry_attempt)
+                gemini_kw, ollama_kw = _build_turn_kw(
+                    for_final_synth=final_model_turn,
+                    is_recovery=is_retry_attempt,
+                    is_simple_chat=use_simple_chat,
+                )
 
                 archive_budget.pause()
                 try:
@@ -8077,7 +8292,7 @@ class GeneralAssistantService:
                     and turn_error
                     and not turn_tokens
                     and step_malformed_retries < max_malformed_recovery_attempts
-                    and malformed_recovery_attempts < max(4, max_malformed_recovery_attempts * 2)
+                    and malformed_recovery_attempts < max(2, max_malformed_recovery_attempts * 2)
                     and rem_step_recovery > 5.0
                 ):
                     step_malformed_retries += 1
@@ -8225,6 +8440,7 @@ class GeneralAssistantService:
                     step_transient_retries == 0
                     and turn_error
                     and not turn_tokens
+                    and step_error_kind != "malformed_function_call"
                     and (step_retryable or step_truncated or step_loop_detected)
                     and rem_step_recovery > 5.0
                 ):
@@ -8904,10 +9120,10 @@ class GeneralAssistantService:
                     prev_calc_len = len(calculations)
                     prev_ev_len = len(evidence_entries)
                     turn_tool_meta: dict[str, Any] = {}
-                    tool_started_t = time.perf_counter()
                     priority = getattr(getattr(self.engine, "ollama", None), "interactive_query_priority", nullcontext)
                     with (priority() if (norm_tool in LOOKUP_TOOLS or norm_tool in {"list_inbox_emails", "search_emails", "manage_mail_style", "search_password_vault"}) else nullcontext()):
-                        result_text, new_sources, file_made = timings.call(tool_phase, self._run_tool,
+                        tool_started_t = time.perf_counter()
+                        result_text, new_sources, file_made = self._run_tool(
                             tool_name=tool_name,
                             args=args,
                             allow_web_search=allow_web_search,
@@ -8941,6 +9157,9 @@ class GeneralAssistantService:
                             seen_sha256_docs=seen_sha256_docs,
                             seen_sha256_chunks=seen_sha256_chunks,
                         )
+                        _tool_raw_ms = (time.perf_counter() - tool_started_t) * 1000.0
+                        if tool_phase:
+                            timings._add(tool_phase, _tool_raw_ms)
 
                     _step_vault_secrets = turn_tool_meta.pop("_vault_secrets", None) or []
                     for _vs in _step_vault_secrets:
@@ -9295,7 +9514,17 @@ class GeneralAssistantService:
                             )
                             completed_tool_steps.add(registry_step)
 
-                    _tool_elapsed_ms = round((time.perf_counter() - tool_started_t) * 1000.0, 1)
+                    _tool_elapsed_ms = round(_tool_raw_ms, 2)
+                    _search_sub_timings = turn_tool_meta.get("archive_search_timings")
+                    if isinstance(_search_sub_timings, dict) and norm_tool == "search_archive":
+                        archive_search_subtimings_acc["calls"] += 1
+                        if _search_sub_timings.get("cache_hit"):
+                            archive_search_subtimings_acc["cache_hits"] += 1
+                        for _sk in ("fts5_ms", "embed_ms", "qdrant_ms", "rerank_ms"):
+                            archive_search_subtimings_acc[_sk] = round(
+                                float(archive_search_subtimings_acc[_sk]) + float(_search_sub_timings.get(_sk) or 0.0),
+                                2,
+                            )
                     _ev_added = max(0, len(evidence_entries) - prev_ev_len)
                     _q_snip = str(args.get("query") or args.get("q") or "").strip()[:48]
                     if was_rejected:
@@ -9411,8 +9640,16 @@ class GeneralAssistantService:
                             ) else "ok"
                         )
                     )
-                    _record_activity("action", _act_summary, step_no=step, tool=norm_tool, status=_act_status)
-                    yield {
+                    _record_activity(
+                        "action",
+                        _act_summary,
+                        step_no=step,
+                        tool=norm_tool,
+                        status=_act_status,
+                        duration_ms=_tool_elapsed_ms,
+                        sub_timings=_search_sub_timings if isinstance(_search_sub_timings, dict) else None,
+                    )
+                    _tool_ev = {
                         "type": "tool_result",
                         "task_id": active_task_id,
                         "step": step,
@@ -9422,6 +9659,9 @@ class GeneralAssistantService:
                         "elapsed_ms": _tool_elapsed_ms,
                         "phase_timings_ms": timings.snapshot(),
                     }
+                    if isinstance(_search_sub_timings, dict):
+                        _tool_ev["sub_timings"] = dict(_search_sub_timings)
+                    yield _tool_ev
 
                     history.append({"role": f"ARAÇ SONUCU ({tool_name})", "content": result_text})
                     if (
@@ -9697,7 +9937,7 @@ class GeneralAssistantService:
                     and synth_err
                     and not synth_tokens
                     and synth_malformed_retries < max_malformed_recovery_attempts
-                    and malformed_recovery_attempts < max(4, max_malformed_recovery_attempts * 2)
+                    and malformed_recovery_attempts < max(2, max_malformed_recovery_attempts * 2)
                     and rem_synth_budget > 5.0
                 ):
                     synth_malformed_retries += 1
@@ -9730,6 +9970,7 @@ class GeneralAssistantService:
                     synth_transient_retries == 0
                     and synth_err
                     and not synth_tokens
+                    and synth_err_kind != "malformed_function_call"
                     and (synth_retryable or synth_trunc or synth_loop)
                     and rem_synth_budget > 5.0
                 ):
@@ -11439,6 +11680,8 @@ class GeneralAssistantService:
             extra_coverage["finish_reason"] = last_finish_reason
         if malformed_recovery_attempts > 0:
             extra_coverage["malformed_recovery_attempts"] = malformed_recovery_attempts
+        if archive_search_subtimings_acc["calls"] > 0:
+            extra_coverage["archive_search_subtimings"] = dict(archive_search_subtimings_acc)
         if partial_timeout_recovery:
             extra_coverage["sources_preserved_on_timeout"] = True
         elif partial_findings_recovery:

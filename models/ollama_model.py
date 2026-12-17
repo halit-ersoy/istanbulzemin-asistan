@@ -10,6 +10,7 @@ import shlex
 import socket
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from urllib.parse import urlparse
 import math
@@ -23,6 +24,8 @@ from models.settings_model import DEFAULT_DEEP_ANALYSIS_MODEL, resolve_ollama_mo
 
 _ORIGINAL_HTTPX_GET = httpx.get
 _ORIGINAL_HTTPX_POST = httpx.post
+QUERY_EMBED_CACHE_TTL_SEC = 1800.0
+QUERY_EMBED_CACHE_MAX_SIZE = 512
 
 
 class LocalModelUnavailable(RuntimeError):
@@ -81,7 +84,11 @@ class OllamaModel:
         self._interactive_cond = threading.Condition()
         self._interactive_query_depth: int = 0
         self._query_embed_lock = threading.Lock()
-        self._query_embed_cache: dict[tuple[str, str, str, str], tuple[float, list[float], str]] = {}
+        self._query_embed_cache: OrderedDict[tuple[str, str, str, str], tuple[float, list[float], str]] = OrderedDict()
+        self._query_embed_ttl_sec: float = QUERY_EMBED_CACHE_TTL_SEC
+        self._query_embed_max_size: int = QUERY_EMBED_CACHE_MAX_SIZE
+        self.query_embed_cache_hits: int = 0
+        self.query_embed_cache_misses: int = 0
 
     @staticmethod
     def device_to_num_gpu(device: Optional[str]) -> Optional[int]:
@@ -781,11 +788,16 @@ class OllamaModel:
             now_m = time.monotonic()
             with self._query_embed_lock:
                 cached = self._query_embed_cache.get(cache_key)
-                if cached is not None and (now_m - cached[0]) <= 30.0:
-                    vec_copy, model_used = list(cached[1]), cached[2]
-                    self.last_embed_model_used = model_used
-                    self.last_embed_used_fallback = False
-                    return vec_copy
+                if cached is not None:
+                    if (now_m - cached[0]) <= float(getattr(self, "_query_embed_ttl_sec", QUERY_EMBED_CACHE_TTL_SEC)):
+                        self._query_embed_cache.move_to_end(cache_key)
+                        self.query_embed_cache_hits += 1
+                        vec_copy, model_used = list(cached[1]), cached[2]
+                        self.last_embed_model_used = model_used
+                        self.last_embed_used_fallback = False
+                        return vec_copy
+                    self._query_embed_cache.pop(cache_key, None)
+                self.query_embed_cache_misses += 1
 
         if self.is_embeddinggemma2_model(self.embedding_model):
             vectors, model_used = self.embed_texts(
@@ -801,6 +813,7 @@ class OllamaModel:
                 [text],
                 use_remote_if_available=use_remote_if_available,
                 batch_size=1,
+                input_role=input_role,
                 cancel_check=cancel_check,
             )
         self.last_embed_model_used = model_used
@@ -808,11 +821,12 @@ class OllamaModel:
         self.last_embed_used_fallback = used_fallback
         if can_cache_query and not used_fallback and vectors and vectors[0]:
             now_m = time.monotonic()
+            max_entries = max(1, int(getattr(self, "_query_embed_max_size", QUERY_EMBED_CACHE_MAX_SIZE)))
             with self._query_embed_lock:
-                if len(self._query_embed_cache) >= 64:
-                    oldest_key = min(self._query_embed_cache, key=lambda k: self._query_embed_cache[k][0])
-                    self._query_embed_cache.pop(oldest_key, None)
                 self._query_embed_cache[cache_key] = (now_m, list(vectors[0]), str(model_used or ""))
+                self._query_embed_cache.move_to_end(cache_key)
+                while len(self._query_embed_cache) > max_entries:
+                    self._query_embed_cache.popitem(last=False)
         return vectors[0]
 
     @staticmethod

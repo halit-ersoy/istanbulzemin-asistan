@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
+import json
 import mimetypes
 import re
+import struct
+import threading
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -57,6 +61,9 @@ class ChatAttachmentService:
         self.upload_dir.mkdir(parents=True, exist_ok=True)
         self._extractor = ExtractorModel(chunk_size=4000, chunk_overlap=200)
         self._doc_struct: Any = None
+        self._xls_cache_lock = threading.Lock()
+        self._xls_memory_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._xls_cache_dir = self.upload_dir / "_xls_cache"
 
     @staticmethod
     def _resolve_upload_dir(catalog: CatalogModel) -> Path:
@@ -161,7 +168,163 @@ class ChatAttachmentService:
             return "", 0
 
     @staticmethod
-    def _extract_xls_preview(saved_path: Path, raw_bytes: bytes) -> Optional[tuple[str, str, int]]:
+    def _extract_ole2_biff_sheets(raw_bytes: bytes) -> list[str]:
+        """xlrd bulunmadığında OLE2/BIFF .xls dosyasından sayfa adlarını saf Python ile okur."""
+        if len(raw_bytes) < 512 or raw_bytes[:8] != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+            return []
+        try:
+            sec_shift = struct.unpack_from("<H", raw_bytes, 30)[0]
+            if not 7 <= sec_shift <= 16:
+                return []
+            sec_size = 1 << sec_shift
+            first_dir_sec = struct.unpack_from("<I", raw_bytes, 48)[0]
+            fat_secs: list[int] = []
+            for i in range(109):
+                val = struct.unpack_from("<I", raw_bytes, 76 + i * 4)[0]
+                if val < 0xFFFFFFFC:
+                    fat_secs.append(val)
+            fat: list[int] = []
+            for fsec in fat_secs:
+                off = (fsec + 1) * sec_size
+                if off + sec_size <= len(raw_bytes):
+                    fat.extend(struct.unpack_from(f"<{sec_size // 4}I", raw_bytes, off))
+
+            def _read_chain(start_sec: int, max_bytes: int = 16_000_000) -> bytes:
+                out = bytearray()
+                cur = start_sec
+                seen: set[int] = set()
+                while cur < len(fat) and cur < 0xFFFFFFFC and cur not in seen and len(out) < max_bytes:
+                    seen.add(cur)
+                    off = (cur + 1) * sec_size
+                    if off + sec_size > len(raw_bytes):
+                        break
+                    out.extend(raw_bytes[off:off + sec_size])
+                    cur = fat[cur]
+                return bytes(out)
+
+            dir_bytes = _read_chain(first_dir_sec)
+            wb_start = None
+            wb_size = 0
+            for off in range(0, len(dir_bytes) - 127, 128):
+                name_len = struct.unpack_from("<H", dir_bytes, off + 64)[0]
+                if name_len <= 2 or name_len > 64:
+                    continue
+                name = dir_bytes[off:off + name_len - 2].decode("utf-16-le", errors="ignore")
+                if name.lower() in {"workbook", "book"}:
+                    wb_start = struct.unpack_from("<I", dir_bytes, off + 116)[0]
+                    wb_size = struct.unpack_from("<I", dir_bytes, off + 120)[0]
+                    break
+            if wb_start is None:
+                return []
+            stream = _read_chain(wb_start, max_bytes=max(sec_size, wb_size or 16_000_000))
+            if wb_size > 0:
+                stream = stream[:wb_size]
+            sheets: list[str] = []
+            pos = 0
+            while pos + 4 <= len(stream):
+                rec_id, rec_len = struct.unpack_from("<HH", stream, pos)
+                pos += 4
+                if pos + rec_len > len(stream):
+                    break
+                if rec_id == 0x0085 and rec_len >= 8:  # BOUNDSHEET
+                    cch = stream[pos + 6]
+                    flags = stream[pos + 7]
+                    raw_name = stream[pos + 8:pos + 8 + cch * (2 if (flags & 0x01) else 1)]
+                    sname = raw_name.decode("utf-16-le" if (flags & 0x01) else "latin-1", errors="ignore").strip()
+                    if sname:
+                        sheets.append(sname)
+                elif rec_id == 0x000A and sheets:  # EOF of globals
+                    break
+                pos += rec_len
+            return sheets
+        except Exception:
+            return []
+
+    @staticmethod
+    def _extract_xls_preview(
+        saved_path: Path,
+        raw_bytes: bytes,
+        *,
+        sha256: Optional[str] = None,
+        cache_dir: Optional[Path] = None,
+        memory_cache: Optional[OrderedDict[str, dict[str, Any]]] = None,
+        cache_lock: Optional[threading.Lock] = None,
+    ) -> Optional[tuple[str, str, int]]:
+        eff_sha = (sha256 or "").strip()
+        if not eff_sha and (cache_dir is not None or memory_cache is not None):
+            eff_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+        if eff_sha and memory_cache is not None:
+            if cache_lock is not None:
+                with cache_lock:
+                    cached = memory_cache.get(eff_sha)
+                    if cached is not None:
+                        memory_cache.move_to_end(eff_sha)
+                        return (
+                            str(cached.get("health_status") or "healthy"),
+                            str(cached.get("preview_text") or ""),
+                            int(cached.get("page_or_sheet_count") or 0),
+                        )
+            elif eff_sha in memory_cache:
+                cached = memory_cache[eff_sha]
+                return (
+                    str(cached.get("health_status") or "healthy"),
+                    str(cached.get("preview_text") or ""),
+                    int(cached.get("page_or_sheet_count") or 0),
+                )
+
+        cache_file = (cache_dir / f"{eff_sha}.json") if (eff_sha and cache_dir is not None) else None
+        if cache_file is not None and cache_file.is_file():
+            try:
+                loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and loaded.get("preview_text") and int(loaded.get("page_or_sheet_count") or 0) > 0:
+                    if memory_cache is not None:
+                        def _put_mem() -> None:
+                            memory_cache[eff_sha] = loaded
+                            memory_cache.move_to_end(eff_sha)
+                            while len(memory_cache) > 128:
+                                memory_cache.popitem(last=False)
+                        if cache_lock is not None:
+                            with cache_lock:
+                                _put_mem()
+                        else:
+                            _put_mem()
+                    return (
+                        str(loaded.get("health_status") or "healthy"),
+                        str(loaded.get("preview_text") or ""),
+                        int(loaded.get("page_or_sheet_count") or 0),
+                    )
+            except Exception:
+                pass
+
+        def _store_cache(health_val: str, preview_txt: str, sheet_cnt: int, sheets_meta: list[dict[str, Any]]) -> None:
+            if not eff_sha or sheet_cnt <= 0:
+                return
+            payload = {
+                "sha256": eff_sha,
+                "health_status": health_val,
+                "page_or_sheet_count": int(sheet_cnt),
+                "sheets": sheets_meta,
+                "preview_text": preview_txt,
+            }
+            if memory_cache is not None:
+                def _put_mem() -> None:
+                    memory_cache[eff_sha] = payload
+                    memory_cache.move_to_end(eff_sha)
+                    while len(memory_cache) > 128:
+                        memory_cache.popitem(last=False)
+                if cache_lock is not None:
+                    with cache_lock:
+                        _put_mem()
+                else:
+                    _put_mem()
+            if cache_file is not None:
+                try:
+                    cache_file.parent.mkdir(parents=True, exist_ok=True)
+                    cache_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                except Exception:
+                    pass
+
         head_low = raw_bytes[:2048].lstrip().lower()
         # Bazı ERP/muhasebe sistemleri HTML tablo veya SpreadsheetML XML çıktısını .xls uzantısıyla kaydeder
         if head_low.startswith((b"<html", b"<!doctype", b"<table", b"<?xml", b"<workbook")):
@@ -176,12 +339,16 @@ class ChatAttachmentService:
                         if any(cells):
                             rows_out.append(" | ".join(cells[:16]))
                     if rows_out:
-                        return "healthy", "HTML/Tablo biçimli .xls önizlemesi:\n" + "\n".join(rows_out), 1
+                        txt = "HTML/Tablo biçimli .xls önizlemesi:\n" + "\n".join(rows_out)
+                        _store_cache("healthy", txt, 1, [{"name": "HTML", "nrows": len(rows_out), "ncols": 0}])
+                        return "healthy", txt, 1
                 else:
                     root_x = _etree.fromstring(raw_bytes)
                     texts = [t.strip() for t in root_x.itertext() if t and t.strip()][:300]
                     if texts:
-                        return "healthy", "XML biçimli .xls önizlemesi:\n" + " | ".join(texts), 1
+                        txt = "XML biçimli .xls önizlemesi:\n" + " | ".join(texts)
+                        _store_cache("healthy", txt, 1, [{"name": "XML", "nrows": 0, "ncols": 0}])
+                        return "healthy", txt, 1
             except Exception:
                 pass
         try:
@@ -189,16 +356,56 @@ class ChatAttachmentService:
 
             wb = xlrd.open_workbook(str(saved_path), on_demand=True)
             sheet_names = wb.sheet_names()
-            lines = [f"Excel (.xls) — {len(sheet_names)} sayfa: {', '.join(sheet_names[:20])}"]
-            for sname in sheet_names[:4]:
+            lines = [f"Excel (.xls) — {len(sheet_names)} sayfa: {', '.join(sheet_names)}"]
+            sheets_meta: list[dict[str, Any]] = []
+            char_budget = 22_000
+            for idx, sname in enumerate(sheet_names):
                 sh = wb.sheet_by_name(sname)
-                lines.append(f"\n[Sayfa: {sname} | satır={sh.nrows}, sütun={sh.ncols}]")
-                for r_i in range(min(sh.nrows, 45)):
-                    vals = [str(sh.cell_value(r_i, c_i) or "").strip() for c_i in range(min(sh.ncols, 16))]
-                    if any(vals):
-                        lines.append(" | ".join(vals))
+                nrows, ncols = int(sh.nrows), int(sh.ncols)
+                header_vals: list[str] = []
+                sample_rows: list[list[str]] = []
+                sample_cap = 15 if idx < 4 else (4 if idx < 12 else 2)
+                max_scan = min(nrows, 45 if idx < 4 else 12)
+                for r_i in range(max_scan):
+                    vals = [str(sh.cell_value(r_i, c_i) or "").strip() for c_i in range(min(ncols, 16))]
+                    if not any(vals):
+                        continue
+                    if not header_vals and (sum(1 for v in vals if v) >= 2 or r_i == max_scan - 1):
+                        header_vals = vals
+                    elif len(sample_rows) < sample_cap:
+                        sample_rows.append(vals)
+                sheets_meta.append({
+                    "name": sname,
+                    "nrows": nrows,
+                    "ncols": ncols,
+                    "headers": header_vals,
+                    "samples": sample_rows[:3],
+                })
+                if char_budget > 0:
+                    block_lines = [f"\n[Sayfa {idx + 1}/{len(sheet_names)}: {sname} | satır={nrows}, sütun={ncols}]"]
+                    if header_vals:
+                        block_lines.append("Başlıklar: " + " | ".join(header_vals))
+                    for srow in sample_rows:
+                        block_lines.append(" | ".join(srow))
+                    block = "\n".join(block_lines)
+                    if len(block) <= char_budget or idx < 4:
+                        lines.append(block[:char_budget])
+                        char_budget = max(0, char_budget - len(block))
             wb.release_resources()
-            return "healthy", "\n".join(lines), len(sheet_names)
+            summary_txt = "\n".join(lines)
+            _store_cache("healthy", summary_txt, len(sheet_names), sheets_meta)
+            return "healthy", summary_txt, len(sheet_names)
+        except ImportError:
+            ole_sheets = ChatAttachmentService._extract_ole2_biff_sheets(raw_bytes)
+            if ole_sheets:
+                summary_txt = (
+                    f"Excel (.xls) — {len(ole_sheets)} sayfa: {', '.join(ole_sheets)}\n"
+                    "Not: Ayrıntılı hücre ve toplam analizi için `run_python` kullanabilirsiniz."
+                )
+                sheets_meta = [{"name": s, "nrows": None, "ncols": None} for s in ole_sheets]
+                _store_cache("healthy", summary_txt, len(ole_sheets), sheets_meta)
+                return "healthy", summary_txt, len(ole_sheets)
+            return None
         except Exception:
             return None
 
@@ -208,6 +415,8 @@ class ChatAttachmentService:
         raw_bytes: bytes,
         safe_name: str,
         ext: str,
+        *,
+        sha256: Optional[str] = None,
     ) -> tuple[str, str, int]:
         size_bytes = len(raw_bytes)
         if size_bytes == 0:
@@ -270,7 +479,14 @@ class ChatAttachmentService:
             return "healthy", summary, count
 
         if ext == ".xls":
-            xls_res = self._extract_xls_preview(saved_path, raw_bytes)
+            xls_res = self._extract_xls_preview(
+                saved_path,
+                raw_bytes,
+                sha256=sha256,
+                cache_dir=self._xls_cache_dir,
+                memory_cache=self._xls_memory_cache,
+                cache_lock=self._xls_cache_lock,
+            )
             if xls_res is not None:
                 return xls_res
 
@@ -329,7 +545,7 @@ class ChatAttachmentService:
 
         sha256 = hashlib.sha256(data).hexdigest()
         health_status, extracted_text, page_or_sheet_count = self._extract_any_file(
-            saved_path, data, safe_name, ext
+            saved_path, data, safe_name, ext, sha256=sha256
         )
         if len(extracted_text) > MAX_STORED_TEXT_CHARS:
             extracted_text = (

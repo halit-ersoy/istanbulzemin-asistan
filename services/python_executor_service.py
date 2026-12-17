@@ -377,7 +377,7 @@ class PythonExecutorService:
                 return False
         return True
 
-    def _resolve_external_package_spec(self, import_name: str) -> dict[str, Any]:
+    def _resolve_external_package_spec(self, import_name: str, *, skip_pypi: bool = False) -> dict[str, Any]:
         """Import adını kurulum paket adına eşler ve gerekirse PyPI kaydından uyumlu sürümü doğrular."""
         root_import = (import_name or "").strip().split(".")[0]
         mapped_pkg = (
@@ -395,7 +395,7 @@ class PythonExecutorService:
             }
 
         # Yerel wheelhouse (pip_find_links) tanımlıysa ve çevrimdışı kurulum yapılacaksa doğrudan eşlemeyi kullan
-        if self.pip_find_links is not None and self.pip_no_index:
+        if (self.pip_find_links is not None and self.pip_no_index) or skip_pypi:
             return {
                 "ok": True,
                 "import_name": root_import,
@@ -409,7 +409,7 @@ class PythonExecutorService:
         pypi_checked = False
         compatible_version: Optional[str] = None
         pypi_summary: Optional[str] = None
-        if self.allow_pypi_lookup:
+        if self.allow_pypi_lookup and not skip_pypi:
             url = f"https://pypi.org/pypi/{mapped_pkg}/json"
             req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "IstanbulzeminAsistan/1.0"})
             try:
@@ -466,6 +466,95 @@ class PythonExecutorService:
         if cand_posix.exists():
             return cand_posix
         return venv_dir / "Scripts" / "python.exe"
+
+    def _find_existing_isolated_venv_for_import(
+        self,
+        import_name: str,
+        required_packages: list[str],
+    ) -> Optional[dict[str, Any]]:
+        """Mevcut izole sanal ortamlarda paket zaten kuruluysa PyPI ağ sorgusuna çıkmadan ortamı yeniden kullanır."""
+        if not self.venv_root.exists():
+            return None
+        root_import = (import_name or "").strip().split(".")[0]
+        if not root_import:
+            return None
+        mapped_pkg = (
+            self.import_to_package_map.get(root_import)
+            or self.import_to_package_map.get(root_import.lower())
+            or root_import
+        )
+        main_python = Path(sys.executable).resolve()
+        norm_deps = sorted({*(p.strip().lower() for p in required_packages if p.strip()), mapped_pkg.strip().lower()})
+        dep_hash = hashlib.sha256("|".join(norm_deps).encode("utf-8")).hexdigest()[:12]
+        candidates: list[Path] = []
+        primary_dir = (self.venv_root / f"dep_{dep_hash}").resolve()
+        if primary_dir.is_dir():
+            candidates.append(primary_dir)
+        for child in sorted(self.venv_root.glob("dep_*")):
+            res_child = child.resolve()
+            if res_child.is_dir() and res_child != primary_dir:
+                candidates.append(res_child)
+
+        mod_prefix = root_import.lower()
+        pkg_prefix = mapped_pkg.lower().replace("-", "_")
+        for venv_dir in candidates:
+            venv_python = self._venv_python_path(venv_dir)
+            if not venv_python.exists() or venv_python.resolve() == main_python:
+                continue
+            if os.name == "nt":
+                venv_site_packages = venv_dir / "Lib" / "site-packages"
+                main_site_packages = main_python.parent.parent / "Lib" / "site-packages"
+            else:
+                py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+                venv_site_packages = venv_dir / "lib" / py_ver / "site-packages"
+                main_site_packages = main_python.parent.parent / "lib" / py_ver / "site-packages"
+            if not venv_site_packages.is_dir():
+                continue
+            try:
+                sp_names = [p.name.lower() for p in venv_site_packages.iterdir()]
+            except Exception:
+                continue
+            if not any(
+                n == mod_prefix or n.startswith(mod_prefix + ".") or n.startswith(mod_prefix + "-")
+                or n == pkg_prefix or n.startswith(pkg_prefix + "-") or n.startswith(pkg_prefix + ".")
+                for n in sp_names
+            ):
+                continue
+            smoke_env = os.environ.copy()
+            smoke_env["VIRTUAL_ENV"] = str(venv_dir)
+            smoke_env["PYTHONUTF8"] = "1"
+            pp_parts = [str(venv_site_packages)]
+            if main_site_packages.exists():
+                pp_parts.append(str(main_site_packages.resolve()))
+            if smoke_env.get("PYTHONPATH", "").strip():
+                pp_parts.append(smoke_env["PYTHONPATH"].strip())
+            smoke_env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+            try:
+                pre_smoke = subprocess.run(
+                    [str(venv_python), "-c", f"import {root_import}"],
+                    capture_output=True,
+                    text=True,
+                    env=smoke_env,
+                    timeout=10.0,
+                    check=False,
+                )
+            except Exception:
+                continue
+            if pre_smoke.returncode == 0:
+                return {
+                    "ok": True,
+                    "reused_venv": True,
+                    "import_name": root_import,
+                    "package_name": mapped_pkg,
+                    "install_spec": mapped_pkg,
+                    "venv_dir": str(venv_dir),
+                    "venv_python": str(venv_python),
+                    "venv_site_packages": str(venv_site_packages),
+                    "smoke_test_ok": True,
+                    "pypi_checked": False,
+                    "install_elapsed_sec": 0.0,
+                }
+        return None
 
     def _ensure_isolated_venv_with_package(
         self,
@@ -1212,36 +1301,45 @@ class PythonExecutorService:
                     break
                 tried_ext_imports.add(root_import)
 
-                pkg_spec = self._resolve_external_package_spec(root_import)
-                if not pkg_spec.get("ok"):
-                    recovery_log.append({
-                        "step": "dependency_resolution",
-                        "status": "failed",
-                        "ok": False,
-                        "error_type": err_type,
-                        "missing_module": root_import,
-                        "package_name": pkg_spec.get("package_name"),
-                        "is_local_module": False,
-                        "reason": pkg_spec.get("reason"),
-                    })
-                    failure_diagnosis = {
-                        "failed_step": "dependency_install",
-                        "error_type": err_type,
-                        "missing_module": root_import,
-                        "package_name": pkg_spec.get("package_name"),
-                        "is_local_module": False,
-                        "reason": str(pkg_spec.get("reason") or f"'{root_import}' paketi doğrulanamadı."),
-                        "recovery_attempts": list(recovery_log),
-                    }
-                    break
-
-                required_external_packages.append(str(pkg_spec["install_spec"]))
-                venv_res = self._ensure_isolated_venv_with_package(
-                    import_name=root_import,
-                    package_spec_info=pkg_spec,
-                    required_packages=required_external_packages,
-                    cancel_event=cancel_event,
+                reused_venv_res = self._find_existing_isolated_venv_for_import(
+                    root_import,
+                    required_external_packages,
                 )
+                if reused_venv_res is not None:
+                    pkg_spec = self._resolve_external_package_spec(root_import, skip_pypi=True)
+                    required_external_packages.append(str(pkg_spec["install_spec"]))
+                    venv_res = reused_venv_res
+                else:
+                    pkg_spec = self._resolve_external_package_spec(root_import)
+                    if not pkg_spec.get("ok"):
+                        recovery_log.append({
+                            "step": "dependency_resolution",
+                            "status": "failed",
+                            "ok": False,
+                            "error_type": err_type,
+                            "missing_module": root_import,
+                            "package_name": pkg_spec.get("package_name"),
+                            "is_local_module": False,
+                            "reason": pkg_spec.get("reason"),
+                        })
+                        failure_diagnosis = {
+                            "failed_step": "dependency_install",
+                            "error_type": err_type,
+                            "missing_module": root_import,
+                            "package_name": pkg_spec.get("package_name"),
+                            "is_local_module": False,
+                            "reason": str(pkg_spec.get("reason") or f"'{root_import}' paketi doğrulanamadı."),
+                            "recovery_attempts": list(recovery_log),
+                        }
+                        break
+
+                    required_external_packages.append(str(pkg_spec["install_spec"]))
+                    venv_res = self._ensure_isolated_venv_with_package(
+                        import_name=root_import,
+                        package_spec_info=pkg_spec,
+                        required_packages=required_external_packages,
+                        cancel_event=cancel_event,
+                    )
                 if not venv_res.get("ok"):
                     failed_step_name = str(venv_res.get("step") or "dependency_install")
                     recovery_log.append({

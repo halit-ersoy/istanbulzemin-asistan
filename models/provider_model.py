@@ -691,19 +691,60 @@ class ProviderModel:
         }
 
     @staticmethod
-    def _build_gemini_rest_payload(prompt: str, *, corrective_note: str = "") -> dict[str, Any]:
-        """Gemini REST API için systemInstruction, toolConfig ve contents ayrımını kurar."""
+    def _resolve_thinking_budget(
+        target_model: str,
+        *,
+        task_mode: Optional[str] = None,
+        thinking_budget: Optional[int] = None,
+    ) -> Optional[int]:
+        """Görev türüne ve modele göre Gemini thinkingBudget sınırını belirler."""
+        clean_model = str(target_model or "").strip().lower()
+        if clean_model.startswith("gemma-"):
+            return None
+        if thinking_budget is not None:
+            return max(0, int(thinking_budget))
+        mode = str(task_mode or "").strip().lower()
+        if mode == "simple_chat":
+            return 0
+        if mode == "planning":
+            return 512
+        if mode == "synthesis":
+            return 2048
+        return 1024
+
+    @staticmethod
+    def _build_gemini_rest_payload(
+        prompt: str,
+        *,
+        corrective_note: str = "",
+        target_model: str = "",
+        task_mode: Optional[str] = None,
+        thinking_budget: Optional[int] = None,
+        include_thinking_config: bool = True,
+    ) -> dict[str, Any]:
+        """Gemini REST API için systemInstruction, toolConfig, thinkingConfig ve contents ayrımını kurar."""
         base_sys = (
             "Yanıtını yalnızca düz metin (Türkçe Markdown) veya istenen düz metin JSON sözleşmesiyle üret. "
             "Yerleşik functionCall / tool_use protokolü kullanma."
         )
         sys_text = f"{base_sys}\n\n{corrective_note}" if corrective_note else base_sys
         user_text = f"{prompt}\n\n{corrective_note}" if corrective_note else prompt
-        return {
+        payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": sys_text}]},
             "toolConfig": {"functionCallingConfig": {"mode": "NONE"}},
             "contents": [{"parts": [{"text": user_text}]}],
         }
+        if include_thinking_config:
+            budget = ProviderModel._resolve_thinking_budget(
+                target_model,
+                task_mode=task_mode,
+                thinking_budget=thinking_budget,
+            )
+            if budget is not None:
+                payload["generationConfig"] = {
+                    "thinkingConfig": {"thinkingBudget": budget}
+                }
+        return payload
 
     def _call_gemini_rest(self, prompt: str, key: str, model: Optional[str] = None) -> Optional[str]:
         """Google Gemini API üzerinden (v1beta REST) cevap üretir."""
@@ -714,7 +755,11 @@ class ProviderModel:
             try:
                 resp = httpx.post(
                     url,
-                    json=self._build_gemini_rest_payload(prompt, corrective_note=corrective_note),
+                    json=self._build_gemini_rest_payload(
+                        prompt,
+                        corrective_note=corrective_note,
+                        target_model=target_model,
+                    ),
                     timeout=30.0,
                     trust_env=False,
                 )
@@ -1133,6 +1178,9 @@ class ProviderModel:
         deadline: Optional[float] = None,
         model: Optional[str] = None,
         max_malformed_retries: Optional[int] = None,
+        task_mode: Optional[str] = None,
+        thinking_budget: Optional[int] = None,
+        step_timeout_sec: Optional[float] = None,
     ) -> Iterator[dict[str, Any]]:
         """Bulut yanıtını doğrudan API (harici sağlayıcı veya Gemini REST API SSE) üzerinden akışla üretir."""
         if cancel_event is not None and cancel_event.is_set():
@@ -1164,33 +1212,42 @@ class ProviderModel:
         num_ctx = 262144 if target_model.lower().startswith("gemma-4-") else 1000000
         yield {"type": "meta", "model": target_model, "num_ctx": num_ctx}
 
+        default_step_timeout = (
+            15.0 if str(task_mode or "").strip().lower() == "simple_chat"
+            else (30.0 if str(task_mode or "").strip().lower() == "planning" else 45.0)
+        )
+        eff_step_timeout = max(1.0, float(step_timeout_sec)) if step_timeout_sec is not None else default_step_timeout
+        step_deadline = time.monotonic() + eff_step_timeout
+        effective_deadline = min(deadline, step_deadline) if deadline is not None else step_deadline
+
         def _can_retry_transient() -> bool:
             if cancel_event is not None and cancel_event.is_set():
                 return False
-            if deadline is not None and (deadline - time.monotonic()) <= 4.0:
+            if (effective_deadline - time.monotonic()) <= 4.0:
                 return False
             return True
 
         def _wait_before_retry() -> bool:
             delay = 0.35
-            if deadline is not None:
-                delay = min(delay, max(0.05, deadline - time.monotonic() - 3.5))
+            delay = min(delay, max(0.05, effective_deadline - time.monotonic() - 3.5))
             if cancel_event is not None:
                 return not cancel_event.wait(delay)
             time.sleep(delay)
             return True
 
-        raw_m_limit = max_malformed_retries if max_malformed_retries is not None else getattr(self, "gemini_malformed_retries", 2)
+        raw_m_limit = max_malformed_retries if max_malformed_retries is not None else getattr(self, "gemini_malformed_retries", 1)
         try:
-            malformed_retry_limit = max(0, min(3, int(raw_m_limit)))
+            malformed_retry_limit = max(0, min(2, int(raw_m_limit)))
         except (TypeError, ValueError):
-            malformed_retry_limit = 2
+            malformed_retry_limit = 1
 
         corrective_note = ""
         transient_retries = 0
         malformed_retries = 0
+        use_thinking_cfg = True
+        thinking_cfg_retried = False
         while True:
-            timeout = min(60.0, max(0.1, deadline - time.monotonic())) if deadline is not None else 60.0
+            timeout = min(eff_step_timeout, max(0.1, effective_deadline - time.monotonic()))
             emitted_token = False
             emitted_thinking = False
             should_retry = False
@@ -1198,7 +1255,14 @@ class ProviderModel:
                 with httpx.stream(
                     "POST",
                     url,
-                    json=self._build_gemini_rest_payload(prompt, corrective_note=corrective_note),
+                    json=self._build_gemini_rest_payload(
+                        prompt,
+                        corrective_note=corrective_note,
+                        target_model=target_model,
+                        task_mode=task_mode,
+                        thinking_budget=thinking_budget,
+                        include_thinking_config=use_thinking_cfg,
+                    ),
                     timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
                     trust_env=False,
                 ) as resp:
@@ -1231,7 +1295,7 @@ class ProviderModel:
                                 if cancel_event is not None and cancel_event.is_set():
                                     yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
                                     return
-                                if deadline is not None and time.monotonic() >= deadline:
+                                if time.monotonic() >= effective_deadline:
                                     yield {"type": "error", "message": "Bulut model süre bütçesi doldu."}
                                     return
                                 line = (raw_line or "").strip()
@@ -1313,7 +1377,7 @@ class ProviderModel:
                                 yield {
                                     "type": "error",
                                     "truncated": saw_bad_finish == "MAX_TOKENS",
-                                    "retryable": saw_bad_finish in {"MAX_TOKENS", "OTHER", "RECITATION", "MALFORMED_FUNCTION_CALL"},
+                                    "retryable": saw_bad_finish in {"MAX_TOKENS", "OTHER", "RECITATION"},
                                     "finish_reason": saw_bad_finish,
                                     "malformed_retries": malformed_retries,
                                     "emitted_thinking": emitted_thinking,
@@ -1328,7 +1392,17 @@ class ProviderModel:
                             yield {"type": "cancelled", "message": "Bulut model isteği kullanıcı tarafından iptal edildi."}
                             return
                         self.last_cloud_error = self._extract_gemini_rest_error(resp, target_model, prefix="REST")
+                        err_low = (self.last_cloud_error or "").lower()
                         if (
+                            resp.status_code == 400
+                            and use_thinking_cfg
+                            and not thinking_cfg_retried
+                            and ("thinking" in err_low or "thinkingbudget" in err_low or "thinkingconfig" in err_low)
+                        ):
+                            use_thinking_cfg = False
+                            thinking_cfg_retried = True
+                            should_retry = True
+                        elif (
                             transient_retries < 1
                             and self._is_transient_cloud_error(self.last_cloud_error or "", status_code=resp.status_code)
                             and _can_retry_transient()

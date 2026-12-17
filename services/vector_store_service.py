@@ -645,8 +645,17 @@ class VectorStoreService:
                         distance=models.Distance.COSINE,
                         on_disk=True if self.qdrant_url else None,
                     ),
+                    hnsw_config=models.HnswConfigDiff(
+                        m=16,
+                        ef_construct=100,
+                        on_disk=True if self.qdrant_url else None,
+                    ),
+                    optimizers_config=models.OptimizersConfigDiff(
+                        indexing_threshold=20000,
+                    ),
                     on_disk_payload=True if self.qdrant_url else None,
                 )
+                self._ensure_payload_indexes(target_name)
                 self.collection_name = target_name
                 self._invalidate_count_cache(clear_dim=True)
                 mdl_to_store = embedding_model if (embedding_model and embedding_model != "stored") else self.expected_embedding_model
@@ -670,6 +679,28 @@ class VectorStoreService:
             except Exception as exc:
                 self.error_detail = f"Koleksiyon hazırlanamadı: {exc}"
                 return False
+
+    def _ensure_payload_indexes(self, collection_name: str) -> None:
+        if not self.qdrant_url or self._client is None:
+            return
+        create_idx = getattr(self._client, "create_payload_index", None)
+        if not callable(create_idx):
+            return
+        schema_fields = (
+            ("level", models.PayloadSchemaType.INTEGER),
+            ("is_active", models.PayloadSchemaType.BOOL),
+            ("doc_id", models.PayloadSchemaType.INTEGER),
+            ("version_id", models.PayloadSchemaType.INTEGER),
+        )
+        for field_name, field_schema in schema_fields:
+            try:
+                create_idx(
+                    collection_name=collection_name,
+                    field_name=field_name,
+                    field_schema=field_schema,
+                )
+            except Exception:
+                pass
 
     def recreate_collection(
         self,
@@ -1017,6 +1048,7 @@ class VectorStoreService:
         doc_ids: Optional[list[int]] = None,
         min_score: float = 0.0,
         exclude_doc_versions: Optional[Sequence[tuple[int, int]]] = None,
+        timeout: Optional[float] = None,
     ) -> list[dict[str, Any]]:
         if not query_vector or limit <= 0:
             return []
@@ -1064,14 +1096,21 @@ class VectorStoreService:
                 col_dim = self.collection_dim()
                 if col_dim != len(query_vector):
                     return []
-                response = self._client.query_points(
-                    collection_name=self.collection_name,
-                    query=q_vec_vals,
-                    query_filter=q_filter,
-                    limit=limit,
-                    with_payload=True,
-                    score_threshold=min_score if min_score > 0.0 else None,
-                )
+                qp_kwargs: dict[str, Any] = {
+                    "collection_name": self.collection_name,
+                    "query": q_vec_vals,
+                    "query_filter": q_filter,
+                    "limit": limit,
+                    "with_payload": True,
+                    "score_threshold": min_score if min_score > 0.0 else None,
+                }
+                if self.qdrant_url and timeout is not None and timeout > 0:
+                    qp_kwargs["timeout"] = int(max(1, math.ceil(float(timeout))))
+                try:
+                    response = self._client.query_points(**qp_kwargs)
+                except TypeError:
+                    qp_kwargs.pop("timeout", None)
+                    response = self._client.query_points(**qp_kwargs)
         except Exception:
             return []
 

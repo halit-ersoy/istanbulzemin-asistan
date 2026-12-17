@@ -15,8 +15,11 @@ import json
 import os
 import re
 import time
+from collections import OrderedDict
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+import threading
 from typing import Any, Iterator, Optional, Sequence
 
 from models.catalog_model import CatalogModel, normalize_turkish
@@ -162,6 +165,7 @@ class EngineModel:
 
         self.vector_store = VectorStoreService(
             db_path=effective_db,
+            qdrant_url=resolved_profile.get("qdrant_url") if isinstance(resolved_profile, dict) else None,
             collection_name=effective_collection,
             qdrant_path=effective_qdrant,
             embedding_model=effective_model,
@@ -169,6 +173,12 @@ class EngineModel:
             defer_connect=defer_vector_connect,
             on_ready_callback=_on_vector_store_ready if defer_vector_connect else None,
         )
+        self._hybrid_cache_lock = threading.Lock()
+        self._hybrid_search_cache: OrderedDict[tuple[Any, ...], tuple[float, list[SearchHit]]] = OrderedDict()
+        self._hybrid_cache_ttl_sec: float = 300.0
+        self._hybrid_cache_max_size: int = 256
+        self._search_timings_local = threading.local()
+        self.last_search_timings: dict[str, Any] = {}
         self.catalog.register_close_hook(self.vector_store.close)
         if hasattr(self.catalog, "attach_vector_store"):
             self.catalog.attach_vector_store(self.vector_store)
@@ -555,8 +565,38 @@ class EngineModel:
             kwargs["use_remote_embeddings"] = False
         return self.ingestion_service.scan(root_paths, **kwargs)
 
-    def search_vector(self, query: str, top_k: int = 10) -> list[SearchHit]:
+    def _current_search_index_sig(self) -> tuple[Any, ...]:
+        doc_sig: Any = None
+        if hasattr(self.catalog, "_get_doc_path_index_sig"):
+            try:
+                doc_sig = self.catalog._get_doc_path_index_sig()
+            except Exception:
+                doc_sig = None
+        vs = getattr(self, "vector_store", None)
+        return (
+            doc_sig,
+            getattr(vs, "_cache_gen", 0) if vs is not None else 0,
+            getattr(vs, "mode", "") if vs is not None else "",
+            getattr(vs, "collection_name", "") if vs is not None else "",
+            getattr(getattr(self, "ollama", None), "embedding_model", ""),
+        )
+
+    def get_last_search_timings(self) -> dict[str, Any]:
+        local_t = getattr(self._search_timings_local, "hybrid", None)
+        if isinstance(local_t, dict):
+            return dict(local_t)
+        return dict(getattr(self, "last_search_timings", {}) or {})
+
+    def search_vector(
+        self,
+        query: str,
+        top_k: int = 10,
+        doc_ids: Optional[list[int]] = None,
+        timeout_sec: Optional[float] = None,
+    ) -> list[SearchHit]:
         """Yoğun vektör (embedding) benzerliği ile Qdrant veya SQLite üzerinden anlamsal arama yapar."""
+        vec_started = time.perf_counter()
+        embed_started = vec_started
         priority_ctx = (
             self.ollama.interactive_query_priority()
             if hasattr(self.ollama, "interactive_query_priority")
@@ -564,17 +604,16 @@ class EngineModel:
         )
         if priority_ctx is not None:
             with priority_ctx:
-                if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
-                    q_vec = self.ollama.embed_text(query, input_role="query")
-                else:
-                    q_vec = self.ollama.embed_text(query)
-        else:
-            if self.ollama.is_embeddinggemma2_model(getattr(self.ollama, "embedding_model", "")):
                 q_vec = self.ollama.embed_text(query, input_role="query")
-            else:
-                q_vec = self.ollama.embed_text(query)
+        else:
+            q_vec = self.ollama.embed_text(query, input_role="query")
+        embed_ms = (time.perf_counter() - embed_started) * 1000.0
+        if timeout_sec is not None and (time.perf_counter() - vec_started) >= float(timeout_sec):
+            self._search_timings_local.vector = {"embed_ms": round(embed_ms, 2), "qdrant_ms": 0.0}
+            return []
         q_model = self.retrieval_service._infer_query_model(q_vec)
 
+        qdrant_started = time.perf_counter()
         if getattr(self.vector_store, "is_warming_up", lambda: False)():
             self.vector_store.ensure_ready()
         has_qdrant = (
@@ -604,14 +643,19 @@ class EngineModel:
                 "index_dim": q_stat.get("index_dim"),
             }
             if not q_ok:
+                qdrant_ms = (time.perf_counter() - qdrant_started) * 1000.0
+                self._search_timings_local.vector = {"embed_ms": round(embed_ms, 2), "qdrant_ms": round(qdrant_ms, 2)}
                 return []
             filtered_hits = self.retrieval_service.search_qdrant_searchable_hits(
                 aligned_q,
                 level=3,
-                limit=max(top_k * 3, top_k),
+                limit=max(top_k * 2, top_k),
                 min_score=0.16,
+                doc_ids=doc_ids,
             )
             if not filtered_hits:
+                qdrant_ms = (time.perf_counter() - qdrant_started) * 1000.0
+                self._search_timings_local.vector = {"embed_ms": round(embed_ms, 2), "qdrant_ms": round(qdrant_ms, 2)}
                 return []
             chunk_ids = [int(h["record_id"]) for h in filtered_hits]
             placeholders = ",".join("?" for _ in chunk_ids)
@@ -654,6 +698,8 @@ class EngineModel:
                         version_id=int(r["version_id"]) if r.get("version_id") is not None else None,
                     )
                 )
+            qdrant_ms = (time.perf_counter() - qdrant_started) * 1000.0
+            self._search_timings_local.vector = {"embed_ms": round(embed_ms, 2), "qdrant_ms": round(qdrant_ms, 2)}
             return scored[:top_k]
 
         searchable_sql = (
@@ -682,6 +728,8 @@ class EngineModel:
                 "index_model": None,
                 "index_dim": None,
             }
+            qdrant_ms = (time.perf_counter() - qdrant_started) * 1000.0
+            self._search_timings_local.vector = {"embed_ms": round(embed_ms, 2), "qdrant_ms": round(qdrant_ms, 2)}
             return []  # Large catalogs use FTS until Qdrant is restored.
         s_ok, aligned_q, s_stat = self.retrieval_service._check_sqlite_compatibility(
             query, q_vec, rows, query_model=q_model
@@ -704,9 +752,13 @@ class EngineModel:
             "index_dim": s_stat.get("index_dim"),
         }
         if not s_ok:
+            qdrant_ms = (time.perf_counter() - qdrant_started) * 1000.0
+            self._search_timings_local.vector = {"embed_ms": round(embed_ms, 2), "qdrant_ms": round(qdrant_ms, 2)}
             return []
         scored = []
         for r in rows:
+            if doc_ids and int(r["doc_id"]) not in doc_ids:
+                continue
             emb_raw = r.get("embedding_json")
             if not emb_raw:
                 continue
@@ -731,30 +783,51 @@ class EngineModel:
                 )
 
         scored.sort(key=lambda x: x.score, reverse=True)
+        qdrant_ms = (time.perf_counter() - qdrant_started) * 1000.0
+        self._search_timings_local.vector = {"embed_ms": round(embed_ms, 2), "qdrant_ms": round(qdrant_ms, 2)}
         return scored[:top_k]
 
-    def search_hybrid_rrf(self, query: str, top_k: int = 10, rrf_k: int = 60) -> list[SearchHit]:
+    def search_hybrid_rrf(
+        self,
+        query: str,
+        top_k: int = 10,
+        rrf_k: int = 60,
+        timeout_sec: Optional[float] = 10.0,
+    ) -> list[SearchHit]:
         """FTS5 kesin kelime araması ile vektör aramasını RRF, belge kapsama yakınlığı ve çeşitlilik ile birleştirir."""
-        cand_k = min(300, max(45, top_k * 3))
+        search_started = time.perf_counter()
+        can_use_cache = (
+            "search_vector" not in self.__dict__
+            and "search_fts5" not in self.catalog.__dict__
+            and bool(query and query.strip())
+        )
+        cache_key: Optional[tuple[Any, ...]] = None
+        if can_use_cache:
+            norm_q_key = normalize_turkish(query.strip().lower())
+            cache_key = (norm_q_key, int(top_k), int(rrf_k), self._current_search_index_sig())
+            now_m = time.monotonic()
+            with self._hybrid_cache_lock:
+                cached = self._hybrid_search_cache.get(cache_key)
+                if cached is not None:
+                    if (now_m - cached[0]) <= self._hybrid_cache_ttl_sec:
+                        self._hybrid_search_cache.move_to_end(cache_key)
+                        timings_info = {
+                            "fts5_ms": 0.0,
+                            "embed_ms": 0.0,
+                            "qdrant_ms": 0.0,
+                            "rerank_ms": 0.0,
+                            "cache_hit": True,
+                            "vector_skipped": True,
+                        }
+                        self._search_timings_local.hybrid = timings_info
+                        self.last_search_timings = dict(timings_info)
+                        return [replace(h) for h in cached[1]]
+                    self._hybrid_search_cache.pop(cache_key, None)
+
+        cand_k = min(96, max(24, top_k * 2))
+        fts_started = time.perf_counter()
         fts_hits = self.catalog.search_fts5(query, top_k=cand_k)
-        vec_hits = self.search_vector(query, top_k=cand_k)
-
-        merged: dict[int, SearchHit] = {}
-        rrf_scores: dict[int, float] = {}
-
-        for rank, hit in enumerate(fts_hits, start=1):
-            cid = hit.chunk_id
-            merged[cid] = hit
-            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.2 / (rrf_k + rank))
-
-        for rank, hit in enumerate(vec_hits, start=1):
-            cid = hit.chunk_id
-            if cid not in merged:
-                merged[cid] = hit
-            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (0.8 / (rrf_k + rank))
-
-        if not merged:
-            return []
+        fts5_ms = (time.perf_counter() - fts_started) * 1000.0
 
         stopwords = {
             "nedir", "kimdir", "kim", "kime", "kimi", "kimin", "bana", "bize",
@@ -770,6 +843,75 @@ class EngineModel:
             if t not in stopwords
         ]
         q_token_set = set(q_tokens)
+
+        high_conf_fts = False
+        if fts_hits:
+            min_high_conf = min(max(1, top_k), 3)
+            if q_token_set:
+                full_matches = 0
+                for fh in fts_hits[: min(len(fts_hits), max(6, top_k))]:
+                    fh_hay = normalize_turkish(f"{fh.file_name} {fh.file_path} {fh.snippet}".lower())
+                    fh_words = set(re.findall(r"[a-z0-9]+", fh_hay))
+                    if all(
+                        (t in fh_words) or (len(t) >= 5 and any(w.startswith(t[:5]) for w in fh_words))
+                        for t in q_token_set
+                    ):
+                        full_matches += 1
+                if full_matches >= min_high_conf and float(getattr(fts_hits[0], "score", 0.0) or 0.0) >= 0.45:
+                    high_conf_fts = True
+            elif len(fts_hits) >= min_high_conf:
+                high_conf_fts = True
+
+        self._search_timings_local.vector = None
+        vector_skipped = False
+        embed_ms = 0.0
+        qdrant_ms = 0.0
+        if high_conf_fts:
+            vec_hits: list[SearchHit] = []
+            vector_skipped = True
+        else:
+            rem_timeout = (float(timeout_sec) - (time.perf_counter() - search_started)) if timeout_sec is not None else None
+            if rem_timeout is not None and rem_timeout <= 0.2:
+                vec_hits = []
+                vector_skipped = True
+            else:
+                vec_top_k = min(cand_k, max(12, top_k))
+                if "search_vector" not in self.__dict__:
+                    vec_hits = self.search_vector(query, top_k=vec_top_k, timeout_sec=rem_timeout)
+                else:
+                    vec_hits = self.search_vector(query, top_k=vec_top_k)
+                vec_t = getattr(self._search_timings_local, "vector", None) or {}
+                embed_ms = float(vec_t.get("embed_ms") or 0.0)
+                qdrant_ms = float(vec_t.get("qdrant_ms") or 0.0)
+
+        rerank_started = time.perf_counter()
+        merged: dict[int, SearchHit] = {}
+        rrf_scores: dict[int, float] = {}
+
+        for rank, hit in enumerate(fts_hits, start=1):
+            cid = hit.chunk_id
+            merged[cid] = hit
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.2 / (rrf_k + rank))
+
+        for rank, hit in enumerate(vec_hits, start=1):
+            cid = hit.chunk_id
+            if cid not in merged:
+                merged[cid] = hit
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (0.8 / (rrf_k + rank))
+
+        if not merged:
+            rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
+            timings_info = {
+                "fts5_ms": round(fts5_ms, 2),
+                "embed_ms": round(embed_ms, 2),
+                "qdrant_ms": round(qdrant_ms, 2),
+                "rerank_ms": round(rerank_ms, 2),
+                "cache_hit": False,
+                "vector_skipped": vector_skipped,
+            }
+            self._search_timings_local.hybrid = timings_info
+            self.last_search_timings = dict(timings_info)
+            return []
 
         chunk_q_matches: dict[int, set[str]] = {}
         doc_q_matches: dict[int, set[str]] = {}
@@ -880,6 +1022,24 @@ class EngineModel:
                 )
             )
 
+        rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
+        timings_info = {
+            "fts5_ms": round(fts5_ms, 2),
+            "embed_ms": round(embed_ms, 2),
+            "qdrant_ms": round(qdrant_ms, 2),
+            "rerank_ms": round(rerank_ms, 2),
+            "cache_hit": False,
+            "vector_skipped": vector_skipped,
+        }
+        self._search_timings_local.hybrid = timings_info
+        self.last_search_timings = dict(timings_info)
+        if can_use_cache and cache_key is not None:
+            now_m = time.monotonic()
+            with self._hybrid_cache_lock:
+                self._hybrid_search_cache[cache_key] = (now_m, [replace(h) for h in selected])
+                self._hybrid_search_cache.move_to_end(cache_key)
+                while len(self._hybrid_search_cache) > self._hybrid_cache_max_size:
+                    self._hybrid_search_cache.popitem(last=False)
         return selected
 
     @staticmethod
