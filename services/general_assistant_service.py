@@ -70,6 +70,7 @@ from services.answer_validation import (
     verify_answer_claims,
     verify_question_grounding,
 )
+from services.archive_batch import submit_search_batch, prior_archive_evidence
 from services.archive_review_service import (
     LOOKUP_HITS, LOOKUP_TOOLS, SYNTHESIS_SECONDS, LookupBudget, byte_count, clip, compact_history,
     format_quote, review_scope, stream_review,
@@ -2164,6 +2165,9 @@ class GeneralAssistantService:
         if allow_archive_search:
             tools_doc.extend(
                 [
+                    'Bağımsız kişi, dosya veya konu aramalarını aynı turda tek JSON dizisinde ayrı çağrılar olarak ver. '
+                    'Yerel motor bunları paralel işler. Sonuca bağlı okuma ve hesapları sonraki turda yap. '
+                    'Her hedefin sonucunu ayrı izle, aranmayan hedef için bulunamadı deme.',
                     '- `search_archive` — Kurum arşivinde anlamsal + tam kelime araması yapar (`top_k`: 1–24 arası, varsayılan 12; `per_doc`: belge başına kesit sayısı 1–10; `offset`: sayfalama). '
                     'Eksik bir bilgi varsa önce ilgili belgeyi oku veya hedefli anahtar kelimeyle ara. Ek sonuç gerekiyorsa `next_offset` değerini kullan. '
                     'İsteğe bağlı `qualifier` ve `core_entity` parametreleriyle adaş belgeleri ayıklayabilirsin. '
@@ -4604,6 +4608,120 @@ class GeneralAssistantService:
             True,
         )
 
+    def _fetch_local_search(self, tname, args, question, prepared_context, archive_top_k,
+                            archive_budget, *, parallel=False):
+        """Fetch only. Source selection, deduplication and events stay on the chat thread."""
+        query = str(args.get("query") or args.get("q") or "").strip()
+        if tname == "search_archive":
+            raw_k = args.get("top_k") if args.get("top_k") is not None else args.get("limit")
+            automatic = archive_top_k is None
+            bounded = archive_budget is not None
+            try:
+                offset = max(0, int(args.get("offset") or 0))
+            except (TypeError, ValueError):
+                offset = 0
+            default_page = archive_top_k or (10 if (bounded and offset == 0) else (12 if bounded else 24))
+            try:
+                requested = int(raw_k) if raw_k is not None else default_page
+            except (TypeError, ValueError):
+                requested = default_page
+            page_size = max(1, min(24 if bounded and automatic else 100, requested))
+            if bounded and automatic:
+                page_size = min(page_size, LOOKUP_HITS - len(archive_budget.shown_hits))
+            raw_per_doc = args.get("per_doc")
+            if raw_per_doc is not None:
+                try:
+                    per_doc = max(1, min(10, int(raw_per_doc)))
+                except (TypeError, ValueError):
+                    per_doc = 1
+            else:
+                per_doc = 1 if (automatic and offset == 0) else 3
+
+            fetch_k = (
+                min(64, max(24, offset + page_size * 2))
+                if automatic
+                else page_size
+            )
+            target_person, target_site, target_site_tokens, excluded_ids = self._resolve_target_person_and_site(
+                question, prepared_context, query=query
+            )
+            effective_query = query
+            if prepared_context is not None:
+                _ctx_u_s = getattr(prepared_context, "context_used", None) or {}
+                _used_srcs_s = list(_ctx_u_s.get("used_sources") or [])
+                _q_low_norm = normalize_turkish(query.lower())
+                if (
+                    target_site
+                    and target_site_tokens
+                    and any(
+                        str(us).startswith(("numbered_item=", "active_place="))
+                        for us in _used_srcs_s
+                    )
+                    and not all(t in _q_low_norm for t in target_site_tokens)
+                ):
+                    effective_query = f"{target_site} {effective_query}".strip()
+                if (
+                    target_person
+                    and any(str(us).startswith("case_person=") for us in _used_srcs_s)
+                    and not _names_match_folded(target_person, query)
+                    and _is_lawsuit_query_text(f"{question} {query}")
+                ):
+                    effective_query = f"{target_person} {effective_query}".strip()
+
+            soft_timeout = float(getattr(self, "single_search_timeout_sec", 10.0))
+            if archive_budget is not None and getattr(archive_budget, "deadline", 0.0):
+                rem_budget = max(0.5, float(archive_budget.deadline) - time.monotonic())
+                soft_timeout = min(soft_timeout, rem_budget)
+            if self._accepts_kwarg(self.engine.search_hybrid_rrf, "timeout_sec"):
+                hits = self.engine.search_hybrid_rrf(effective_query, top_k=fetch_k, timeout_sec=soft_timeout)
+            else:
+                hits = self.engine.search_hybrid_rrf(effective_query, top_k=fetch_k)
+            search_timings = None
+            if hasattr(self.engine, "get_last_search_timings"):
+                try:
+                    search_timings = self.engine.get_last_search_timings()
+                except Exception:
+                    pass
+            return (hits, effective_query, target_person, target_site, target_site_tokens,
+                    excluded_ids, offset, page_size, per_doc, search_timings)
+        if tname == "find_archive_documents":
+            try:
+                req_limit = max(1, min(60, int(args.get("limit") or args.get("top_k") or 30)))
+            except (TypeError, ValueError):
+                req_limit = 30
+            found_docs = self.engine.catalog.find_documents_by_query(query, limit=req_limit)
+            return found_docs, req_limit
+        if tname == "search_archive_tables":
+            try:
+                req_limit = max(1, min(100, int(args.get("limit") or args.get("top_k") or 30)))
+            except (TypeError, ValueError):
+                req_limit = 30
+            if archive_budget is not None:
+                req_limit = min(20, req_limit)
+            try:
+                req_offset = max(0, int(args.get("offset") or 0))
+            except (TypeError, ValueError):
+                req_offset = 0
+            req_doc_id: Optional[int] = None
+            if args.get("doc_id") is not None:
+                try:
+                    req_doc_id = int(args.get("doc_id"))
+                except (TypeError, ValueError):
+                    req_doc_id = None
+
+            catalog = self.engine.catalog
+            search = catalog.search_cells_rows
+            if parallel and hasattr(catalog, "search_cells_rows_readonly"):
+                search = catalog.search_cells_rows_readonly
+            tbl_res = search(
+                query,
+                limit=req_limit,
+                offset=req_offset,
+                doc_id=req_doc_id,
+            )
+            return tbl_res, req_offset
+        raise ValueError(tname)
+
     def _run_tool(
         self,
         tool_name: str,
@@ -4638,9 +4756,16 @@ class GeneralAssistantService:
         independent_pdf: bool = False,
         seen_sha256_docs: Optional[dict[str, int]] = None,
         seen_sha256_chunks: Optional[set[tuple[str, str]]] = None,
+        search_future=None,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Tek bir araç çağrısını yürütür ve (sonuç_metni, yeni_kaynaklar, dosya_üretildi_mi) döner."""
         tname = tool_name.strip().lower()
+
+        def local_read():
+            if search_future is not None:
+                return search_future.result()
+            return self._fetch_local_search(tname, args, question, prepared_context, archive_top_k, archive_budget)
+
         if tname in {"open_web_page", "read_web_page", "fetch_web_page", "browse_url"}:
             tname = "web_search"
         new_sources: list[dict[str, Any]] = []
@@ -5399,74 +5524,12 @@ class GeneralAssistantService:
             query = str(args.get("query") or args.get("q") or "").strip()
             if not query:
                 return "Hata: 'query' parametresi boş.", new_sources, False
-            raw_k = args.get("top_k") if args.get("top_k") is not None else args.get("limit")
-            automatic = archive_top_k is None
             bounded = archive_budget is not None
-            try:
-                offset = max(0, int(args.get("offset") or 0))
-            except (TypeError, ValueError):
-                offset = 0
-            default_page = archive_top_k or (10 if (bounded and offset == 0) else (12 if bounded else 24))
-            try:
-                requested = int(raw_k) if raw_k is not None else default_page
-            except (TypeError, ValueError):
-                requested = default_page
-            page_size = max(1, min(24 if bounded and automatic else 100, requested))
-            if bounded and automatic:
-                page_size = min(page_size, LOOKUP_HITS - len(archive_budget.shown_hits))
-            raw_per_doc = args.get("per_doc")
-            if raw_per_doc is not None:
-                try:
-                    per_doc = max(1, min(10, int(raw_per_doc)))
-                except (TypeError, ValueError):
-                    per_doc = 1
-            else:
-                per_doc = 1 if (automatic and offset == 0) else 3
-
-            fetch_k = (
-                min(64, max(24, offset + page_size * 2))
-                if automatic
-                else page_size
-            )
-            target_person, target_site, target_site_tokens, excluded_ids = self._resolve_target_person_and_site(
-                question, prepared_context, query=query
-            )
-            effective_query = query
-            if prepared_context is not None:
-                _ctx_u_s = getattr(prepared_context, "context_used", None) or {}
-                _used_srcs_s = list(_ctx_u_s.get("used_sources") or [])
-                _q_low_norm = normalize_turkish(query.lower())
-                if (
-                    target_site
-                    and target_site_tokens
-                    and any(
-                        str(us).startswith(("numbered_item=", "active_place="))
-                        for us in _used_srcs_s
-                    )
-                    and not all(t in _q_low_norm for t in target_site_tokens)
-                ):
-                    effective_query = f"{target_site} {effective_query}".strip()
-                if (
-                    target_person
-                    and any(str(us).startswith("case_person=") for us in _used_srcs_s)
-                    and not _names_match_folded(target_person, query)
-                    and _is_lawsuit_query_text(f"{question} {query}")
-                ):
-                    effective_query = f"{target_person} {effective_query}".strip()
-
-            soft_timeout = float(getattr(self, "single_search_timeout_sec", 10.0))
-            if archive_budget is not None and getattr(archive_budget, "deadline", 0.0):
-                rem_budget = max(0.5, float(archive_budget.deadline) - time.monotonic())
-                soft_timeout = min(soft_timeout, rem_budget)
-            if self._accepts_kwarg(self.engine.search_hybrid_rrf, "timeout_sec"):
-                hits = self.engine.search_hybrid_rrf(effective_query, top_k=fetch_k, timeout_sec=soft_timeout)
-            else:
-                hits = self.engine.search_hybrid_rrf(effective_query, top_k=fetch_k)
-            if tool_meta_out is not None and hasattr(self.engine, "get_last_search_timings"):
-                try:
-                    tool_meta_out["archive_search_timings"] = self.engine.get_last_search_timings()
-                except Exception:
-                    pass
+            automatic = archive_top_k is None
+            (hits, effective_query, target_person, target_site, target_site_tokens, excluded_ids,
+             offset, page_size, per_doc, search_timings) = local_read()
+            if tool_meta_out is not None and search_timings is not None:
+                tool_meta_out["archive_search_timings"] = search_timings
             if not hits:
                 return f"Arşivde '{effective_query}' ile eşleşen belge bulunamadı.", new_sources, False
 
@@ -5843,13 +5906,9 @@ class GeneralAssistantService:
             query = str(args.get("query") or args.get("q") or "").strip()
             if not query:
                 return "Hata: 'query' parametresi boş.", new_sources, False
-            try:
-                req_limit = max(1, min(60, int(args.get("limit") or args.get("top_k") or 30)))
-            except (TypeError, ValueError):
-                req_limit = 30
             if not hasattr(self.engine.catalog, "find_documents_by_query"):
                 return "Belge/klasör keşfi bu katalogda kullanılamıyor.", new_sources, False
-            found_docs = self.engine.catalog.find_documents_by_query(query, limit=req_limit)
+            found_docs, req_limit = local_read()
             if not found_docs:
                 return (
                     f"Klasör yolları ve dosya adlarında '{query}' ile eşleşen belge bulunamadı. "
@@ -5928,32 +5987,9 @@ class GeneralAssistantService:
             query = str(args.get("query") or args.get("q") or "").strip()
             if not query:
                 return "Hata: 'query' parametresi boş.", new_sources, False
-            try:
-                req_limit = max(1, min(100, int(args.get("limit") or args.get("top_k") or 30)))
-            except (TypeError, ValueError):
-                req_limit = 30
-            if archive_budget is not None:
-                req_limit = min(20, req_limit)
-            try:
-                req_offset = max(0, int(args.get("offset") or 0))
-            except (TypeError, ValueError):
-                req_offset = 0
-            req_doc_id: Optional[int] = None
-            if args.get("doc_id") is not None:
-                try:
-                    req_doc_id = int(args.get("doc_id"))
-                except (TypeError, ValueError):
-                    req_doc_id = None
-
             if not hasattr(self.engine.catalog, "search_cells_rows"):
                 return "Tablo hücre arama indeksi bu katalogda kullanılamıyor.", new_sources, False
-
-            tbl_res = self.engine.catalog.search_cells_rows(
-                query,
-                limit=req_limit,
-                offset=req_offset,
-                doc_id=req_doc_id,
-            )
+            tbl_res, req_offset = local_read()
             rows = tbl_res.get("rows") or []
             total_matched = int(tbl_res.get("total_matched") or 0)
             if not rows:
@@ -7255,6 +7291,20 @@ class GeneralAssistantService:
         stream_warnings: list[str] = []
         transient_python_warnings: list[str] = []
         archive_tool_called = False
+        prior = []
+        if allow_archive_search and session_id and not clean_attachments and not resume_task_id:
+            prior, reminder = prior_archive_evidence(
+                self.engine.catalog, session_id, getattr(prepared_context, "original_query", None) or question,
+                prepared_context,
+            )
+            if prior:
+                history.append({"role": "ÖNCEKİ ARŞİV KANITLARI", "content": reminder})
+                for entry in prior:
+                    evidence_entries.append(entry)
+                    sources.append({k: v for k, v in entry.items() if k != "text"})
+                    seen_source_keys.add(f"doc:{entry['doc_id']}:{entry.get('chunk_index')}")
+                notes.append(f"Önceki yanıtlardan {len(prior)} güncel arşiv kesiti korundu.")
+                archive_tool_called = True
         web_tool_called = False
         mail_tool_called = False
         vault_tool_called = False
@@ -8037,6 +8087,8 @@ class GeneralAssistantService:
             inherited_retry_q=inherited_retry_q,
             resumed_completed=resumed_completed,
         )
+        if prior:
+            _record_activity("action", f"Önceki yanıtlardan {len(prior)} güncel arşiv kesiti korundu.")
         while step < max_steps and word_pdf_sources is None and not direct_market:
             if _is_cancelled():
                 is_cancelled = True
@@ -8533,7 +8585,12 @@ class GeneralAssistantService:
 
                 history.append({"role": "ASİSTAN ARAÇ ÇAĞRISI", "content": raw_turn})
 
-                for tool_name, args in parsed_calls:
+                pending_reads = {}
+                for call_index, (tool_name, args) in enumerate(parsed_calls):
+                    if _is_cancelled():
+                        is_cancelled = True
+                        should_break_loop = True
+                        break
                     norm_tool = normalize_tool_name(tool_name)
                     schema_check = validate_tool_call(norm_tool, args)
                     if not schema_check["ok"]:
@@ -8723,7 +8780,8 @@ class GeneralAssistantService:
                         continue
                     seen_tool_sigs.add(tool_sig)
                     turn_had_execution = True
-                    if norm_tool in LOOKUP_TOOLS and allow_archive_search and not archive_budget.claim():
+                    search_future = pending_reads.pop(call_index, None)
+                    if norm_tool in LOOKUP_TOOLS and allow_archive_search and search_future is None and not archive_budget.claim():
                         _grace_ok = False
                         if norm_tool == "read_archive_document":
                             _raw_did = args.get("doc_id") if "doc_id" in args else args.get("id")
@@ -9130,40 +9188,58 @@ class GeneralAssistantService:
                     priority = getattr(getattr(self.engine, "ollama", None), "interactive_query_priority", nullcontext)
                     with (priority() if (norm_tool in LOOKUP_TOOLS or norm_tool in {"list_inbox_emails", "search_emails", "manage_mail_style", "search_password_vault"}) else nullcontext()):
                         tool_started_t = time.perf_counter()
-                        result_text, new_sources, file_made = self._run_tool(
-                            tool_name=tool_name,
-                            args=args,
-                            allow_web_search=allow_web_search,
-                            allow_archive_search=allow_archive_search,
-                            sources=sources,
-                            seen_source_keys=seen_source_keys,
-                            executed_scripts=executed_scripts,
-                            created_pdfs=created_pdfs,
-                            created_outputs=created_outputs,
-                            archive_top_k=archive_top_k,
-                            evidence_entries=evidence_entries,
-                            calculations=calculations,
-                            question=question,
-                            save_to_desktop=save_to_desktop,
-                            doc_coverage_tracker=doc_coverage_tracker,
-                            cancel_event=effective_cancel_event,
-                            prepared_context=prepared_context,
-                            active_task_id=active_task_id,
-                            session_id=session_id,
-                            export_pdf=export_pdf,
-                            tool_meta_out=turn_tool_meta,
-                            archive_budget=archive_budget,
-                            local_table_access=provider_name != "cloud_gemini",
-                            allow_mail_search=effective_allow_mail,
-                            mail_owner_user_id=resolved_mail_owner_id,
-                            mail_is_admin=mail_is_admin,
-                            allow_vault_search=effective_allow_vault,
-                            vault_owner_user_id=resolved_vault_owner_id,
-                            vault_is_admin=vault_is_admin,
-                            independent_pdf=independent_pdf,
-                            seen_sha256_docs=seen_sha256_docs,
-                            seen_sha256_chunks=seen_sha256_chunks,
-                        )
+                        if allow_archive_search and search_future is None and not pending_reads:
+                            pending_reads = submit_search_batch(
+                                parsed_calls, call_index, seen_tool_sigs, archive_budget, archive_top_k,
+                                self._fetch_local_search, question, prepared_context, effective_cancel_event,
+                            )
+                            if pending_reads:
+                                _record_activity("action", f"{len(pending_reads)} yerel arama paralel başlatıldı.", step_no=step)
+                            search_future = pending_reads.pop(call_index, None)
+                        if search_future is not None and search_future.exception() is not None:
+                            turn_tool_meta["rejected_tool_calls"] = [{
+                                "tool": norm_tool, "reason": "Yerel arama tamamlanamadı.",
+                            }]
+                            stream_warnings.append(f"{norm_tool} tamamlanamadı. Diğer arama sonuçları korundu.")
+                            result_text, new_sources, file_made = (
+                                "Bu arama tamamlanamadı. Kaydın bulunmadığı sonucunu çıkarma.", [], False,
+                            )
+                        else:
+                            result_text, new_sources, file_made = self._run_tool(
+                                search_future=search_future,
+                                tool_name=tool_name,
+                                args=args,
+                                allow_web_search=allow_web_search,
+                                allow_archive_search=allow_archive_search,
+                                sources=sources,
+                                seen_source_keys=seen_source_keys,
+                                executed_scripts=executed_scripts,
+                                created_pdfs=created_pdfs,
+                                created_outputs=created_outputs,
+                                archive_top_k=archive_top_k,
+                                evidence_entries=evidence_entries,
+                                calculations=calculations,
+                                question=question,
+                                save_to_desktop=save_to_desktop,
+                                doc_coverage_tracker=doc_coverage_tracker,
+                                cancel_event=effective_cancel_event,
+                                prepared_context=prepared_context,
+                                active_task_id=active_task_id,
+                                session_id=session_id,
+                                export_pdf=export_pdf,
+                                tool_meta_out=turn_tool_meta,
+                                archive_budget=archive_budget,
+                                local_table_access=provider_name != "cloud_gemini",
+                                allow_mail_search=effective_allow_mail,
+                                mail_owner_user_id=resolved_mail_owner_id,
+                                mail_is_admin=mail_is_admin,
+                                allow_vault_search=effective_allow_vault,
+                                vault_owner_user_id=resolved_vault_owner_id,
+                                vault_is_admin=vault_is_admin,
+                                independent_pdf=independent_pdf,
+                                seen_sha256_docs=seen_sha256_docs,
+                                seen_sha256_chunks=seen_sha256_chunks,
+                            )
                         _tool_raw_ms = (time.perf_counter() - tool_started_t) * 1000.0
                         if tool_phase:
                             timings._add(tool_phase, _tool_raw_ms)

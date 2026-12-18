@@ -8250,6 +8250,19 @@ class CatalogModel:
             return {}
         return {int(r["doc_id"]): round(1.0 + min(5.0, float(r["hit_cnt"]) * 0.1), 4) for r in rows}
 
+    def search_cells_rows_readonly(self, query: str, **kwargs) -> dict[str, Any]:
+        """Use an independent SQLite reader for parallel file-backed table searches."""
+        if self.db_path == ":memory:" or "search_cells_rows" in self.__dict__:
+            return self.search_cells_rows(query, **kwargs)
+        uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
+        reader = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            reader.row_factory = sqlite3.Row
+            reader.execute("BEGIN")
+            return self.search_cells_rows(query, _reader=reader, **kwargs)
+        finally:
+            reader.close()
+
     def search_cells_rows(
         self,
         query: str,
@@ -8258,8 +8271,10 @@ class CatalogModel:
         offset: int = 0,
         doc_id: Optional[int] = None,
         version_id: Optional[int] = None,
+        _reader: Optional[sqlite3.Connection] = None,
     ) -> dict[str, Any]:
         """Excel / tablo hücrelerinde Türkçe-normalizasyonlu FTS5 ile tam satır araması ve sayfalama yapar."""
+        reader = _reader if _reader is not None else self._conn
         nt = normalize_turkish(str(query or "").strip())
         raw_tokens = [p for p in re.findall(r"[a-z0-9]+", nt) if len(p) >= 2]
         clean_tokens = list(dict.fromkeys(raw_tokens))[:16]
@@ -8313,7 +8328,7 @@ class CatalogModel:
                 *filter_params,
             )
             try:
-                all_groups = [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+                all_groups = [dict(r) for r in reader.execute(sql, params).fetchall()]
             except sqlite3.OperationalError:
                 return {"rows": [], "total_matched": 0, "has_more": False, "next_offset": None}
         else:
@@ -8324,7 +8339,7 @@ class CatalogModel:
             cid_tok_sets: dict[int, set[str]] = {}
             for tok in clean_tokens:
                 try:
-                    crows = self._conn.execute(
+                    crows = reader.execute(
                         "SELECT rowid AS cid FROM cells_fts WHERE cells_fts MATCH ? LIMIT 12000",
                         (f'"{tok}"*',),
                     ).fetchall()
@@ -8374,7 +8389,7 @@ class CatalogModel:
                 batch = selected_cids[start:start + 900]
                 ph = ",".join("?" for _ in batch)
                 cell_rows.extend(
-                    self._conn.execute(
+                    reader.execute(
                         f"SELECT id, doc_id, version_id, sheet_name, row_index FROM cells WHERE id IN ({ph})",
                         tuple(batch),
                     ).fetchall()
@@ -8389,7 +8404,7 @@ class CatalogModel:
             for start in range(0, len(matched_dids), 900):
                 dbatch = matched_dids[start:start + 900]
                 dph = ",".join("?" for _ in dbatch)
-                for dr in self._conn.execute(
+                for dr in reader.execute(
                     f"""
                     SELECT id, file_name, file_path, searchable_version_id, vector_status
                     FROM documents
@@ -8412,7 +8427,7 @@ class CatalogModel:
             for start in range(0, len(need_active_ver_dids), 900):
                 vbatch = need_active_ver_dids[start:start + 900]
                 vph = ",".join("?" for _ in vbatch)
-                for vr in self._conn.execute(
+                for vr in reader.execute(
                     f"SELECT doc_id, id FROM document_versions WHERE doc_id IN ({vph}) AND is_active = 1",
                     tuple(vbatch),
                 ).fetchall():
@@ -8508,7 +8523,7 @@ class CatalogModel:
                     f"ORDER BY sheet_name, row_index, col_index"
                 )
                 c_params = (did_g, *r_list)
-            for cr in self._conn.execute(c_sql, c_params).fetchall():
+            for cr in reader.execute(c_sql, c_params).fetchall():
                 cd = dict(cr)
                 k = (int(cd["doc_id"]), vid_g, str(cd["sheet_name"]), int(cd["row_index"]))
                 row_cells_map.setdefault(k, []).append(cd)
