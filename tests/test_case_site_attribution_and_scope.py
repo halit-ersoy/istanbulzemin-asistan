@@ -728,7 +728,7 @@ def test_context_service_lowercase_person_numbered_list_and_unverified_carryover
         vm.close()
 
 
-def test_site_hq_address_separation_and_response_tier_sync(tmp_path: Path):
+def test_site_hq_address_separation_and_response_tier_sync(tmp_path: Path, monkeypatch):
     vm, archive_dir = _make_vm(tmp_path)
     try:
         wrong_site_ev = [
@@ -789,6 +789,7 @@ def test_site_hq_address_separation_and_response_tier_sync(tmp_path: Path):
             text="Bağcılar - Talu Tekstil şantiyesi bilgi özeti.",
         )
 
+        monkeypatch.setattr("services.general_assistant_service.LOOKUP_HITS", 36)
         # Gerçek stream_run içinde archive_budget.hits_limited simülasyonu (LOOKUP_HITS=36 üzeri sayfa)
         many_hits = [
             SearchHit(

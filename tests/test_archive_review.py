@@ -10,7 +10,7 @@ from tests.test_multi_person_profile_010 import _build_temp_app, _seed_excel_doc
 
 def test_lookup_budget_and_history_keep_other_tool_outputs():
     budget = LookupBudget()
-    assert all(budget.claim() for _ in range(8))
+    assert all(budget.claim() for _ in range(48))
     assert not budget.claim()
     assert budget.limited
     result = {"role": "ARAÇ SONUCU (search_archive)", "content": "İ" * 28000}
@@ -19,6 +19,41 @@ def test_lookup_budget_and_history_keep_other_tool_outputs():
     assert sum(byte_count(row["content"]) for row in bounded[:2]) <= PROMPT_BYTES
     assert bounded[2] == clock
     assert len(result["content"]) == 28000
+
+
+def test_chat_lookup_deadline(monkeypatch):
+    now = 1000
+    monkeypatch.setattr("services.archive_review_service.time.monotonic", lambda: now)
+    budget = LookupBudget()
+    assert budget.claim()
+    now += 299
+    assert budget.claim()
+    now += 1
+    assert not budget.claim()
+    assert budget.limited
+
+
+def test_seven_table_and_seven_archive_searches_in_one_answer(tmp_path):
+    _, vm, catalog = _build_temp_app(tmp_path)
+    assert LOOKUP_HITS == 144
+    names = [f"Deneme Personel{i}" for i in range(7)]
+    for i, name in enumerate(names):
+        _seed_text_doc(catalog, tmp_path / "archive", file_name=f"Liste{i}.pdf",
+                       pages=[(1, f"{name} saha ekibinde görev alıyor.")], sha_tag=f"liste-{i}")
+
+    def respond(prompt, call):
+        if call > 14:
+            return "Personel listesinde saha ekibi yer alıyor."
+        tool = "search_archive_tables" if call <= 7 else "search_archive"
+        return json.dumps({"tool": tool, "args": {"query": names[(call - 1) % 7]}})
+
+    vm.engine.provider = _ScriptedAssistantProvider(respond)
+    events = list(vm.query_vm.assistant_service.stream_run(
+        "Personel listesindeki görevleri bul " + ", ".join(names), allow_web_search=False,
+    ))
+    results = [e for e in events if e["type"] == "tool_result"]
+    assert [e["tool"] for e in results] == ["search_archive_tables"] * 7 + ["search_archive"] * 7
+    assert all(e["status"] != "rejected" for e in results)
 
 
 def test_archive_review_batches_and_rejects_fabricated_quotes(tmp_path):
@@ -143,7 +178,8 @@ def test_assistant_calculates_table_metric_from_cells(tmp_path):
     assert payload["calculations"][0]["row_count"] == 2
 
 
-def test_assistant_limits_large_ranked_searches_without_losing_the_answer(tmp_path):
+def test_assistant_limits_large_ranked_searches_without_losing_the_answer(tmp_path, monkeypatch):
+    monkeypatch.setattr("services.general_assistant_service.LOOKUP_HITS", 36)
     _, vm, catalog = _build_temp_app(tmp_path)
     repeated = "Saha kontrol kaydında zemin sınıfı ZC olarak belirtilmiştir."
     for index in range(45):
@@ -166,7 +202,7 @@ def test_assistant_limits_large_ranked_searches_without_losing_the_answer(tmp_pa
         "Saha kontrol kaydındaki zemin sınıfı nedir?", allow_web_search=False,
     ))
     done = next(event["payload"] for event in events if event["type"] == "done")
-    assert len(done["citations"]) == LOOKUP_HITS
+    assert len(done["citations"]) == 36
     assert done["status"] == "partial"
     assert "ZC" in done["answer_text"]
     assert "archive_review" not in done["coverage"]

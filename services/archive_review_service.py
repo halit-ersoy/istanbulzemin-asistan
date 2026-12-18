@@ -11,7 +11,7 @@ from services.phase_timings import PhaseTimings
 
 
 LOOKUP_TOOLS = {"search_archive", "search_archive_tables", "read_archive_document", "calculate_archive_table", "find_archive_documents"}
-LOOKUP_SECONDS = 75
+LOOKUP_SECONDS = 300
 SYNTHESIS_SECONDS = 45
 REVIEW_SECONDS = 240
 BATCH_SIZE = 25
@@ -19,7 +19,7 @@ BATCH_BYTES = 20000
 PROMPT_BYTES = 24000
 REVIEW_EVIDENCE_BYTES = 24000
 CANDIDATE_LIMIT = 400
-LOOKUP_HITS = 36
+LOOKUP_HITS = 144
 
 
 def byte_count(text):
@@ -51,7 +51,7 @@ class LookupBudget:
     hits_limited: bool = False
     find_limited: bool = False
     shown_hits: set = field(default_factory=set)
-    max_calls: int = 8
+    max_calls: int = 48
     max_seconds: float = LOOKUP_SECONDS
     grace_reads_used: int = 0
     max_grace_reads: int = 2

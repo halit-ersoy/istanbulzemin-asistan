@@ -5675,6 +5675,7 @@ class GeneralAssistantService:
             dup_copies_by_sha: dict[str, list[dict[str, Any]]] = {}
             seen_dup_dids_by_sha: dict[str, set[int]] = {}
             deduped_hits: list[Any] = []
+            previous_chunks: set[int] = set()
             for h in hits:
                 h_did = int(getattr(h, "doc_id", 0) or 0)
                 sha_val = sha_map.get(h_did)
@@ -5685,8 +5686,11 @@ class GeneralAssistantService:
                         seen_sha256_docs[sha_val] = h_did
                         deduped_hits.append(h)
                     elif sha_primary_doc[sha_val] == h_did:
-                        if (sha_val, c_sig) not in seen_sha256_chunks:
-                            deduped_hits.append(h)
+                        if (sha_val, c_sig) in seen_sha256_chunks:
+                            if not automatic:
+                                continue
+                            previous_chunks.add(id(h))
+                        deduped_hits.append(h)
                     else:
                         seen_d = seen_dup_dids_by_sha.setdefault(sha_val, set())
                         if h_did not in seen_d:
@@ -5731,14 +5735,17 @@ class GeneralAssistantService:
                     else:
                         secondary.append(hit)
                 ordered = primary + secondary
-                hits = ordered[offset:offset + page_size]
+                # Offset tam sıralamaya aittir. Önceki sayfayı iki kez atlama.
+                remaining = [(i, h) for i, h in enumerate(ordered)
+                             if i >= offset and id(h) not in previous_chunks]
+                hits = [h for _, h in remaining[:page_size]]
                 lines.append(
                     f"{len(ranked)} aday parça bulundu (offset={offset}, gösterilen={len(hits)}). "
                     "Ayrıntı için ilgili doc_id ile `read_archive_document` veya Excel/tablo satırları için `search_archive_tables` kullanabilirsin. Bu sıralama tam envanter değildir."
                 )
-                if offset + len(hits) < len(ordered):
+                if len(remaining) > page_size:
                     lines.append(
-                        f"Gerekirse aynı aramayı `offset={offset + len(hits)}` (next_offset) ile sürdür."
+                        f"Gerekirse aynı aramayı `offset={remaining[page_size][0]}` (next_offset) ile sürdür."
                     )
             else:
                 hits = hits[:page_size]
@@ -6934,7 +6941,7 @@ class GeneralAssistantService:
         if external_choice:
             cloud_stream = functools.partial(cloud_stream, model="" if external_choice == "gemini" else external_choice)
 
-        archive_budget = LookupBudget(max_calls=12, max_seconds=120)
+        archive_budget = LookupBudget()
         review_coverage = None
         synthesis_deadline = None
         active_local_name = clean_local_model or "Paylaşılan model seçilmedi"

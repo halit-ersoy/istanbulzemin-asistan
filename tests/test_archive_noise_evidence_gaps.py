@@ -280,7 +280,7 @@ def test_group16_hasan_yazar_lawsuit_noise_and_short_form_absence(tmp_path: Path
         vm.close()
 
 
-def test_group26_tersane_motorin_table_sha256_dedup_and_budget_rejection(tmp_path: Path):
+def test_group26_tersane_motorin_table_sha256_dedup_and_budget_rejection(tmp_path: Path, monkeypatch):
     """Grup 26: Tersane motorin filtrelemesi, search_archive_tables SHA-256 tekilleştirme ve rejected_tool_calls/limited=True engeli."""
     vm, archive_dir = _make_vm(tmp_path)
     try:
@@ -414,6 +414,8 @@ def test_group26_tersane_motorin_table_sha256_dedup_and_budget_rejection(tmp_pat
             else []
         )
 
+        from services.archive_review_service import LookupBudget
+        monkeypatch.setattr("services.general_assistant_service.LookupBudget", lambda: LookupBudget(max_calls=12))
         def _budget_exhaust_handler(prompt: str, step_no: int) -> str:
             if step_no <= 12:
                 return json.dumps({"tool": "search_archive", "args": {"query": f"Tersane motorin {step_no}"}}, ensure_ascii=False)
