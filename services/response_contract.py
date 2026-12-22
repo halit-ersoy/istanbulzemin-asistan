@@ -406,6 +406,20 @@ def build_structured_chat_sections(
                 continue
             verified_exports.append(f)
 
+    exec_plan = coverage.get("execution_plan") if isinstance(coverage.get("execution_plan"), dict) else {}
+    gc = exec_plan.get("grounding_check") if isinstance(exec_plan.get("grounding_check"), dict) else {}
+    grounding_applicable = bool(gc.get("applicable") is True)
+    raw_rejs = exec_plan.get("rejected_tool_calls")
+    rejected_summary = [
+        {
+            "step": r.get("step"),
+            "tool": r.get("tool"),
+            "reason": r.get("reason"),
+        }
+        for r in (raw_rejs if isinstance(raw_rejs, (list, tuple)) else ())
+        if isinstance(r, dict)
+    ]
+
     return {
         "order": [
             "short_answer",
@@ -427,6 +441,8 @@ def build_structured_chat_sections(
             "document_coverage": coverage.get("document_coverage"),
             "truncated": bool(coverage.get("truncated")),
             "missing_evidence": bool(coverage.get("missing_evidence")),
+            "grounding_applicable": grounding_applicable,
+            "rejected_tool_calls": rejected_summary,
             "warnings": list(warnings),
         },
         "actions": {
@@ -440,6 +456,33 @@ def build_structured_chat_sections(
             "task_progress": coverage.get("task_progress"),
         },
     }
+
+
+def resolve_response_tier(status: str, coverage: dict[str, Any]) -> tuple[str, str]:
+    """Durum, doğrulama sonucu ve grounding_check kapsamına göre status ve response_tier değerlerini belirler."""
+    st = normalize_status(status)
+    exec_plan = coverage.get("execution_plan")
+    gc = exec_plan.get("grounding_check") if isinstance(exec_plan, dict) else None
+    grounding_applicable = bool(isinstance(gc, dict) and gc.get("applicable") is True)
+    coverage["grounding_applied"] = grounding_applicable
+
+    if st in {STATUS_FAILED, STATUS_CANCELLED}:
+        coverage["verified"] = False
+        return st, "failed"
+
+    search_incomplete = bool(coverage.get("search_incomplete"))
+    if search_incomplete or (grounding_applicable and gc.get("all_verified") is False):
+        coverage["verified"] = False
+
+    if st != STATUS_COMPLETED or not coverage.get("verified") or search_incomplete:
+        if st == STATUS_COMPLETED:
+            st = STATUS_PARTIAL
+        return st, "partial"
+
+    if not grounding_applicable:
+        return st, "unverified"
+
+    return st, "verified"
 
 
 def finalize_contract_fields(
@@ -502,12 +545,8 @@ def finalize_contract_fields(
         evidence_char_count=evidence_char_count,
         extra_coverage=extra_coverage,
     )
-    if status == STATUS_COMPLETED and coverage.get("verified"):
-        coverage["response_tier"] = "verified"
-    elif status in {STATUS_FAILED, STATUS_CANCELLED}:
-        coverage["response_tier"] = "failed"
-    else:
-        coverage["response_tier"] = "partial"
+    status, response_tier = resolve_response_tier(status, coverage)
+    coverage["response_tier"] = response_tier
     coverage["response_sections"] = build_structured_chat_sections(
         answer_text=answer_text,
         status=status,

@@ -113,7 +113,7 @@ from services.person_field_table_service import (
 from services.market_data_service import MarketDataService, parse_market_question
 from services.previous_document_service import previous_document_candidates, read_previous_document
 from services.python_executor_service import PythonExecutorService
-from services.response_contract import enrich_citations, finalize_contract_fields
+from services.response_contract import enrich_citations, finalize_contract_fields, resolve_response_tier
 from services.task_registry_service import TaskRegistryService
 from services.tool_schema_validator import TOOL_JSON_SCHEMAS, normalize_tool_name, validate_tool_call
 from services.web_search_service import WebSearchService
@@ -470,18 +470,11 @@ class GeneralAssistantService:
 
     @staticmethod
     def _sync_contract_response_tier(contract: dict[str, Any]) -> None:
-        """status ve coverage.verified düşürüldüğünde response_tier alanını senkronize tutar."""
-        st = str(contract.get("status") or "").strip().lower()
+        """status, coverage.verified ve grounding_check durumuna göre response_tier alanını senkronize tutar."""
         cov = contract.setdefault("coverage", {})
-        if st in {"failed", "cancelled"}:
-            cov["verified"] = False
-            cov["response_tier"] = "failed"
-        elif st != "completed" or not cov.get("verified"):
-            if st == "completed" and not cov.get("verified"):
-                contract["status"] = "partial"
-            cov["response_tier"] = "partial"
-        else:
-            cov["response_tier"] = "verified"
+        new_status, new_tier = resolve_response_tier(str(contract.get("status") or ""), cov)
+        contract["status"] = new_status
+        cov["response_tier"] = new_tier
 
     def _inspect_archive_hits_for_qualifier(
         self,
@@ -8591,12 +8584,42 @@ class GeneralAssistantService:
                         is_cancelled = True
                         should_break_loop = True
                         break
+                    def _record_skipped_or_rejected(
+                        t_lbl: str,
+                        reason_txt: str,
+                        *,
+                        action_status: str = "rejected",
+                        record_in_rejected: bool = True,
+                    ) -> None:
+                        if record_in_rejected:
+                            tool_meta_acc["rejected_tool_calls"].append(
+                                {"step": step, "tool": t_lbl, "args": args, "reason": reason_txt}
+                            )
+                        model_actions.append(
+                            {
+                                "step": step,
+                                "action": "tool_call",
+                                "tool": t_lbl,
+                                "args": args,
+                                "status": action_status,
+                                "reason": reason_txt,
+                            }
+                        )
+                        _record_activity(
+                            "action",
+                            f"{reason_txt}: {t_lbl}",
+                            step_no=step,
+                            tool=t_lbl,
+                            status=action_status,
+                        )
+
                     norm_tool = normalize_tool_name(tool_name)
                     schema_check = validate_tool_call(norm_tool, args)
                     if not schema_check["ok"]:
                         rej_tool_lbl = norm_tool or str(tool_name).strip()
                         tool_meta_acc["rejected_tool_calls"].append(
                             {
+                                "step": step,
                                 "tool": rej_tool_lbl,
                                 "args": args,
                                 "reason": schema_check["error_summary"],
@@ -8610,6 +8633,7 @@ class GeneralAssistantService:
                                 "tool": rej_tool_lbl,
                                 "args": args,
                                 "status": "validation_error",
+                                "reason": schema_check["error_summary"],
                                 "errors": schema_check["errors"],
                             }
                         )
@@ -8632,6 +8656,10 @@ class GeneralAssistantService:
                         )
                         continue
                     if requested_previous_style and not previous_output_read and norm_tool == "render_pdf":
+                        _record_skipped_or_rejected(
+                            norm_tool,
+                            "Önceki belge read_previous_output ile okunmadan render_pdf reddedildi",
+                        )
                         history.append({"role": "ARAÇ SONUCU (render_pdf)",
                                         "content": "PDF üretmeden önce seçilen önceki belgeyi read_previous_output ile oku."})
                         continue
@@ -8644,6 +8672,10 @@ class GeneralAssistantService:
                             or self._infer_expected_output_type(question) not in {None, "pdf"}
                             or planned_tools - {"render_pdf", "get_current_time"}
                         ):
+                            _record_skipped_or_rejected(
+                                norm_tool,
+                                "Bağımsız PDF üretimine uygun olmadığı için render_pdf reddedildi",
+                            )
                             history.append({
                                 "role": "ARAÇ SONUCU (render_pdf)",
                                 "content": "Bu adım bağımsız PDF üretimine uygun değil. Kaynak, önceki belge veya farklı biçim için ilgili aracı seç.",
@@ -8667,6 +8699,7 @@ class GeneralAssistantService:
                                 number_locale=str(args.get("number_locale") or "tr"),
                             )
                         except ValueError as exc:
+                            _record_skipped_or_rejected(norm_tool, str(exc))
                             history.append({"role": "ARAÇ SONUCU (render_pdf)", "content": str(exc)})
                             rejected_pdf_requests += 1
                             if rejected_pdf_requests + len(executed_scripts) >= _INDEPENDENT_PDF_MAX_ATTEMPTS:
@@ -8691,12 +8724,20 @@ class GeneralAssistantService:
                     if requested_previous_style and not previous_output_read and norm_tool in {
                         "run_python", "prepare_official_document", "edit_session_draft",
                     }:
+                        _record_skipped_or_rejected(
+                            norm_tool,
+                            "Önceki belge read_previous_output ile okunmadan üretim aracı reddedildi",
+                        )
                         history.append({
                             "role": f"ARAÇ SONUCU ({tool_name})",
                             "content": "Önceki belgeye benzer bir dosya istendi. Önce read_previous_output ile seçilen örneği oku veya referansı netleştir.",
                         })
                         continue
                     if independent_pdf and norm_tool not in {"run_python", "get_current_time"}:
+                        _record_skipped_or_rejected(
+                            norm_tool,
+                            "Özgün PDF akışında yalnızca render_pdf/get_current_time kullanılabilir",
+                        )
                         history.append({
                             "role": f"ARAÇ SONUCU ({tool_name})",
                             "content": "Bu istek özgün bir örnek PDF istiyor. İçeriği ve düzeni HTML olarak render_pdf aracına gönder.",
@@ -8704,6 +8745,10 @@ class GeneralAssistantService:
                         continue
                     if norm_tool == "review_archive_scope":
                         if scope is None or review_coverage is not None:
+                            _record_skipped_or_rejected(
+                                norm_tool,
+                                "Kapsamlı toplu tarama koşulu sağlanmadığı veya zaten tamamlandığı için reddedildi",
+                            )
                             history.append({"role": "SİSTEM", "content": "Yeni bir toplu tarama açılamaz. Mevcut kanıtlarla devam et."})
                             continue
                         entries = []
@@ -8771,6 +8816,17 @@ class GeneralAssistantService:
                         continue
                     tool_sig = f"{norm_tool}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
                     if tool_sig in seen_tool_sigs or (norm_tool == "run_python" and created_outputs):
+                        _dup_reason = (
+                            "Çıktı zaten üretildiği için run_python atlandı"
+                            if (norm_tool == "run_python" and created_outputs)
+                            else "Mükerrer araç çağrısı atlandı"
+                        )
+                        _record_skipped_or_rejected(
+                            norm_tool,
+                            _dup_reason,
+                            action_status="skipped_duplicate",
+                            record_in_rejected=False,
+                        )
                         history.append(
                             {
                                 "role": "SİSTEM",
@@ -8795,7 +8851,17 @@ class GeneralAssistantService:
                         if not _grace_ok:
                             _rej_summary = f"Arşiv arama bütçesi doldu: {norm_tool}"
                             tool_meta_acc["rejected_tool_calls"].append(
-                                {"tool": norm_tool, "args": args, "reason": _rej_summary}
+                                {"step": step, "tool": norm_tool, "args": args, "reason": _rej_summary}
+                            )
+                            model_actions.append(
+                                {
+                                    "step": step,
+                                    "action": "tool_call",
+                                    "tool": norm_tool,
+                                    "args": args,
+                                    "status": "rejected",
+                                    "reason": _rej_summary,
+                                }
                             )
                             _record_activity("action", _rej_summary, step_no=step, tool=norm_tool, status="rejected")
                             yield {
@@ -8809,16 +8875,19 @@ class GeneralAssistantService:
                             }
                             history.append({
                                 "role": "SİSTEM",
-                                "content": "Arşiv arama bütçesi doldu. Mevcut kanıtlarla yanıtla ve doğrulanamayan noktaları belirt.",
+                                "content": (
+                                    f"{step}. adımda {norm_tool} çağrısı arşiv arama bütçesi dolduğu için reddedildi "
+                                    f"(neden: {_rej_summary}). Mevcut kanıtlarla yanıtla ve doğrulanamayan noktaları belirt."
+                                ),
                             })
                             continue
 
                     # 1. Delegated: 010 kişi/profil araştırması
                     if norm_tool == "research_person_profiles":
                         if not allow_archive_search:
-                            rej = {"tool": norm_tool, "args": args, "reason": "Arşiv araması devre dışı"}
+                            rej = {"step": step, "tool": norm_tool, "args": args, "reason": "Arşiv araması devre dışı"}
                             tool_meta_acc["rejected_tool_calls"].append(rej)
-                            model_actions.append({"step": step, "action": "tool_call", "tool": norm_tool, "args": args, "status": "rejected"})
+                            model_actions.append({"step": step, "action": "tool_call", "tool": norm_tool, "args": args, "status": "rejected", "reason": rej["reason"]})
                             history.append({"role": f"ARAÇ SONUCU ({tool_name})", "content": "REDDEDİLDİ: Arşiv araması bu istek için kapalı."})
                             continue
                         for raw_ap in (args.get("persons") if isinstance(args.get("persons"), list) else ()):
@@ -8902,8 +8971,9 @@ class GeneralAssistantService:
                     # 2. Delegated: Kapsamlı toplu arşiv araştırması + kanıtlı Excel
                     if norm_tool == "run_bulk_archive_research":
                         if not allow_archive_search:
-                            tool_meta_acc["rejected_tool_calls"].append({"tool": norm_tool, "args": args, "reason": "Arşiv araması devre dışı"})
-                            model_actions.append({"step": step, "action": "tool_call", "tool": norm_tool, "args": args, "status": "rejected"})
+                            _blk_reason = "Arşiv araması devre dışı"
+                            tool_meta_acc["rejected_tool_calls"].append({"step": step, "tool": norm_tool, "args": args, "reason": _blk_reason})
+                            model_actions.append({"step": step, "action": "tool_call", "tool": norm_tool, "args": args, "status": "rejected", "reason": _blk_reason})
                             history.append({"role": f"ARAÇ SONUCU ({tool_name})", "content": "REDDEDİLDİ: Arşiv araması bu istek için kapalı."})
                             continue
                         bulk_q = str(args.get("question") or question).strip() or question
@@ -8960,7 +9030,9 @@ class GeneralAssistantService:
                         doc_q = str(args.get("question") or question).strip() or question
                         wants_desktop_doc = bool(save_to_desktop) or bool(args.get("save_to_desktop"))
                         if doc_kind != "general_pdf" and not allow_official_documents:
-                            model_actions.append({"step": step, "action": "tool_call", "tool": norm_tool, "args": args, "status": "blocked"})
+                            _off_reason = "Kurum arşivi ve resmî belge şablonu erişimi kapalı"
+                            tool_meta_acc["rejected_tool_calls"].append({"step": step, "tool": norm_tool, "args": args, "reason": _off_reason})
+                            model_actions.append({"step": step, "action": "tool_call", "tool": norm_tool, "args": args, "status": "blocked", "reason": _off_reason})
                             history.append({
                                 "role": f"ARAÇ SONUCU ({tool_name})",
                                 "content": "Kurum arşivi ve resmî belge şablonu erişimi bu oturumda kapalı. İstersen genel PDF (`kind=\"general_pdf\"`) veya `run_python` kullanabilirsin.",
@@ -9198,7 +9270,7 @@ class GeneralAssistantService:
                             search_future = pending_reads.pop(call_index, None)
                         if search_future is not None and search_future.exception() is not None:
                             turn_tool_meta["rejected_tool_calls"] = [{
-                                "tool": norm_tool, "reason": "Yerel arama tamamlanamadı.",
+                                "step": step, "tool": norm_tool, "args": args, "reason": "Yerel arama tamamlanamadı.",
                             }]
                             stream_warnings.append(f"{norm_tool} tamamlanamadı. Diğer arama sonuçları korundu.")
                             result_text, new_sources, file_made = (
@@ -9258,8 +9330,17 @@ class GeneralAssistantService:
                         inspected_doc_ids.update(s["doc_id"] for s in new_sources if s.get("char_end", 0) > s.get("char_start", 0))
                     previous_output_read |= bool(turn_tool_meta.get("previous_output_read"))
                     was_rejected = bool(turn_tool_meta.get("rejected_tool_calls"))
+                    _first_rej_reason = ""
                     for rej_item in turn_tool_meta.get("rejected_tool_calls") or []:
-                        tool_meta_acc["rejected_tool_calls"].append(rej_item)
+                        if isinstance(rej_item, dict):
+                            rej_with_step = dict(rej_item)
+                            rej_with_step.setdefault("step", step)
+                            rej_with_step.setdefault("args", args)
+                            if not _first_rej_reason and rej_with_step.get("reason"):
+                                _first_rej_reason = str(rej_with_step["reason"])
+                            tool_meta_acc["rejected_tool_calls"].append(rej_with_step)
+                        else:
+                            tool_meta_acc["rejected_tool_calls"].append(rej_item)
                     if not was_rejected:
                         _append_executed_tool(norm_tool)
                         if norm_tool in {
@@ -9276,15 +9357,16 @@ class GeneralAssistantService:
                             "recall_session_history",
                         }:
                             standalone_lookup_or_clock_ran = True
-                    model_actions.append(
-                        {
-                            "step": step,
-                            "action": "tool_call",
-                            "tool": norm_tool,
-                            "args": args,
-                            "status": "rejected" if was_rejected else "ok",
-                        }
-                    )
+                    _act_entry: dict[str, Any] = {
+                        "step": step,
+                        "action": "tool_call",
+                        "tool": norm_tool,
+                        "args": args,
+                        "status": "rejected" if was_rejected else "ok",
+                    }
+                    if was_rejected and _first_rej_reason:
+                        _act_entry["reason"] = _first_rej_reason
+                    model_actions.append(_act_entry)
 
                     for fn_rej in turn_tool_meta.get("archive_namesake_files") or []:
                         if fn_rej not in tool_meta_acc["archive_namesake_files"]:
@@ -10355,7 +10437,7 @@ class GeneralAssistantService:
             and not delegated_results
         )
         warnings: list[str] = list(stream_warnings)
-        if archive_budget.limited or archive_budget.hits_limited:
+        if archive_budget.limited or getattr(archive_budget, "ever_limited", False) or archive_budget.hits_limited:
             warnings.append("Arşiv arama bütçesi doldu. Yanıt toplanan kanıtlarla sınırlı.")
         if review_coverage is not None and not review_coverage["complete"]:
             warnings.append("Toplu tarama kısmi tamamlandı. Tarama kapsamı yanıtta belirtilir.")
@@ -11344,6 +11426,7 @@ class GeneralAssistantService:
                     )
                     run_search_incomplete = bool(
                         archive_budget.limited
+                        or getattr(archive_budget, "ever_limited", False)
                         or archive_budget.hits_limited
                         or archive_budget.find_limited
                         or tool_meta_acc.get("find_limit_truncated")
@@ -11710,6 +11793,13 @@ class GeneralAssistantService:
         extra_coverage: dict[str, Any] = {
             "task_id": active_task_id,
             "execution_plan": exec_plan,
+            "archive_budget": {
+                "calls": int(archive_budget.calls),
+                "max_calls": int(archive_budget.max_calls),
+                "limited": bool(archive_budget.limited),
+                "ever_limited": bool(getattr(archive_budget, "ever_limited", False)),
+                "grace_reads_used": int(archive_budget.grace_reads_used),
+            },
             "synthesis_input": {
                 "prompt_chars": int(last_prompt_chars),
                 "unique_docs": int(unique_ev_docs),
@@ -11717,16 +11807,31 @@ class GeneralAssistantService:
                 "curated_evidence_items": len(curated_evidence),
             },
         }
-        has_blocking_rej_final = any(
-            isinstance(rej, dict)
-            and not rej.get("validation_errors")
-            and str(rej.get("tool") or "").strip().lower() in (
-                LOOKUP_TOOLS | {"search_emails", "list_inbox_emails", "research_person_profiles", "run_bulk_archive_research", "review_archive_scope"}
-            )
-            for rej in (tool_meta_acc.get("rejected_tool_calls") or ())
+        _blocking_rej_tools = (
+            LOOKUP_TOOLS
+            | {
+                "search_emails",
+                "list_inbox_emails",
+                "research_person_profiles",
+                "run_bulk_archive_research",
+                "review_archive_scope",
+            }
         )
+        blocking_rejections = [
+            rej
+            for rej in (tool_meta_acc.get("rejected_tool_calls") or ())
+            if isinstance(rej, dict)
+            and not rej.get("validation_errors")
+            and (
+                str(rej.get("tool") or "").strip().lower() in _blocking_rej_tools
+                or "bütçe" in str(rej.get("reason") or "").lower()
+                or "butce" in normalize_turkish(str(rej.get("reason") or "").lower())
+            )
+        ]
+        has_blocking_rej_final = bool(blocking_rejections)
         final_search_incomplete = bool(
             archive_budget.limited
+            or getattr(archive_budget, "ever_limited", False)
             or archive_budget.hits_limited
             or archive_budget.find_limited
             or tool_meta_acc.get("find_limit_truncated")
@@ -11749,11 +11854,46 @@ class GeneralAssistantService:
             if inc_warn not in warnings:
                 warnings.append(inc_warn)
             if "tarama kapsamı" not in (final_answer_text or "").lower():
-                final_answer_text = (
-                    f"{final_answer_text.rstrip()}\n\n"
-                    "> **Tarama Kapsamı Notu:** Arşiv taraması bütçe/limit, erişilemeyen belgeler veya "
+                scope_suffix = (
+                    "\n\n> **Tarama Kapsamı Notu:** Arşiv taraması bütçe/limit, erişilemeyen belgeler veya "
                     "konu dışı/kısa özet kayıtlar nedeniyle tüm arşivi kapsamamıştır; sonuç yalnızca incelenen kesitlerle sınırlıdır."
                 )
+                final_answer_text = f"{final_answer_text.rstrip()}{scope_suffix}"
+                if streamed_raw_tokens and not may_try_live_archive and not is_cancelled and not _is_cancelled():
+                    yield {"type": "token", "delta": scope_suffix}
+        if blocking_rejections and not is_cancelled and not needs_clarification:
+            missing_rej_lines: list[str] = []
+            ans_low = (final_answer_text or "").lower()
+            for rej in blocking_rejections:
+                r_tool = str(rej.get("tool") or "").strip()
+                r_step = rej.get("step")
+                r_reason = str(rej.get("reason") or "Bütçe veya kapsam kısıtı").strip()
+                r_warn = (
+                    f"{r_step}. adımda {r_tool} çağrısı reddedildi ({r_reason})."
+                    if r_step is not None
+                    else f"{r_tool} çağrısı reddedildi ({r_reason})."
+                )
+                if r_warn not in warnings:
+                    warnings.append(r_warn)
+                has_tool_mention = bool(r_tool and r_tool.lower() in ans_low)
+                has_step_mention = (r_step is None) or bool(
+                    re.search(rf"\b{re.escape(str(r_step))}\s*\.?\s*ad[ıi]m", ans_low)
+                )
+                if not (has_tool_mention and has_step_mention):
+                    step_prefix = f"{r_step}. adım — " if r_step is not None else ""
+                    missing_rej_lines.append(f"- {step_prefix}`{r_tool}`: {r_reason}")
+            if missing_rej_lines:
+                rej_block = (
+                    "\n\n> **Kapsam ve Reddedilen Adımlar:** Bütçe veya kapsam sınırı nedeniyle aşağıdaki adımlar çalıştırılamadı:\n"
+                    + "\n".join(missing_rej_lines)
+                )
+                if final_answer_text:
+                    final_answer_text = f"{final_answer_text.rstrip()}{rej_block}"
+                else:
+                    final_answer_text = rej_block.lstrip()
+                    rej_block = final_answer_text
+                if streamed_raw_tokens and not may_try_live_archive and not is_cancelled and not _is_cancelled():
+                    yield {"type": "token", "delta": rej_block}
         extra_coverage["search_incomplete"] = final_search_incomplete
         if worksheet_fx is not None and clarification_requested:
             extra_coverage["text_clarification"] = True
@@ -11887,7 +12027,7 @@ class GeneralAssistantService:
         elif (
             (
                 partial_findings_recovery
-                or delegated_has_partial or archive_budget.limited or archive_budget.hits_limited
+                or delegated_has_partial or archive_budget.limited or getattr(archive_budget, "ever_limited", False) or archive_budget.hits_limited
                 or archive_budget.find_limited or tool_meta_acc.get("find_limit_truncated")
                 or final_search_incomplete
                 or (review_coverage is not None and not review_coverage["complete"])
@@ -11966,13 +12106,28 @@ class GeneralAssistantService:
                             else:
                                 final_answer_text = recovered_answer
                                 abstained = False
+                            live_extra_cov = {**extra_coverage, "live_archive_search": live_info}
+                            if not preserve_partial:
+                                live_grounding = verify_question_grounding(
+                                    question,
+                                    final_answer_text,
+                                    [*evidence_entries, *live_evidence],
+                                    knowledge_type="archive",
+                                    executed_tools=tool_meta_acc["executed_tools"],
+                                    model_subgoals=model_subgoals,
+                                    prepared_context=prepared_context,
+                                )
+                                live_extra_cov["execution_plan"] = {
+                                    **exec_plan,
+                                    "grounding_check": live_grounding,
+                                }
                             contract = finalize_contract_fields(
                                 mode="assistant", knowledge_type="archive", answer_text=final_answer_text,
                                 citations=[*contract["citations"], *added], catalog=self.engine.catalog,
                                 warnings=contract["warnings"] if preserve_partial else [],
                                 verified=not preserve_partial, missing_evidence=preserve_partial,
                                 evidence_char_count=sum(len(str(e.get("text") or "")) for e in [*evidence_entries, *live_evidence]),
-                                extra_coverage={**extra_coverage, "live_archive_search": live_info},
+                                extra_coverage=live_extra_cov,
                             )
                             self._sync_contract_response_tier(contract)
                             yield {"type": "sources", "sources": contract["citations"]}

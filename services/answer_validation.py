@@ -5077,22 +5077,40 @@ _MISSING_INFO_PHRASES = (
     "bilinmiyor",
     "bilinmemektedir",
     "tespit edilemedi",
+    "tespit edilememistir",
     "dogrulanamadi",
+    "dogrulanamamistir",
     "ulasilamadi",
+    "ulasilamamistir",
     "yer almiyor",
+    "yer almamaktadir",
+    "yer almamistir",
     "belirtilmemis",
+    "belirtilmemistir",
     "bilgi yok",
     "kayit yok",
     "veri yok",
     "sonuc yok",
     "sonuc bulunamadi",
+    "sonuc bulunamamistir",
     "mevcut degil",
     "eksik bilgi",
     "yanitlanamadi",
+    "yanitlanamamistir",
     "bulamadim",
     "bulunamadi",
+    "bulunamamistir",
+    "bulunmamistir",
     "bulunmamaktadir",
     "erisim saglanamadi",
+    "erisim saglanamamistir",
+    "gorulmemistir",
+    "gorulememistir",
+    "saptanamamistir",
+    "rastlanmamistir",
+    "rastlanamamistir",
+    "olusturulamadi",
+    "olusturulamamistir",
     "zaman asimina ugradi",
     "gercek veri yok",
 )
@@ -5102,7 +5120,10 @@ _METADATA_DATE_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATED_FIELD_LINE_RE = re.compile(
-    r"bilinmiyor|bilinmemektedir|yer\s+almiyor|belirtilmemis|bulunamadi|bulamadim|yoktur|mevcut\s+degil|tespit\s+edilemedi",
+    r"bilinmiyor|bilinmemektedir|yer\s+almiyor|yer\s+almamaktadir|yer\s+almamistir|"
+    r"belirtilmemis|bulunamadi|bulunamamistir|bulunmamaktadir|bulunmamistir|"
+    r"bulamadim|yoktur|mevcut\s+degil|tespit\s+edilemedi|tespit\s+edilememistir|"
+    r"ulasilamadi|ulasilamamistir|dogrulanamadi|dogrulanamamistir",
     re.IGNORECASE,
 )
 _COMMERCE_NOISE_CUES = (
@@ -6148,6 +6169,14 @@ def _evidence_supports_corporate_clause(
             return False
     if target_site_tokens and _is_hq_address_only_site_mismatch(ev, target_site_tokens, query_norm=query_norm):
         return False
+    effective_q = query_norm or clause_norm
+    if _is_citation_or_evidence_domain_mismatched(
+        ev,
+        question=effective_q,
+        target_person=target_person,
+        target_site_tokens=target_site_tokens,
+    ):
+        return False
     if _is_short_tender_form_entry(ev) and any(
         k in clause_norm for k in ("bilirkisi", "bilir kisi", "durusma", "tutanak", "karar", "davali", "dava dosyasi")
     ):
@@ -6342,6 +6371,8 @@ def verify_question_grounding(
                 and not bool(exec_tool_set & {"search_archive", "read_archive_document", "search_archive_tables"})
             )
         )
+        if is_mail_mode or is_vault_mode:
+            continue
         codes = _INTERNAL_REF_CODE_RE.findall(cl)
         has_archive_doc_cue = any(
             a in cl_unquoted_norm
@@ -6881,9 +6912,21 @@ def verify_question_grounding(
 
         target_checks.append({"label": lbl, "kind": kind, "verified": True, "evidence_count": len(matching_evs)})
 
+    is_non_archive_vault_or_mail = (
+        knowledge_type in {"email", "vault"}
+        or (
+            bool(exec_tool_set & {"list_inbox_emails", "search_emails", "manage_mail_style", "search_password_vault"})
+            and not bool(exec_tool_set & {"search_archive", "read_archive_document", "search_archive_tables"})
+        )
+    )
+
     # Yanıt bir alanı "yok/bulunamadı" diye kapatırken kanıt aynı alanda sayısal değer içeriyorsa
     # hedefi doğrulanmış sayma; aksi halde çelişkili çekimser iddia completed görünür.
-    contradicted_claims = detect_contradicted_missing_info_claims(ans_body, evidence_entries, raw_q)
+    contradicted_claims = (
+        []
+        if is_non_archive_vault_or_mail
+        else detect_contradicted_missing_info_claims(ans_body, evidence_entries, raw_q)
+    )
     if contradicted_claims:
         warnings.extend(contradicted_claims)
         unverified_targets.append("Eksik bilgi iddiası")
@@ -6895,19 +6938,23 @@ def verify_question_grounding(
         })
 
     case_site_errs = (
-        detect_case_and_person_attribution_errors(
-            ans_body,
-            evidence_entries,
-            question=raw_q,
-            prepared_context=prepared_context,
+        []
+        if is_non_archive_vault_or_mail
+        else (
+            detect_case_and_person_attribution_errors(
+                ans_body,
+                evidence_entries,
+                question=raw_q,
+                prepared_context=prepared_context,
+            )
+            + detect_site_attribution_errors(
+                ans_body,
+                evidence_entries,
+                question=raw_q,
+                prepared_context=prepared_context,
+            )
+            + detect_procedural_completion_contradictions(ans_body, evidence_entries)
         )
-        + detect_site_attribution_errors(
-            ans_body,
-            evidence_entries,
-            question=raw_q,
-            prepared_context=prepared_context,
-        )
-        + detect_procedural_completion_contradictions(ans_body, evidence_entries)
     )
     if case_site_errs:
         for cse in case_site_errs:
@@ -6940,7 +6987,7 @@ def verify_question_grounding(
 
 
 _HR_IGB_QUERY_RE = re.compile(
-    r"\b(?:igb|isg|isci\s+sagligi|ozluk|personel\w*|ise\s+giris|ayrilis|"
+    r"\b(?:igb|isg|isci\s+sagligi|ozluk|personel\w*|ise\s+giris|ayrilis|is\s+sozlesme\w*|"
     r"bordro\w*|puantaj\w*|kimlik\w*|tckn|ikametgah|sabika|zimmet\w*)\b",
     re.IGNORECASE,
 )

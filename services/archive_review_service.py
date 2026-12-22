@@ -48,6 +48,7 @@ class LookupBudget:
     deadline: float = 0.0
     calls: int = 0
     limited: bool = False
+    ever_limited: bool = False
     hits_limited: bool = False
     find_limited: bool = False
     shown_hits: set = field(default_factory=set)
@@ -75,6 +76,7 @@ class LookupBudget:
             self.deadline = now + self.max_seconds
         if self.calls >= self.max_calls or now >= self.deadline:
             self.limited = True
+            self.ever_limited = True
             return False
         self.calls += 1
         return True
