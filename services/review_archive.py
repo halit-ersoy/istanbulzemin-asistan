@@ -33,6 +33,108 @@ TABLES = {
 }
 
 
+def _table_exists(conn, table_name):
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _backfill_review_chat_incidents(conn):
+    """Recover missing session_id values on review_chat_incidents idempotently."""
+    if _table_exists(conn, "chat_incidents"):
+        conn.execute(
+            """
+            UPDATE review_chat_incidents
+            SET session_id = (
+                SELECT ci.session_id
+                FROM chat_incidents ci
+                WHERE ci.id = review_chat_incidents.id
+                  AND ci.session_id IS NOT NULL
+                  AND trim(ci.session_id) <> ''
+                LIMIT 1
+            )
+            WHERE (session_id IS NULL OR trim(session_id) = '')
+              AND EXISTS (
+                  SELECT 1 FROM chat_incidents ci
+                  WHERE ci.id = review_chat_incidents.id
+                    AND ci.session_id IS NOT NULL
+                    AND trim(ci.session_id) <> ''
+              )
+            """
+        )
+    if _table_exists(conn, "task_runs"):
+        conn.execute(
+            """
+            UPDATE review_chat_incidents
+            SET session_id = (
+                SELECT tr.session_id
+                FROM task_runs tr
+                WHERE tr.task_id = review_chat_incidents.task_id
+                  AND tr.session_id IS NOT NULL
+                  AND trim(tr.session_id) <> ''
+                LIMIT 1
+            )
+            WHERE (session_id IS NULL OR trim(session_id) = '')
+              AND task_id IS NOT NULL
+              AND trim(task_id) <> ''
+              AND EXISTS (
+                  SELECT 1 FROM task_runs tr
+                  WHERE tr.task_id = review_chat_incidents.task_id
+                    AND tr.session_id IS NOT NULL
+                    AND trim(tr.session_id) <> ''
+              )
+            """
+        )
+    if _table_exists(conn, "review_chat_messages"):
+        conn.execute(
+            """
+            UPDATE review_chat_incidents
+            SET session_id = (
+                SELECT rcm.session_id
+                FROM review_chat_messages rcm
+                WHERE rcm.id = review_chat_incidents.message_id
+                  AND rcm.session_id IS NOT NULL
+                  AND trim(rcm.session_id) <> ''
+                LIMIT 1
+            )
+            WHERE (session_id IS NULL OR trim(session_id) = '')
+              AND message_id IS NOT NULL
+              AND EXISTS (
+                  SELECT 1 FROM review_chat_messages rcm
+                  WHERE rcm.id = review_chat_incidents.message_id
+                    AND rcm.session_id IS NOT NULL
+                    AND trim(rcm.session_id) <> ''
+              )
+            """
+        )
+    if _table_exists(conn, "chat_messages"):
+        conn.execute(
+            """
+            UPDATE review_chat_incidents
+            SET session_id = (
+                SELECT cm.session_id
+                FROM chat_messages cm
+                WHERE cm.id = review_chat_incidents.message_id
+                  AND cm.session_id IS NOT NULL
+                  AND trim(cm.session_id) <> ''
+                LIMIT 1
+            )
+            WHERE (session_id IS NULL OR trim(session_id) = '')
+              AND message_id IS NOT NULL
+              AND EXISTS (
+                  SELECT 1 FROM chat_messages cm
+                  WHERE cm.id = review_chat_incidents.message_id
+                    AND cm.session_id IS NOT NULL
+                    AND trim(cm.session_id) <> ''
+              )
+            """
+        )
+
+
 def install(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS review_manual(
         id INTEGER PRIMARY KEY, description TEXT NOT NULL, expected TEXT NOT NULL, message_id INTEGER,
@@ -46,17 +148,42 @@ def install(conn):
         conn.execute(f"CREATE INDEX IF NOT EXISTS {name}_date ON {name}(created_at)")
         # Install once, including records that existed before this version.
         marker = f"review_insert_{table}"
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", (marker,)).fetchone():
-            continue
+        marker_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            (marker,),
+        ).fetchone()
+        if marker_row is not None:
+            marker_sql = str(marker_row[0] or "")
+            if table != "chat_incidents" or "COALESCE(" in marker_sql:
+                continue
+            for action in ("insert", "update"):
+                conn.execute(f"DROP TRIGGER IF EXISTS review_{action}_{table}")
         conn.execute(f"INSERT OR IGNORE INTO {name} SELECT {','.join(columns)} FROM {table}")
         for action in ("insert", "update"):
-            condition = " WHEN NEW.session_id IS NOT NULL" if table in ("chat_incidents", "chat_attachments") else ""
-            values = ",".join("NEW." + k for k in columns)
-            update = ",".join(f"{k}=excluded.{k}" for k in columns[1:])
+            if table == "chat_incidents":
+                condition = " WHEN NEW.session_id IS NOT NULL AND trim(NEW.session_id) <> ''"
+                values = ",".join("NEW." + k for k in columns)
+                protected = {"session_id", "task_id"}
+                update_parts = []
+                for k in columns[1:]:
+                    if k in protected:
+                        update_parts.append(
+                            f"{k}=COALESCE(NULLIF(trim(excluded.{k}), ''), {name}.{k})"
+                        )
+                    elif k == "message_id":
+                        update_parts.append(f"{k}=COALESCE(excluded.{k}, {name}.{k})")
+                    else:
+                        update_parts.append(f"{k}=excluded.{k}")
+                update = ",".join(update_parts)
+            else:
+                condition = " WHEN NEW.session_id IS NOT NULL" if table == "chat_attachments" else ""
+                values = ",".join("NEW." + k for k in columns)
+                update = ",".join(f"{k}=excluded.{k}" for k in columns[1:])
             conn.execute(f"""CREATE TRIGGER IF NOT EXISTS review_{action}_{table}
                 AFTER {action} ON {table}{condition} BEGIN
                 INSERT INTO {name} VALUES ({values}) ON CONFLICT(id) DO UPDATE SET {update};
                 END""")
+    _backfill_review_chat_incidents(conn)
 
 
 def manual(database, issue=None, actor=None):

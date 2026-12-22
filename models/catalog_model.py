@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -47,6 +48,8 @@ TURKISH_CHAR_MAP = str.maketrans(
     "çğıöşüÇĞİÖŞÜâîûÂÎÛ",
     "cgiosuCGIOSUaiuAIU",
 )
+
+logger = logging.getLogger(__name__)
 
 
 def normalize_turkish(text: str) -> str:
@@ -773,7 +776,7 @@ class CatalogModel:
             CREATE TABLE IF NOT EXISTS chat_incidents (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 incident_key TEXT NOT NULL UNIQUE,
-                session_id TEXT REFERENCES chat_sessions(id) ON DELETE SET NULL,
+                session_id TEXT NOT NULL CHECK(trim(session_id) <> ''),
                 message_id INTEGER,
                 task_id TEXT,
                 kind TEXT NOT NULL,
@@ -1521,6 +1524,196 @@ class CatalogModel:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_msgs_folder_subj ON email_messages(folder_role, normalized_subject, sent_at_ts DESC)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_email_msgs_tender_scan ON email_messages(account_id, folder_role, tender_scanned, sent_at_ts DESC)")
         self._conn.commit()
+        self._migrate_chat_incidents_schema()
+
+    def _table_exists(self, table_name: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+
+    def _rebuild_chat_incidents_table(self, session_col_def: str) -> None:
+        """Rebuild chat_incidents with the given session_id column definition."""
+        self._conn.execute("DROP TABLE IF EXISTS chat_incidents__new")
+        self._conn.execute(
+            f"""
+            CREATE TABLE chat_incidents__new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                incident_key TEXT NOT NULL UNIQUE,
+                {session_col_def},
+                message_id INTEGER,
+                task_id TEXT,
+                kind TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (STRFTIME('%Y-%m-%dT%H:%M:%fZ','now')),
+                reviewed_at TEXT
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            INSERT INTO chat_incidents__new
+                (id, incident_key, session_id, message_id, task_id, kind, created_at, reviewed_at)
+            SELECT
+                id, incident_key, session_id, message_id, task_id, kind, created_at, reviewed_at
+            FROM chat_incidents
+            """
+        )
+        self._conn.execute("DROP TABLE chat_incidents")
+        self._conn.execute("ALTER TABLE chat_incidents__new RENAME TO chat_incidents")
+
+    def _migrate_chat_incidents_schema(self) -> None:
+        """Remove ON DELETE SET NULL on chat_incidents.session_id and recover legacy orphans."""
+        if not self._table_exists("chat_incidents"):
+            return
+        with self.atomic("migrate_chat_incidents"):
+            # Drop any legacy FK (e.g. ON DELETE SET NULL -> chat_sessions) before
+            # backfilling orphan session_ids; otherwise PRAGMA foreign_keys=ON fails
+            # when the parent chat_sessions row was already deleted.
+            fk_rows = self._conn.execute("PRAGMA foreign_key_list(chat_incidents)").fetchall()
+            if fk_rows:
+                self._rebuild_chat_incidents_table("session_id TEXT")
+
+            if self._table_exists("task_runs"):
+                self._conn.execute(
+                    """
+                    UPDATE chat_incidents
+                    SET session_id = (
+                        SELECT tr.session_id
+                        FROM task_runs tr
+                        WHERE tr.task_id = chat_incidents.task_id
+                          AND tr.session_id IS NOT NULL
+                          AND trim(tr.session_id) <> ''
+                        LIMIT 1
+                    )
+                    WHERE (session_id IS NULL OR trim(session_id) = '')
+                      AND task_id IS NOT NULL
+                      AND trim(task_id) <> ''
+                      AND EXISTS (
+                          SELECT 1 FROM task_runs tr
+                          WHERE tr.task_id = chat_incidents.task_id
+                            AND tr.session_id IS NOT NULL
+                            AND trim(tr.session_id) <> ''
+                      )
+                    """
+                )
+            if self._table_exists("review_chat_messages"):
+                self._conn.execute(
+                    """
+                    UPDATE chat_incidents
+                    SET session_id = (
+                        SELECT rcm.session_id
+                        FROM review_chat_messages rcm
+                        WHERE rcm.id = chat_incidents.message_id
+                          AND rcm.session_id IS NOT NULL
+                          AND trim(rcm.session_id) <> ''
+                        LIMIT 1
+                    )
+                    WHERE (session_id IS NULL OR trim(session_id) = '')
+                      AND message_id IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1 FROM review_chat_messages rcm
+                          WHERE rcm.id = chat_incidents.message_id
+                            AND rcm.session_id IS NOT NULL
+                            AND trim(rcm.session_id) <> ''
+                      )
+                    """
+                )
+            if self._table_exists("chat_messages"):
+                self._conn.execute(
+                    """
+                    UPDATE chat_incidents
+                    SET session_id = (
+                        SELECT cm.session_id
+                        FROM chat_messages cm
+                        WHERE cm.id = chat_incidents.message_id
+                          AND cm.session_id IS NOT NULL
+                          AND trim(cm.session_id) <> ''
+                        LIMIT 1
+                    )
+                    WHERE (session_id IS NULL OR trim(session_id) = '')
+                      AND message_id IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1 FROM chat_messages cm
+                          WHERE cm.id = chat_incidents.message_id
+                            AND cm.session_id IS NOT NULL
+                            AND trim(cm.session_id) <> ''
+                      )
+                    """
+                )
+            if self._table_exists("review_chat_incidents"):
+                self._conn.execute(
+                    """
+                    UPDATE chat_incidents
+                    SET session_id = (
+                        SELECT rci.session_id
+                        FROM review_chat_incidents rci
+                        WHERE rci.id = chat_incidents.id
+                          AND rci.session_id IS NOT NULL
+                          AND trim(rci.session_id) <> ''
+                        LIMIT 1
+                    )
+                    WHERE (session_id IS NULL OR trim(session_id) = '')
+                      AND EXISTS (
+                          SELECT 1 FROM review_chat_incidents rci
+                          WHERE rci.id = chat_incidents.id
+                            AND rci.session_id IS NOT NULL
+                            AND trim(rci.session_id) <> ''
+                      )
+                    """
+                )
+
+            table_info = self._conn.execute("PRAGMA table_info(chat_incidents)").fetchall()
+            session_col = next((r for r in table_info if r[1] == "session_id"), None)
+            session_notnull = bool(session_col and session_col[3])
+            table_sql_row = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='chat_incidents'"
+            ).fetchone()
+            table_sql = str(table_sql_row[0] or "") if table_sql_row else ""
+            has_nonempty_check = "trim(session_id)" in table_sql.lower().replace(" ", "")
+            remaining_orphans = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM chat_incidents WHERE session_id IS NULL OR trim(session_id) = ''"
+                ).fetchone()[0]
+            )
+            if remaining_orphans > 0:
+                logger.warning(
+                    "chat_incidents tablosunda kurtarılamayan %d eski yetim kayıt tespit edildi.",
+                    remaining_orphans,
+                )
+
+            # Unrecoverable legacy rows stay nullable so they remain detectable instead of disappearing.
+            if remaining_orphans == 0 and (not session_notnull or not has_nonempty_check):
+                self._rebuild_chat_incidents_table(
+                    "session_id TEXT NOT NULL CHECK(trim(session_id) <> '')"
+                )
+
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_incidents_review ON chat_incidents(reviewed_at, id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_incidents_session ON chat_incidents(session_id, id)"
+            )
+            self._conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_chat_incidents_require_session_insert
+                BEFORE INSERT ON chat_incidents
+                WHEN NEW.session_id IS NULL OR trim(NEW.session_id) = ''
+                BEGIN
+                    SELECT RAISE(ABORT, 'chat_incidents.session_id must not be null or empty');
+                END
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_chat_incidents_require_session_update
+                BEFORE UPDATE OF session_id ON chat_incidents
+                WHEN NEW.session_id IS NULL OR trim(NEW.session_id) = ''
+                BEGIN
+                    SELECT RAISE(ABORT, 'chat_incidents.session_id must not be null or empty');
+                END
+                """
+            )
 
     def _ensure_mail_search_index(self) -> None:
         """E-posta geçmişi için Türkçe normalizasyonlu FTS5 arama tablosunu ve kullanıcı mail tercihlerini oluşturur."""

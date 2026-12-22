@@ -1033,6 +1033,8 @@ class QueryViewModel:
             try:
                 cont_payload = self._resolve_continuity_payload_if_applicable(question, prepared_ctx, prefer_cloud)
                 if cont_payload is not None:
+                    if pre_task_id and not cont_payload.get("task_id"):
+                        cont_payload["task_id"] = pre_task_id
                     meta_str = self._format_stream_meta(mode, cont_payload, None if prefer_cloud else used_model, think_mode, None)
                     self._finalize_chat_turn(
                         sid,
@@ -1063,6 +1065,8 @@ class QueryViewModel:
                 if prepared_ctx is not None and self._accepts_kwarg(self.engine.answer_question, "prepared_context"):
                     kw["prepared_context"] = prepared_ctx
                 payload = asdict(self.engine.answer_question(**kw))
+                if pre_task_id and not payload.get("task_id"):
+                    payload["task_id"] = pre_task_id
                 meta_str = self._format_stream_meta(mode, payload, None if prefer_cloud else used_model, think_mode, None)
                 self._finalize_chat_turn(
                     sid,
@@ -1078,10 +1082,11 @@ class QueryViewModel:
                     is_admin=is_admin,
                     enforce_scope=enforce_scope,
                 )
+                p_status = str(payload.get("status") or "completed")
                 self._finish_turn_task_if_active(
                     task_reg,
                     pre_task_id,
-                    status=str(payload.get("status") or "completed"),
+                    status="partial" if p_status == "needs_clarification" else p_status,
                     error_message="; ".join(payload.get("warnings") or []) or None,
                     model_name=used_model,
                 )
@@ -2493,6 +2498,14 @@ class QueryViewModel:
             sid, _, prepared_ctx, user_message_id = self._prepare_chat_turn_with_message(
                 session_id, query, mode=mode, model_name=used_model
             )
+            if session_id and self._is_session_deleted(session_id):
+                return {"query": query, "final_synthesis": "Sohbet oturumu silindiği için işlem iptal edildi.", "status": "cancelled", "cancelled": True}
+            task_reg, pre_task_id = self._start_turn_task(
+                task_type="research",
+                query=query,
+                session_id=sid,
+                model_name=used_model,
+            )
             prev_model = self.engine.provider.ollama_model
             prev_think = self.engine.provider.think_enabled
             try:
@@ -2507,6 +2520,8 @@ class QueryViewModel:
                 if prepared_ctx is not None and self._accepts_kwarg(self.engine.plan_and_research, "prepared_context"):
                     r_kw["prepared_context"] = prepared_ctx
                 result = asdict(self.engine.plan_and_research(**r_kw))
+                if pre_task_id and not result.get("task_id"):
+                    result["task_id"] = pre_task_id
                 meta_str = self._format_stream_meta(mode, result, None if prefer_cloud else used_model, think_mode, None)
                 self._finalize_chat_turn(
                     sid,
@@ -2515,6 +2530,14 @@ class QueryViewModel:
                     model_name=used_model,
                     meta_label=meta_str,
                     user_message_id=user_message_id,
+                )
+                p_status = str(result.get("status") or "completed")
+                self._finish_turn_task_if_active(
+                    task_reg,
+                    pre_task_id,
+                    status="partial" if p_status == "needs_clarification" else p_status,
+                    error_message="; ".join(str(w) for w in (result.get("warnings") or []) if w) or None,
+                    model_name=used_model,
                 )
                 return result
             except Exception as exc:
@@ -2528,11 +2551,19 @@ class QueryViewModel:
                     question=query,
                     mode=mode,
                     model_name=used_model,
+                    task_id=pre_task_id,
                     status="failed",
                     answer_text=friendly_msg,
                     warnings=[friendly_msg],
                     incident_kind="answer_failed",
                     error_code=type(exc).__name__,
+                )
+                self._finish_turn_task_if_active(
+                    task_reg,
+                    pre_task_id,
+                    status="failed",
+                    error_message=str(exc) or type(exc).__name__,
+                    model_name=used_model,
                 )
                 raise
             finally:
