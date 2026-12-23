@@ -79,13 +79,32 @@ def _strip_citation_and_section_ordinals(text: str, *, include_section_keywords:
         " ",
         out,
     )
+    # Satır, tablo hücresi veya breadcrumb başındaki noktasız 2+ parçalı madde/bölüm başlıkları (ör. "33.05 Mali Sigortalar")
+    out = re.sub(
+        r"(?:(?<=^)|(?<=[\n|>·]))\s*(?:[-*•]\s+)?(?:#{1,6}\s+)?(?:\*{1,2})?\d{1,3}\.\d{1,2}(?:\.\d{1,2})*(?=\s+(?!(?:TL|TRY|USD|EUR|GBP|CHF|KG|GR|CM|MM|KM|LT|MT|MPa|MPA|kPa|KPA|kN|KN|kNm|KNM|TON|Ton|ADET|Adet|LİRA|LIRA|Lira|GÜN|GUN|Gün|Gun|SAAT|Saat|METRE|Metre|LİTRE|LITRE|Litre|PORSİYON|PORSIYON|Porsiyon|MİLYON|MILYON|Milyon|MİLYAR|MILYAR|Milyar|BİN|BIN|Bin)\b)[A-ZÇĞİÖŞÜ][a-zçğıöşüA-ZÇĞİÖŞÜ]+)",
+        " ",
+        out,
+    )
     # Üç veya daha fazla parçalı bölüm numaraları (ör. 4.2.1, 5.5.2.1)
     out = re.sub(r"(?<![\w.,/-])\d+(?:\.\d+){2,}\.?(?![\w.,/-])", " ", out)
     # Metin içi nokta bitişli bölüm numarası (ör. "... altında 5.5. Bentonit Çamuru ...")
     out = re.sub(r"(?<![\w.,/-])\d{1,2}\.\d{1,2}\.(?=\s+[A-ZÇĞİÖŞÜ][a-zçğıöşüA-ZÇĞİÖŞÜ]+)", " ", out)
+    # Segment/satır veya breadcrumb sonundaki bölüm numaraları (ör. "> 1.2.", "Bölüm 1.2.")
+    out = re.sub(
+        r"(?:(?<=[>·:])\s*\d+(?:\.\d+)+\.|(?:(?<=^)|(?<=[\s|]))\d{1,3}(?:\.\d{1,2})+\.)(?=\s|$)",
+        " ",
+        out,
+    )
     if include_section_keywords:
         out = re.sub(
             r"\b(?:Madde|Bölüm|Bolum|Fıkra|Fikra|Bent|Kısım|Kisim|Ek|Tablo|Şekil|Sekil|Sayfa|S\.)\s*\d+(?:[./-]\d+)*\.?\b",
+            " ",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(r"\b\d{1,5}\s+say[ıi]l[ıi]\b", " ", out, flags=re.IGNORECASE)
+        out = re.sub(
+            r"\b\d+(?:\.\d+)*\.\s*(?:madde\w*|f[ıi]kra\w*|bent\w*|b[oö]l[uü]m\w*)\b",
             " ",
             out,
             flags=re.IGNORECASE,
@@ -258,12 +277,25 @@ def _extract_entities_from_segment(seg: str) -> list[tuple[str, str]]:
     return found
 
 
+_WRITTEN_TR_DATE_RE = re.compile(
+    r"\b\d{1,2}\s+(?:ocak|şubat|subat|mart|nisan|mayıs|mayis|haziran|temmuz|ağustos|agustos|eylül|eylul|ekim|kasım|kasim|aralık|aralik)\s+\d{4}\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_written_dates(seg: str) -> str:
+    return _WRITTEN_TR_DATE_RE.sub(" ", seg)
+
+
 def _strip_structural_ordinals_and_dates(seg: str) -> str:
-    cleaned = _strip_citation_and_section_ordinals(seg, include_section_keywords=True)
+    cleaned = _strip_written_dates(seg)
+    cleaned = _strip_citation_and_section_ordinals(cleaned, include_section_keywords=True)
     # Breadcrumb / citation / heading sonrası madde veya standart numaraları (ör. "> 706. EN 12620", "Sayfa 3 · 706. EN")
     cleaned = re.sub(r"(?<=[>·:])\s*\d+(?:\.\d+)*\.(?=\s+[A-ZÇĞİÖŞÜa-zçğıöşü])", " ", cleaned)
     cleaned = re.sub(r"(?<![\w.,/-])\d{1,4}\.(?=\s+[A-ZÇĞİÖŞÜ]{2,})", " ", cleaned)
-    # Nüfus/kütük/adres/sicil yapısal etiket numaraları (ör. "Cilt No: 7", "Hane No: 44", "Sok. No:18", "1541 Ada", "6 Parsel")
+    # Saat ifadeleri (ör. "12:25", "09:30:00")
+    cleaned = re.sub(r"\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\b", " ", cleaned)
+    # Nüfus/kütük/adres/sicil yapısal etiket numaraları (ör. "Cilt No: 7", "Hane No: 44", "Sok. No:18", "1541 Ada", "6 Parsel", "3 parselde")
     cleaned = re.sub(
         r"\b(?:Cilt|Hane|Kütük|Kutuk|Pafta|Ada|Parsel|Kapı|Kapi|Daire|Bina|Sıra|Sira|Blok|Kat|Sok\.?|Cad\.?|Ticaret\s+Sicil)(?:\s*No)?\s*[:.]?\s*\d+(?:[./-]\d+)*\.?\b",
         " ",
@@ -271,7 +303,7 @@ def _strip_structural_ordinals_and_dates(seg: str) -> str:
         flags=re.IGNORECASE,
     )
     cleaned = re.sub(
-        r"\b\d+(?:[./-]\d+)*\s*(?:Ada|Parsel|Pafta|Cilt|Hane)\b",
+        r"\b\d+(?:[./-]\d+)*\.?\s*(?:Ada|Parsel|Pafta|Cilt|Hane|Sokak|Cadde|Sok\.|Cad\.)\w*\b",
         " ",
         cleaned,
         flags=re.IGNORECASE,
@@ -311,16 +343,6 @@ def _extract_significant_numbers(seg: str) -> list[str]:
             continue
         out.append(canon)
     return out
-
-
-_WRITTEN_TR_DATE_RE = re.compile(
-    r"\b\d{1,2}\s+(?:ocak|şubat|subat|mart|nisan|mayıs|mayis|haziran|temmuz|ağustos|agustos|eylül|eylul|ekim|kasım|kasim|aralık|aralik)\s+\d{4}\b",
-    re.IGNORECASE,
-)
-
-
-def _strip_written_dates(seg: str) -> str:
-    return _WRITTEN_TR_DATE_RE.sub(" ", seg)
 
 
 def detect_entity_amount_mismatches(
@@ -529,32 +551,42 @@ def detect_entity_amount_mismatches(
                 continue
             is_aggregate_clause = any(w in folded_unit for w in ("toplam", "fark", "ikisinin", "birlikte", "genel toplam"))
 
-            # Locate all known entity occurrences in this unit
-            ent_spans: list[tuple[int, str]] = []
-            for ek in active_entities:
-                # Match whole tokens of the entity key in folded_unit
-                pat = r"\b" + r"\s+".join(re.escape(part) for part in ek.split()) + r"(?:['’]?[a-z]+)?\b"
-                for m in re.finditer(pat, folded_unit):
-                    ent_spans.append((m.start(), ek))
-            if not ent_spans:
-                continue
-            ent_spans.sort(key=lambda x: x[0])
-
-            # Ters tırnaklı dosya adlarını ve dosya adı içindeki kod/parsel sayılarını konum koruyarak maskele
-            unit_masked = re.sub(
+            # Ters tırnaklı ve uzantılı referans dosya adlarını ent_spans taramasından önce maskele (Kitap1.xlsx vb.)
+            unit_masked_for_ents = re.sub(
                 r"`[^`\n]+\.(?:pdf|xlsx|xls|docx|doc|csv|txt|png|jpe?g)`",
                 lambda m: " " * len(m.group(0)),
                 unit,
                 flags=re.IGNORECASE,
             )
+            unit_masked_for_ents = re.sub(
+                r"(?<!\w)[A-Za-zÇĞİÖŞÜçğıöşü0-9_.-]+\.(?:pdf|xlsx|xls|docx|doc|csv|txt|png|jpe?g)\b",
+                lambda m: " " * len(m.group(0)),
+                unit_masked_for_ents,
+                flags=re.IGNORECASE,
+            )
             unit_masked = re.sub(
                 r"[^,\n`;()\[\]]{1,120}\.(?:pdf|xlsx|xls|docx|doc|csv)\b",
                 lambda m: " " * len(m.group(0)),
-                unit_masked,
+                unit_masked_for_ents,
                 flags=re.IGNORECASE,
             )
+            unit_for_ents = _fold_tr(_strip_structural_ordinals_and_dates(_strip_written_dates(unit_masked_for_ents)))
+            # Locate all known entity occurrences in this unit (after filename & structural stripping)
+            ent_spans: list[tuple[int, str]] = []
+            for ek in active_entities:
+                # Match whole tokens of the entity key in unit_for_ents
+                pat = r"\b" + r"\s+".join(re.escape(part) for part in ek.split()) + r"(?:['’]?[a-z]+)?\b"
+                for m in re.finditer(pat, unit_for_ents):
+                    ent_spans.append((m.start(), ek))
+            if not ent_spans:
+                continue
+            ent_spans.sort(key=lambda x: x[0])
+
             # Locate all significant numbers in this unit with positions
             unit_for_nums = _strip_structural_ordinals_and_dates(_strip_written_dates(unit_masked))
+            is_legislation_context = bool(
+                re.search(r"\b(?:kanun\w*|mevzuat\w*|madde\w*|f[ıi]kra\w*|bent\w*|tebli[ğg]\w*|y[oö]netmelik\w*|genelge\w*|say[ıi]l[ıi])\b", folded_unit)
+            )
             for nm in _UNIT_NUMBER_RE.finditer(unit_for_nums):
                 raw_n = nm.group(1)
                 canon_n = _canonical_num(raw_n)
@@ -593,13 +625,28 @@ def detect_entity_amount_mismatches(
                     continue
                 if paired_ek in owners:
                     continue
-                # Aynı belgedeki düzyazı satırı yalnızca üst belge adına yazılmışsa (rakip başka bir içerik varlığına değil) alt başlıkla çelişki sayılmaz
                 owner_docs = set().union(*(entity_docs.get(o, set()) for o in owners))
+                paired_docs = entity_docs.get(paired_ek, set())
+                # Birimsiz genel tam sayıları (ondalık/binlik ayraçlı tutar ve 11 haneli T.C. hariç)
+                # farklı belge veya mevzuat referanslarıyla tutar uyuşmazlığı sayma
+                if (
+                    not has_unit
+                    and "." not in raw_n
+                    and "," not in raw_n
+                    and len(canon_n) < 11
+                    and (
+                        not (paired_docs & owner_docs)
+                        or paired_ek in doc_level_keys
+                        or is_legislation_context
+                    )
+                ):
+                    continue
+                # Aynı belgedeki düzyazı satırı yalnızca üst belge adına yazılmışsa (rakip başka bir içerik varlığına değil) alt başlıkla çelişki sayılmaz
                 if (
                     paired_ek in content_entity_keys
                     and paired_ek not in doc_level_keys
                     and not (owners & content_entity_keys)
-                    and (entity_docs.get(paired_ek, set()) & owner_docs)
+                    and (paired_docs & owner_docs)
                 ):
                     continue
 
@@ -3154,6 +3201,64 @@ _GENERIC_OVERLAP_TOKENS = {
 }
 
 
+_EMAIL_HEADER_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?(?:\*{1,2})?"
+    r"(?:"
+    r"(?:Gönderen|Gonderen|Gönderildi|Gonderildi|Kime|Bilgi|Konu|Kimden|From|Sent|To|Cc|Bcc|Subject)\s*:"
+    r"|(?:Özet|Ozet|Summary)\s*:.*?(?:(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9_])(?:Gönderen|Gonderen|Gönderildi|Gonderildi|Kimden|From|Sent)\s*:|(?:Kime|To)\s*:.*?(?:Konu|Subject)\s*:)"
+    r"|.*?(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9_])(?:Gönderen|Gonderen|Kimden|From)\s*:.*?(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9_])(?:Gönderildi|Gonderildi|Sent|Kime|To|Konu|Subject)\s*:"
+    r"|.*?(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9_])(?:Gönderildi|Gonderildi|Sent)\s*:.*?(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9_])(?:Kime|To|Konu|Subject)\s*:"
+    r")",
+    re.IGNORECASE,
+)
+_BRACKET_META_PREFIX_RE = re.compile(
+    r"^\s*(?:\[(?:Bölüm|Bolum|Çalışma Sayfası|Calisma Sayfasi|Tablo Sütunları|Tablo Sutunlari)\s*:[^\]]*\]\s*)+",
+    re.IGNORECASE,
+)
+_MONETARY_METRIC_CUES = (
+    "tl", "try", "usd", "eur", "lira", "tutar", "bedel", "toplam", "fatura",
+    "hakedis", "odeme", "odenecek", "matrah", "kdv", "fiyat", "ucret",
+    "maas", "bordro", "teklif", "maliyet", "gider",
+)
+_ADDRESS_META_LINE_RE = re.compile(
+    r"\b(?:mahallesi|mah\.|sokak|sok\.|sk\.|cadde|cad\.|bulvar|ada|parsel|pafta|"
+    r"vergi\s+dairesi|vkn|tckn|mersis|ticaret\s+sicil|iban|pbx|faks|fax|tel|"
+    r"envanter(?:\s+giris)?\s+tarihi|duzenlenme\s+tarihi)\b",
+    re.IGNORECASE,
+)
+_CURRENCY_OR_UNIT_NUMBER_RE = re.compile(
+    r"(?<!\w)\d+(?:[.,]\d+)*\s*(?:tl|try|usd|eur|₺|\$|€|%|kg|gr|g|m|cm|mm|m2|m3|lt|litre|gun|gün|ay|yil|yıl|adet|porsiyon|saat)\b"
+    r"|(?:₺|\$|€)\s*\d+(?:[.,]\d+)*\b",
+    re.IGNORECASE,
+)
+_MONETARY_SEG_NUMBER_RE = re.compile(
+    r"(?<!\w)\d+(?:[.,]\d+)*\s*(?:tl|try|usd|eur|₺|\$|€|lira)\b|(?:₺|\$|€)\s*\d+(?:[.,]\d+)*\b",
+    re.IGNORECASE,
+)
+_FORMATTED_AMOUNT_RE = re.compile(r"(?<!\w)\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?(?!\w)|(?<!\w)\d+[.,]\d{2}(?!\w)")
+
+
+def _split_evidence_line_sentences(line: str) -> list[str]:
+    """Satırları cümlelere bölerken 1.2. gibi bölüm numaralarından ve kısaltmalardan bölme yapmaz."""
+    parts: list[str] = []
+    start = 0
+    for m in re.finditer(r"[.!?](?:\s+|$)", line):
+        end_punct = m.start()
+        prefix = line[start : end_punct + 1]
+        if re.search(r"(?:^|[\s>·:])\d+(?:\.\d+)*\.$", prefix) and not re.search(r"=\s*\d+\.$", prefix):
+            continue
+        if re.search(r"\b(?:T\.C|No|Dr|Av|Prof|vb|vs|Mah|Sok|Sk|Cad|Bkz|S|Md)\.$", prefix, re.IGNORECASE):
+            continue
+        seg = line[start : end_punct + 1].strip()
+        if seg:
+            parts.append(seg)
+        start = m.end()
+    tail = line[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def detect_contradicted_missing_info_claims(
     answer: str,
     evidence_entries: Sequence[dict[str, Any]],
@@ -3167,9 +3272,18 @@ def detect_contradicted_missing_info_claims(
     if not answer or not evidence_entries or not question:
         return []
 
+    filtered_evidence = [
+        ev for ev in evidence_entries
+        if isinstance(ev, dict) and not _is_citation_or_evidence_domain_mismatched(ev, question=question)
+    ]
+    if not filtered_evidence:
+        return []
+
     q_tokens = _content_tokens(question)
     if not q_tokens:
         return []
+    q_norm = _normalize_for_match(question)
+    q_org_phrases = _extract_multiword_org_phrases(question)
 
     pos_ans_nums: set[str] = set()
     pos_ans_parts: list[str] = []
@@ -3198,8 +3312,13 @@ def detect_contradicted_missing_info_claims(
         if not asked:
             continue
 
+        sent_org_phrases = _extract_multiword_org_phrases(sent)
+        req_org_phrases = sent_org_phrases or q_org_phrases
+        q_and_sent_norm = f"{q_norm} {sent_norm}"
+        is_monetary_query = any(c in q_and_sent_norm for c in _MONETARY_METRIC_CUES)
+
         found_for_sent = False
-        for ev in evidence_entries:
+        for ev in filtered_evidence:
             ev_text = str(ev.get("text") or ev.get("content") or ev.get("snippet") or "")
             if not ev_text:
                 continue
@@ -3207,6 +3326,12 @@ def detect_contradicted_missing_info_claims(
             ev_fname_norm = _normalize_for_match(ev_fname)
             ev_name_tokens = _content_tokens(ev_fname)
             ev_stem_norm = _normalize_for_match(Path(ev_fname).stem) if ev_fname else ""
+            if req_org_phrases:
+                ev_blob = _fold_tr(
+                    f"{ev_fname} {ev.get('file_path') or ''} {ev.get('section_title') or ''} {ev_text}"
+                )
+                if not any(_text_matches_org_phrase(ev_blob, phr) for phr in req_org_phrases):
+                    continue
             ev_id_tokens = {
                 t for t in re.findall(r"[a-z0-9]+", ev_fname_norm)
                 if len(t) >= 5 and any(ch.isdigit() for ch in t)
@@ -3218,40 +3343,61 @@ def detect_contradicted_missing_info_claims(
                     or (ev_id_tokens and bool(ev_id_tokens & pos_ans_tokens_all))
                 )
             )
-            for seg in re.split(r"[\n\r;]+|(?<=[.!?])\s+", ev_text):
-                seg = seg.strip()
-                if not seg:
+            for raw_line in re.split(r"[\n\r;]+", ev_text):
+                line = _BRACKET_META_PREFIX_RE.sub("", raw_line.strip()).strip()
+                if not line or _EMAIL_HEADER_LINE_RE.match(line):
                     continue
-                seg_norm = _normalize_for_match(seg)
-                if _sentence_indicates_missing_info(seg_norm):
-                    continue
-                if any(c in seg_norm for c in _COMMERCE_NOISE_CUES):
-                    continue
-                matched = _tokens_overlap(asked, _content_tokens(seg))
-                matched = {
-                    m for m in matched
-                    if m not in _GENERIC_OVERLAP_TOKENS and m not in ev_name_tokens
-                }
-                if not matched:
-                    continue
-                seg_nums = set(_extract_significant_numbers(seg))
-                if not seg_nums:
-                    continue
-                if is_no_additional_disclaimer and (
-                    (pos_ans_nums and (seg_nums & pos_ans_nums))
-                    or ev_already_mentioned_in_pos
-                ):
-                    continue
-                label = ", ".join(sorted(matched)[:3])
-                msg = (
-                    f"Yanıt '{label}' için kayıt bulunamadığını belirtiyor; "
-                    f"ancak kaynakta aynı alanda sayısal değer var: '{seg[:180]}'."
-                )
-                if msg not in seen:
-                    seen.add(msg)
-                    out.append(msg)
-                found_for_sent = True
-                break
+                for seg in _split_evidence_line_sentences(line):
+                    seg = seg.strip()
+                    if not seg:
+                        continue
+                    seg_norm = _normalize_for_match(seg)
+                    if _sentence_indicates_missing_info(seg_norm):
+                        continue
+                    if any(c in seg_norm for c in _COMMERCE_NOISE_CUES):
+                        continue
+                    if _METADATA_DATE_LINE_RE.search(seg_norm):
+                        continue
+                    has_unit_or_curr = bool(_CURRENCY_OR_UNIT_NUMBER_RE.search(seg))
+                    has_fin_cue = any(
+                        c in seg_norm
+                        for c in ("odenecek", "tutar", "bedel", "matrah", "kdv", "toplam", "fiyat", "maas", "ucret")
+                    )
+                    if _ADDRESS_META_LINE_RE.search(seg_norm) and not has_unit_or_curr and not has_fin_cue:
+                        continue
+                    matched = _tokens_overlap(asked, _content_tokens(seg))
+                    matched = {
+                        m for m in matched
+                        if m not in _GENERIC_OVERLAP_TOKENS and m not in ev_name_tokens
+                    }
+                    if not matched:
+                        continue
+                    seg_nums = set(_extract_significant_numbers(seg))
+                    if not seg_nums:
+                        continue
+                    if is_no_additional_disclaimer and pos_ans_parts:
+                        if (pos_ans_nums and (seg_nums & pos_ans_nums)) or ev_already_mentioned_in_pos:
+                            continue
+                        if is_monetary_query:
+                            has_monetary_val = bool(_MONETARY_SEG_NUMBER_RE.search(seg)) or (
+                                has_fin_cue and bool(_FORMATTED_AMOUNT_RE.search(seg))
+                            )
+                            if not has_monetary_val:
+                                continue
+                        elif not has_unit_or_curr and _is_empty_header_or_address_chunk(seg):
+                            continue
+                    label = ", ".join(sorted(matched)[:3])
+                    msg = (
+                        f"Yanıt '{label}' için kayıt bulunamadığını belirtiyor; "
+                        f"ancak kaynakta aynı alanda sayısal değer var: '{seg[:180]}'."
+                    )
+                    if msg not in seen:
+                        seen.add(msg)
+                        out.append(msg)
+                    found_for_sent = True
+                    break
+                if found_for_sent:
+                    break
             if found_for_sent:
                 break
     return out
@@ -6552,7 +6698,8 @@ def verify_question_grounding(
             # Kurumsal hedefe dair cümleler varlık adını tekrar etmeyebilir ("Kurum arşivinde ... kayıt bulunamadı")
             for s in ans_sentences:
                 s_n = _normalize_for_match(s)
-                if s not in rel_ans_sents and any(c in s_n for c in ("arsiv", "kayit", "yaptigimiz", "teklif", "dosyamiz")):
+                other_sc = max((_entity_tok_score(s_n, ot) for ot in other_ent_tok_sets), default=0) if other_ent_tok_sets else 0
+                if s not in rel_ans_sents and other_sc == 0 and any(c in s_n for c in ("arsiv", "kayit", "yaptigimiz", "teklif", "dosyamiz")):
                     rel_ans_sents.append(s)
 
         q_ctx_norm = _normalize_for_match(raw_q)
@@ -6596,10 +6743,35 @@ def verify_question_grounding(
             warnings.append(f"İstenen hedef yanıtta atlandı veya yanıtlanmadı: {lbl}")
             continue
 
+        def _is_no_additional_disclaimer_norm(s_norm: str) -> bool:
+            return _sentence_indicates_missing_info(s_norm) and any(
+                k in s_norm
+                for k in ("baska", "haricinde", "disinda", "ek olarak", "ilave", "diger bir")
+            )
+
         rel_ans_norm = _normalize_for_match(" ".join(rel_ans_sents)) if rel_ans_sents else norm_ans
         rel_abstained = bool(rel_ans_sents) and all(
             _sentence_indicates_missing_info(_normalize_for_match(s)) for s in rel_ans_sents
         )
+        corp_has_positive = False
+        corp_non_disclaimer_missing: list[str] = []
+        if kind == "corporate_archive":
+            corp_scope_sents = ans_sentences if len(target_specs) == 1 else rel_ans_sents
+            corp_pos_sents = [
+                s for s in corp_scope_sents
+                if not _sentence_indicates_missing_info(_normalize_for_match(s))
+            ]
+            corp_has_positive = any(
+                bool(_extract_significant_numbers(s)) or len(_content_tokens(s)) >= 2
+                for s in corp_pos_sents
+            )
+            corp_non_disclaimer_missing = [
+                s for s in rel_ans_sents
+                if _sentence_indicates_missing_info(_normalize_for_match(s))
+                and not _is_no_additional_disclaimer_norm(_normalize_for_match(s))
+            ]
+            if corp_has_positive and not corp_non_disclaimer_missing and not whole_abstained:
+                rel_abstained = False
         if len(target_specs) >= 2 and rel_ans_sents:
             # Çok hedefli soruda bir hedefin boşluğu diğer hedefin olumlu cevabını çekimser yapmaz
             target_ans_abstained = rel_abstained
@@ -6613,7 +6785,13 @@ def verify_question_grounding(
                 for s in rel_ans_sents
             ):
                 target_ans_abstained = True
-            elif kind == "corporate_archive" and any(_sentence_indicates_missing_info(_normalize_for_match(s)) for s in rel_ans_sents):
+            elif kind == "corporate_archive" and (
+                corp_non_disclaimer_missing
+                or (
+                    not corp_has_positive
+                    and any(_sentence_indicates_missing_info(_normalize_for_match(s)) for s in rel_ans_sents)
+                )
+            ):
                 target_ans_abstained = True
 
         if target_ans_abstained:
@@ -6994,7 +7172,8 @@ _HR_IGB_QUERY_RE = re.compile(
 _GEOTECH_QUERY_CUE_RE = re.compile(
     r"\b(?:geoteknik|sondaj\w*|zemin\s+etud\w*|zemin\s+etut\w*|veri\s+rapor\w*|"
     r"presiyometre|inklinometre|inclinometre|deplasman|egilme\s+momenti|moment|"
-    r"fore\s+kazik|iksa|jet\s+grout|temel\s+etud\w*|kuyu\s+log\w*|spt|cpt)\b",
+    r"fore\s+kazik|iksa|jet\s+grout|temel\s+etud\w*|kuyu\s+log\w*|spt|cpt|"
+    r"plaxis|shear\s+force|bending\s+moment)\b",
     re.IGNORECASE,
 )
 _INVOICE_HAKEDIS_QUERY_RE = re.compile(
@@ -7011,7 +7190,8 @@ _VEHICLE_TRAFFIC_NOISE_RE = re.compile(
 )
 _TR_PLATE_RE = re.compile(r"\b(?:0[1-9]|[1-7]\d|8[01])\s*[A-Za-z]{1,3}\s*\d{2,4}\b")
 _CONSTRUCTION_OFFER_NOISE_RE = re.compile(
-    r"\b(?:fore\s+kazik|jet\s+grout|iksa|ankraj|sondaj\w*|zemin\s+etud\w*|geoteknik|sfinsaat)\b",
+    r"\b(?:fore\s+kazik|jet\s+grout|iksa|ankraj|sondaj\w*|zemin\s+etud\w*|geoteknik|sfinsaat|"
+    r"ihale\s+dosya\w*|yapim\s+is\w*|insaat\s+sozlesme\w*|mali\s+sigorta\w*|mali\s+sorumluluk|all\s*risk)\b",
     re.IGNORECASE,
 )
 _ORG_SUFFIX_WORDS = frozenset({
@@ -7135,6 +7315,7 @@ def _is_geotech_or_indirect_report(fn_fp_f: str, txt_f: str) -> bool:
             "deplasman", "egilme momenti", "inklinometre", "inclinometre",
             "presiyometre", "sondaj log", "zemin etudu", "zemin etutu",
             "geoteknik rapor", "tasima gucu", "yatak katsayisi", "spt darbe",
+            "disp. min", "disp. max", "shear force", "bending moment", "axial force", "plaxis",
         )
     )
     if txt_geotech and not has_fin_or_legal_doc:
@@ -7230,6 +7411,12 @@ def _is_citation_or_evidence_domain_mismatched(
     if _is_invoice_hakedis_query_text(question):
         if _is_geotech_or_indirect_report(fn_fp_f, txt_f):
             return True
+        if (
+            not any(k in q_norm for k in ("sartname", "sozlesme", "tarif", "yonetmelik"))
+            and any(k in full_f for k in ("genel sartname", "teknik sartname", "yapim yontemi"))
+            and not any(k in full_f for k in ("fatura", "hakedis", "ettn", "matrah", "kdv", "odenecek"))
+        ):
+            return True
 
     if _is_insurance_health_query_text(question):
         if _has_vehicle_insurance_or_construction_noise(f"{fn_s} {fp_s} {body_s}") and not any(
@@ -7241,6 +7428,8 @@ def _is_citation_or_evidence_domain_mismatched(
     for phr in org_phrases:
         if not _text_matches_org_phrase(full_f, phr):
             if any(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", full_f) for tok in phr):
+                return True
+            if any(k in full_f for k in ("genel sartname", "teknik sartname", "ihale dosyasi", "yapim yontemi", "birim fiyat tarif")):
                 return True
 
     ev_proxy = {

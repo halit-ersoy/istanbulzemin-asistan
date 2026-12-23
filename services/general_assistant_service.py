@@ -32,6 +32,7 @@ from models.catalog_model import normalize_turkish
 from models.engine_model import EngineModel
 from models.schemas import ConfidentialityLevel
 from services.answer_validation import (
+    _GEOTECH_QUERY_CUE_RE,
     _HQ_ADDRESS_RE,
     _INDIRECT_NON_LAWSUIT_CUES,
     _extract_case_person_and_context,
@@ -160,15 +161,41 @@ def _clean_conflict_excerpt_text(raw_text: Any, limit: int = 220) -> str:
     return f"{cut}…"
 
 
+def _filter_conflict_pool_by_domain(
+    pool: list[dict[str, Any]],
+    question: str = "",
+) -> list[dict[str, Any]]:
+    """Soru alanıyla uyumsuz veya ilgisiz jeoteknik/şartname kanıtlarını çakışma havuzundan süzer."""
+    if not question:
+        return pool
+    wants_geotech = bool(_GEOTECH_QUERY_CUE_RE.search(_fold_tr(question)))
+    filtered: list[dict[str, Any]] = []
+    for entry in pool:
+        if _is_citation_or_evidence_domain_mismatched(entry, question=question):
+            continue
+        if not wants_geotech:
+            fn_fp_f = _fold_tr(f"{entry.get('file_name') or ''} {entry.get('file_path') or ''}")
+            txt_f = _fold_tr(str(entry.get("text") or entry.get("content") or entry.get("snippet") or ""))
+            if _is_geotech_or_indirect_report(fn_fp_f, txt_f):
+                continue
+        filtered.append(entry)
+    return filtered
+
+
 def _select_conflict_evidence_entries(
     evidence_entries: list[dict[str, Any]],
     conflict_items: list[str],
     unsupported_numbers: list[str],
     max_items: int = 3,
+    question: str = "",
 ) -> list[dict[str, Any]]:
     pool = [e for e in (evidence_entries or []) if not e.get("is_delegated_summary")]
     if not pool:
         pool = list(evidence_entries or [])
+    if not pool:
+        return []
+
+    pool = _filter_conflict_pool_by_domain(pool, question=question)
     if not pool:
         return []
 
@@ -10896,11 +10923,15 @@ class GeneralAssistantService:
                     pool = list(evidence_entries or [])
                 if not pool:
                     return None
+                pool = _filter_conflict_pool_by_domain(pool, question=question)
+                if not pool:
+                    return None
                 prioritized = _select_conflict_evidence_entries(
                     pool,
                     conflict_items,
                     unsupported_nums,
                     max_items=4,
+                    question=question,
                 )
                 seen_ids = {id(e) for e in prioritized}
                 for e in pool:
