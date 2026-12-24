@@ -476,11 +476,15 @@ class QueryViewModel:
         ]
         prior_context_msgs = self.engine.catalog.get_session_context_messages(sid, limit_messages=None)
         prior_history = self.engine.catalog.get_recent_chat_history(sid, limit_messages=8)
+        has_archive_hint = bool(
+            hasattr(self.context_service, "has_archive_name_or_location_hint")
+            and self.context_service.has_archive_name_or_location_hint(question)
+        )
         prep_kw: dict[str, Any] = {
             "session_id": sid,
             "current_query": question,
             "prior_messages": prior_context_msgs,
-            "resolve_archive_names": mode not in {"assistant", "assistant_cloud"},
+            "resolve_archive_names": (mode not in {"assistant", "assistant_cloud"}) or has_archive_hint,
         }
         if self._accepts_kwarg(self.context_service.prepare, "current_attachments"):
             prep_kw["current_attachments"] = curr_atts

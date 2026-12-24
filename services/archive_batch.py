@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 from models.catalog_model import normalize_turkish
+from services.answer_validation import _extract_davalar_person_from_path, _names_match_folded
 from services.archive_review_service import LOOKUP_HITS
 from services.tool_schema_validator import validate_tool_call
 
@@ -68,42 +69,118 @@ def _continuation(text):
 
 def prior_archive_evidence(catalog, session_id, question, context):
     """Only carry forward archived excerpts pinned to a still-searchable version."""
-    if not session_id or not _continuation(question) or not hasattr(catalog, "get_session_context_messages"):
+    ctx_u = getattr(context, "context_used", None) if context is not None else None
+    if not isinstance(ctx_u, dict):
+        ctx_u = {}
+    is_cont = _continuation(question)
+    topic_shifted = bool(ctx_u.get("topic_shifted"))
+    ctx_applied = bool(ctx_u.get("applied"))
+    read_doc_ids: set[int] = set()
+    for raw_did in ctx_u.get("read_doc_ids") or []:
+        try:
+            if raw_did is not None:
+                read_doc_ids.add(int(raw_did))
+        except (TypeError, ValueError):
+            pass
+    target_doc_ids: set[int] = set()
+    for raw_did in (getattr(context, "target_doc_ids", None) or ctx_u.get("target_doc_ids") or []):
+        try:
+            if raw_did is not None:
+                target_doc_ids.add(int(raw_did))
+        except (TypeError, ValueError):
+            pass
+    sess_ents = ((ctx_u.get("session_summary") or {}).get("entities") or {})
+    active_person = str(
+        sess_ents.get("active_person")
+        or (ctx_u.get("active_filters") or {}).get("person")
+        or ""
+    ).strip()
+    has_context_carry = bool(
+        ctx_applied
+        and not topic_shifted
+        and (read_doc_ids or (active_person and target_doc_ids))
+    )
+
+    if not session_id or (not is_cont and not has_context_carry) or not hasattr(catalog, "get_session_context_messages"):
         return [], ""
     messages = catalog.get_session_context_messages(session_id, limit_messages=18)
     if messages and messages[-1]["role"] == "user":
-        if not _continuation(messages[-1].get("content", "")):
+        if is_cont and not has_context_carry and not _continuation(messages[-1].get("content", "")):
             return [], ""
         messages = messages[:-1]
     excluded = {str(d) for d in getattr(context, "excluded_doc_ids", []) or []}
+    allowed_dids = read_doc_ids | target_doc_ids
     carried, seen = [], set()
     root = ""
-    while len(messages) >= 2:
-        answer = messages.pop()
-        request = messages.pop()
-        if (answer["role"] != "assistant" or request["role"] != "user"
-                or answer.get("status") not in {"completed", "partial"}):
-            break
-        for src in answer.get("citations") or []:
-            if not isinstance(src, dict) or src.get("source_type") != "archive":
+    if has_context_carry and not is_cont:
+        # Çok turlu bağlam taşımasında yalnızca son mesaj çiftine değil, ilgili oturum kanıtlarına da bak
+        last_user_content = ""
+        for idx, msg in enumerate(messages):
+            if msg.get("role") == "user":
+                last_user_content = str(msg.get("content") or "")
                 continue
-            did = src.get("doc_id")
-            excerpt = str(src.get("excerpt") or src.get("snippet") or "").strip()
-            if not isinstance(did, int) or str(did) in excluded or not excerpt or len(carried) >= 16:
+            if msg.get("role") != "assistant" or msg.get("status") not in {"completed", "partial"}:
                 continue
-            key = (did, src.get("chunk_index"), excerpt[:160])
-            if key in seen:
-                continue
-            version = catalog.get_searchable_document_version(did)
-            if not version or version["id"] != src.get("version_id"):
-                continue
-            if src.get("sha256") and src["sha256"] != version.get("sha256"):
-                continue
-            seen.add(key)
-            carried.append({**src, "text": excerpt[:1000]})
-        root = request.get("content") or ""
-        if not _continuation(root):
-            break
+            for src in msg.get("citations") or []:
+                if not isinstance(src, dict) or src.get("source_type") != "archive":
+                    continue
+                did = src.get("doc_id")
+                if not isinstance(did, int) or str(did) in excluded or len(carried) >= 16:
+                    continue
+                if allowed_dids and did not in allowed_dids:
+                    continue
+                if active_person:
+                    dp = _extract_davalar_person_from_path(str(src.get("file_path") or ""))
+                    if dp and not _names_match_folded(active_person, dp):
+                        continue
+                version = catalog.get_searchable_document_version(did)
+                src_vid = src.get("version_id")
+                if not version or (src_vid is not None and version["id"] != src_vid) or (src_vid is None and did not in read_doc_ids):
+                    continue
+                if src.get("sha256") and src["sha256"] != version.get("sha256"):
+                    continue
+                excerpt = str(src.get("excerpt") or src.get("snippet") or "").strip()
+                if not excerpt and did in read_doc_ids and hasattr(catalog, "read_document_range"):
+                    rng = catalog.read_document_range(doc_id=did, offset=0, limit=2500)
+                    if rng and rng.get("found"):
+                        excerpt = str(rng.get("text") or "").strip()
+                if not excerpt:
+                    continue
+                key = (did, src.get("chunk_index"), excerpt[:160])
+                if key in seen:
+                    continue
+                seen.add(key)
+                cap = 2500 if did in read_doc_ids else 1000
+                carried.append({**src, "text": excerpt[:cap]})
+                if not root and last_user_content:
+                    root = last_user_content
+    else:
+        while len(messages) >= 2:
+            answer = messages.pop()
+            request = messages.pop()
+            if (answer["role"] != "assistant" or request["role"] != "user"
+                    or answer.get("status") not in {"completed", "partial"}):
+                break
+            for src in answer.get("citations") or []:
+                if not isinstance(src, dict) or src.get("source_type") != "archive":
+                    continue
+                did = src.get("doc_id")
+                excerpt = str(src.get("excerpt") or src.get("snippet") or "").strip()
+                if not isinstance(did, int) or str(did) in excluded or not excerpt or len(carried) >= 16:
+                    continue
+                key = (did, src.get("chunk_index"), excerpt[:160])
+                if key in seen:
+                    continue
+                version = catalog.get_searchable_document_version(did)
+                if not version or version["id"] != src.get("version_id"):
+                    continue
+                if src.get("sha256") and src["sha256"] != version.get("sha256"):
+                    continue
+                seen.add(key)
+                carried.append({**src, "text": excerpt[:1000]})
+            root = request.get("content") or ""
+            if not _continuation(root):
+                break
     if not carried:
         return [], ""
     data = [{"doc_id": e["doc_id"], "dosya": e.get("file_name"), "alıntı": e["text"]} for e in carried]
@@ -112,6 +189,6 @@ def prior_archive_evidence(catalog, session_id, question, context):
         "Önceki metnin kendisi kanıt değildir. Alıntıların desteklediği bulguları kaynaklarıyla koru. "
         "Yeni aramanın boş dönmesi önceki bulguyu geçersiz kılmaz. Eksik hedeflere odaklan. "
         "Çelişki varsa iki kaynağı belirt ve yeniden doğrula.\n"
-        + json.dumps({"ilk_soru": root[:2000], "önceki_kanıtlar": data}, ensure_ascii=False)
+        + json.dumps({"ilk_soru": (root or question)[:2000], "önceki_kanıtlar": data}, ensure_ascii=False)
     )
     return carried, prompt

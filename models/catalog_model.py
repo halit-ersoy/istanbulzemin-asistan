@@ -7330,7 +7330,7 @@ class CatalogModel:
             rows = self._conn.execute(
                 """
                 SELECT id, role, content, citations_json, coverage_json, calculations_json,
-                       file_exports_json, interactive_cards_json, status, created_at
+                       file_exports_json, interactive_cards_json, attachments_json, status, created_at
                 FROM chat_messages
                 WHERE session_id = ?
                 ORDER BY id DESC
@@ -7343,7 +7343,7 @@ class CatalogModel:
             rows = self._conn.execute(
                 """
                 SELECT id, role, content, citations_json, coverage_json, calculations_json,
-                       file_exports_json, interactive_cards_json, status, created_at
+                       file_exports_json, interactive_cards_json, attachments_json, status, created_at
                 FROM chat_messages
                 WHERE session_id = ?
                 ORDER BY id
@@ -7364,6 +7364,7 @@ class CatalogModel:
                     "calculations": self._json_loads_list(r["calculations_json"]),
                     "file_exports": self._json_loads_list(r["file_exports_json"]) if "file_exports_json" in r_keys else [],
                     "interactive_cards": self._json_loads_list(r["interactive_cards_json"]) if "interactive_cards_json" in r_keys else [],
+                    "attachments": self._json_loads_list(r["attachments_json"]) if "attachments_json" in r_keys else [],
                     "status": r["status"] or "completed",
                     "created_at": r["created_at"],
                 }

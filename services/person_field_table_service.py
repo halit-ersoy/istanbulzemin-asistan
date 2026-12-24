@@ -86,6 +86,32 @@ _NON_PERSON_WORDS = {
     "bana", "ve", "veya", "ile", "da", "de", "icin", "olan", "su", "bunlari", "onlari",
     "personel", "personeller", "calisan", "calisanlar", "kisi", "kisiler", "kisileri",
     "bordro", "maas", "ucret", "gelir", "net", "brut", "yeri", "ikamet", "adres",
+    "yapilan", "duzenleme", "duzenlemeler", "duzenlemeleri", "duzenlenen",
+    "damga", "vergi", "vergisi", "vergiler", "vergilendirme",
+    "hesap", "hesabi", "hesaplama", "hesaplamasi", "hesaplamalar", "hesaplanan",
+    "ozet", "ozeti", "sonuc", "sonucu", "sonuclar", "detay", "detaylar", "detaylari",
+    "kontroller", "kontrolleri", "notlar", "notlari", "aciklamalar", "aciklamasi",
+    "toplam", "tutari", "miktar", "orani", "yuzde", "matrah", "matrahi",
+    "stopaj", "kdv", "muhtasar", "beyanname", "beyannamesi", "kesinti", "kesintiler", "kesintisi",
+    "odeme", "odemeler", "odemesi", "tahakkuk", "fatura", "faturasi", "fiyat", "bedel", "bedeli",
+    "maliyet", "bakiye", "borc", "alacak", "kredi", "faiz", "sigorta", "police", "policeler", "policeleri",
+    "teklif", "teklifi", "teminat", "prim", "primi", "kapsam", "kapsami", "durum", "durumu",
+    "analiz", "analizi", "karsilastirma", "karsilastirmasi", "degerlendirme", "degerlendirmesi",
+    "inceleme", "incelemesi", "bulgu", "bulgular", "uyari", "uyarilar", "oneri", "oneriler",
+    "adim", "adimlar", "islem", "islemler", "islemleri", "surec", "sureci", "plan", "plani",
+    "program", "programi", "yontem", "yontemi", "kurallar", "kosul", "kosullar",
+    "ilgili", "genel", "ekler", "ekleri", "baslik", "icerik", "icerigi",
+    "bolumler", "maddeler", "sekmeler", "sayfalar", "sutun", "sutunlar", "satir", "satirlar",
+    "veri", "veriler", "degerler", "kaynaklar", "kanit", "kanitlar",
+    "dosyalar", "belgeler", "raporlar", "yazilar", "metinler", "cikti", "ciktilar",
+    "form", "formlar", "taslak", "taslaklar", "dava", "davalar", "davasi",
+    "mahkeme", "mahkemesi", "karar", "karari", "bilirkisi", "davali", "davalilar", "davaci", "davacilar",
+    "durusma", "celse", "muzekkere", "talimat", "beyan", "beyani", "dilekce", "tebligat",
+    "icra", "haciz", "sozlesmeler", "tazminat", "kidem", "ihbar", "mesai", "izin", "yillik",
+    "guncelleme", "degisiklik", "degisiklikler", "duzeltme", "duzeltmeler",
+    "eklenen", "silinen", "degisen", "kalan", "eksik", "tamamlanan", "yapilacak",
+    "edilen", "alinan", "verilen", "hazirlanan", "incelenen", "odenen", "kesilen",
+    "kapatilan", "acilan", "bulunan", "istenen", "gereken", "belirtilen", "sunulan", "aktarilan",
 }
 
 _ATTRIBUTE_SUBLINE_RE = re.compile(
@@ -297,8 +323,18 @@ def _mask_tc_for_card(val: str) -> str:
     return s
 
 
+_NON_PERSON_HEADING_SUFFIX_RE = re.compile(
+    r"(?:lama|leme|ilma|ilme|unma|unme|ulma|ulme|ma|me)s[iı]$|"
+    r"(?:lamalar|lemeler|malar|meler)$",
+    re.IGNORECASE,
+)
+
+
 def _looks_like_explicit_person_entry(raw_name: str, *, allow_doc_placeholder: bool = False) -> bool:
-    s = _clean_line(raw_name).strip(".,;:-()[]{}\"'")
+    raw_cleaned = _clean_line(raw_name)
+    if not raw_cleaned or raw_cleaned.endswith((":", "=", "?", "!")):
+        return False
+    s = raw_cleaned.strip(".,;:-()[]{}\"'")
     if not s or len(s) < 4 or len(s) > 70:
         return False
     if any(ch.isdigit() for ch in s):
@@ -309,6 +345,8 @@ def _looks_like_explicit_person_entry(raw_name: str, *, allow_doc_placeholder: b
     folded_words = [_fold(w) for w in words]
     non_person = (_NON_PERSON_WORDS - {"kisi"}) if allow_doc_placeholder else _NON_PERSON_WORDS
     if any(fw in non_person for fw in folded_words):
+        return False
+    if any(_NON_PERSON_HEADING_SUFFIX_RE.search(fw) for fw in folded_words):
         return False
     if any(len(fw) < 2 or not re.fullmatch(r"[a-z]+", fw) for fw in folded_words):
         return False

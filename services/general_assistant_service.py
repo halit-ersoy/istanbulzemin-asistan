@@ -2482,8 +2482,16 @@ class GeneralAssistantService:
                     for did, fn in zip(prepared_context.target_doc_ids, prepared_context.target_file_names)
                 ]
                 ctx_lines.append("Hedef belgeler: " + ", ".join(pairs))
-            if not topic_shifted and getattr(prepared_context, "active_filters", None):
-                ctx_lines.append("Etkin filtreler: " + json.dumps(prepared_context.active_filters, ensure_ascii=False))
+            eff_filters = dict(getattr(prepared_context, "active_filters", None) or ctx_u.get("active_filters") or {})
+            if not topic_shifted and eff_filters:
+                ctx_lines.append("Etkin filtreler: " + json.dumps(eff_filters, ensure_ascii=False))
+                f_hints = list(eff_filters.get("folder_hints") or [])
+                file_hints = list(eff_filters.get("file_hints") or [])
+                if f_hints or file_hints:
+                    ctx_lines.append(
+                        "KULLANICI KONUM/KLASÖR İPUÇLARI (genel arama yerine ÖNCE bu klasör/dosya adıyla `find_archive_documents` veya `search_archive` çalıştır): "
+                        + json.dumps({"folder_hints": f_hints, "file_hints": file_hints}, ensure_ascii=False)
+                    )
             if ctx_u.get("resolved_query") and str(ctx_u["resolved_query"]).strip() != str(question or "").strip():
                 ctx_lines.append(f"Çözümlenen istek: {ctx_u['resolved_query']}")
             if ctx_u.get("resolved_list_item"):
@@ -2521,12 +2529,31 @@ class GeneralAssistantService:
                         f"Aktif dava bağlamı: kişi={ac.get('person') or '-'}, "
                         f"mahkeme={ac.get('court') or '-'}, esas={ac.get('docket_no') or '-'}"
                     )
+                if not topic_shifted and sess_sum.get("read_documents"):
+                    ctx_lines.append(
+                        "ZATEN TAM OKUNMUŞ BELGELER (kanıtı koru; kapsamı yeterliyse baştan gereksiz yere yeniden `read_archive_document` ile okuma): "
+                        + json.dumps(sess_sum["read_documents"], ensure_ascii=False)
+                    )
+                if not topic_shifted and sess_sum.get("email_sources"):
+                    ctx_lines.append(
+                        "OTURUMDAKİ E-POSTA KAYNAKLARI (takip/karşılaştırma sorularında bu e-posta kaynağını bağlam al): "
+                        + json.dumps(sess_sum["email_sources"], ensure_ascii=False)
+                    )
                 if sess_sum.get("corrections"):
-                    ctx_lines.append("Düzeltmeler: " + json.dumps(sess_sum["corrections"], ensure_ascii=False))
+                    ctx_lines.append(
+                        "KULLANICI DÜZELTMELERİ (önceki model çıktısı yerine son kullanıcı düzeltmesini önceliklendir): "
+                        + json.dumps(sess_sum["corrections"], ensure_ascii=False)
+                    )
                 if sess_sum.get("preferences"):
                     ctx_lines.append("Tercihler: " + json.dumps(sess_sum["preferences"], ensure_ascii=False))
                 if sess_sum.get("card_answers"):
                     ctx_lines.append("Kart Yanıtları: " + json.dumps(sess_sum["card_answers"], ensure_ascii=False))
+            unans_prior = ctx_u.get("unanswered_prior_user_message") or (sess_sum.get("unanswered_prior_user_message") if sess_sum else None)
+            if not topic_shifted and unans_prior:
+                ctx_lines.append(
+                    "CEVAPSIZ ÖNCEKİ KULLANICI MESAJI (güncel kısa durum/onay yanıtını bu görev ve ekleriyle birleştirip devam et): "
+                    + json.dumps(unans_prior, ensure_ascii=False)
+                )
             if ref_msgs:
                 ctx_lines.append("GERİ ÇAĞRILAN MESAJLAR:")
                 for rm in ref_msgs:
@@ -3478,12 +3505,12 @@ class GeneralAssistantService:
         word_state: Optional[dict[str, Any]] = None,
         wb_state: Optional[dict[str, Any]] = None,
     ) -> Optional[str]:
-        if not self._is_retry_or_continue_query(question):
-            return None
         ctx_u = dict(getattr(prepared_context, "context_used", None) or {}) if prepared_context is not None else {}
         ctx_inherited = str(ctx_u.get("inherited_retry_query") or "").strip()
         if ctx_inherited:
             return ctx_inherited
+        if not self._is_retry_or_continue_query(question):
+            return None
         cat = getattr(self.engine, "catalog", None)
         sid = (session_id or "").strip() or None
         if sid and cat is not None and hasattr(cat, "get_session_context_messages"):
@@ -4687,6 +4714,20 @@ class GeneralAssistantService:
                     and _is_lawsuit_query_text(f"{question} {query}")
                 ):
                     effective_query = f"{target_person} {effective_query}".strip()
+                _act_filts = dict(_ctx_u_s.get("active_filters") or getattr(prepared_context, "active_filters", None) or {})
+                _loc_hints = [
+                    str(h).strip()
+                    for h in [*(_act_filts.get("folder_hints") or []), *(_act_filts.get("file_hints") or [])]
+                    if str(h).strip()
+                ]
+                if _loc_hints and not _ctx_u_s.get("topic_shifted"):
+                    _missing_hints: list[str] = []
+                    for _lh in dict.fromkeys(_loc_hints):
+                        _lh_toks = [t for t in re.findall(r"[a-z0-9]{3,}", normalize_turkish(_lh.lower()))]
+                        if _lh_toks and not all(t in _q_low_norm for t in _lh_toks):
+                            _missing_hints.append(_lh)
+                    if _missing_hints:
+                        effective_query = f"{' '.join(_missing_hints[:2])} {effective_query}".strip()
 
             soft_timeout = float(getattr(self, "single_search_timeout_sec", 10.0))
             if archive_budget is not None and getattr(archive_budget, "deadline", 0.0):
@@ -4710,6 +4751,16 @@ class GeneralAssistantService:
             except (TypeError, ValueError):
                 req_limit = 30
             found_docs = self.engine.catalog.find_documents_by_query(query, limit=req_limit)
+            if not found_docs and prepared_context is not None:
+                _ctx_u_f = getattr(prepared_context, "context_used", None) or {}
+                _act_f = dict(_ctx_u_f.get("active_filters") or getattr(prepared_context, "active_filters", None) or {})
+                _f_hints = [
+                    str(h).strip()
+                    for h in [*(_act_f.get("folder_hints") or []), *(_act_f.get("file_hints") or [])]
+                    if str(h).strip()
+                ]
+                if _f_hints and not _ctx_u_f.get("topic_shifted"):
+                    found_docs = self.engine.catalog.find_documents_by_query(_f_hints[0], limit=req_limit)
             return found_docs, req_limit
         if tname == "search_archive_tables":
             try:

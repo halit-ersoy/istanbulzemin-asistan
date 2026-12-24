@@ -214,6 +214,61 @@ _RETRY_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ACTION_ACK_FOLLOWUP_RE = re.compile(
+    r"^(?:(?:evet|tamam|simdi|artik|hemen|dosya(?:yi|si)?|excel(?:i)?|word(?:u)?|belge(?:yi)?|islem(?:i)?)\s+){0,2}"
+    r"(?:kapattim|kapadim|kapatildi|actim|acildi|tamam|tamamdir|hallettim|halloldu|hazir|hazirdir|"
+    r"yaptim|yapildi|kaydettim|kaydedildi|duzelttim|duzeltildi|onayladim|onaylandi|"
+    r"gonderdim|bitti|oldu|devam(?:\s+et\w*)?)$",
+    re.IGNORECASE,
+)
+
+_EMAIL_REF_MARKERS = (
+    "bu e-posta",
+    "bu eposta",
+    "bu mail",
+    "bu teklif",
+    "bu yilki teklif",
+    "gelen teklif",
+    "maildeki teklif",
+    "e-postadaki",
+    "epostadaki",
+)
+
+_PERSON_LIST_CONTEXT_RE = re.compile(
+    r"\b(?:personel\w*|calisan\w*|isci\w*|sigortali\w*|katilimci\w*|davali\w*|davaci\w*|"
+    r"kisi\w*|isim\w*|listele|liste|kimdir|kimlerdir|ozluk|profil\w*|alt\s+alta)\b",
+    re.IGNORECASE,
+)
+
+_LOCATION_HINT_RE = re.compile(
+    r"(?:^|[.,;!?\n]|\b(?:ve|ile|ayrica|ama|ancak|fakat|bak|icin)\b)\s*"
+    r"([A-Za-z0-9ÇĞİÖŞÜçğıöşü_.\-/\\]{2,40}(?:\s+[A-Za-z0-9ÇĞİÖŞÜçğıöşü_.\-/\\]{2,40}){0,3})\s+"
+    r"(klas[öo]r[üu]n?(?:de|nde|ne|e|ün\s+i[çc]inde|un\s+icinde)|"
+    r"dosyas[ıi]n?(?:da|nda|na|a|ın\s+i[çc]inde|in\s+icinde)|"
+    r"dizin(?:inde|ine|i\s+alt[ıi]nda))\b",
+    re.IGNORECASE,
+)
+
+_LOCATION_HINT_STOPWORDS = frozenset({
+    "bu", "su", "o", "bir", "iki", "uc", "hangi", "tum", "butun", "her",
+    "ekli", "ekteki", "ayni", "onceki", "yukaridaki", "ilgili", "sonraki",
+    "ve", "veya", "ile", "ama", "fakat", "ancak", "lutfen", "arsivde", "arsivdeki",
+    "bizim", "oradaki", "buradaki", "yeni", "eski", "dosya", "klasor", "dizin", "belge",
+    "var", "yok", "bak", "icin", "de", "da",
+})
+
+_FORMAT_COMPLAINT_RE = re.compile(
+    r"\b(?:sekil|sekli|format|formati|bicim|bicimi|duzen|duzeni|tasarim|gorunum|tablo\s+duzeni|sutun\w*)\s+"
+    r"(?:degismis|bozulmus|kaymis|yanlis|hatali|farkli|olmamis)\b",
+    re.IGNORECASE,
+)
+
+_NUMERIC_CORRECTION_CUE_RE = re.compile(
+    r"\b(?:dogru\s+degil|yanlis(?:\s+hesap\w*|\s+olmus|\s+cikmis|\s+yaz\w*|!|\s|$)|"
+    r"hatali(?:\s+hesap\w*|\s+olmus|\s+cikmis|\s+yaz\w*)?|dogrusu|aslinda|duzeltiyorum)\b",
+    re.IGNORECASE,
+)
+
 _FIRST_USER_MSG_MARKERS = (
     "ilk mesajim",
     "ilk mesajimda",
@@ -568,6 +623,125 @@ class ConversationContextService:
         return " ".join(parts)
 
     @staticmethod
+    def _is_action_ack_followup(text: str) -> bool:
+        norm = normalize_turkish((text or "").lower()).strip(" .!?,:;")
+        if not norm:
+            return False
+        words = norm.split()
+        if not (1 <= len(words) <= 4):
+            return False
+        return bool(_ACTION_ACK_FOLLOWUP_RE.fullmatch(norm))
+
+    @staticmethod
+    def _extract_user_location_hints(text: str) -> list[dict[str, Any]]:
+        """Kullanıcının '<ad> dosyasında / klasöründe ...' gibi konum/klasör bildirimlerini çıkarır."""
+        raw = " ".join((text or "").split()).strip()
+        if not raw:
+            return []
+        hints: list[dict[str, Any]] = []
+        seen_vals: set[str] = set()
+        for m in _LOCATION_HINT_RE.finditer(raw):
+            cand_raw = " ".join(m.group(1).split()).strip(" ,;:\"'“”")
+            kw_norm = normalize_turkish(m.group(2).lower())
+            toks = cand_raw.split()
+            while toks and normalize_turkish(toks[0].lower()) in _LOCATION_HINT_STOPWORDS:
+                toks.pop(0)
+            while toks and normalize_turkish(toks[-1].lower()) in _LOCATION_HINT_STOPWORDS:
+                toks.pop()
+            if not toks:
+                continue
+            val = " ".join(toks).strip()
+            val_norm = normalize_turkish(val.lower())
+            if len(val_norm) < 3 or val_norm in _LOCATION_HINT_STOPWORDS or val_norm.isdigit():
+                continue
+            if val_norm in seen_vals:
+                continue
+            seen_vals.add(val_norm)
+            hint_type = "folder" if ("klasor" in kw_norm or "dizin" in kw_norm) else "file"
+            has_ext = bool(re.search(r"\.[a-z0-9]{2,5}$", val_norm))
+            hints.append(
+                {
+                    "kind": "location_hint",
+                    "field": "folder_or_file",
+                    "hint_type": hint_type,
+                    "has_extension": has_ext,
+                    "value": val,
+                    "raw_text": m.group(0).strip(" ,;"),
+                }
+            )
+        return hints
+
+    @classmethod
+    def has_archive_name_or_location_hint(cls, text: str) -> bool:
+        """Asistan modunda hafif katalog çözümlemesi gerektiren açık dosya/klasör ipucu var mı?"""
+        raw = (text or "").strip()
+        if not raw:
+            return False
+        if cls._extract_user_location_hints(raw):
+            return True
+        if re.search(r"\b[\wçğıöşüÇĞİÖŞÜ\-]{2,}\.(?:pdf|docx?|xlsx?|xlsm|csv|txt)\b", raw, flags=re.IGNORECASE):
+            return True
+        norm = normalize_turkish(raw.lower())
+        if re.search(r"\b(?:klasor(?:u|unde|une|unun)?|dizin(?:i|inde|ine)?|dosyasi(?:nda|na|nin)?)\b", norm):
+            return True
+        return False
+
+    @staticmethod
+    def _extract_user_corrections(text: str) -> list[dict[str, Any]]:
+        """Kullanıcının sayısal/olgusal düzeltmelerini ve biçim/çıktı itirazlarını çıkarır."""
+        raw = " ".join((text or "").split()).strip()
+        if not raw:
+            return []
+        norm = normalize_turkish(raw.lower().replace("’", "'"))
+        out: list[dict[str, Any]] = []
+
+        if _FORMAT_COMPLAINT_RE.search(norm):
+            out.append(
+                {
+                    "kind": "format_complaint",
+                    "field": "output_format",
+                    "value": raw[:280],
+                    "raw_text": raw[:280],
+                }
+            )
+
+        # Doğrulama soruları ("doğru mu?", "emin misin?") düzeltme değildir
+        is_question_only = bool(re.search(r"\bdogru\s+mu\b|\byanlis\s+mi\b", norm))
+        if not is_question_only and _NUMERIC_CORRECTION_CUE_RE.search(norm):
+            # "yanlış anlama", "yanlış hatırlamıyorsam" gibi sohbet kalıplarını ele
+            if not re.search(r"\b(?:yanlis\s+anlama|yanlis\s+hatirlamiyorsam|yanlis\s+olmasin)\b", norm):
+                num_pat = r"\d{1,3}(?:\.\d{3})+(?:,\d+)?(?:\s*(?:TL|TRY|USD|EUR|₺))?|\b\d+(?:,\d+|\.\d+)?(?:\s*(?:TL|TRY|USD|EUR|₺))?"
+                cue_m = _NUMERIC_CORRECTION_CUE_RE.search(norm)
+                from_val: Optional[str] = None
+                to_val: Optional[str] = None
+                if cue_m:
+                    before_raw = raw[: cue_m.start()]
+                    after_raw = raw[cue_m.end() :]
+                    nums_before = re.findall(num_pat, before_raw, flags=re.IGNORECASE)
+                    nums_after = re.findall(num_pat, after_raw, flags=re.IGNORECASE)
+                    if nums_before:
+                        from_val = " ".join(nums_before[-1].split())
+                    if nums_after:
+                        to_val = " ".join(nums_after[-1].split())
+                if to_val or from_val or re.search(r"\b(?:tolam|toplam|tutar|vergi|hesap\w*|rakam|sayi|deger)\b", norm):
+                    kind = "numeric_correction"
+                    field_name = "numeric_value"
+                else:
+                    kind = "factual_correction"
+                    field_name = "fact"
+                out.append(
+                    {
+                        "kind": kind,
+                        "field": field_name,
+                        "from": from_val,
+                        "to": to_val or raw[:280],
+                        "value": to_val or raw[:280],
+                        "raw_text": raw[:280],
+                    }
+                )
+        return out
+
+    @staticmethod
     def _extract_company_mention(text: str, project_or_site: Optional[str] = None) -> Optional[str]:
         """Kullanıcı mesajından ilk firma bildirimini veya sonraki firma düzeltmesini çıkarır."""
         raw = " ".join((text or "").strip().split())
@@ -743,6 +917,15 @@ class ConversationContextService:
         cur_num: Optional[int] = None
         cur_lines: list[str] = []
 
+        def _extract_doc_ids(raw_seg: str) -> list[int]:
+            found: list[int] = []
+            for m_did in re.finditer(r"\bdoc_id\s*[=:]\s*(\d+(?:\s*,\s*\d+)*)", raw_seg, flags=re.IGNORECASE):
+                for d_tok in m_did.group(1).split(","):
+                    d_tok = d_tok.strip()
+                    if d_tok.isdigit():
+                        found.append(int(d_tok))
+            return list(dict.fromkeys(found))
+
         def _flush() -> None:
             nonlocal cur_num, cur_lines
             if cur_num is None or not cur_lines:
@@ -760,12 +943,11 @@ class ConversationContextService:
                 title = re.split(r"\s*(?:\(|:|—|–|\[|\|)\s*", cleaned, maxsplit=1)[0].strip(" .,-;:")
             if not title:
                 title = re.sub(r"[*_`]", "", first_ln)[:80].strip()
-            doc_ids = [int(x) for x in re.findall(r"\bdoc_id\s*=\s*(\d+)\b", full_raw, flags=re.IGNORECASE)]
             items[cur_num] = {
                 "index": cur_num,
                 "title": title,
                 "raw_text": full_raw,
-                "doc_ids": list(dict.fromkeys(doc_ids)),
+                "doc_ids": _extract_doc_ids(full_raw),
             }
             cur_num = None
             cur_lines = []
@@ -786,7 +968,7 @@ class ConversationContextService:
                     "index": num_v,
                     "title": c_title,
                     "raw_text": f"{c_title} {rest_c}".strip(),
-                    "doc_ids": [int(x) for x in re.findall(r"\bdoc_id\s*=\s*(\d+)\b", ln, flags=re.IGNORECASE)],
+                    "doc_ids": _extract_doc_ids(ln),
                 }
             elif cur_num is not None:
                 if not ln.strip():
@@ -1141,6 +1323,9 @@ class ConversationContextService:
         # 1. Tam oturum geçmişini tarayarak varlık evrimini, taslak sürümlerini ve kart cevaplarını çıkar
         # ------------------------------------------------------------------
         session_files: list[dict[str, Any]] = []
+        session_email_sources: list[dict[str, Any]] = []
+        seen_email_keys: set[str] = set()
+        read_documents_map: dict[int, dict[str, Any]] = {}
         last_turn_files: list[dict[str, Any]] = []
         prior_years: list[str] = []
         prior_codes: list[str] = []
@@ -1148,6 +1333,10 @@ class ConversationContextService:
         prior_user_topics: list[str] = []
         active_person_list: list[str] = []
         active_place: Optional[str] = None
+        history_folder_hints: list[str] = []
+        history_file_hints: list[str] = []
+        user_location_corrections: list[dict[str, Any]] = []
+        user_other_corrections: list[dict[str, Any]] = []
 
         user_messages: list[dict[str, Any]] = []
         assistant_messages: list[dict[str, Any]] = []
@@ -1181,10 +1370,12 @@ class ConversationContextService:
                 safe_content = redact_vault_secrets(safe_content, secrets=v_secrets)
 
             if role == "user":
+                msg_raw_atts = [a for a in (msg.get("attachments") or []) if isinstance(a, dict)]
                 user_entry = {
                     "message_id": msg_id,
                     "role": "user",
                     "content": safe_content,
+                    "attachments": self._normalize_attachment_summaries(msg_raw_atts) if msg_raw_atts else [],
                     "created_at": msg.get("created_at"),
                     "status": str(msg.get("status") or "").strip().lower(),
                 }
@@ -1206,6 +1397,27 @@ class ConversationContextService:
                     if rf and rf not in prior_roles:
                         prior_roles.append(rf)
 
+                    u_loc_hints = self._extract_user_location_hints(safe_content)
+                    for lh in u_loc_hints:
+                        lh_entry = dict(lh)
+                        lh_entry["message_id"] = msg_id
+                        user_location_corrections.append(lh_entry)
+                        lh_val = str(lh.get("value") or "").strip()
+                        if lh_val:
+                            if lh.get("hint_type") == "folder":
+                                if lh_val not in history_folder_hints:
+                                    history_folder_hints.append(lh_val)
+                            else:
+                                if lh_val not in history_file_hints:
+                                    history_file_hints.append(lh_val)
+                                if not lh.get("has_extension") and lh_val not in history_folder_hints:
+                                    history_folder_hints.append(lh_val)
+
+                    for u_corr in self._extract_user_corrections(safe_content):
+                        uc_entry = dict(u_corr)
+                        uc_entry["message_id"] = msg_id
+                        user_other_corrections.append(uc_entry)
+
                     proj_cand = self._extract_project_mention(safe_content)
                     if proj_cand:
                         if not project_history or normalize_turkish(project_history[-1]["value"].lower()) != normalize_turkish(proj_cand.lower()):
@@ -1220,11 +1432,17 @@ class ConversationContextService:
                             company_history.append({"message_id": msg_id, "value": comp_cand})
 
                     case_ctx = _extract_case_person_and_context(safe_content)
-                    pers_cand = _extract_person_name(safe_content) or case_ctx.get("person")
+                    raw_pers_cand = _extract_person_name(safe_content)
+                    if raw_pers_cand and not _looks_like_explicit_person_entry(raw_pers_cand):
+                        raw_pers_cand = None
+                    case_pers_cand = case_ctx.get("person")
+                    if case_pers_cand and not _looks_like_explicit_person_entry(str(case_pers_cand)):
+                        case_pers_cand = None
+                    pers_cand = raw_pers_cand or case_pers_cand
                     if pers_cand:
                         if not person_history or normalize_turkish(person_history[-1]["value"].lower()) != normalize_turkish(pers_cand.lower()):
                             person_history.append({"message_id": msg_id, "value": pers_cand})
-                    if case_ctx.get("person") or case_ctx.get("court") or case_ctx.get("docket_no"):
+                    if case_pers_cand or case_ctx.get("court") or case_ctx.get("docket_no"):
                         c_pers = pers_cand or (person_history[-1]["value"] if person_history else None)
                         if (
                             case_history
@@ -1256,18 +1474,30 @@ class ConversationContextService:
                             _format_display_person_name(str(r["person_name"]))
                             for r in u_pft["rows"]
                             if str(r.get("person_name") or "").strip()
+                            and _looks_like_explicit_person_entry(str(r["person_name"]))
                         ]
                         if new_plist:
                             active_person_list = new_plist
                     elif not _PLACE_ANAPHORA_RE.search(u_norm):
                         t_ent, _, _ = _SHARED_PLANNER._extract_target_entity_and_qualifier(raw_content)
-                        if t_ent and not _looks_like_explicit_person_entry(t_ent):
+                        loc_hint_vals_u = {normalize_turkish(str(lh.get("value") or "").lower()) for lh in u_loc_hints}
+                        if t_ent and not _looks_like_explicit_person_entry(t_ent) and normalize_turkish(t_ent.lower()) not in loc_hint_vals_u:
                             if _TOPIC_SHIFT_PREFIX_RE.match(u_norm) or (
                                 active_place
                                 and normalize_turkish(t_ent.lower()) != normalize_turkish(active_place.lower())
                             ):
                                 last_turn_files = []
                                 prior_roles = []
+                                history_folder_hints = [
+                                    str(lh.get("value") or "").strip()
+                                    for lh in u_loc_hints
+                                    if lh.get("value") and (lh.get("hint_type") == "folder" or not lh.get("has_extension"))
+                                ]
+                                history_file_hints = [
+                                    str(lh.get("value") or "").strip()
+                                    for lh in u_loc_hints
+                                    if lh.get("value") and lh.get("hint_type") == "file"
+                                ]
                             active_place = t_ent
 
                 # Tercih güncellemeleri (son kullanıcı düzeltmesi eski tercihin önüne geçer)
@@ -1377,10 +1607,47 @@ class ConversationContextService:
                 turn_cited: list[dict[str, Any]] = []
                 turn_has_wrong_party = False
                 for c in cites:
-                    if c.get("source_type") == "web" or c.get("doc_id") is None:
+                    if c.get("source_type") == "web":
+                        continue
+                    if c.get("source_type") == "email" or c.get("email_message_id") is not None:
+                        if msg_status in {"failed", "cancelled"}:
+                            continue
+                        e_mid = c.get("email_message_id")
+                        e_fn = str(c.get("file_name") or "").strip()
+                        e_sender = str(c.get("sender") or "").strip()
+                        e_subj = str(c.get("subject") or "").strip()
+                        if not e_sender and "—" in e_fn:
+                            e_sender = e_fn.split("—", 1)[0].strip()
+                        if not e_subj and "—" in e_fn:
+                            e_subj = e_fn.split("—", 1)[1].strip()
+                        e_date = str(c.get("date") or c.get("sent_at") or "").strip()
+                        if not e_date and c.get("section_title"):
+                            m_dt = re.search(r"·\s*([^)]+)\)", str(c.get("section_title")))
+                            if m_dt:
+                                e_date = m_dt.group(1).strip()
+                        e_key = f"email:{e_mid}" if e_mid is not None else f"email_fn:{e_fn}"
+                        if e_key not in seen_email_keys:
+                            seen_email_keys.add(e_key)
+                            session_email_sources.append(
+                                {
+                                    "source_type": "email",
+                                    "email_message_id": e_mid,
+                                    "account_id": c.get("account_id"),
+                                    "sender": e_sender,
+                                    "subject": e_subj or e_fn,
+                                    "date": e_date,
+                                    "file_name": e_fn or f"{e_sender} — {e_subj}".strip(" —"),
+                                    "file_path": str(c.get("file_path") or ""),
+                                    "section_title": str(c.get("section_title") or ""),
+                                    "excerpt": str(c.get("excerpt") or c.get("snippet") or "")[:500],
+                                    "message_id": msg_id,
+                                }
+                            )
+                        continue
+                    if c.get("doc_id") is None:
                         continue
                     c_did = int(c["doc_id"])
-                    c_fp = str(c.get("file_path") or "").strip()
+                    c_fp = str(c.get("file_path") or c.get("folder_path") or "").strip()
                     if not c_fp and self.catalog is not None:
                         try:
                             d_lookup = self.catalog.get_document_by_id(c_did)
@@ -1404,6 +1671,44 @@ class ConversationContextService:
                     self._merge_file_entry(turn_cited, entry)
                 if turn_cited:
                     last_turn_files = turn_cited
+                if msg_status not in {"failed", "cancelled"} and not msg_cov_full.get("validation_rejected") and cov_verified is not False:
+                    for dc in (msg_cov_full.get("document_coverage") or []):
+                        if not isinstance(dc, dict) or dc.get("doc_id") is None:
+                            continue
+                        dc_did = int(dc["doc_id"])
+                        if dc_did in excluded_wrong_party_doc_ids:
+                            continue
+                        dc_fp = str(dc.get("file_path") or "").strip()
+                        if not dc_fp and self.catalog is not None:
+                            try:
+                                d_row_dc = self.catalog.get_document_by_id(dc_did)
+                                dc_fp = str((d_row_dc or {}).get("file_path") or "").strip()
+                            except Exception:
+                                dc_fp = ""
+                        dc_dp = _extract_davalar_person_from_path(dc_fp)
+                        if dc_dp and turn_active_person and not _names_match_folded(turn_active_person, dc_dp):
+                            excluded_wrong_party_doc_ids.add(dc_did)
+                            continue
+                        dc_total = int(dc.get("total_chars") or 0)
+                        dc_cov = int(dc.get("covered_chars") or 0)
+                        dc_ratio = float(dc.get("coverage_ratio") or 0.0)
+                        if dc_ratio <= 0.0 and dc_total > 0 and dc_cov > 0:
+                            dc_ratio = round(dc_cov / dc_total, 4)
+                        dc_complete = bool(dc.get("is_complete_document")) or dc_ratio >= 0.999
+                        if dc_complete or dc_ratio >= 0.9:
+                            dc_topic = turn_active_person or active_place or (project_history[-1]["value"] if project_history else None)
+                            prev_rd = read_documents_map.get(dc_did)
+                            if prev_rd is None or dc_ratio >= float(prev_rd.get("coverage_ratio") or 0.0):
+                                read_documents_map[dc_did] = {
+                                    "doc_id": dc_did,
+                                    "file_name": str(dc.get("file_name") or f"Belge #{dc_did}"),
+                                    "file_path": dc_fp,
+                                    "version_id": dc.get("version_id"),
+                                    "coverage_ratio": round(dc_ratio, 4) if dc_ratio > 0 else (1.0 if dc_complete else 0.0),
+                                    "is_complete_document": dc_complete,
+                                    "message_id": msg_id,
+                                    "topic_or_person": dc_topic,
+                                }
                 if turn_active_person and not turn_has_wrong_party and safe_content:
                     for asst_ln in re.split(r"(?<=[.!?])\s+|\n+", safe_content):
                         ln_f = normalize_turkish(asst_ln.lower())
@@ -1443,15 +1748,32 @@ class ConversationContextService:
                 cov_persons = [
                     str(item.get("person_name") or "").strip()
                     for item in (msg_cov_full.get("person_coverage") or msg_cov_full.get("rows") or [])
-                    if isinstance(item, dict) and str(item.get("person_name") or "").strip()
+                    if isinstance(item, dict)
+                    and str(item.get("person_name") or "").strip()
+                    and _looks_like_explicit_person_entry(str(item.get("person_name") or "").strip())
                 ]
                 if not cov_persons and safe_content:
-                    h_cands = re.findall(r"^\s*#{2,4}\s*(?:\d+\.\s*)?([^\n]+)$", safe_content, flags=re.MULTILINE)
-                    cov_persons = [
-                        _format_display_person_name(hc.strip())
-                        for hc in h_cands
-                        if _looks_like_explicit_person_entry(hc.strip())
-                    ]
+                    prev_u_txt = str((last_user_msg or {}).get("content") or "")
+                    list_ctx_norm = normalize_turkish(f"{prev_u_txt}\n{safe_content}".lower())
+                    is_person_list_ctx = bool(_PERSON_LIST_CONTEXT_RE.search(list_ctx_norm))
+                    h_numbered = re.findall(r"^\s*#{2,4}\s*\d+\.\s*([^\n]+)$", safe_content, flags=re.MULTILINE)
+                    if len(h_numbered) >= 2:
+                        num_persons = [
+                            _format_display_person_name(hc.strip())
+                            for hc in h_numbered
+                            if _looks_like_explicit_person_entry(hc.strip())
+                        ]
+                        if len(num_persons) >= 2:
+                            cov_persons = num_persons
+                    if not cov_persons and is_person_list_ctx:
+                        h_cands = re.findall(r"^\s*#{2,4}\s*(?:\d+\.\s*)?([^\n]+)$", safe_content, flags=re.MULTILINE)
+                        cand_persons = [
+                            _format_display_person_name(hc.strip())
+                            for hc in h_cands
+                            if _looks_like_explicit_person_entry(hc.strip())
+                        ]
+                        if len(cand_persons) >= 2:
+                            cov_persons = cand_persons
                 if cov_persons:
                     active_person_list = cov_persons
 
@@ -1633,6 +1955,18 @@ class ConversationContextService:
                 if str(r.get("person_name") or "").strip()
             ]
 
+        curr_location_hints: list[dict[str, Any]] = []
+        curr_corrections: list[dict[str, Any]] = []
+        if not is_curr_clock_turn:
+            for lh in self._extract_user_location_hints(raw_q):
+                lh_entry = dict(lh)
+                lh_entry["message_id"] = "current"
+                curr_location_hints.append(lh_entry)
+            for uc in self._extract_user_corrections(raw_q):
+                uc_entry = dict(uc)
+                uc_entry["message_id"] = "current"
+                curr_corrections.append(uc_entry)
+
         # Mevcut sorguda yeni bir firma düzeltmesi varsa kaydet (ancak "ilk mesajda hangi firmayı söylemiştim" veya açık kişi listesi değilse)
         is_meta_company_q = any(m in norm_q for m in _FIRST_USER_MSG_MARKERS + _CURRENT_COMPANY_QUESTION_MARKERS)
         curr_case_ctx = _extract_case_person_and_context(raw_q) if not is_curr_clock_turn else {"person": None, "court": None, "docket_no": None}
@@ -1719,6 +2053,42 @@ class ConversationContextService:
                         "to_message_id": next_p.get("message_id"),
                     }
                 )
+        corrections_list.extend(user_location_corrections)
+        corrections_list.extend(user_other_corrections)
+        corrections_list.extend(curr_location_hints)
+        corrections_list.extend(curr_corrections)
+
+        read_documents_list = [
+            {
+                "doc_id": rd["doc_id"],
+                "file_name": rd["file_name"],
+                "coverage_ratio": rd["coverage_ratio"],
+                "is_complete_document": rd["is_complete_document"],
+                "message_id": rd["message_id"],
+                "topic_or_person": rd.get("topic_or_person"),
+            }
+            for rd in read_documents_map.values()
+        ]
+        selected_sources_list: list[dict[str, Any]] = [
+            {
+                "doc_id": sf["doc_id"],
+                "file_name": sf["file_name"],
+                "file_path": sf.get("file_path") or "",
+                "version_id": sf.get("version_id"),
+            }
+            for sf in session_files
+        ]
+        for es in session_email_sources:
+            selected_sources_list.append(
+                {
+                    "source_type": "email",
+                    "email_message_id": es.get("email_message_id"),
+                    "sender": es.get("sender"),
+                    "subject": es.get("subject"),
+                    "date": es.get("date"),
+                    "file_name": es.get("file_name"),
+                }
+            )
 
         session_summary: dict[str, Any] = {
             "session_id": session_id,
@@ -1743,15 +2113,9 @@ class ConversationContextService:
             },
             "preferences": preferences_state,
             "corrections": corrections_list,
-            "selected_sources": [
-                {
-                    "doc_id": sf["doc_id"],
-                    "file_name": sf["file_name"],
-                    "file_path": sf.get("file_path") or "",
-                    "version_id": sf.get("version_id"),
-                }
-                for sf in session_files
-            ],
+            "selected_sources": selected_sources_list,
+            "email_sources": list(session_email_sources),
+            "read_documents": read_documents_list,
             "card_answers": card_answers_summary,
             "draft_versions": [
                 {
@@ -1957,6 +2321,58 @@ class ConversationContextService:
                 _add_referenced_msg(assistant_messages[0], reason="first_assistant_response")
             else:
                 _add_referenced_msg(assistant_messages[-1], reason="latest_assistant_response")
+
+        if curr_corrections and assistant_messages:
+            _add_referenced_msg(assistant_messages[-1], reason="corrected_assistant_response")
+
+        unanswered_prior_msg: Optional[dict[str, Any]] = None
+        unanswered_prior_summary: Optional[dict[str, Any]] = None
+        if not is_curr_clock_turn and self._is_action_ack_followup(raw_q) and user_messages:
+            last_asst_id = int(assistant_messages[-1]["message_id"]) if assistant_messages else 0
+            has_unanswered_user = int(user_messages[-1]["message_id"]) > last_asst_id
+            asst_waiting_action = bool(
+                assistant_messages
+                and (
+                    assistant_messages[-1].get("status") in {"partial", "failed", "needs_clarification"}
+                    or assistant_messages[-1].get("has_cards")
+                    or bool(open_questions_summary)
+                    or bool(
+                        re.search(
+                            r"\b(?:kapat\w*|kilid\w*|onay\w*|hazir\s+olunca|tekrar\s+dene\w*|dosya\s+acik|salt\s+okunur)\b",
+                            normalize_turkish(str(assistant_messages[-1].get("content") or "").lower()),
+                        )
+                    )
+                )
+            )
+            if has_unanswered_user or asst_waiting_action:
+                cand_u: Optional[dict[str, Any]] = None
+                for um in reversed(user_messages):
+                    if has_unanswered_user and int(um["message_id"]) <= last_asst_id:
+                        break
+                    if not self._is_action_ack_followup(str(um.get("content") or "")):
+                        cand_u = um
+                        break
+                if cand_u is None:
+                    cand_u = user_messages[-1]
+                unanswered_prior_msg = cand_u
+                _add_referenced_msg(
+                    cand_u,
+                    reason="unanswered_prior_user_message" if has_unanswered_user else "pending_action_user_message",
+                )
+                unanswered_prior_summary = {
+                    "message_id": cand_u["message_id"],
+                    "content": cand_u["content"],
+                    "status_note": raw_q,
+                    "attachments": [
+                        {
+                            "attachment_id": a.get("attachment_id") or a.get("id"),
+                            "file_name": a.get("file_name"),
+                        }
+                        for a in (cand_u.get("attachments") or [])
+                        if isinstance(a, dict)
+                    ],
+                }
+                session_summary["unanswered_prior_user_message"] = unanswered_prior_summary
 
         # Firma geçmişi soruluyorsa ilgili firma mesajlarını da özgün ID'siyle getir
         if (wants_first_user_msg or wants_current_company_q or "hangi firma" in norm_q) and company_history:
@@ -2266,9 +2682,17 @@ class ConversationContextService:
         # 4. Mevcut B07 Belge / Yıl / Rol / Yer / Saat Filtresi Çözümlemesi
         # ------------------------------------------------------------------
         curr_target_ent, _, _ = _SHARED_PLANNER._extract_target_entity_and_qualifier(raw_q)
+        curr_loc_hint_vals = {
+            normalize_turkish(str(lh.get("value") or "").lower())
+            for lh in curr_location_hints
+            if lh.get("value")
+        }
         if curr_target_ent and (
             _looks_like_explicit_person_entry(curr_target_ent)
             or any(ext in curr_target_ent.lower() for ext in (".pdf", ".docx", ".xlsx", ".xls", ".xlsm", ".txt", ".md", ".csv"))
+            or normalize_turkish(curr_target_ent.lower()) in curr_loc_hint_vals
+            or bool(curr_corrections)
+            or unanswered_prior_msg is not None
         ):
             curr_target_ent = None
 
@@ -2288,12 +2712,16 @@ class ConversationContextService:
             curr_is_topic_shift = True
 
         resolved_list_item: Optional[dict[str, Any]] = None
+        read_doc_ids_carried: list[int] = []
+        email_source_ids_carried: list[Any] = []
         if is_curr_clock_turn:
             curr_active_place = None
             active_filters: dict[str, Any] = dict(explicit_filters or {})
             overridden_filters: dict[str, Any] = {}
             used_sources: list[str] = ["clock_isolation"]
             target_docs: list[dict[str, Any]] = []
+            target_attachments: list[dict[str, Any]] = []
+            inherited_retry_query: Optional[str] = None
             excluded_doc_ids: list[int] = []
             resolved_years: list[str] = []
             curr_codes: list[str] = []
@@ -2316,6 +2744,8 @@ class ConversationContextService:
                 prior_years = []
                 prior_codes = []
                 prior_user_topics = []
+                history_folder_hints = []
+                history_file_hints = []
 
             session_summary["entities"]["current_place"] = curr_active_place
 
@@ -2338,6 +2768,28 @@ class ConversationContextService:
                     active_filters["company_name"] = current_company
                 if current_project:
                     active_filters["project_name"] = current_project
+
+            eff_folder_hints: list[str] = [] if curr_is_topic_shift else list(history_folder_hints)
+            eff_file_hints: list[str] = [] if curr_is_topic_shift else list(history_file_hints)
+            for lh in curr_location_hints:
+                lh_val = str(lh.get("value") or "").strip()
+                if not lh_val:
+                    continue
+                if lh.get("hint_type") == "folder":
+                    if lh_val not in eff_folder_hints:
+                        eff_folder_hints.append(lh_val)
+                else:
+                    if lh_val not in eff_file_hints:
+                        eff_file_hints.append(lh_val)
+                    if not lh.get("has_extension") and lh_val not in eff_folder_hints:
+                        eff_folder_hints.append(lh_val)
+                used_sources.append(f"location_hint={lh_val}")
+            if eff_folder_hints:
+                active_filters["folder_hints"] = list(dict.fromkeys(eff_folder_hints))
+            if eff_file_hints:
+                active_filters["file_hints"] = list(dict.fromkeys(eff_file_hints))
+            for uc in curr_corrections:
+                used_sources.append(f"user_correction={uc['kind']}")
 
             # Year resolution (User override NEVER gets clobbered by prior year)
             resolved_years = []
@@ -2404,7 +2856,7 @@ class ConversationContextService:
                 or (is_verification_query and bool(last_turn_files or session_files or norm_curr_atts or norm_sess_atts))
             )
 
-            inherited_retry_query: Optional[str] = None
+            inherited_retry_query = None
             if _RETRY_QUERY_RE.search(norm_q):
                 last_asst_status = str(assistant_messages[-1].get("status") or "").lower() if assistant_messages else ""
                 last_user_status = str(user_messages[-1].get("status") or "").lower() if user_messages else ""
@@ -2420,7 +2872,7 @@ class ConversationContextService:
                         break
 
             target_docs = []
-            target_attachments: list[dict[str, Any]] = []
+            target_attachments = []
             excluded_doc_ids = []
             active_edit_aid = str((active_edit_context or {}).get("active_attachment_id") or "").strip()
 
@@ -2447,23 +2899,68 @@ class ConversationContextService:
                 if (norm_sess_atts and not curr_is_topic_shift and not wants_other_doc)
                 else []
             )
+            curr_att_named = bool(
+                norm_curr_atts
+                and any(a.get("file_name") and normalize_turkish(str(a["file_name"]).lower()) in norm_q for a in norm_curr_atts)
+            )
 
-            if curr_named_docs and not wants_other_doc:
-                target_docs = curr_named_docs
-                if session_files and {d["doc_id"] for d in session_files} != {d["doc_id"] for d in curr_named_docs}:
-                    overridden_filters["documents"] = [d["file_name"] for d in curr_named_docs]
-            elif wants_same_doc and not wants_other_doc and norm_curr_atts:
+            if unanswered_prior_msg is not None:
+                unans_atts_raw = list(unanswered_prior_msg.get("attachments") or ())
+                if unans_atts_raw:
+                    sess_att_by_id = {
+                        str(a.get("attachment_id") or a.get("id") or ""): a
+                        for a in norm_sess_atts
+                        if (a.get("attachment_id") or a.get("id"))
+                    }
+                    sess_att_by_name = {
+                        normalize_turkish(str(a.get("file_name") or "").lower()): a
+                        for a in norm_sess_atts
+                        if a.get("file_name")
+                    }
+                    for ua in unans_atts_raw:
+                        ua_id = str(ua.get("attachment_id") or ua.get("id") or "").strip()
+                        ua_fn = normalize_turkish(str(ua.get("file_name") or "").lower())
+                        matched_sa = sess_att_by_id.get(ua_id) or (sess_att_by_name.get(ua_fn) if ua_fn else None)
+                        target_attachments.append(dict(matched_sa) if matched_sa else dict(ua))
+                elif norm_sess_atts:
+                    target_attachments = _pick_session_attachment()
+                if not inherited_retry_query:
+                    inherited_retry_query = str(unanswered_prior_msg.get("content") or "").strip() or None
+                used_sources.append(f"unanswered_user_followup={unanswered_prior_msg['message_id']}")
+                if target_attachments:
+                    used_sources.append(
+                        "unanswered_attachment=" + ",".join(a.get("file_name") or a.get("attachment_id") or "" for a in target_attachments)
+                    )
+
+            wants_email_followup = bool(
+                not curr_is_topic_shift
+                and session_email_sources
+                and not curr_named_docs
+                and not target_attachments
+                and not wants_other_doc
+                and (
+                    any(m in norm_q for m in _EMAIL_REF_MARKERS)
+                    or (wants_same_doc and target_draft is None and not last_turn_files and not session_files)
+                )
+            )
+
+            if not target_attachments and norm_curr_atts and not wants_other_doc and (wants_same_doc or has_attached_doc_ref or curr_att_named):
                 target_attachments = list(norm_curr_atts)
                 used_sources.append(
                     "current_attachment=" + ",".join(a["file_name"] for a in target_attachments if a.get("file_name"))
                 )
-            elif named_sess_atts:
+            elif not target_attachments and curr_named_docs and not wants_other_doc:
+                target_docs = curr_named_docs
+                if session_files and {d["doc_id"] for d in session_files} != {d["doc_id"] for d in curr_named_docs}:
+                    overridden_filters["documents"] = [d["file_name"] for d in curr_named_docs]
+            elif not target_attachments and named_sess_atts:
                 target_attachments = [named_sess_atts[-1]]
                 used_sources.append(
                     "named_session_attachment=" + str(target_attachments[0].get("file_name") or "")
                 )
             elif (
-                wants_same_doc
+                not target_attachments
+                and wants_same_doc
                 and not wants_other_doc
                 and norm_sess_atts
                 and not curr_is_topic_shift
@@ -2521,7 +3018,9 @@ class ConversationContextService:
                         draft_versions=draft_versions,
                         target_draft=target_draft,
                     )
-            elif wants_same_doc:
+            elif wants_email_followup:
+                pass
+            elif wants_same_doc and not target_attachments:
                 # Eğer kullanıcı "bu belgeyi PDF yap" gibi kendi yazdığımız taslağı kastediyorsa ve arşiv belgesi yoksa taslak yoluna devam et
                 if target_draft is not None and not last_turn_files and not session_files:
                     pass
@@ -2590,6 +3089,43 @@ class ConversationContextService:
                         draft_versions=draft_versions,
                         target_draft=target_draft,
                     )
+
+            if curr_location_hints and indexed_docs and not target_docs and not target_attachments and not wants_other_doc:
+                hint_matched_docs: list[dict[str, Any]] = []
+                for lh in curr_location_hints:
+                    lh_toks = [t for t in re.findall(r"[a-z0-9]{3,}", normalize_turkish(str(lh.get("value") or "").lower()))]
+                    if not lh_toks:
+                        continue
+                    for d_idx in indexed_docs:
+                        d_blob = normalize_turkish(f"{d_idx.get('file_path') or ''} {d_idx.get('file_name') or ''}".lower())
+                        if all(re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", d_blob) for t in lh_toks):
+                            self._merge_file_entry(
+                                hint_matched_docs,
+                                {
+                                    "doc_id": int(d_idx["id"]),
+                                    "file_name": str(d_idx.get("file_name") or ""),
+                                    "file_path": str(d_idx.get("file_path") or ""),
+                                    "version_id": None,
+                                },
+                            )
+                if 1 <= len(hint_matched_docs) <= 10:
+                    target_docs = hint_matched_docs
+
+            if wants_email_followup and session_email_sources:
+                email_source_ids_carried = [
+                    es.get("email_message_id")
+                    for es in session_email_sources
+                    if es.get("email_message_id") is not None
+                ]
+                used_sources.append(
+                    "email_source=" + ",".join(str(x) for x in email_source_ids_carried)
+                    if email_source_ids_carried
+                    else "email_source=session"
+                )
+                es_msg_ids = {int(es["message_id"]) for es in session_email_sources if es.get("message_id") is not None}
+                for am in assistant_messages:
+                    if int(am["message_id"]) in es_msg_ids:
+                        _add_referenced_msg(am, reason="prior_email_source")
 
             if not target_attachments and inherited_retry_query and norm_sess_atts and not curr_is_topic_shift and not target_docs:
                 target_attachments = _pick_session_attachment()
@@ -2692,19 +3228,78 @@ class ConversationContextService:
                                 "version_id": c.get("version_id"),
                             })
                     for explicit_did in sorted(item_doc_ids_set):
-                        if explicit_did not in seen_m_ids and self.catalog is not None:
-                            try:
-                                d_row_e = self.catalog.get_document_by_id(explicit_did)
-                                if d_row_e and not d_row_e.get("is_deleted"):
-                                    seen_m_ids.add(explicit_did)
-                                    matched_item_docs.append({
-                                        "doc_id": explicit_did,
-                                        "file_name": str(d_row_e.get("file_name") or f"Belge #{explicit_did}"),
-                                        "file_path": str(d_row_e.get("file_path") or ""),
-                                        "version_id": None,
-                                    })
-                            except Exception:
-                                pass
+                        if explicit_did not in seen_m_ids:
+                            if self.catalog is not None:
+                                try:
+                                    d_row_e = self.catalog.get_document_by_id(explicit_did)
+                                    if d_row_e and not d_row_e.get("is_deleted"):
+                                        seen_m_ids.add(explicit_did)
+                                        matched_item_docs.append({
+                                            "doc_id": explicit_did,
+                                            "file_name": str(d_row_e.get("file_name") or f"Belge #{explicit_did}"),
+                                            "file_path": str(d_row_e.get("file_path") or ""),
+                                            "version_id": None,
+                                        })
+                                        continue
+                                except Exception:
+                                    pass
+                            sf_hit = next((sf for sf in session_files if int(sf["doc_id"]) == explicit_did), None)
+                            seen_m_ids.add(explicit_did)
+                            matched_item_docs.append(
+                                dict(sf_hit)
+                                if sf_hit is not None
+                                else {
+                                    "doc_id": explicit_did,
+                                    "file_name": f"Belge #{explicit_did}",
+                                    "file_path": "",
+                                    "version_id": None,
+                                }
+                            )
+
+                    if not matched_item_docs and dist_tokens:
+                        sector_words = {
+                            "tekstil", "insaat", "yapi", "muhendislik", "ticaret",
+                            "sanayi", "limited", "anonim", "ltd", "sti", "grup",
+                        }
+                        core_dist_tokens = [t for t in dist_tokens if t not in sector_words] or dist_tokens
+                        other_item_tokens: list[set[str]] = []
+                        for o_idx, o_info in parsed_items.items():
+                            if o_idx == ord_item_num:
+                                continue
+                            o_norm = normalize_turkish(str(o_info.get("title") or "").lower())
+                            o_toks = {
+                                t for t in re.findall(r"[a-z0-9]{3,}", o_norm)
+                                if t not in _SITE_GENERIC_WORDS and t not in sector_words and not t.isdigit()
+                            }
+                            if o_toks:
+                                other_item_tokens.append(o_toks)
+                        cand_pool = list(am.get("citations") or []) + list(session_files)
+                        for c in cand_pool:
+                            if not isinstance(c, dict) or c.get("source_type") == "web" or c.get("doc_id") is None:
+                                continue
+                            c_did = int(c["doc_id"])
+                            if c_did in seen_m_ids:
+                                continue
+                            c_fp = str(c.get("file_path") or "").strip()
+                            if not c_fp and self.catalog is not None:
+                                try:
+                                    d_row_i = self.catalog.get_document_by_id(c_did)
+                                    c_fp = str((d_row_i or {}).get("file_path") or "").strip()
+                                except Exception:
+                                    c_fp = ""
+                            c_blob = normalize_turkish(
+                                f"{c.get('file_name') or ''} {c_fp} {c.get('snippet') or ''} {c.get('excerpt') or ''}".lower()
+                            )
+                            if all(t in c_blob for t in core_dist_tokens) and not any(
+                                all(ot in c_blob for ot in o_toks) for o_toks in other_item_tokens
+                            ):
+                                seen_m_ids.add(c_did)
+                                matched_item_docs.append({
+                                    "doc_id": c_did,
+                                    "file_name": str(c.get("file_name") or f"Belge #{c_did}"),
+                                    "file_path": c_fp,
+                                    "version_id": c.get("version_id"),
+                                })
 
                     resolved_list_item = {
                         "index": ord_item_num,
@@ -2720,7 +3315,7 @@ class ConversationContextService:
                     session_summary["entities"]["current_project"] = item_title
                     session_summary["entities"]["current_place"] = item_title
                     session_summary["entities"]["project_history"] = project_history
-                    if matched_item_docs and not target_docs:
+                    if matched_item_docs and not curr_named_docs:
                         target_docs = matched_item_docs
                     used_sources.append(f"numbered_item={ord_item_num}:{item_title}")
                     break
@@ -2733,9 +3328,81 @@ class ConversationContextService:
                 session_summary["entities"]["active_person"] = active_case_person
                 session_summary["entities"]["resolved_persons"] = resolved_persons
                 used_sources.append(f"case_person={active_case_person}")
+                ref_case_mid = None
+                if case_history and isinstance(case_history[-1].get("message_id"), int):
+                    ref_case_mid = int(case_history[-1]["message_id"])
+                elif person_history and isinstance(person_history[-1].get("message_id"), int):
+                    ref_case_mid = int(person_history[-1]["message_id"])
+                if ref_case_mid is not None:
+                    for m_cand in [*assistant_messages, *user_messages]:
+                        if int(m_cand["message_id"]) == ref_case_mid:
+                            _add_referenced_msg(m_cand, reason="prior_case_context")
+                            break
             elif curr_case_ctx.get("person"):
                 active_filters["person"] = curr_case_ctx["person"]
                 used_sources.append(f"case_person={curr_case_ctx['person']}")
+
+            if (
+                read_documents_map
+                and not curr_is_topic_shift
+                and ord_item_num is None
+                and not wants_other_doc
+                and not target_attachments
+            ):
+                cmp_person = str(active_filters.get("person") or (resolved_persons[0] if resolved_persons else "") or "").strip()
+                cmp_place = str(curr_active_place or "").strip()
+                is_lawsuit_q = _is_lawsuit_query_text(raw_q)
+                matched_read_docs: list[dict[str, Any]] = []
+                for rd in read_documents_map.values():
+                    rd_did = int(rd["doc_id"])
+                    if rd_did in excluded_wrong_party_doc_ids:
+                        continue
+                    rd_topic = str(rd.get("topic_or_person") or "").strip()
+                    matches_person = bool(cmp_person and rd_topic and _names_match_folded(cmp_person, rd_topic))
+                    matches_place = bool(
+                        cmp_place
+                        and rd_topic
+                        and normalize_turkish(cmp_place.lower()) == normalize_turkish(rd_topic.lower())
+                    )
+                    matches_explicit = any(int(nd["doc_id"]) == rd_did for nd in curr_named_docs)
+                    matches_same_turn = bool(
+                        (wants_same_doc or is_lawsuit_q)
+                        and any(int(lt["doc_id"]) == rd_did for lt in last_turn_files)
+                    )
+                    matches_unscoped_case = bool(cmp_person and is_lawsuit_q and not rd_topic)
+                    if matches_person or matches_place or matches_explicit or matches_same_turn or matches_unscoped_case:
+                        matched_read_docs.append(rd)
+                if matched_read_docs:
+                    read_doc_ids_carried = [int(rd["doc_id"]) for rd in matched_read_docs]
+                    used_sources.append("read_documents=" + ",".join(str(x) for x in read_doc_ids_carried))
+                    rd_msg_ids = {int(rd["message_id"]) for rd in matched_read_docs if isinstance(rd.get("message_id"), int)}
+                    for am in assistant_messages:
+                        if int(am["message_id"]) in rd_msg_ids:
+                            _add_referenced_msg(am, reason="prior_read_document_context")
+                    if not target_docs:
+                        for rd in matched_read_docs:
+                            self._merge_file_entry(
+                                target_docs,
+                                {
+                                    "doc_id": rd["doc_id"],
+                                    "file_name": rd["file_name"],
+                                    "file_path": rd.get("file_path") or "",
+                                    "version_id": rd.get("version_id"),
+                                },
+                            )
+                    else:
+                        existing_t_ids = {int(td["doc_id"]) for td in target_docs}
+                        for rd in matched_read_docs:
+                            if int(rd["doc_id"]) not in existing_t_ids and not curr_named_docs:
+                                self._merge_file_entry(
+                                    target_docs,
+                                    {
+                                        "doc_id": rd["doc_id"],
+                                        "file_name": rd["file_name"],
+                                        "file_path": rd.get("file_path") or "",
+                                        "version_id": rd.get("version_id"),
+                                    },
+                                )
 
             # Build explicit, unambiguous resolved_query
             resolved_parts: list[str] = []
@@ -2772,7 +3439,16 @@ class ConversationContextService:
             if active_filters.get("role") and str(active_filters["role"]) not in norm_q:
                 resolved_parts.append(f"sadece {active_filters['role']}")
 
-            explicit_base = raw_q
+            if unanswered_prior_msg is not None:
+                unans_task = str(unanswered_prior_msg.get("content") or "").strip()
+                status_phrase = (
+                    f"dosya kapatıldı ({raw_q}), işleme devam et"
+                    if "kapat" in norm_q
+                    else f"kullanıcı durumu ({raw_q}), işleme devam et"
+                )
+                explicit_base = f"{unans_task} — [{status_phrase}]" if unans_task else status_phrase
+            else:
+                explicit_base = raw_q
             if target_docs and (wants_other_doc or wants_same_doc):
                 doc_names_str = ", ".join(d["file_name"] for d in target_docs)
                 explicit_base = re.sub(
@@ -2804,7 +3480,7 @@ class ConversationContextService:
                     flags=re.IGNORECASE,
                 )
 
-            if carried_topic and not any(w in norm_q for w in ("ozet", "karsilastir", "nedir", "toplam", "ortalama", "hesapla")):
+            if carried_topic and unanswered_prior_msg is None and not any(w in norm_q for w in ("ozet", "karsilastir", "nedir", "toplam", "ortalama", "hesapla")):
                 cleaned_topic = _YEAR_RE.sub("", carried_topic)
                 cleaned_topic = _RESTRICTIVE_FILTER_RE.sub("", cleaned_topic)
                 cleaned_topic = " ".join(cleaned_topic.split()).strip(" ,.-")
@@ -2836,6 +3512,8 @@ class ConversationContextService:
         if is_curr_clock_turn:
             target_attachments = []
             inherited_retry_query = None
+            read_doc_ids_carried = []
+            email_source_ids_carried = []
         applied = bool(
             used_sources
             or overridden_filters
@@ -2846,6 +3524,8 @@ class ConversationContextService:
             or referenced_messages
             or target_draft is not None
             or resolved_list_item_val is not None
+            or read_doc_ids_carried
+            or email_source_ids_carried
         )
         context_used = {
             "session_id": session_id,
@@ -2854,9 +3534,12 @@ class ConversationContextService:
             "resolved_query": resolved_query,
             "target_doc_ids": [d["doc_id"] for d in target_docs],
             "target_file_names": [d["file_name"] for d in target_docs],
+            "read_doc_ids": read_doc_ids_carried,
+            "email_source_ids": email_source_ids_carried,
             "target_attachment_ids": [a["attachment_id"] for a in target_attachments if a.get("attachment_id")],
             "target_attachment_names": [a["file_name"] for a in target_attachments if a.get("file_name")],
             "inherited_retry_query": inherited_retry_query,
+            "unanswered_prior_user_message": unanswered_prior_summary if not is_curr_clock_turn else None,
             "active_filters": active_filters,
             "overridden_filters": overridden_filters,
             "active_place": curr_active_place,
