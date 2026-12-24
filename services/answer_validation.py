@@ -3529,6 +3529,13 @@ def verify_answer_claims(
             question=question,
         )
     )
+    attr_errs.extend(
+        detect_ungrounded_mail_attachment_or_claim_errors(
+            answer,
+            evidence_entries,
+            knowledge_type=knowledge_type,
+        )
+    )
     if question:
         attr_errs.extend(detect_contradicted_missing_info_claims(answer, evidence_entries, question))
     attr_errs = list(dict.fromkeys(attr_errs))
@@ -4321,6 +4328,38 @@ def detect_site_attribution_errors(
     return errors
 
 
+def _extract_doc_claim_names_from_item(
+    item: dict[str, Any],
+    *,
+    include_file_name: bool = True,
+    include_email_attachments: bool = True,
+) -> set[str]:
+    """Atıf veya kanıt öğesinden belge/ek dosya adlarını normalize ederek çıkarır."""
+    names: set[str] = set()
+    if not isinstance(item, dict):
+        return names
+    if include_file_name:
+        fn_raw = str(item.get("file_name") or "").strip()
+        if fn_raw:
+            names.add(_fold_tr(fn_raw))
+            if "/ Ek:" in fn_raw or "/Ek:" in fn_raw:
+                ek_part = re.split(r"/\s*Ek\s*:\s*", fn_raw, maxsplit=1)[-1].strip()
+                if ek_part:
+                    names.add(_fold_tr(ek_part))
+    if include_email_attachments:
+        att_fn = str(item.get("attachment_filename") or "").strip()
+        if att_fn:
+            names.add(_fold_tr(att_fn))
+        for list_key in ("attachment_names", "unreadable_attachments", "unreadable_mail_attachments"):
+            vals = item.get(list_key)
+            if isinstance(vals, (list, tuple, set)):
+                for v in vals:
+                    v_name = str(v.get("filename") if isinstance(v, dict) else v or "").strip()
+                    if v_name:
+                        names.add(_fold_tr(v_name))
+    return {n for n in names if n}
+
+
 def detect_uncited_or_ungrounded_doc_claims(
     answer: str,
     evidence_entries: Sequence[dict[str, Any]],
@@ -4344,16 +4383,35 @@ def detect_uncited_or_ungrounded_doc_claims(
 
     if citations:
         cited_dids = {int(c["doc_id"]) for c in citations if isinstance(c, dict) and c.get("doc_id") is not None}
-        cited_names = {
-            _fold_tr(str(c.get("file_name") or ""))
-            for c in citations
-            if isinstance(c, dict) and str(c.get("file_name") or "").strip()
-        }
-        ev_names = {
-            _fold_tr(str(e.get("file_name") or ""))
-            for e in (evidence_entries or ())
-            if isinstance(e, dict) and str(e.get("file_name") or "").strip()
-        }
+        cited_names: set[str] = set()
+        for c in citations:
+            if isinstance(c, dict):
+                cited_names.update(
+                    _extract_doc_claim_names_from_item(c, include_file_name=True, include_email_attachments=True)
+                )
+        ev_names: set[str] = set()
+        ev_email_att_names: set[str] = set()
+        for e in (evidence_entries or ()):
+            if not isinstance(e, dict):
+                continue
+            ev_names.update(
+                _extract_doc_claim_names_from_item(e, include_file_name=True, include_email_attachments=True)
+            )
+            is_email_ev = (
+                str(e.get("source_type") or "").strip().lower() == "email"
+                or e.get("email_message_id") is not None
+                or bool(e.get("attachment_filename"))
+                or bool(e.get("unreadable_attachments"))
+            )
+            if is_email_ev:
+                ev_email_att_names.update(
+                    _extract_doc_claim_names_from_item(e, include_file_name=False, include_email_attachments=True)
+                )
+                fn_ev = str(e.get("file_name") or "").strip()
+                if fn_ev and ("/ Ek:" in fn_ev or "/Ek:" in fn_ev):
+                    ek_part = re.split(r"/\s*Ek\s*:\s*", fn_ev, maxsplit=1)[-1].strip()
+                    if ek_part:
+                        ev_email_att_names.add(_fold_tr(ek_part))
         for m_did in re.finditer(r"\bdoc_id\s*=\s*(\d+)\b", pos_text, flags=re.IGNORECASE):
             did_val = int(m_did.group(1))
             if did_val not in cited_dids:
@@ -4361,7 +4419,7 @@ def detect_uncited_or_ungrounded_doc_claims(
                 if msg not in seen:
                     seen.add(msg)
                     errors.append(msg)
-        known_names = cited_names if cited_names else ev_names
+        known_names = (cited_names if cited_names else ev_names) | ev_email_att_names
         for m_fn in re.finditer(
             r"\b([A-Za-zÇĞİÖŞÜçğıöşü0-9_\-. ]{3,60}\.(?:pdf|docx?|xlsx?|csv|txt))\b",
             pos_text,
@@ -4385,6 +4443,115 @@ def detect_uncited_or_ungrounded_doc_claims(
         for ungrounded_cue in ("formen", "kalfa", "santiye sefi", "maas bordro", "icra takibi"):
             if ungrounded_cue in pos_fold and ungrounded_cue not in src_fold and ungrounded_cue not in q_fold:
                 msg = f"Kaynaksız iddia: '{ungrounded_cue}' ifadesi eldeki kanıt belgesinde yer almıyor."
+                if msg not in seen:
+                    seen.add(msg)
+                    errors.append(msg)
+
+    return errors
+
+
+_MAIL_ATT_CLAIM_CUE_RE = re.compile(
+    r"\b(?:ekinde(?:ki)?|ekteki|ekli|ek\s+(?:dosya\w*|teklif\w*|belge\w*|pdf\w*|excel\w*|tablo\w*)|"
+    r"ekte\s+(?:yer\s+alan|bulunan|sunulan|iletilen|gonderilen))\b"
+)
+_MAIL_ATT_INSPECT_VERB_RE = re.compile(
+    r"\b(?:incelen\w*|okun\w*|gorul\w*|goruntulen\w*|degerlendiril\w*|analiz\s+edil\w*|icermekte\w*|detaylar\w*|tespit\s+edil\w*)\b"
+)
+_MAIL_CLAIM_NEGATION_RE = re.compile(
+    r"\b(?:okunama\w*|inceleneme\w*|ulasilama\w*|erisim\s+yok|erisileme\w*|bulunamadi\w*|"
+    r"bulunmamaktadir|bulunmamakta|mevcut\s+degil|yer\s+almamakta\w*|yer\s+almadi\w*|"
+    r"belirtilmemis\w*|bilgisi\s+yok|yoktur|eksik|alinamadi\w*|cekilemedi\w*|atilamadi\w*|"
+    r"atlan\w*|aciklanamadi\w*|dogrulanamadi\w*|desteklenmemektedir)\b"
+)
+
+
+def detect_ungrounded_mail_attachment_or_claim_errors(
+    answer: str,
+    evidence_entries: Sequence[dict[str, Any]],
+    *,
+    knowledge_type: str = "archive",
+) -> list[str]:
+    """E-posta kaynaklı yanıtlarda okunmamış ek inceleme beyanlarını ve kaynaksız SUT/fiyat artış gerekçelerini yakalar."""
+    if not answer or not answer.strip():
+        return []
+    email_evs = [
+        e for e in (evidence_entries or ())
+        if isinstance(e, dict) and str(e.get("source_type") or "").strip().lower() == "email"
+    ]
+    if not email_evs and str(knowledge_type or "").strip().lower() != "email":
+        return []
+
+    has_ok_mail_attachment = any(
+        str(e.get("attachment_status") or "").strip().lower() == "ok"
+        and bool(str(e.get("text") or e.get("excerpt") or "").strip())
+        for e in email_evs
+    )
+    attached_file_names = {
+        _fold_tr(str(e.get("file_name") or ""))
+        for e in (evidence_entries or ())
+        if isinstance(e, dict)
+        and str(e.get("source_type") or "").strip().lower() == "attached"
+        and str(e.get("file_name") or "").strip()
+    }
+    src_fold = _fold_tr(
+        " ".join(
+            f"{e.get('text') or e.get('content') or e.get('snippet') or ''} {e.get('file_name') or ''}"
+            for e in (evidence_entries or ())
+            if isinstance(e, dict)
+        )
+    )
+
+    pos_text = _strip_markdown_sources_footer(answer)
+    sentences = [s.strip() for s in re.split(r"[\r\n]+|(?<=[.!?])\s+", pos_text) if s.strip()]
+    errors: list[str] = []
+    seen: set[str] = set()
+
+    for sent in sentences:
+        sent_fold = _fold_tr(sent)
+        if not sent_fold:
+            continue
+        is_negated = bool(_MAIL_CLAIM_NEGATION_RE.search(sent_fold))
+
+        if (
+            not has_ok_mail_attachment
+            and not is_negated
+            and _MAIL_ATT_CLAIM_CUE_RE.search(sent_fold)
+            and _MAIL_ATT_INSPECT_VERB_RE.search(sent_fold)
+        ):
+            refers_chat_att = any(fn and fn in sent_fold for fn in attached_file_names)
+            if not refers_chat_att:
+                msg = (
+                    "Kanıtsız e-posta eki beyanı: Kanıt havuzunda okunmuş (status='ok') e-posta eki içeriği "
+                    "bulunmadığı halde yanıtta ek içeriğinin incelendiği ifade edildi."
+                )
+                if msg not in seen:
+                    seen.add(msg)
+                    errors.append(msg)
+
+        if not is_negated and re.search(r"\b(?:sut|saglik\s+uygulama\s+teblig\w*)\b", sent_fold):
+            if "sut" not in src_fold and "saglik uygulama teblig" not in src_fold:
+                msg = (
+                    "Kanıtsız SUT beyanı: Kaynak e-posta veya belgelerde yer almayan "
+                    "'SUT / Sağlık Uygulama Tebliği' gerekçesi yanıtta kullanıldı."
+                )
+                if msg not in seen:
+                    seen.add(msg)
+                    errors.append(msg)
+
+        if (
+            not is_negated
+            and re.search(r"\b(?:enflasyon\w*|yas\s+grup\w*|fiyat\s+artis\w*)\b", sent_fold)
+            and re.search(r"\b(?:baz\s+alin\w*|guncellen\w*|artiril\w*|nedeniyle|sebebiyle|kaynakli|dayanilarak)\b", sent_fold)
+        ):
+            matched_cues = [
+                cue for cue in ("enflasyon", "yas grup", "fiyat artis")
+                if cue in sent_fold
+            ]
+            if matched_cues and not any(cue in src_fold for cue in matched_cues):
+                msg = (
+                    "Kanıtsız fiyat artış gerekçesi: Kaynak e-posta veya belgelerde yer almayan "
+                    "enflasyon/yaş grubu/fiyat artış gerekçesi yanıtta sunuldu."
+                )
                 if msg not in seen:
                     seen.add(msg)
                     errors.append(msg)
@@ -6506,7 +6673,7 @@ def verify_question_grounding(
         is_mail_mode = (
             knowledge_type == "email"
             or (
-                bool(exec_tool_set & {"list_inbox_emails", "search_emails", "manage_mail_style"})
+                bool(exec_tool_set & {"list_inbox_emails", "search_emails", "read_email", "manage_mail_style"})
                 and not bool(exec_tool_set & {"search_archive", "read_archive_document", "search_archive_tables"})
             )
         )
@@ -7206,7 +7373,15 @@ _ORG_MODIFIER_SKIP = frozenset({
     "arac", "kamyon", "otobus", "bina", "temel", "kazik", "santiye", "proje",
     "rapor", "raporu", "fatura", "faturasi", "teklif", "teklifi", "belge",
     "dosya", "kayit", "arsiv", "toplam", "bedel", "tutar",
+    "gelen", "giden", "gonderilen", "iletilen", "sunulan", "alinan", "verilen",
+    "yapilan", "ait", "dair", "iliskin", "onceki", "sonraki", "gecen", "guncel",
+    "mevcut", "istenen", "hazirlanan", "duzenlenen", "ekli", "ekteki", "yazilan",
 })
+_EMAIL_FOLDER_LABEL_RE = re.compile(
+    r"(?:\bklasor\s*:\s*(?:gelen\s+kutusu(?:\s*\(\s*inbox\s*\))?|gonderilen(?:\s+kutusu)?(?:\s*\(\s*sent\s*\))?)|"
+    r"\bgelen\s+kutusu\s*\(\s*inbox\s*\)|"
+    r"\bgonderilen(?:\s+kutusu)?\s*\(\s*sent\s*\))"
+)
 _STRONG_PROJECT_SITE_STOPWORDS = frozenset({
     "istanbul", "ankara", "izmir", "turkiye", "santiye", "santiyesi", "santiyesinde",
     "santiyeleri", "santiyelerdeki", "proje", "projesi", "projesinde", "projeleri",
@@ -7375,9 +7550,11 @@ def _is_citation_or_evidence_domain_mismatched(
     if stype == "email":
         sec_f = _normalize_for_match(str(item.get("section_title") or ""))
         em_blob = f"{fn_fp_f} {sec_f} {txt_f}"
+        # Standart klasör etiketleri ('Gelen Kutusu (inbox)' / 'Gönderilen (sent)') kurum adı eşleşmesinde yanlış pozitif budamaya yol açmamalı.
+        em_org_blob = _EMAIL_FOLDER_LABEL_RE.sub(" ", em_blob)
         if _is_insurance_health_query_text(question):
             has_health_cue = any(
-                k in em_blob for k in ("tss", "tamamlayici saglik", "saglik sigorta", "ozel saglik", "sigorta borsam")
+                k in em_blob for k in ("tss", "tamamlayici saglik", "saglik sigorta", "ozel saglik", "sigorta borsam", "sigortaborsam")
             )
             if not has_health_cue and _has_vehicle_insurance_or_construction_noise(f"{fn_s} {body_s}"):
                 return True
@@ -7385,8 +7562,8 @@ def _is_citation_or_evidence_domain_mismatched(
                 return True
         org_phrases = _extract_multiword_org_phrases(question)
         for phr in org_phrases:
-            if not _text_matches_org_phrase(em_blob, phr):
-                if any(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", em_blob) for tok in phr):
+            if not _text_matches_org_phrase(em_org_blob, phr):
+                if any(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", em_org_blob) for tok in phr):
                     return True
         return False
 

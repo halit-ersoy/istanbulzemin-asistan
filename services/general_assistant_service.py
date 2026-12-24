@@ -1476,7 +1476,7 @@ class GeneralAssistantService:
         if (s.lstrip().startswith("{") or s.lstrip().startswith("[")) and re.search(
             r'"(?:tool|name)"\s*:\s*"(?:run_python|render_pdf|search_archive|read_archive_document|web_search|'
             r'open_web_page|read_web_page|fetch_web_page|browse_url|get_current_time|'
-            r'list_inbox_emails|search_emails|manage_mail_style|'
+            r'list_inbox_emails|search_emails|read_email|manage_mail_style|'
             r'research_person_profiles|run_bulk_archive_research|prepare_official_document|'
             r'recall_session_history|edit_session_draft|edit_uploaded_workbook|edit_uploaded_word|market_quote|read_previous_output|ask_clarification|final_answer)"',
             s,
@@ -2176,6 +2176,10 @@ class GeneralAssistantService:
                     '(`query`: konu/içerik anahtar kelimeleri, `sender`: gönderen adı/e-posta/firma, `date_from`/`date_to`: `YYYY-MM-DD`, `account_id`, `folder_role`: `"inbox"` veya `"sent"`, `top_k`: 1–20 arası varsayılan 8). '
                     '"Geçen ay X firmasından gelen teklif mailini bul" gibi sorularda gerekirse `get_current_time` ile tarihi doğrulayıp açık filtrelerle çağır; gönderen, konu, tarih ve kısa eşleşme özetini yaz. '
                     'Çağrı: `{"tool": "search_emails", "args": {"query": "teklif", "sender": "X"}}`',
+                    '- `read_email` — Belirli bir e-postanın tam gövdesini (sayfalama `offset`/`limit` ile 32.000 karaktere kadar) ve eklerinin (`.pdf`, `.docx`, `.doc`, `.xlsx`, `.xls`, `.csv`, `.txt`, görsel OCR) çıkarılmış metnini okur '
+                    '(`email_message_id`: zorunlu tam sayı, `include_attachments`: varsayılan `true`, `include_links`: varsayılan `false`, `attachment_name`: isteğe bağlı tek ek filtresi, `offset`: varsayılan 0, `limit`: varsayılan 16000). '
+                    '`list_inbox_emails` ve `search_emails` yalnızca 280 karakterlik kısa önizleme döndürür; tam gövde, fiyat/teklif ayrıntısı veya ek dosya incelemesi gerektiğinde mutlaka bunu çağır. '
+                    'Çağrı: `{"tool": "read_email", "args": {"email_message_id": 123, "include_attachments": true}}`',
                     '- `manage_mail_style` — Bağlı e-posta hesaplarının yazım karakteri profilini, öğrenilen kurallarını ve altın örneklerini görüntüler, ekler, düzenler veya siler '
                     '(`action`: `"inspect"` | `"instruct"`, `instruction`: doğal dildeki değişiklik/silme/ekleme talimatı, `account`: isteğe bağlı e-posta adresi veya hesap ID). '
                     'Kullanıcı "mail örneklerimi/kurallarımı göster", "mail örneğini sil", "bundan sonra maillerde KDV hariç belirt", "yazım tarzımı daha resmi yap" dediğinde mutlaka bu aracı çağır. '
@@ -2351,7 +2355,10 @@ class GeneralAssistantService:
             ),
             (
                 '- Posta kutusuna/e-postalara ilişkin sorularda ("Son gelen e-posta ne?", "En yeni 3 mail", "X firmasından gelen teklif maili") `list_inbox_emails` veya `search_emails` aracını kullan; '
-                'e-posta aracı sonuç bulamadığında, hesap bağlı/senkronize olmadığında veya hata döndüğünde ASLA `search_archive` ile otomatik yedek arama yapma ve durumu kullanıcıya açıkça bildir. '
+                'tam gövde, fiyat/teklif detayı veya ek dosya incelemesi gerektiğinde aynı iletiyi `search_emails` ile tekrar aramak yerine mutlaka `read_email(email_message_id=...)` çağır (`has_more=true` ise `offset=next_offset` ile devam et). '
+                '`read_email` sonucunda `status != "ok"` olan veya okunamayan (`unavailable`/`skipped`/`error`) ekler için ASLA "ekindeki teklif/dosya incelenmiştir" deme; okunamayan ek adlarını ve nedenini açıkça belirt. '
+                'E-posta gövdesinde veya okunmuş ekte doğrudan yer almayan fiyat, SUT (Sağlık Uygulama Tebliği) veya enflasyon artış gerekçesi uydurma. '
+                'E-posta aracı sonuç bulamadığında, hesap bağlı/senkronize olmadığında veya hata döndüğünde ASLA `search_archive` ile otomatik yedek arama yapma ve durumu kullanıcıya açıkça bildir. '
                 'Sözleşme/şartname/rapor içi e-posta maddeleri soruluyorsa (ör. "Sözleşmede e-posta bildirimiyle ilgili madde nedir?") e-posta aracını değil arşiv araçlarını (`search_archive`, `read_archive_document`) kullan. '
                 'Kullanıcı kendi e-posta yazım tarzını, öğrenilen kurallarını veya altın örneklerini görmek, silmek ya da düzenlemek istediğinde `manage_mail_style` aracını kullan; '
                 'bunun dışında bu sohbette doğrudan dışarıya e-posta gönderme veya gelen kutusundan ileti silme yapma.'
@@ -5221,20 +5228,41 @@ class GeneralAssistantService:
                     subj_disp = subj
                     summary_disp = raw_summary
                 reasons_txt = ", ".join(item.get("match_reasons") or [])
+                raw_atts = [a for a in (item.get("attachments") or []) if isinstance(a, dict)]
+                body_len = int(item.get("body_length") or 0)
+                is_trunc = bool(item.get("is_truncated"))
 
                 line_block = (
-                    f"[{idx}] Konu: {subj_disp} | Gönderen: {sender_disp} | "
+                    f"[{idx}] email_message_id={mid} | Konu: {subj_disp} | Gönderen: {sender_disp} | "
                     f"Tarih: {date_disp} (sent_at={raw_sent}) | Klasör: {role_tr} | "
                     f"Hesap: {item.get('account_email') or '-'}"
                 )
                 if reasons_txt:
                     line_block += f" | Eşleşme: {reasons_txt}"
+                if not (is_conf and not cloud_conf_allowed) and raw_atts:
+                    att_disp = ", ".join(
+                        f"{str(a.get('filename') or 'ek')} ({int(a.get('size_bytes') or 0)} B)"
+                        for a in raw_atts
+                    )
+                    line_block += f" | Ekler: {att_disp}"
                 if summary_disp:
                     line_block += f"\nÖzet: {summary_disp}"
+                if not (is_conf and not cloud_conf_allowed):
+                    if is_trunc:
+                        line_block += (
+                            f"\nUyarı: Gövde kısmi önizleme ({body_len} karakter); "
+                            f"tam gövde ve ekler için `read_email(email_message_id={mid})` çağır."
+                        )
+                    elif raw_atts:
+                        line_block += (
+                            f"\nNot: Ek dosyalar mevcut; ek içeriklerini okumak için "
+                            f"`read_email(email_message_id={mid})` çağır."
+                        )
                 lines.append(line_block)
 
                 if not (is_conf and not cloud_conf_allowed):
                     ev_text = (
+                        f"email_message_id={mid}\n"
                         f"Konu: {subj}\n"
                         f"Gönderen: {sender_disp}\n"
                         f"Tarih: {date_disp} ({raw_sent})\n"
@@ -5277,7 +5305,344 @@ class GeneralAssistantService:
 
             if tool_meta_out is not None:
                 tool_meta_out["mail_count"] = len(items)
+                tool_meta_out["mail_message_ids"] = [int(it["id"]) for it in items]
             return "\n\n".join(lines), new_sources, False
+
+        if tname == "read_email":
+            clean_owner = str(mail_owner_user_id or "").strip()
+            if not allow_mail_search or not clean_owner:
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": "Yetkisiz veya anonim e-posta erişimi reddedildi"}
+                    )
+                return (
+                    "REDDEDİLDİ: E-posta verilerine erişim için doğrulanmış oturum gerekir; "
+                    "anonim veya yetkisiz sohbetlerde e-posta okunamaz. "
+                    "Bu durum için belge arşivinde fallback araması yapmayın.",
+                    new_sources,
+                    False,
+                )
+
+            sec_policy = getattr(self.engine, "security_policy", None)
+            if not local_table_access and sec_policy is not None and not sec_policy.can_send_to_cloud(ConfidentialityLevel.INTERNAL):
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": "Bulut veri aktarımı güvenlik politikası gereği e-posta verileri kapalı"}
+                    )
+                return (
+                    "REDDEDİLDİ: Güvenlik politikası (`allow_cloud_for_internal=False`) gereği "
+                    "kurum içi e-posta verileri bulut modeline aktarılamıyor. "
+                    "Lütfen yerel model seçin; belge arşivinde fallback araması yapmayın.",
+                    new_sources,
+                    False,
+                )
+
+            eff_mail_admin = bool(mail_is_admin)
+            if not eff_mail_admin and clean_owner != "__legacy__":
+                auth_svc = getattr(self.engine, "auth_service", None)
+                if auth_svc is not None:
+                    try:
+                        u_row = auth_svc.get_user_by_id(clean_owner)
+                        eff_mail_admin = bool(u_row and u_row.get("role") == "admin")
+                    except Exception:
+                        pass
+            elif clean_owner == "__legacy__":
+                eff_mail_admin = True
+
+            try:
+                raw_mid = args.get("email_message_id")
+                if raw_mid is None or isinstance(raw_mid, bool):
+                    raise ValueError("Geçerli bir `email_message_id` tam sayısı gerekli.")
+                req_mid = int(raw_mid)
+                req_inc_att = bool(args.get("include_attachments", True))
+                req_inc_links = bool(args.get("include_links", False))
+                req_att_name = str(args.get("attachment_name") or "").strip() or None
+                req_offset = int(args.get("offset") or 0)
+                req_limit = int(args.get("limit") or 16000)
+            except (TypeError, ValueError) as exc:
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": str(exc)}
+                    )
+                return f"REDDEDİLDİ: Geçersiz read_email parametresi: {exc}", new_sources, False
+
+            try:
+                mail_item = self.mail_service.read_message_for_assistant(
+                    clean_owner,
+                    req_mid,
+                    include_attachments=req_inc_att,
+                    include_links=req_inc_links,
+                    attachment_name=req_att_name,
+                    offset=req_offset,
+                    limit=req_limit,
+                    is_admin=eff_mail_admin,
+                )
+            except (LookupError, PermissionError) as exc:
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": str(exc)}
+                    )
+                return (
+                    f"REDDEDİLDİ: {exc} Bu durum için belge arşivinde fallback araması yapmayın.",
+                    new_sources,
+                    False,
+                )
+
+            cloud_conf_allowed = (
+                True
+                if (local_table_access or sec_policy is None)
+                else sec_policy.can_send_to_cloud(ConfidentialityLevel.CONFIDENTIAL)
+            )
+            is_conf = str(mail_item.get("confidentiality") or "internal") == ConfidentialityLevel.CONFIDENTIAL.value
+            if is_conf and not cloud_conf_allowed:
+                if tool_meta_out is not None:
+                    tool_meta_out.setdefault("rejected_tool_calls", []).append(
+                        {"tool": tname, "args": args, "reason": "Gizli sınıflandırılan e-posta içeriği bulut modeline aktarılamaz"}
+                    )
+                return (
+                    "REDDEDİLDİ: Güvenlik politikası (`allow_cloud_for_confidential=False`) gereği "
+                    "gizli sınıflandırılan e-posta gövdesi ve ekleri bulut modeline aktarılamıyor. "
+                    "Ayrıntılar için yerel model seçin; belge arşivinde fallback araması yapmayın.",
+                    new_sources,
+                    False,
+                )
+
+            _, tz_tr = resolve_timezone(DEFAULT_TIMEZONE)
+            mid = int(mail_item["id"])
+            sender_name = str(mail_item.get("sender_name") or "").strip()
+            sender_email = str(mail_item.get("sender_email") or "").strip()
+            sender_disp = f"{sender_name} <{sender_email}>" if (sender_name and sender_email) else (sender_email or sender_name or "Bilinmeyen gönderen")
+            subj = str(mail_item.get("subject") or "(Konu yok)").strip()
+            raw_sent = str(mail_item.get("sent_at") or "").strip()
+            sent_ts = float(mail_item.get("sent_at_ts") or 0.0)
+            date_disp = raw_sent
+            if sent_ts > 0:
+                try:
+                    dt_tr = datetime.fromtimestamp(sent_ts, tz=timezone.utc).astimezone(tz_tr)
+                    date_disp = dt_tr.strftime("%d.%m.%Y %H:%M")
+                except Exception:
+                    pass
+            role_val = str(mail_item.get("folder_role") or "inbox")
+            role_tr = "Gelen Kutusu (inbox)" if role_val == "inbox" else "Gönderilen (sent)"
+            recips_disp = ", ".join(str(x) for x in (mail_item.get("recipient_emails") or []) if x) or "-"
+            body_slice = str(mail_item.get("body_text") or "")
+            body_length = int(mail_item.get("body_length") or 0)
+            eff_offset = int(mail_item.get("offset") or 0)
+            end_offset = eff_offset + len(body_slice)
+            has_more = bool(mail_item.get("has_more"))
+            next_offset = mail_item.get("next_offset")
+
+            out_blocks: list[str] = [
+                f"email_message_id={mid} | Konu: {subj} | Gönderen: {sender_disp} | "
+                f"Alıcılar: {recips_disp} | Tarih: {date_disp} (sent_at={raw_sent}) | "
+                f"Klasör: {role_tr} | Hesap: {mail_item.get('account_email') or '-'}",
+                f"Gövde ({eff_offset}..{end_offset} / {body_length} karakter, has_more={has_more}, next_offset={next_offset}):\n"
+                + (body_slice if body_slice else "(E-posta gövdesi boş)"),
+            ]
+            if has_more and next_offset is not None:
+                out_blocks.append(
+                    f"Sayfalama Notu: E-posta gövdesinin devamı var (`has_more=true`). "
+                    f"Kalan kısmı okumak için `read_email(email_message_id={mid}, offset={next_offset}, limit={mail_item.get('limit', 16000)})` çağır."
+                )
+
+            att_meta = [a for a in (mail_item.get("attachments") or []) if isinstance(a, dict)]
+            att_insights = [a for a in (mail_item.get("attachment_insights") or []) if isinstance(a, dict)]
+            unreadable_atts: list[dict[str, Any]] = []
+            partial_atts: list[dict[str, Any]] = []
+            processed_att_names: list[str] = []
+
+            if att_meta:
+                att_meta_txt = ", ".join(
+                    f"{a.get('filename', 'ek')} ({int(a.get('size_bytes') or 0)} B)"
+                    for a in att_meta
+                )
+                out_blocks.append(f"Ek Üstverisi ({len(att_meta)} ek): {att_meta_txt}")
+
+            if req_inc_att and att_insights:
+                att_lines: list[str] = []
+                for idx_a, a in enumerate(att_insights, start=1):
+                    a_name = str(a.get("filename") or f"ek_{idx_a}")
+                    processed_att_names.append(a_name)
+                    a_status = str(a.get("status") or "unavailable")
+                    a_mime = str(a.get("mime_type") or "application/octet-stream")
+                    a_size = int(a.get("size_bytes") or 0)
+                    a_sum = str(a.get("summary") or "")
+                    a_exc = str(a.get("excerpt") or "")
+                    if a_status in {"ok", "partial"} and a_exc:
+                        att_lines.append(
+                            f"[Ek {idx_a}: {a_name} | status={a_status} | mime={a_mime} | size={a_size} B]\n{a_exc}"
+                        )
+                        if a_status == "partial":
+                            partial_atts.append(
+                                {
+                                    "email_message_id": mid,
+                                    "filename": a_name,
+                                    "status": a_status,
+                                    "reason": a_sum or "Ek metni kısmen okundu.",
+                                }
+                            )
+                        if evidence_entries is not None:
+                            evidence_entries.append(
+                                {
+                                    "source_type": "email",
+                                    "email_message_id": mid,
+                                    "account_id": mail_item.get("account_id"),
+                                    "attachment_filename": a_name,
+                                    "attachment_status": a_status,
+                                    "file_name": f"{sender_disp} — {subj} / Ek: {a_name}",
+                                    "section_id": f"email:{mid}:att:{a_name}",
+                                    "section_title": f"E-posta Eki ({a_name} · status={a_status})",
+                                    "snippet": a_sum or a_exc[:280],
+                                    "text": f"E-posta Eki ({a_name}, durum={a_status}):\n{a_exc}",
+                                }
+                            )
+                        att_src_key = f"email:{mid}:att:{a_name}"
+                        if att_src_key not in seen_source_keys:
+                            seen_source_keys.add(att_src_key)
+                            att_src = {
+                                "doc_id": None,
+                                "email_message_id": mid,
+                                "account_id": mail_item.get("account_id"),
+                                "attachment_filename": a_name,
+                                "attachment_status": a_status,
+                                "section_id": att_src_key,
+                                "file_name": a_name,
+                                "file_path": f"E-posta Hesabı: {mail_item.get('account_email') or ''} / Ek: {a_name}",
+                                "page_number": None,
+                                "section_title": f"E-posta Eki ({sender_disp} — {subj} · {a_name})",
+                                "chunk_index": None,
+                                "score": 1.0,
+                                "source_type": "email",
+                                "snippet": (a_sum or a_exc)[:280],
+                                "excerpt": a_exc[:2000],
+                            }
+                            sources.append(att_src)
+                            new_sources.append(att_src)
+                    else:
+                        reason_txt = a_sum or "Ek dosyadan metin çıkarılamadı."
+                        att_lines.append(
+                            f"[Ek {idx_a} OKUNAMADI: {a_name} | status={a_status} | mime={a_mime} | size={a_size} B | neden={reason_txt}]"
+                        )
+                        unreadable_atts.append(
+                            {
+                                "email_message_id": mid,
+                                "filename": a_name,
+                                "status": a_status,
+                                "reason": reason_txt,
+                                "mime_type": a_mime,
+                                "size_bytes": a_size,
+                            }
+                        )
+                out_blocks.append("Ek İçerikleri:\n" + "\n\n".join(att_lines))
+            elif not req_inc_att and att_meta:
+                out_blocks.append("Not: `include_attachments=false` istendiği için ek içerikleri okunmadı.")
+            elif req_inc_att and req_att_name and att_meta and not att_insights:
+                out_blocks.append(f"Not: `{req_att_name}` adına eşleşen ek bulunamadı.")
+
+            link_insights = [l for l in (mail_item.get("link_insights") or []) if isinstance(l, dict)]
+            if req_inc_links and link_insights:
+                l_lines = []
+                for li in link_insights:
+                    l_url = str(li.get("url") or "")
+                    l_st = str(li.get("status") or "")
+                    l_exc = str(li.get("excerpt") or li.get("summary") or "")
+                    l_lines.append(f"- {l_url} (status={l_st}): {l_exc}")
+                    if l_st in {"ok", "partial"} and l_exc and evidence_entries is not None:
+                        evidence_entries.append(
+                            {
+                                "source_type": "email",
+                                "email_message_id": mid,
+                                "account_id": mail_item.get("account_id"),
+                                "file_name": f"{sender_disp} — {subj} / Bağlantı",
+                                "section_id": f"email:{mid}:link",
+                                "section_title": f"E-posta Bağlantısı ({l_url[:60]})",
+                                "snippet": l_exc[:280],
+                                "text": f"E-posta Bağlantısı ({l_url}):\n{l_exc}",
+                            }
+                        )
+                out_blocks.append("Bağlantı İncelemeleri:\n" + "\n".join(l_lines))
+
+            ev_body_text = (
+                f"email_message_id={mid}\n"
+                f"Konu: {subj}\n"
+                f"Gönderen: {sender_disp}\n"
+                f"Alıcılar: {recips_disp}\n"
+                f"Tarih: {date_disp} ({raw_sent})\n"
+                f"Klasör: {role_tr}\n"
+                f"Hesap: {mail_item.get('account_email') or ''}\n"
+                f"Gövde:\n{body_slice}"
+            ).strip()
+            unreadable_att_names = [
+                str(u.get("filename") or "")
+                for u in unreadable_atts
+                if isinstance(u, dict) and u.get("filename")
+            ]
+            if evidence_entries is not None:
+                ev_body_entry: dict[str, Any] = {
+                    "source_type": "email",
+                    "email_message_id": mid,
+                    "account_id": mail_item.get("account_id"),
+                    "file_name": f"{sender_disp} — {subj}",
+                    "section_id": f"email:{mid}:body:{eff_offset}",
+                    "section_title": f"E-posta ({role_tr} · {date_disp})",
+                    "snippet": body_slice[:280],
+                    "text": ev_body_text,
+                }
+                if processed_att_names:
+                    ev_body_entry["attachment_names"] = list(processed_att_names)
+                if unreadable_att_names:
+                    ev_body_entry["unreadable_attachments"] = list(unreadable_att_names)
+                evidence_entries.append(ev_body_entry)
+
+            src_key = f"email:{mid}"
+            full_excerpt = (body_slice or "")[:2000]
+            if src_key not in seen_source_keys:
+                seen_source_keys.add(src_key)
+                src = {
+                    "doc_id": None,
+                    "email_message_id": mid,
+                    "account_id": mail_item.get("account_id"),
+                    "file_name": f"{sender_disp} — {subj}",
+                    "file_path": f"E-posta Hesabı: {mail_item.get('account_email') or ''}",
+                    "page_number": None,
+                    "section_title": f"E-posta ({role_tr} · {date_disp})",
+                    "chunk_index": None,
+                    "score": 1.0,
+                    "source_type": "email",
+                    "snippet": body_slice[:280],
+                    "excerpt": full_excerpt,
+                }
+                if processed_att_names:
+                    src["attachment_names"] = list(processed_att_names)
+                if unreadable_att_names:
+                    src["unreadable_attachments"] = list(unreadable_att_names)
+                sources.append(src)
+                new_sources.append(src)
+            else:
+                for existing_src in sources:
+                    if (
+                        isinstance(existing_src, dict)
+                        and existing_src.get("email_message_id") == mid
+                        and not existing_src.get("attachment_filename")
+                    ):
+                        if len(full_excerpt) > len(str(existing_src.get("excerpt") or "")):
+                            existing_src["excerpt"] = full_excerpt
+                        if processed_att_names:
+                            existing_names = list(existing_src.get("attachment_names") or [])
+                            existing_src["attachment_names"] = list(dict.fromkeys([*existing_names, *processed_att_names]))
+                        if unreadable_att_names:
+                            existing_unr = list(existing_src.get("unreadable_attachments") or [])
+                            existing_src["unreadable_attachments"] = list(dict.fromkeys([*existing_unr, *unreadable_att_names]))
+                        break
+
+            if tool_meta_out is not None:
+                tool_meta_out["mail_count"] = 1
+                tool_meta_out["mail_message_id"] = mid
+                if unreadable_atts:
+                    tool_meta_out["unreadable_mail_attachments"] = unreadable_atts
+                if partial_atts:
+                    tool_meta_out["partial_mail_attachments"] = partial_atts
+            return "\n\n".join(out_blocks), new_sources, False
 
         if tname == "manage_mail_style":
             clean_owner = str(mail_owner_user_id or "").strip()
@@ -7397,10 +7762,14 @@ class GeneralAssistantService:
             "ambiguous_candidates": [],
             "project_folder_choices": [],
             "unreadable_doc_ids": set(),
+            "unreadable_mail_attachments": [],
+            "partial_mail_attachments": [],
             "find_limit_truncated": False,
             "web_status": "not_called",
             "web_error": "",
         }
+        last_mail_search_ids: Optional[tuple[int, ...]] = None
+        mail_search_same_set_streak: int = 0
 
         # Önceki denemede tamamlanan search/read/calculate adımlarının verilerini geri yükle
         for done_step_name in ("search", "read", "calculate"):
@@ -7539,6 +7908,9 @@ class GeneralAssistantService:
             if src.get("vault_entry_id"):
                 return f"vault:{src['vault_entry_id']}"
             if src.get("email_message_id") is not None:
+                att_fn = str(src.get("attachment_filename") or "").strip()
+                if att_fn:
+                    return f"email:{int(src['email_message_id'])}:att:{att_fn}"
                 return f"email:{int(src['email_message_id'])}"
             if src.get("attachment_id"):
                 return f"att:{src['attachment_id']}"
@@ -9271,6 +9643,7 @@ class GeneralAssistantService:
                         "search_password_vault": "search",
                         "list_inbox_emails": "read",
                         "search_emails": "search",
+                        "read_email": "read",
                         "manage_mail_style": "read" if str(args.get("action") or "").lower() == "inspect" else "produce",
                         "search_archive": "search",
                         "find_archive_documents": "search",
@@ -9291,6 +9664,7 @@ class GeneralAssistantService:
                         "search_password_vault": "Şifre Yöneticisi kayıtları aranıyor…",
                         "list_inbox_emails": "E-posta gelen kutusu okunuyor…",
                         "search_emails": f"E-postalarda aranıyor: {str(args.get('query') or args.get('sender') or '')[:60]}…",
+                        "read_email": f"E-posta tam gövde ve ekleri okunuyor (id={args.get('email_message_id')})…",
                         "manage_mail_style": "E-posta yazım karakteri ve örnekleri işleniyor…",
                         "web_search": (
                             f"Web sayfası okunuyor: {str(args.get('url') or args.get('target_url') or '')[:60]}…"
@@ -9336,7 +9710,7 @@ class GeneralAssistantService:
                     prev_ev_len = len(evidence_entries)
                     turn_tool_meta: dict[str, Any] = {}
                     priority = getattr(getattr(self.engine, "ollama", None), "interactive_query_priority", nullcontext)
-                    with (priority() if (norm_tool in LOOKUP_TOOLS or norm_tool in {"list_inbox_emails", "search_emails", "manage_mail_style", "search_password_vault"}) else nullcontext()):
+                    with (priority() if (norm_tool in LOOKUP_TOOLS or norm_tool in {"list_inbox_emails", "search_emails", "read_email", "manage_mail_style", "search_password_vault"}) else nullcontext()):
                         tool_started_t = time.perf_counter()
                         if allow_archive_search and search_future is None and not pending_reads:
                             pending_reads = submit_search_batch(
@@ -9426,6 +9800,7 @@ class GeneralAssistantService:
                             "search_password_vault",
                             "list_inbox_emails",
                             "search_emails",
+                            "read_email",
                             "manage_mail_style",
                             "web_search",
                             "search_archive",
@@ -9454,6 +9829,22 @@ class GeneralAssistantService:
                     if turn_tool_meta.get("project_folder_choices") and not tool_meta_acc["project_folder_choices"]:
                         tool_meta_acc["project_folder_choices"] = turn_tool_meta["project_folder_choices"]
                     tool_meta_acc["unreadable_doc_ids"].update(turn_tool_meta.get("unreadable_doc_ids") or [])
+                    for um_att in turn_tool_meta.get("unreadable_mail_attachments") or []:
+                        if isinstance(um_att, dict):
+                            u_key = (um_att.get("email_message_id"), str(um_att.get("filename") or ""))
+                            if not any(
+                                (ex.get("email_message_id"), str(ex.get("filename") or "")) == u_key
+                                for ex in tool_meta_acc["unreadable_mail_attachments"]
+                            ):
+                                tool_meta_acc["unreadable_mail_attachments"].append(um_att)
+                    for pm_att in turn_tool_meta.get("partial_mail_attachments") or []:
+                        if isinstance(pm_att, dict):
+                            p_key = (pm_att.get("email_message_id"), str(pm_att.get("filename") or ""))
+                            if not any(
+                                (ex.get("email_message_id"), str(ex.get("filename") or "")) == p_key
+                                for ex in tool_meta_acc["partial_mail_attachments"]
+                            ):
+                                tool_meta_acc["partial_mail_attachments"].append(pm_att)
                     if turn_tool_meta.get("find_limit_truncated"):
                         tool_meta_acc["find_limit_truncated"] = True
                     if turn_tool_meta.get("web_status"):
@@ -9683,7 +10074,7 @@ class GeneralAssistantService:
                                 },
                             )
                             completed_tool_steps.add(registry_step)
-                    elif norm_tool in {"web_search", *LOOKUP_TOOLS, "list_inbox_emails", "search_emails", "manage_mail_style", "search_password_vault", "recall_session_history", "edit_session_draft"}:
+                    elif norm_tool in {"web_search", *LOOKUP_TOOLS, "list_inbox_emails", "search_emails", "read_email", "manage_mail_style", "search_password_vault", "recall_session_history", "edit_session_draft"}:
                         if norm_tool == "web_search" and not was_rejected:
                             web_tool_called = True
                             _w_lbl = str(args.get("query") or args.get("q") or args.get("url") or args.get("target_url") or "")
@@ -9701,15 +10092,31 @@ class GeneralAssistantService:
                             else:
                                 vault_tool_called = True
                                 notes.append(f"YZ Şifre Yöneticisi araması yaptı: {args.get('query') or args.get('target_name') or 'tümü'}")
-                        elif norm_tool in {"list_inbox_emails", "search_emails", "manage_mail_style"}:
+                        elif norm_tool in {"list_inbox_emails", "search_emails", "read_email", "manage_mail_style"}:
                             mail_tool_called = True
                             if was_rejected:
                                 notes.append(f"YZ e-posta erişim denemesi reddedildi ({norm_tool}).")
                             elif norm_tool == "list_inbox_emails":
                                 notes.append("YZ E-posta Asistanı gelen kutusunu listeledi.")
+                            elif norm_tool == "read_email":
+                                mail_search_same_set_streak = 0
+                                notes.append(f"YZ E-posta Asistanı tam ileti ve eklerini okudu (id={args.get('email_message_id')}).")
                             elif norm_tool == "manage_mail_style":
                                 notes.append("YZ E-posta yazım karakteri ve örnek profilini işledi.")
                             else:
+                                cur_mail_ids = tuple(sorted(set(int(x) for x in (turn_tool_meta.get("mail_message_ids") or []))))
+                                if cur_mail_ids:
+                                    if cur_mail_ids == last_mail_search_ids:
+                                        mail_search_same_set_streak += 1
+                                    else:
+                                        last_mail_search_ids = cur_mail_ids
+                                        mail_search_same_set_streak = 1
+                                    if mail_search_same_set_streak >= 2:
+                                        ids_str = ", ".join(str(x) for x in cur_mail_ids)
+                                        result_text += (
+                                            f"\n\nUYARI: Aynı ileti zaten bulundu (email_message_id={ids_str}); "
+                                            "tam gövde ve ekler için `read_email` çağır."
+                                        )
                                 notes.append(
                                     f"YZ E-posta Asistanı araması yaptı: {args.get('query') or args.get('sender') or ''}"
                                 )
@@ -9778,6 +10185,8 @@ class GeneralAssistantService:
                     elif norm_tool == "list_inbox_emails":
                         _mcnt = int(turn_tool_meta.get("mail_count") or 0)
                         _act_summary = f"Gelen kutusu listelendi ({_mcnt} e-posta)"
+                    elif norm_tool == "read_email":
+                        _act_summary = f"E-posta tam gövde/ek okundu (id={args.get('email_message_id')})"
                     elif norm_tool == "manage_mail_style":
                         _act_summary = "E-posta yazım karakteri ve örnek profili işlendi"
                     elif norm_tool == "search_emails":
@@ -11502,7 +11911,7 @@ class GeneralAssistantService:
                         isinstance(rej, dict)
                         and not rej.get("validation_errors")
                         and str(rej.get("tool") or "").strip().lower() in (
-                            LOOKUP_TOOLS | {"search_emails", "list_inbox_emails", "research_person_profiles", "run_bulk_archive_research", "review_archive_scope"}
+                            LOOKUP_TOOLS | {"search_emails", "list_inbox_emails", "read_email", "research_person_profiles", "run_bulk_archive_research", "review_archive_scope"}
                         )
                         for rej in (tool_meta_acc.get("rejected_tool_calls") or ())
                     )
@@ -11579,6 +11988,27 @@ class GeneralAssistantService:
                                 "external_standard_numbers": list(report.unsupported_numbers),
                             },
                         )
+                    elif (
+                        knowledge_type in {"email", "mixed"}
+                        and report.attribution_errors
+                        and not report.polarity_errors
+                        and not report.unsupported_numbers
+                        and all(
+                            any(k in err.lower() for k in ("kanıtsız e-posta eki", "kanıtsız sut", "kanıtsız fiyat artış"))
+                            for err in report.attribution_errors
+                        )
+                    ):
+                        verified = False
+                        semantic_verified = False
+                        missing_evidence = True
+                        for rw in report.warnings:
+                            if rw not in warnings:
+                                warnings.append(rw)
+                        self.task_registry.complete_step(
+                            active_task_id,
+                            "validate",
+                            output_data={"verified": False, "mail_ungrounded_claims": list(report.attribution_errors)},
+                        )
                     elif report.attribution_errors or report.polarity_errors or (report.unsupported_numbers and not grounding_res.get("missing_targets") and not grounding_res.get("unverified_targets")):
                         validation_rejected = False
                         abstained = False
@@ -11641,6 +12071,9 @@ class GeneralAssistantService:
                         else:
                             verified = False
                             semantic_verified = not bool(report.attribution_errors or report.polarity_errors)
+                            for rw in report.warnings:
+                                if rw not in warnings:
+                                    warnings.append(rw)
                             notes.append(
                                 "Doğrulama katmanı çakışma/fark tespit etti; kullanıcıya sorulmadan en uygun mevcut sonuç korundu: "
                                 + ("; ".join(conflict_items) if conflict_items else "; ".join(report.warnings))
@@ -11894,6 +12327,7 @@ class GeneralAssistantService:
             | {
                 "search_emails",
                 "list_inbox_emails",
+                "read_email",
                 "research_person_profiles",
                 "run_bulk_archive_research",
                 "review_archive_scope",
@@ -11976,6 +12410,40 @@ class GeneralAssistantService:
                     rej_block = final_answer_text
                 if streamed_raw_tokens and not may_try_live_archive and not is_cancelled and not _is_cancelled():
                     yield {"type": "token", "delta": rej_block}
+        if tool_meta_acc.get("unreadable_mail_attachments") and not is_cancelled and not needs_clarification:
+            unreadable_mail_atts = list(tool_meta_acc["unreadable_mail_attachments"])
+            extra_coverage["unreadable_mail_attachments"] = unreadable_mail_atts
+            missing_evidence = True
+            verified = False
+            missing_att_lines: list[str] = []
+            ans_low_att = (final_answer_text or "").lower()
+            for um_att in unreadable_mail_atts:
+                fn_att = str(um_att.get("filename") or "ek")
+                st_att = str(um_att.get("status") or "unavailable")
+                rs_att = str(um_att.get("reason") or "okunamadı").strip()
+                w_att = f"Okunamayan e-posta eki: {fn_att} (durum={st_att}; {rs_att})"
+                if w_att not in warnings:
+                    warnings.append(w_att)
+                if fn_att.lower() not in ans_low_att:
+                    missing_att_lines.append(f"- `{fn_att}` ({st_att}): {rs_att}")
+            if missing_att_lines:
+                att_note_block = "\n\n> **Okunamayan E-posta Ekleri:**\n" + "\n".join(missing_att_lines)
+                if final_answer_text:
+                    final_answer_text = f"{final_answer_text.rstrip()}{att_note_block}"
+                else:
+                    final_answer_text = att_note_block.lstrip()
+                    att_note_block = final_answer_text
+                if streamed_raw_tokens and not may_try_live_archive and not is_cancelled and not _is_cancelled():
+                    yield {"type": "token", "delta": att_note_block}
+        if tool_meta_acc.get("partial_mail_attachments") and not is_cancelled and not needs_clarification:
+            partial_mail_atts = list(tool_meta_acc["partial_mail_attachments"])
+            extra_coverage["partial_mail_attachments"] = partial_mail_atts
+            for pm_att in partial_mail_atts:
+                fn_p = str(pm_att.get("filename") or "ek")
+                rs_p = str(pm_att.get("reason") or "kısmen okundu").strip()
+                w_p = f"Kısmen okunan e-posta eki: {fn_p} ({rs_p})"
+                if w_p not in warnings:
+                    warnings.append(w_p)
         extra_coverage["search_incomplete"] = final_search_incomplete
         if worksheet_fx is not None and clarification_requested:
             extra_coverage["text_clarification"] = True

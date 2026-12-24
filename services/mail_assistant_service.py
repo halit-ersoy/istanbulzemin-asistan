@@ -2996,6 +2996,125 @@ class MailAssistantService:
         )
         return msg, acc
 
+    @staticmethod
+    def _normalize_attachment_metadata(raw_meta: Sequence[Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for item in raw_meta:
+            if not isinstance(item, dict):
+                continue
+            out.append(
+                {
+                    "filename": str(item.get("filename") or "ek"),
+                    "mime_type": str(item.get("mime_type") or item.get("content_type") or "application/octet-stream"),
+                    "size_bytes": int(item.get("size_bytes") or 0),
+                    "disposition": str(item.get("disposition") or "attachment"),
+                }
+            )
+        return out
+
+    @staticmethod
+    def _append_unavailable_attachment_insights(
+        metadata: Sequence[Any],
+        insights_out: Optional[list[dict[str, Any]]],
+        *,
+        attachment_required: bool,
+        reason: str,
+    ) -> None:
+        if insights_out is None or insights_out or not metadata:
+            return
+        non_inline = [
+            item
+            for item in metadata
+            if isinstance(item, dict) and str(item.get("disposition") or "attachment") != "inline"
+        ]
+        target_items = non_inline or (
+            [item for item in metadata if isinstance(item, dict)] if attachment_required else []
+        )
+        for item in target_items:
+            fname = str(item.get("filename") or "ek")
+            insights_out.append(
+                {
+                    "filename": fname,
+                    "mime_type": str(item.get("mime_type") or item.get("content_type") or "application/octet-stream"),
+                    "size_bytes": int(item.get("size_bytes") or 0),
+                    "source_type": str(Path(fname).suffix.lower()),
+                    "status": "unavailable",
+                    "summary": reason,
+                    "excerpt": "",
+                }
+            )
+
+    def _extract_legacy_mail_attachment(
+        self,
+        path: Path,
+        payload: bytes,
+        suffix: str,
+    ) -> tuple[str, bool, Optional[str], Optional[str]]:
+        """Eski .xls ve .doc ekleri için mevcut yardımcılar üzerinden metin çıkarımı yapar."""
+        if suffix == ".xls":
+            try:
+                from services.chat_attachment_service import ChatAttachmentService
+
+                xls_res = ChatAttachmentService._extract_xls_preview(path, payload)
+            except Exception as exc:
+                return "", False, "error", f"Eski .xls eki okunurken hata oluştu: {exc}"
+            if xls_res is None:
+                return "", False, "error", "Eski .xls dosyasından tablo veya metin çıkarılamadı."
+            _health, txt, _sheet_cnt = xls_res
+            clean_txt = str(txt or "").strip()
+            if not clean_txt:
+                return "", False, "error", "Eski .xls dosyası boş veya okunamıyor."
+            is_partial = "Not: Ayrıntılı hücre ve toplam analizi için" in clean_txt
+            return clean_txt, is_partial, None, None
+
+        if suffix == ".doc":
+            if payload.startswith(b"PK\x03\x04"):
+                docx_path = path.with_suffix(".docx")
+                try:
+                    docx_path.write_bytes(payload)
+                    res = self.engine.structure_service.extract_structured(docx_path)
+                    if res.health_status == FileHealthStatus.HEALTHY:
+                        txt = "\n".join(c.text for c in res.chunks if c.text).strip()
+                        if txt:
+                            return txt, False, None, None
+                except Exception:
+                    pass
+            head_low = payload[:2048].lstrip().lower()
+            if head_low.startswith((b"<html", b"<!doctype", b"<?xml")):
+                try:
+                    from lxml import etree as _etree, html as _lxml_html
+
+                    if b"<table" in payload[:65536].lower() or head_low.startswith((b"<html", b"<!doctype")):
+                        doc_h = _lxml_html.fromstring(payload)
+                        txt = "\n".join(
+                            line.strip()
+                            for line in " ".join(doc_h.itertext()).splitlines()
+                            if line.strip()
+                        ).strip()
+                    else:
+                        root_x = _etree.fromstring(payload)
+                        txt = "\n".join(t.strip() for t in root_x.itertext() if t and t.strip()).strip()
+                    if txt:
+                        return txt, False, None, None
+                except Exception:
+                    pass
+            if b"\x00" not in payload[:1024] and not payload.startswith(b"\xd0\xcf\x11\xe0"):
+                for enc in ("utf-8-sig", "utf-8", "cp1254", "iso-8859-9", "latin-1"):
+                    try:
+                        txt = payload.decode(enc).strip()
+                        if txt:
+                            return txt, False, None, None
+                    except UnicodeDecodeError:
+                        continue
+            return (
+                "",
+                False,
+                "skipped",
+                "Eski ikili (.doc) Word biçimi doğrudan metin çıkarımını desteklemiyor.",
+            )
+
+        return "", False, "skipped", f"Desteklenmeyen dosya türü ({suffix})."
+
     def _read_mail_attachments(
         self,
         account,
@@ -3013,6 +3132,12 @@ class MailAssistantService:
         ptype = str(account["provider_type"])
         fetch = getattr(connector or self.connector, "fetch_raw_message", None)
         if not callable(fetch):
+            self._append_unavailable_attachment_insights(
+                metadata,
+                insights_out,
+                attachment_required=attachment_required,
+                reason="E-posta bağlayıcısı ham ileti indirmeyi desteklemiyor.",
+            )
             return [], True
         try:
             raw = fetch(
@@ -3025,27 +3150,50 @@ class MailAssistantService:
             message = email.message_from_bytes(raw)
             expected_id = str(incoming.get("message_id_header") or "").strip()
             if expected_id and str(message.get("Message-ID") or "").strip() != expected_id:
+                self._append_unavailable_attachment_insights(
+                    metadata,
+                    insights_out,
+                    attachment_required=attachment_required,
+                    reason="Sunucudan çekilen iletinin Message-ID başlığı eşleşmedi.",
+                )
                 return [], True
         except Exception:
             # Gmail and IMAP clients use different exception types for transport errors.
+            self._append_unavailable_attachment_insights(
+                metadata,
+                insights_out,
+                attachment_required=attachment_required,
+                reason="İletinin ham gövdesi posta sunucusundan çekilemediği için ek okunamadı.",
+            )
             return [], True
 
-        extensions = {".pdf", ".docx", ".xlsx", ".csv", ".txt"} | _IMAGE_ATTACHMENT_EXTENSIONS
-        mime_extensions = {"image/jpeg": ".jpg", "image/png": ".png", "application/pdf": ".pdf"}
+        extensions = {".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv", ".txt"} | _IMAGE_ATTACHMENT_EXTENSIONS
+        mime_extensions = {
+            "image/jpeg": ".jpg",
+            "image/png": ".png",
+            "application/pdf": ".pdf",
+            "application/vnd.ms-excel": ".xls",
+            "application/msword": ".doc",
+        }
         fragments = []
         incomplete = False
         parts = [
             (part, name, mime) for part, name, mime, disposition in iter_attachment_parts(message)
             if disposition != "inline" or attachment_required and not metadata
         ]
+        if not parts:
+            self._append_unavailable_attachment_insights(
+                metadata,
+                insights_out,
+                attachment_required=attachment_required,
+                reason="Ham e-posta MIME yapısında okunabilir ek parçası bulunamadı.",
+            )
+            return [], bool(attachment_required)
         with tempfile.TemporaryDirectory(prefix="iz_mail_extract_") as folder:
             for index, (part, name, mime) in enumerate(parts):
-                if index >= 5:
-                    incomplete = True
-                    break
-                suffix = Path(name).suffix.lower() or mime_extensions.get(mime)
                 payload = part.get_payload(decode=True) or b""
-                if suffix not in extensions or not 0 < len(payload) <= 10 * 1024 * 1024:
+                suffix = Path(name).suffix.lower() or mime_extensions.get(mime, "")
+                if index >= 5:
                     incomplete = True
                     if insights_out is not None:
                         insights_out.append(
@@ -3055,22 +3203,66 @@ class MailAssistantService:
                                 "size_bytes": len(payload),
                                 "source_type": str(suffix or ""),
                                 "status": "skipped",
-                                "summary": "Desteklenmeyen dosya türü veya boyut sınırı aşıldı.",
+                                "summary": "Ek sayısı sınırı (en fazla 5 ek) aşıldığı için atlandı.",
+                                "excerpt": "",
+                            }
+                        )
+                    continue
+                if suffix not in extensions or not 0 < len(payload) <= 10 * 1024 * 1024:
+                    incomplete = True
+                    if suffix not in extensions:
+                        skip_reason = f"Desteklenmeyen dosya türü ({suffix or 'bilinmiyor'}): içerik okunamadı."
+                    elif len(payload) == 0:
+                        skip_reason = "Ek dosya boş (0 bayt)."
+                    else:
+                        skip_reason = "Ek dosya 10 MB boyut sınırını aştığı için atlandı."
+                    if insights_out is not None:
+                        insights_out.append(
+                            {
+                                "filename": str(name or f"ek_{index + 1}"),
+                                "mime_type": str(mime or "application/octet-stream"),
+                                "size_bytes": len(payload),
+                                "source_type": str(suffix or ""),
+                                "status": "skipped",
+                                "summary": skip_reason,
                                 "excerpt": "",
                             }
                         )
                     continue
                 path = Path(folder) / f"attachment_{index}{suffix}"
+                image = suffix in _IMAGE_ATTACHMENT_EXTENSIONS
+                content = ""
+                partial_extraction = False
+                err_status = "error"
+                err_summary = "Ek dosyadan metin çıkarılamadı."
                 try:
                     path.write_bytes(payload)
-                    image = suffix in _IMAGE_ATTACHMENT_EXTENSIONS
-                    content = _windows_mail_ocr(path) if image else ""
-                    if not content:
-                        result = self.engine.structure_service.extract_structured(path)
-                        if result.health_status == FileHealthStatus.HEALTHY or (
-                            image and result.extraction_strategy == "docling_image_ocr"
-                        ):
-                            content = "\n".join(chunk.text for chunk in result.chunks if chunk.text).strip()
+                    if suffix in {".xls", ".doc"}:
+                        content, partial_extraction, leg_status, leg_reason = self._extract_legacy_mail_attachment(
+                            path, payload, suffix
+                        )
+                        if leg_status:
+                            err_status = leg_status
+                        if leg_reason:
+                            err_summary = leg_reason
+                    else:
+                        content = _windows_mail_ocr(path) if image else ""
+                        if not content:
+                            result = self.engine.structure_service.extract_structured(path)
+                            if result.health_status == FileHealthStatus.HEALTHY or (
+                                image and result.extraction_strategy == "docling_image_ocr"
+                            ):
+                                content = "\n".join(chunk.text for chunk in result.chunks if chunk.text).strip()
+                            elif result.health_status == FileHealthStatus.PARTIAL_NEEDS_OCR:
+                                content = "\n".join(chunk.text for chunk in result.chunks if chunk.text).strip() or str(getattr(result, "full_text", "") or "").strip()
+                                if content:
+                                    partial_extraction = True
+                                else:
+                                    err_summary = result.status_detail or "Taranmış dosya veya metin katmanı bulunamadı."
+                            elif result.health_status == FileHealthStatus.ENCRYPTED:
+                                err_summary = result.status_detail or "Ek dosya parola korumalı / şifreli olduğu için okunamadı."
+                            else:
+                                err_summary = result.status_detail or "Ek dosyadan metin çıkarılamadı."
                 except Exception:
                     incomplete = True
                     if insights_out is not None:
@@ -3095,32 +3287,36 @@ class MailAssistantService:
                                 "mime_type": str(mime or "application/octet-stream"),
                                 "size_bytes": len(payload),
                                 "source_type": str(suffix or ""),
-                                "status": "error",
-                                "summary": "Ek dosyadan metin çıkarılamadı.",
+                                "status": err_status,
+                                "summary": err_summary,
                                 "excerpt": "",
                             }
                         )
                     continue
                 truncated = len(content) > 10000
-                if truncated:
+                if truncated or partial_extraction:
                     incomplete = True
+                if truncated:
                     content = content[:10000]
                 source_type = "görsel OCR" if image else suffix
                 fragments.append(f"Ek {index + 1} ({source_type})\n{content}")
                 if insights_out is not None:
                     clean_snip = " ".join(content.split())[:180]
+                    if truncated:
+                        ok_summary = "Ek metni bağlam sınırını aştığı için kısmen aktarıldı."
+                    elif partial_extraction:
+                        ok_summary = f"{name} ({source_type}) kısmen okundu: {clean_snip}"
+                    else:
+                        ok_summary = f"{name} ({source_type}): {clean_snip}"
                     insights_out.append(
                         {
                             "filename": str(name or f"ek_{index + 1}"),
                             "mime_type": str(mime or "application/octet-stream"),
                             "size_bytes": len(payload),
                             "source_type": source_type,
-                            "status": "partial" if truncated else "ok",
-                            "summary": (
-                                "Ek metni bağlam sınırını aştığı için kısmen aktarıldı."
-                                if truncated else f"{name} ({source_type}): {clean_snip}"
-                            ),
-                            "excerpt": content[:6000],
+                            "status": "partial" if (truncated or partial_extraction) else "ok",
+                            "summary": ok_summary,
+                            "excerpt": content[:10000],
                         }
                     )
         return fragments, incomplete or (attachment_required and not fragments)
@@ -4433,7 +4629,9 @@ class MailAssistantService:
             SELECT m.id, m.account_id, a.email_address AS account_email,
                    a.is_shared AS account_is_shared,
                    m.folder_role, m.sender_name, m.sender_email, m.subject,
-                   m.snippet, m.body_text, m.sent_at, m.sent_at_ts, m.is_read
+                   m.snippet, m.body_text, m.attachments_json,
+                   LENGTH(COALESCE(m.body_text, '')) AS body_length,
+                   m.sent_at, m.sent_at_ts, m.is_read
             FROM email_messages m
             JOIN email_accounts a ON a.id = m.account_id
             WHERE m.account_id IN ({acc_ph}) AND m.folder_role = 'inbox'
@@ -4447,8 +4645,12 @@ class MailAssistantService:
         for r in rows:
             subj = str(r["subject"] or "").strip() or "(Konu yok)"
             body = str(r["body_text"] or "")
+            body_length = int(r["body_length"] if r["body_length"] is not None else len(body))
             snip = str(r["snippet"] or "").strip()
             summary = self._build_email_match_summary(subj, snip, body, (), max_len=280)
+            collapsed_body_len = len(" ".join(body.split()))
+            is_truncated = bool(body_length > 280 or collapsed_body_len > 280 or summary.endswith("…"))
+            att_meta = self._normalize_attachment_metadata(self._parse_json_list(r["attachments_json"]))
             conf_level = sec_policy.classify_confidentiality(
                 Path("email_message.txt"),
                 f"{subj}\n{body[:4000]}",
@@ -4466,6 +4668,10 @@ class MailAssistantService:
                     "sent_at": str(r["sent_at"] or "").strip(),
                     "sent_at_ts": float(r["sent_at_ts"] or 0.0),
                     "snippet": summary,
+                    "body_length": body_length,
+                    "is_truncated": is_truncated,
+                    "has_attachments": bool(att_meta),
+                    "attachments": att_meta,
                     "is_read": bool(r["is_read"]),
                     "confidentiality": conf_level.value,
                 }
@@ -4523,7 +4729,9 @@ class MailAssistantService:
             SELECT m.id, m.account_id, a.email_address AS account_email,
                    a.is_shared AS account_is_shared,
                    m.folder_role, m.sender_name, m.sender_email, m.recipient_emails_json,
-                   m.subject, m.snippet, m.body_text, m.sent_at, m.sent_at_ts, m.is_read
+                   m.subject, m.snippet, m.body_text, m.attachments_json,
+                   LENGTH(COALESCE(m.body_text, '')) AS body_length,
+                   m.sent_at, m.sent_at_ts, m.is_read
             FROM email_messages m
             JOIN email_accounts a ON a.id = m.account_id
             WHERE m.account_id IN ({acc_ph})
@@ -4643,6 +4851,10 @@ class MailAssistantService:
                 total_score = 1.0
 
             summary = self._build_email_match_summary(subj, snip, body, eff_q_toks, max_len=280)
+            body_length = int(d.get("body_length") if d.get("body_length") is not None else len(body))
+            collapsed_body_len = len(" ".join(body.split()))
+            is_truncated = bool(body_length > 280 or collapsed_body_len > 280 or summary.endswith("…"))
+            att_meta = self._normalize_attachment_metadata(self._parse_json_list(d.get("attachments_json")))
             conf_level = sec_policy.classify_confidentiality(
                 Path("email_message.txt"),
                 f"{subj}\n{body[:4000]}",
@@ -4659,6 +4871,10 @@ class MailAssistantService:
                 "sent_at": str(d.get("sent_at") or "").strip(),
                 "sent_at_ts": float(d.get("sent_at_ts") or 0.0),
                 "match_summary": summary,
+                "body_length": body_length,
+                "is_truncated": is_truncated,
+                "has_attachments": bool(att_meta),
+                "attachments": att_meta,
                 "score": round(total_score, 4),
                 "match_reasons": sorted(set(reasons)),
                 "is_read": bool(d.get("is_read")),
@@ -4678,6 +4894,175 @@ class MailAssistantService:
             "items": items,
             "total_matched": len(scored),
             "ordering": "relevance_and_date" if eff_q_toks else "synced_message_date",
+        }
+
+    def read_message_for_assistant(
+        self,
+        owner_user_id: str,
+        message_id: int,
+        *,
+        include_attachments: bool = True,
+        include_links: bool = False,
+        attachment_name: Optional[str] = None,
+        offset: int = 0,
+        limit: int = 16000,
+        connector: Optional[Any] = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        clean_owner = str(owner_user_id or "").strip()
+        if not clean_owner:
+            raise PermissionError("E-posta verilerine erişim için doğrulanmış kullanıcı oturumu gereklidir.")
+
+        incoming, account = self._get_message_row(
+            int(message_id),
+            clean_owner,
+            is_admin=is_admin,
+        )
+        subj = str(incoming.get("subject") or "").strip() or "(Konu yok)"
+        body_full = str(incoming.get("body_text") or "")
+        body_length = len(body_full)
+
+        safe_offset = max(0, int(offset or 0))
+        raw_limit = 16000 if limit is None else int(limit)
+        safe_limit = max(1, min(32000, raw_limit if raw_limit > 0 else 16000))
+        end_offset = min(body_length, safe_offset + safe_limit)
+        body_slice = body_full[safe_offset:end_offset] if safe_offset < body_length else ""
+        has_more = end_offset < body_length
+        next_offset = end_offset if has_more else None
+
+        try:
+            recips = json.loads(incoming.get("recipient_emails_json") or "[]")
+            if not isinstance(recips, list):
+                recips = []
+        except Exception:
+            recips = []
+        try:
+            cc_list = json.loads(incoming.get("cc_emails_json") or "[]")
+            if not isinstance(cc_list, list):
+                cc_list = []
+        except Exception:
+            cc_list = []
+        try:
+            hdrs = json.loads(incoming.get("headers_json") or "{}")
+            if not isinstance(hdrs, dict):
+                hdrs = {}
+        except Exception:
+            hdrs = {}
+
+        raw_meta = self._parse_json_list(incoming.get("attachments_json"))
+        attachments_meta = self._normalize_attachment_metadata(raw_meta)
+        non_inline_meta = [m for m in attachments_meta if m.get("disposition") != "inline"]
+
+        att_insights_all: list[dict[str, Any]] = []
+        if include_attachments and (non_inline_meta or attachments_meta):
+            cached_att = [
+                x for x in self._parse_json_list(incoming.get("attachment_insights_json"))
+                if isinstance(x, dict)
+            ]
+            if cached_att and (connector is None or not all(str(x.get("status") or "") == "unavailable" for x in cached_att)):
+                att_insights_all = cached_att
+            else:
+                try:
+                    self._read_mail_attachments(
+                        account,
+                        incoming,
+                        connector,
+                        attachment_required=bool(non_inline_meta),
+                        insights_out=att_insights_all,
+                    )
+                except Exception:
+                    pass
+                if not att_insights_all and non_inline_meta:
+                    self._append_unavailable_attachment_insights(
+                        non_inline_meta,
+                        att_insights_all,
+                        attachment_required=True,
+                        reason="İletinin ham gövdesi sunucudan çekilemedi veya ek okunamadı.",
+                    )
+                if att_insights_all:
+                    with self.catalog.atomic("mail_read_att_cache"):
+                        self.catalog._conn.execute(
+                            "UPDATE email_messages SET attachment_insights_json = ? WHERE id = ?",
+                            (json.dumps(att_insights_all, ensure_ascii=False), int(message_id)),
+                        )
+
+        normalized_insights: list[dict[str, Any]] = []
+        for item in att_insights_all:
+            if not isinstance(item, dict):
+                continue
+            normalized_insights.append(
+                {
+                    "filename": str(item.get("filename") or "ek"),
+                    "mime_type": str(item.get("mime_type") or item.get("content_type") or "application/octet-stream"),
+                    "size_bytes": int(item.get("size_bytes") or 0),
+                    "source_type": str(item.get("source_type") or Path(str(item.get("filename") or "")).suffix.lower()),
+                    "status": str(item.get("status") or "unavailable"),
+                    "summary": str(item.get("summary") or ""),
+                    "excerpt": str(item.get("excerpt") or ""),
+                }
+            )
+
+        clean_att_filter = str(attachment_name or "").strip()
+        if clean_att_filter:
+            filt_norm = normalize_turkish(clean_att_filter.lower())
+            exact_matches = [
+                a for a in normalized_insights
+                if normalize_turkish(a["filename"].lower()) == filt_norm
+            ]
+            filtered_insights = exact_matches or [
+                a for a in normalized_insights
+                if filt_norm in normalize_turkish(a["filename"].lower())
+            ]
+        else:
+            filtered_insights = normalized_insights
+
+        link_insights: list[dict[str, Any]] = []
+        if include_links:
+            link_insights = self._inspect_message_links_and_cache(account, incoming, force=False)
+        detected_links = extract_candidate_mail_urls(body_full, hdrs)
+
+        sec_policy = getattr(self.engine, "security_policy", None) or SecurityPolicy()
+        conf_parts = [subj, body_full[:4000]]
+        for a in filtered_insights:
+            if a.get("excerpt"):
+                conf_parts.append(str(a["excerpt"])[:1000])
+        conf_level = sec_policy.classify_confidentiality(
+            Path("email_message.txt"),
+            "\n".join(conf_parts),
+        )
+
+        unreadable_atts = [
+            a for a in filtered_insights
+            if str(a.get("status") or "") in {"unavailable", "skipped", "error"}
+        ]
+        return {
+            "id": int(incoming["id"]),
+            "email_message_id": int(incoming["id"]),
+            "account_id": str(incoming["account_id"]),
+            "account_email": str(account.get("email_address") or ""),
+            "account_is_shared": bool(account.get("is_shared")),
+            "folder_role": str(incoming.get("folder_role") or "inbox"),
+            "sender_name": str(incoming.get("sender_name") or "").strip(),
+            "sender_email": str(incoming.get("sender_email") or "").strip(),
+            "recipient_emails": [str(x) for x in recips],
+            "cc_emails": [str(x) for x in cc_list],
+            "subject": subj,
+            "sent_at": str(incoming.get("sent_at") or "").strip(),
+            "sent_at_ts": float(incoming.get("sent_at_ts") or 0.0),
+            "is_read": bool(incoming.get("is_read")),
+            "confidentiality": conf_level.value,
+            "body_text": body_slice,
+            "body_length": body_length,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "has_more": has_more,
+            "next_offset": next_offset,
+            "has_attachments": bool(attachments_meta),
+            "attachments": attachments_meta,
+            "attachment_insights": filtered_insights,
+            "unreadable_attachments": unreadable_atts,
+            "detected_links": detected_links,
+            "link_insights": link_insights,
         }
 
     # ------------------------------------------------------------------

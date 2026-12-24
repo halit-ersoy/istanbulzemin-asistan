@@ -101,6 +101,20 @@ TOOL_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
         "required": [],
         "additionalProperties": False,
     },
+    "read_email": {
+        "type": "object",
+        "description": "Belirli bir e-postanın tam gövdesini, eklerini ve isteğe bağlı bağlantılarını okur.",
+        "properties": {
+            "email_message_id": {"type": "integer"},
+            "include_attachments": {"type": "boolean"},
+            "include_links": {"type": "boolean"},
+            "attachment_name": {"type": "string"},
+            "offset": {"type": "integer"},
+            "limit": {"type": "integer"},
+        },
+        "required": ["email_message_id"],
+        "additionalProperties": False,
+    },
     "manage_mail_style": {
         "type": "object",
         "description": "E-posta yazım profili ve örneklerini görüntüler veya günceller.",
