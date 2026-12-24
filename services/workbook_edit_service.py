@@ -184,10 +184,14 @@ class WorkbookEditService:
         worker_script: Optional[Path] = None,
         com_runner: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
         editor_available: Optional[bool] = None,
+        soffice_path: Optional[str] = None,
+        readonly_xls_inspector: Optional[Callable[..., dict[str, Any]]] = None,
     ) -> None:
         self.worker_script = worker_script or (Path(__file__).resolve().parent / "workbook_com_worker.ps1")
         self._com_runner = com_runner
         self._editor_available_override = editor_available
+        self._soffice_path = soffice_path
+        self._readonly_xls_inspector = readonly_xls_inspector
         self._probe_cache: Optional[dict[str, Any]] = None
 
     def _desktop_user(self) -> str:
@@ -366,6 +370,66 @@ class WorkbookEditService:
         except Exception as exc:
             return {"available": False, "reason": str(exc)}
 
+    def _try_inspect_xls_readonly_fallback(
+        self,
+        source_path: Path,
+        *,
+        focus_sheet: Optional[str],
+        scan_start_row: int,
+        scan_end_row: int,
+        max_cols: int,
+        sentinel_cells: Sequence[str],
+    ) -> Optional[dict[str, Any]]:
+        """Excel COM yoksa orijinal .xls dosyasına dokunmadan geçici kopya üzerinden salt-okunur formül incelemesi yapar."""
+        if self._readonly_xls_inspector is not None:
+            return self._readonly_xls_inspector(
+                source_path=source_path,
+                focus_sheet=focus_sheet or "",
+                scan_start_row=scan_start_row,
+                scan_end_row=scan_end_row,
+                max_cols=max_cols,
+                sentinel_cells=list(sentinel_cells),
+            )
+        soffice = self._soffice_path or shutil.which("soffice") or shutil.which("libreoffice")
+        if not soffice:
+            return None
+        from services.excel_ooxml_service import inspect_xlsx_ooxml
+
+        with tempfile.TemporaryDirectory(prefix="iz_xls_ro_") as tmpdir:
+            tdir = Path(tmpdir)
+            temp_xls = tdir / f"readonly_copy{source_path.suffix.lower()}"
+            shutil.copy2(source_path, temp_xls)
+            try:
+                proc = subprocess.run(
+                    [soffice, "--headless", "--convert-to", "xlsx", "--outdir", str(tdir), str(temp_xls)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+            except Exception:
+                return None
+            if proc.returncode != 0:
+                return None
+            converted = tdir / "readonly_copy.xlsx"
+            if not converted.is_file():
+                cands = list(tdir.glob("*.xlsx"))
+                if not cands:
+                    return None
+                converted = cands[0]
+            try:
+                snap = inspect_xlsx_ooxml(
+                    converted,
+                    focus_sheet=focus_sheet or "",
+                    scan_start_row=scan_start_row,
+                    scan_end_row=scan_end_row,
+                    max_cols=int(max_cols),
+                    sentinel_cells=list(sentinel_cells),
+                )
+                return {"snapshot": snap, "inspection_engine": "soffice_readonly"}
+            except Exception:
+                return None
+
     def inspect_workbook(
         self,
         source_path: Path,
@@ -411,24 +475,50 @@ class WorkbookEditService:
                 "extension": path.suffix.lower(),
                 "snapshot": snap,
             }
-        resp = self._run_worker(
-            {
-                "action": "inspect",
+        try:
+            resp = self._run_worker(
+                {
+                    "action": "inspect",
+                    "source_path": str(path),
+                    "focus_sheet": str(focus_sheet or ""),
+                    "scan_start_row": s_start,
+                    "scan_end_row": s_end,
+                    "max_cols": int(max_cols),
+                    "sentinel_cells": list(sentinel_cells or []),
+                },
+                input_sha256=actual_sha,
+            )
+            return {
                 "source_path": str(path),
-                "focus_sheet": str(focus_sheet or ""),
-                "scan_start_row": s_start,
-                "scan_end_row": s_end,
-                "max_cols": int(max_cols),
-                "sentinel_cells": list(sentinel_cells or []),
-            },
-            input_sha256=actual_sha,
-        )
-        return {
-            "source_path": str(path),
-            "source_sha256": actual_sha,
-            "extension": path.suffix.lower(),
-            "snapshot": resp.get("snapshot") or {},
-        }
+                "source_sha256": actual_sha,
+                "extension": path.suffix.lower(),
+                "snapshot": resp.get("snapshot") or {},
+            }
+        except WorkbookEditorUnavailableError as exc:
+            if path.suffix.lower() == ".xls" and self._com_runner is None:
+                fb = self._try_inspect_xls_readonly_fallback(
+                    path,
+                    focus_sheet=focus_sheet,
+                    scan_start_row=s_start,
+                    scan_end_row=s_end,
+                    max_cols=int(max_cols),
+                    sentinel_cells=list(sentinel_cells or []),
+                )
+                if fb and fb.get("snapshot"):
+                    return {
+                        "source_path": str(path),
+                        "source_sha256": actual_sha,
+                        "extension": path.suffix.lower(),
+                        "snapshot": fb["snapshot"],
+                        "inspection_engine": str(fb.get("inspection_engine") or "soffice_readonly"),
+                        "readonly_fallback": True,
+                    }
+                raise WorkbookEditorUnavailableError(
+                    "Excel COM veya yedek salt-okunur formül denetleyicisi (soffice/LibreOffice) kullanılamadığı için "
+                    ".xls dosyasının formül katmanı okunamadı; xlrd yalnızca önbelleğe alınmış değerleri okuduğu için "
+                    "formül incelemesinde kullanılmadı."
+                ) from exc
+            raise
 
     def analyze_extend_formulas_request(
         self,

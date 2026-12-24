@@ -77,6 +77,7 @@ from services.archive_review_service import (
     format_quote, review_scope, stream_review,
 )
 from services.bulk_research_service import BulkResearchService, is_bulk_research_request
+from services.chat_attachment_service import ChatAttachmentService
 from services.chat_title_service import ChatTitleService
 from services.live_archive_search import read_locations, recovery_prompt, search_candidates, validate_recovery
 from services.clock_service import DEFAULT_TIMEZONE, get_current_time_info, resolve_timezone
@@ -2245,9 +2246,12 @@ class GeneralAssistantService:
                 "Örnek bilgileri kurgusal olarak işaretle."
             )
         if getattr(self, "python_executor", None) is not None:
+            att_fields_doc = ", ".join(f"`{f}`" for f in ChatAttachmentService.RUNTIME_ATTACHMENT_MANIFEST_FIELDS)
             tools_doc.append(
-                '- `run_python` — Matematiksel hesaplama veya `.xlsx`, `.pdf`, `.docx`, `.csv` dosyası üretimi/işlemesi için izole ortamda Python çalıştırır (`IZ_TASK_DIR`, `IZ_DESKTOP_DIR`, `IZ_EXPORT_DIR`, ekli dosyalar için salt-okunur `IZ_ATTACHMENTS_JSON` — her öğede `file_name`, `stored_path`, `path`, `extension` alanları vardır). '
-                'Ekli dosya analizi + yeni özet dosya (`.xlsx`/`.pdf`) üretimi istendiğinde gereksiz keşif turları açmadan tek veya en fazla iki betikte özet istatistikleri `print(...)` ile yazdırıp çıktı dosyasını `IZ_TASK_DIR` içine kaydet (`.xls` için `pandas.read_excel(..., engine="xlrd")` veya HTML ise `pandas.read_html`). '
+                f'- `run_python` — Matematiksel hesaplama veya `.xlsx`, `.pdf`, `.docx`, `.csv` dosyası üretimi/işlemesi için izole ortamda Python çalıştırır (`IZ_TASK_DIR`, `IZ_DESKTOP_DIR`, `IZ_EXPORT_DIR`, ekli dosyalar için salt-okunur `IZ_ATTACHMENTS_JSON` — her öğede {att_fields_doc} alanları vardır ve `stored_path`, `path`, `file_path` aynı mutlak yolu taşır). '
+                'Ekli dosya analizi + yeni özet dosya (`.xlsx`/`.pdf`) üretimi istendiğinde gereksiz keşif turları açmadan tek veya en fazla iki betikte özet istatistikleri `print(...)` ile yazdırıp çıktı dosyasını `IZ_TASK_DIR` içine kaydet (`.xls` değer okuması için `xlrd` / `pandas.read_excel(..., engine="xlrd")` veya HTML ise `pandas.read_html`). '
+                'ÖNEMLİ `.xls` KURALI: `xlrd` `.xls` hücre formüllerini okuyamaz (yalnızca önbelleğe alınmış değerleri okur); `.xls` formül/hata incelemesi için `run_python` yerine mutlaka `edit_uploaded_workbook(operation="inspect")` kullan. '
+                'Veri toplama/özetleme döngülerinde dip toplam ve ara toplam satırlarını (`TOPLAM`, `GENEL TOPLAM`, boş tarih+açıklama içeren son özet satırı vb.) veri satırı olarak döngüye KATMA; hesaplanan sütun toplamlarını tablonun üst/dip toplam satırıyla çapraz doğrula. '
                 'Karmaşık OOXML/belge görevlerinde `zipfile`, `lxml.etree`, `copy.deepcopy`, `docx`, `openpyxl`, `pymupdf`, `services.word_edit_service` ve `services.excel_ooxml_service` kullanılabilir; orijinal ekli dosyanın üzerine asla yazma, çıktıyı `IZ_TASK_DIR` içine yeni dosya olarak üret. '
                 f"PDF üretirken `services.pdf_export_service.PdfExportService().export_markdown_to_pdf(title=..., markdown_text=..., layout_mode='plain')` kullan "
                 f"(sade/liste belgelerde istenmeyen `Sıra` sütunu ekleme; resmî yazışmada tarih verilmediyse `Tarih: {blank_date_str}`, 'bugünün tarihi' dendiyse `{today_str}`, 'tarihsiz/tarih ekleme' dendiyse tarih satırı basma). "
@@ -2324,8 +2328,9 @@ class GeneralAssistantService:
             )
         if has_wb_ctx:
             tools_doc.append(
-                '- `edit_uploaded_workbook` — Kullanıcının sohbete yüklediği `.xls`/`.xlsx`/`.xlsm` dosyasını biçimi, sayfa düzeni, çizimleri ve VBA projesini koruyarak kopya üzerinde düzenler, yeniden açıp doğrular ve indirilebilir teslim eder '
-                '(`attachment_id`, `sheet_name`, `operation`: `"extend_formulas"` | `"set_formula"` | `"inspect"` | `"export_copy"`, `target_range` ör. `"J4180:J4188, M4180:M4188"`, `source_row`, `source_range`, `columns`, `end_row`, `operations`). '
+                '- `edit_uploaded_workbook` — Kullanıcının sohbete yüklediği `.xls`/`.xlsx`/`.xlsm` dosyasını biçimi, sayfa düzeni, çizimleri ve VBA projesini koruyarak kopya üzerinde inceler (`operation="inspect"`), düzenler, yeniden açıp doğrular ve indirilebilir teslim eder '
+                '(`attachment_id`, `sheet_name`, `operation`: `"inspect"` | `"extend_formulas"` | `"set_formula"` | `"export_copy"`, `target_range` ör. `"J4180:J4188, M4180:M4188"`, `source_row`, `source_range`, `columns`, `end_row`, `operations`). '
+                'Ekli çalışma kitabındaki hücre formüllerini veya formül hatalarını görmek için (düzenleme istenmese bile) mutlaka önce `operation="inspect"` çağır (`xlrd` `.xls` formüllerini okuyamaz). '
                 'Birden fazla aday dosya veya belirsiz formül örüntüsü varsa kullanıcıya soru açar; ASLA sessizce `.xlsx` dönüşümü yapmaz ve arşivdeki aynı adlı dosyayı seçmez. '
                 'Çağrı: `{"tool": "edit_uploaded_workbook", "args": {"sheet_name": "Rapor", "operation": "extend_formulas", "target_range": "J4180:J4188", "source_row": 4179}}`'
             )
@@ -2402,7 +2407,7 @@ class GeneralAssistantService:
             )
         if has_wb_ctx:
             rules_lines.append(
-                '- Mevcut turda veya aktif oturumda ekli bir Excel çalışma kitabı (`.xls`/`.xlsx`/`.xlsm`) varken kullanıcı hesaplama, formül veya içerik sorusu sorduğunda, `search_archive` veya diğer arşiv araçlarını çağırmadan ÖNCE ekli çalışma kitabını incele (`edit_uploaded_workbook` ile `operation="inspect"` veya salt okunur inceleme yap; "EKLİ KULLANICI DOSYALARI" önizlemesiyle yetinmeyip hücre ve formülleri doğrula). Ekli dosyayı incelemeden ilgisiz arşiv belgelerinden tahmini yanıt üretme.'
+                '- Mevcut turda veya aktif oturumda ekli bir Excel çalışma kitabı (`.xls`/`.xlsx`/`.xlsm`) varken kullanıcı formül, hesaplama hatası veya içerik sorusu sorduğunda (düzenleme istemese bile), `search_archive` veya `run_python` çağırmadan ÖNCE `edit_uploaded_workbook` (`operation="inspect"`) ile gerçek formülleri ve hücreleri incele (`xlrd` `.xls` formüllerini okuyamaz; önizlemeyle yetinip "formül yok" deme). Ekli dosyayı incelemeden ilgisiz arşiv belgelerinden tahmini yanıt üretme.'
             )
 
         tools_section = (
@@ -2679,7 +2684,7 @@ class GeneralAssistantService:
                 ext = str(att.get("extension") or "")
                 size_b = int(att.get("size_bytes") or 0)
                 status = str(att.get("health_status") or "healthy")
-                spath = str(att.get("stored_path") or "")
+                spath = str(att.get("stored_path") or att.get("path") or att.get("file_path") or "")
                 body = str(att.get("extracted_text") or att.get("preview") or "").strip()
                 take = min(len(body), per_file_cap, max(800, total_budget))
                 if take < len(body):
@@ -3601,7 +3606,8 @@ class GeneralAssistantService:
         ext = str(att.get("extension") or Path(str(att.get("file_name") or "")).suffix).strip().lower()
         if ext and not ext.startswith("."):
             ext = f".{ext}"
-        return ext in SUPPORTED_WORKBOOK_EXTENSIONS and bool(str(att.get("stored_path") or "").strip())
+        raw_path = str(att.get("stored_path") or att.get("path") or att.get("file_path") or "").strip()
+        return ext in SUPPORTED_WORKBOOK_EXTENSIONS and bool(raw_path)
 
     def _resolve_session_workbook_state(
         self,
@@ -3653,6 +3659,9 @@ class GeneralAssistantService:
             aid = str(a.get("attachment_id") or a.get("id") or "").strip()
             if aid:
                 a["attachment_id"] = aid
+                norm_sp = str(a.get("stored_path") or a.get("path") or a.get("file_path") or "").strip()
+                if norm_sp:
+                    a["stored_path"] = norm_sp
                 by_id[aid] = a
 
         norm_q = normalize_turkish((question or "").lower())
@@ -3838,8 +3847,18 @@ class GeneralAssistantService:
                 return True
             return bool(
                 re.search(
-                    r"(?:duzelt|formul|uzat|bicim\w*|gorunum\w*|sekil\w*\s*degis|sekli\s*degis|onceki\s+gibi|"
-                    r"disari\s*aktar|excele?\s*aktar|\.xls\b|\.xlsx\b|rapor\s+sayfa|sutun\w*|"
+                    r"(?:\bduzelt\w*|\buzat\w*|\bdegistir\w*|\bguncelle\w*|"
+                    r"\bekle(?:yin(?:iz)?|r|yelim|mek|nsin)?\b|"
+                    r"\bduzenle(?:yin(?:iz)?|r|yelim|mek|nsin)?\b|\bduzenleme\s+yap\w*|"
+                    r"\buygula(?:yin(?:iz)?|r|yalim|mak|nsin)?\b|"
+                    r"\byenile\w*|\bkaldir\w*|\bsil(?:in(?:iz)?|er|elim|mek|insin|me)?\b|"
+                    r"\btamamla\w*|\bdoldur\w*|"
+                    r"(?:hata\w*|sorun\w*|problem\w*|eksik\w*|uyumsuzluk\w*|tutarsizlik\w*)\s+(?:\w+\s+){0,2}gider\w*|"
+                    r"\bgider(?:ir|ebilir|mek|meye|ilsin|elim)\b|"
+                    r"(?:formul\w*|hucre\w*|deger\w*|satir\w*|sutun\w*|[a-z]{1,2}\d{1,6})\s+(?:\w+\s+){0,2}yaz(?:dir)?\b|"
+                    r"\b(?:hucreye|satira|sutuna|sayfaya|dosyaya|araliga)\s+yaz(?:dir)?\b|"
+                    r"bicim\w*|gorunum\w*|sekil\w*\s*degis|sekli\s*degis|onceki\s+gibi|ayni\s+kalsin|"
+                    r"disari\s*aktar\w*|excele?\s*aktar\w*|"
                     r"tekrar\s*dene\w*|yeniden\s*dene\w*|devam\s*et\w*|aynen\s*uygula\w*)",
                     norm,
                 )
@@ -3849,6 +3868,31 @@ class GeneralAssistantService:
             return True
         if inherited_question and _matches_wb_text(inherited_question):
             return True
+        return False
+
+    @staticmethod
+    def _is_workbook_formula_inspect_turn(
+        question: str,
+        wb_state: Optional[dict[str, Any]],
+        *,
+        inherited_question: Optional[str] = None,
+    ) -> bool:
+        if not wb_state:
+            return False
+        has_wb_ctx = bool(
+            wb_state.get("active_attachment")
+            or wb_state.get("ambiguous_files")
+            or wb_state.get("edit_context")
+        )
+        if not has_wb_ctx:
+            return False
+        formula_re = re.compile(
+            r"(?:formul\w*|hesaplama\s+hata\w*|formul\s+hata\w*|#(?:ref|div/0|value|name|n/a|num|null|spill|calc)[!?]?)"
+        )
+        for raw_q in (question, inherited_question):
+            norm = normalize_turkish((raw_q or "").lower())
+            if norm and formula_re.search(norm):
+                return True
         return False
 
     def _resolve_word_state(self, session_id, current_attachments, prepared_context):
@@ -4338,22 +4382,6 @@ class GeneralAssistantService:
                 except Exception:
                     pass
 
-        # Düzenleyici uygunluk kontrolü (ör. .xls için Excel COM gerekli; asla .xlsx'e sessizce dönüştürme)
-        avail = self.workbook_editor.check_editor_availability(stored_path.suffix)
-        if not avail.get("available"):
-            reason = str(avail.get("reason") or "Uygun çalışma kitabı düzenleyicisi kullanılamıyor.")
-            _persist_ctx(last_verified_export={}, last_error={"type": "editor_unavailable", "reason": reason})
-            if tool_meta_out is not None:
-                tool_meta_out["workbook_edit_failed"] = True
-                tool_meta_out["workbook_editor_unavailable"] = True
-                tool_meta_out["workbook_failure_reason"] = reason
-            return (
-                f"HATA (Düzenleyici Kullanılamıyor): {reason} "
-                f"Kaynak dosya (`{file_name}`, id=`{att_id}`, sha256=`{src_sha[:12]}...`) "
-                f"sessizce `.xlsx` biçimine dönüştürülmedi ve yeni rapor üretilmedi.",
-                False,
-            )
-
         op = str(args.get("operation") or "").strip().lower()
         if op == "inspect":
             sheet_req = str(args.get("sheet_name") or args.get("sheet") or "").strip() or None
@@ -4367,11 +4395,18 @@ class GeneralAssistantService:
                 )
             except (WorkbookEditorUnavailableError, RuntimeError, ValueError) as exc:
                 _persist_ctx(last_verified_export={}, last_error={"type": "inspect_failed", "reason": str(exc)})
+                is_edit_intent = self._is_workbook_edit_turn(
+                    question,
+                    wb_state,
+                    inherited_question=getattr(prepared_context, "_inherited_retry_question", None),
+                )
                 if tool_meta_out is not None:
-                    tool_meta_out["workbook_edit_failed"] = True
-                    tool_meta_out["workbook_editor_unavailable"] = isinstance(exc, WorkbookEditorUnavailableError)
+                    tool_meta_out["workbook_inspect_unavailable"] = isinstance(exc, WorkbookEditorUnavailableError)
                     tool_meta_out["workbook_failure_reason"] = str(exc)
-                return f"HATA (Çalışma Kitabı İncelenemedi): {exc}", False
+                    if is_edit_intent:
+                        tool_meta_out["workbook_edit_failed"] = True
+                        tool_meta_out["workbook_editor_unavailable"] = isinstance(exc, WorkbookEditorUnavailableError)
+                return f"HATA (Formül Katmanı Okunamadı): {exc}", False
             snap = insp.get("snapshot") or {}
             if evidence_entries is not None:
                 focus_snap = snap.get("focus_sheet") or {}
@@ -4402,6 +4437,8 @@ class GeneralAssistantService:
                     "attachment_id": att_id,
                     "file_name": file_name,
                     "source_sha256": src_sha,
+                    "inspection_engine": insp.get("inspection_engine"),
+                    "readonly_fallback": bool(insp.get("readonly_fallback")),
                     "file_format": snap.get("file_format"),
                     "has_vb_project": snap.get("has_vb_project"),
                     "sheet_count": snap.get("sheet_count"),
@@ -4410,6 +4447,22 @@ class GeneralAssistantService:
                 },
                 ensure_ascii=False,
             )[:12000], False
+
+        # Düzenleyici uygunluk kontrolü (ör. .xls için Excel COM gerekli; asla .xlsx'e sessizce dönüştürme)
+        avail = self.workbook_editor.check_editor_availability(stored_path.suffix)
+        if not avail.get("available"):
+            reason = str(avail.get("reason") or "Uygun çalışma kitabı düzenleyicisi kullanılamıyor.")
+            _persist_ctx(last_verified_export={}, last_error={"type": "editor_unavailable", "reason": reason})
+            if tool_meta_out is not None:
+                tool_meta_out["workbook_edit_failed"] = True
+                tool_meta_out["workbook_editor_unavailable"] = True
+                tool_meta_out["workbook_failure_reason"] = reason
+            return (
+                f"HATA (Düzenleyici Kullanılamıyor): {reason} "
+                f"Kaynak dosya (`{file_name}`, id=`{att_id}`, sha256=`{src_sha[:12]}...`) "
+                f"sessizce `.xlsx` biçimine dönüştürülmedi ve yeni rapor üretilmedi.",
+                False,
+            )
 
         norm_q = normalize_turkish((question or "").lower())
         parsed_cmd = parse_explicit_workbook_edit_command(question)
@@ -6990,15 +7043,32 @@ class GeneralAssistantService:
             if prepared_context is not None and getattr(prepared_context, "_workbook_state", None):
                 wb_st = getattr(prepared_context, "_workbook_state", None)
                 inh_q = getattr(prepared_context, "_inherited_retry_question", None)
-                if self._is_workbook_edit_turn(question, wb_st, inherited_question=inh_q):
+                is_wb_edit = self._is_workbook_edit_turn(question, wb_st, inherited_question=inh_q)
+                is_wb_formula = self._is_workbook_formula_inspect_turn(question, wb_st, inherited_question=inh_q)
+                if is_wb_edit or is_wb_formula:
                     if tool_meta_out is not None:
                         tool_meta_out.setdefault("rejected_tool_calls", []).append(
-                            {"tool": "run_python", "reason": "workbook_in_place_edit_requires_edit_uploaded_workbook"}
+                            {
+                                "tool": "run_python",
+                                "reason": (
+                                    "workbook_in_place_edit_requires_edit_uploaded_workbook"
+                                    if is_wb_edit
+                                    else "workbook_formula_inspect_requires_edit_uploaded_workbook"
+                                ),
+                            }
+                        )
+                    if is_wb_formula and not is_wb_edit:
+                        return (
+                            "HATA: `xlrd` kütüphanesi `.xls` hücre formüllerini okuyamaz (yalnızca önbelleğe alınmış değerleri gösterir). "
+                            "Ekli çalışma kitabındaki formülleri ve formül hatalarını incelemek için `run_python` yerine "
+                            "`edit_uploaded_workbook(operation=\"inspect\")` aracını çağırın.",
+                            new_sources,
+                            False,
                         )
                     return (
                         "HATA: Yüklü çalışma kitabının biçimini, çizimlerini ve VBA projesini korumak için "
                         "bu adımda `run_python` kullanılamaz. Bunun yerine yapılandırılmış değişiklik planıyla "
-                        "`edit_uploaded_workbook` aracını çağırın.",
+                        "`edit_uploaded_workbook` aracını çağırın (formülleri incelemek için `operation=\"inspect\"`).",
                         new_sources,
                         False,
                     )
@@ -7018,19 +7088,7 @@ class GeneralAssistantService:
                 if not _ctx_u_py.get("topic_shifted"):
                     curr_atts = list(getattr(prepared_context, "session_attachments", None) or [])
             if curr_atts:
-                att_manifest = [
-                    {
-                        "attachment_id": str(a.get("attachment_id") or a.get("id") or ""),
-                        "file_name": str(a.get("file_name") or ""),
-                        "extension": str(a.get("extension") or ""),
-                        "stored_path": str(a.get("stored_path") or ""),
-                        "path": str(a.get("stored_path") or ""),
-                        "sha256": str(a.get("sha256") or ""),
-                        "size_bytes": int(a.get("size_bytes") or 0),
-                    }
-                    for a in curr_atts
-                    if isinstance(a, dict) and a.get("stored_path")
-                ]
+                att_manifest = ChatAttachmentService.build_runtime_attachment_manifest(curr_atts)
                 if att_manifest:
                     extra_env["IZ_ATTACHMENTS_JSON"] = json.dumps(att_manifest, ensure_ascii=False)
 
@@ -7681,7 +7739,7 @@ class GeneralAssistantService:
             for att in atts_to_register:
                 att_id = str(att.get("attachment_id") or att.get("id") or att.get("file_name") or "").strip()
                 fname = str(att.get("file_name") or "Ekli dosya").strip()
-                spath = str(att.get("stored_path") or "").strip()
+                spath = str(att.get("stored_path") or att.get("path") or att.get("file_path") or "").strip()
                 ext = str(att.get("extension") or "").strip()
                 size_b = int(att.get("size_bytes") or 0)
                 sha = str(att.get("sha256") or "").strip()
@@ -10004,19 +10062,29 @@ class GeneralAssistantService:
                             f"Python çalıştırıldı (exit={last_exec.get('returncode')})"
                             + (f" · {out_count} dosya üretildi" if file_made else "")
                         )
-                        if last_exec.get("ok") and (out_count > 0 or bool(created_outputs)):
-                            if transient_python_warnings:
-                                stream_warnings = [
-                                    w for w in stream_warnings if w not in transient_python_warnings
-                                ]
-                                transient_python_warnings.clear()
+                        last_exec_clean_ok = bool(
+                            last_exec.get("ok")
+                            and not last_exec.get("retry_blocked_on_partial")
+                            and not last_exec.get("rejected_outputs")
+                        )
+                        if last_exec_clean_ok and transient_python_warnings:
+                            stream_warnings = [
+                                w for w in stream_warnings if w not in transient_python_warnings
+                            ]
+                            transient_python_warnings.clear()
+                            notes.append("Önceki geçici Python hatası sonraki başarılı adımla kurtarıldı.")
                         raw_warns = last_exec.get("warnings")
                         exec_warns = [str(w) for w in raw_warns] if isinstance(raw_warns, (list, tuple)) else []
                         for exec_w in exec_warns:
-                            if exec_w not in stream_warnings:
-                                stream_warnings.append(exec_w)
-                            if not last_exec.get("ok") and exec_w not in transient_python_warnings:
-                                transient_python_warnings.append(exec_w)
+                            safe_exec_w = PythonExecutorService.sanitize_user_error_text(exec_w)
+                            if last_exec_clean_ok:
+                                if safe_exec_w and safe_exec_w not in stream_warnings:
+                                    stream_warnings.append(safe_exec_w)
+                            else:
+                                if safe_exec_w and safe_exec_w not in stream_warnings:
+                                    stream_warnings.append(safe_exec_w)
+                                if safe_exec_w and safe_exec_w not in transient_python_warnings:
+                                    transient_python_warnings.append(safe_exec_w)
                             notes.append(f"Dosya uyarısı: {exec_w}")
                         if last_exec.get("status") == "cancelled" or _is_cancelled():
                             is_cancelled = True
@@ -10028,7 +10096,7 @@ class GeneralAssistantService:
                             )
                             should_break_loop = True
                             break
-                        if last_exec.get("ok"):
+                        if last_exec_clean_ok:
                             if len(calculations) > prev_calc_len:
                                 self.task_registry.start_step(active_task_id, "calculate", input_data={"tool_name": "run_python"})
                                 self.task_registry.complete_step(
@@ -10049,13 +10117,18 @@ class GeneralAssistantService:
                             )
                             completed_tool_steps.add("produce")
                         else:
-                            fail_msg = "; ".join(exec_warns) or str(last_exec.get("stderr") or "Python başarısız.")
+                            f_diag_step = dict(last_exec.get("failure_diagnosis") or {})
+                            safe_step_err = str(
+                                f_diag_step.get("user_message")
+                                or "; ".join(exec_warns)
+                                or "Python adımı tamamlanamadı."
+                            )
                             raw_rej = last_exec.get("rejected_outputs")
                             rej_list = list(raw_rej) if isinstance(raw_rej, (list, tuple)) else []
                             self.task_registry.fail_step(
                                 active_task_id,
                                 "produce",
-                                fail_msg[:400],
+                                PythonExecutorService.sanitize_user_error_text(safe_step_err)[:400],
                                 output_data={"rejected_outputs": rej_list},
                             )
                     elif norm_tool == "get_current_time":
@@ -10890,7 +10963,7 @@ class GeneralAssistantService:
                         sources,
                         error_detail=str(turn_error or ""),
                         failure_kind=partial_failure_kind,
-                        python_summaries=python_summaries_for_partial if not curated_evidence else None,
+                        python_summaries=python_summaries_for_partial or None,
                     )
                     if partial_failure_kind == "malformed_function_call":
                         notes.append(
@@ -10929,9 +11002,8 @@ class GeneralAssistantService:
         if review_coverage is not None and not review_coverage["complete"]:
             warnings.append("Toplu tarama kısmi tamamlandı. Tarama kapsamı yanıtta belirtilir.")
         last_py = executed_scripts[-1] if executed_scripts else None
-        python_recovered_with_output = bool(
-            created_outputs
-            and last_py is not None
+        python_recovered = bool(
+            last_py is not None
             and last_py.get("ok")
             and not last_py.get("retry_blocked_on_partial")
             and not last_py.get("rejected_outputs")
@@ -10948,7 +11020,7 @@ class GeneralAssistantService:
             sc.get("ok") and not sc.get("retry_blocked_on_partial") and not sc.get("rejected_outputs")
             for sc in executed_scripts
         )
-        if python_recovered_with_output:
+        if python_recovered:
             if transient_python_warnings:
                 warnings = [w for w in warnings if w not in transient_python_warnings]
             had_failed_python = False
@@ -11152,42 +11224,60 @@ class GeneralAssistantService:
                 executed_scripts[-1],
             )
             f_diag = dict(last_failed_sc.get("failure_diagnosis") or {})
-            failed_step_name = str(f_diag.get("failed_step") or "python_execution")
+            failed_step_name = str(f_diag.get("failed_step") or "script_execution")
             err_type_name = str(f_diag.get("error_type") or "ExecutionError")
             missing_mod = f_diag.get("missing_module")
             pkg_name = f_diag.get("package_name")
-            fail_reason = str(
-                f_diag.get("reason")
-                or (last_failed_sc.get("warnings") or [""])[0]
+            tech_reason = str(
+                f_diag.get("technical_reason")
+                or f_diag.get("reason")
                 or last_failed_sc.get("stderr")
                 or "Python kodu veya bağımlılık adımı başarısız oldu."
             ).strip()
+            user_msg = str(f_diag.get("user_message") or "").strip()
+            if not user_msg:
+                user_msg = PythonExecutorService.build_safe_user_failure_message(
+                    failed_step=failed_step_name,
+                    error_type=err_type_name,
+                    technical_reason=tech_reason,
+                    missing_module=missing_mod,
+                    package_name=pkg_name,
+                )
+            user_msg = PythonExecutorService.sanitize_user_error_text(user_msg)
+
             for w in last_failed_sc.get("warnings") or []:
-                if w not in warnings:
-                    warnings.append(w)
-            diag_summary = f"Başarısız adım: {failed_step_name} ({err_type_name}) — {fail_reason}"
-            if diag_summary not in warnings:
-                warnings.append(diag_summary)
+                safe_w = PythonExecutorService.sanitize_user_error_text(str(w))
+                if safe_w and safe_w not in warnings:
+                    warnings.append(safe_w)
+            if user_msg and user_msg not in warnings:
+                warnings.append(user_msg)
+            notes.append(f"Başarısız adım: {failed_step_name} ({err_type_name}) — {tech_reason}")
 
             mod_line = ""
             if pkg_name or missing_mod:
                 mod_line = f"- **Eksik Modül / Paket:** `{pkg_name or missing_mod}`" + (
                     f" (import: `{missing_mod}`)" if pkg_name and missing_mod and pkg_name != missing_mod else ""
                 ) + "\n"
-            failure_report_md = (
-                "### İşlem Tamamlanamadı — Hata Tanısı\n\n"
-                f"- **Başarısız Adım:** `{failed_step_name}`\n"
-                f"- **Hata Türü:** `{err_type_name}`\n"
-                f"{mod_line}"
-                f"- **Neden:** {fail_reason}\n"
-            )
+            if failed_step_name in {"dependency_install", "dependency_resolution"}:
+                failure_report_md = (
+                    "### İşlem Tamamlanamadı\n\n"
+                    f"- **Adım:** `{failed_step_name}`\n"
+                    f"{mod_line}"
+                    f"- **Açıklama:** {user_msg}\n"
+                )
+            else:
+                failure_report_md = (
+                    "### İşlem Tamamlanamadı\n\n"
+                    f"{user_msg}\n\n"
+                    "- **Önerilen Adım:** Dosya içeriğini veya istediğiniz çıktıyı daha açık belirterek işlemi yeniden deneyebilir, formül incelemesi için yerleşik çalışma kitabı aracını kullanabilirsiniz.\n"
+                )
             if not final_answer_text or self._claims_file_created(final_answer_text):
                 final_answer_text = failure_report_md
                 yield {"type": "token", "delta": final_answer_text}
                 streamed_raw_tokens = True
-            elif failed_step_name not in final_answer_text:
+            elif user_msg not in final_answer_text and "İşlem Tamamlanamadı" not in final_answer_text:
                 final_answer_text = f"{final_answer_text.rstrip()}\n\n{failure_report_md}"
-            self.task_registry.fail_step(active_task_id, "validate", diag_summary)
+            self.task_registry.fail_step(active_task_id, "validate", user_msg[:400])
         elif (
             final_answer_text
             and not created_outputs
@@ -12547,6 +12637,16 @@ class GeneralAssistantService:
                     )
             except Exception:
                 pass
+
+        py_failure_diags = [
+            dict(sc["failure_diagnosis"])
+            for sc in executed_scripts
+            if isinstance(sc, dict) and isinstance(sc.get("failure_diagnosis"), dict)
+        ]
+        if py_failure_diags:
+            extra_coverage["technical_details"] = {
+                "python_failure_diagnoses": py_failure_diags,
+            }
 
         contract = finalize_contract_fields(
             mode="assistant",

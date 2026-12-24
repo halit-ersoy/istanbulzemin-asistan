@@ -5660,10 +5660,28 @@ def _strip_markdown_sources_footer(text: str) -> str:
     return cleaned.strip()
 
 
+_NO_ISSUE_FINDING_RE = re.compile(
+    r"\b(?:(?:formul|hesap|hesaplama|mantik|yazim|sozdizimi|veri|toplam|bakiye|islem|baglanti)\s+)?"
+    r"(?:hata(?:si|lar(?:i)?|ya|lara)?|sorun(?:u|lar(?:i)?|a|lara)?|"
+    r"problem(?:i|ler(?:i)?|e|lere)?|uyumsuzluk(?:u|lar(?:i)?|a|lara)?|uyumsuzlugu|"
+    r"uygunsuzluk(?:u|lar(?:i)?|a|lara)?|uygunsuzlugu|"
+    r"tutarsizlik(?:i|lar(?:i)?|a|lara)?|tutarsizligi|"
+    r"celiski(?:si|ler(?:i)?|ye|lere)?|bozukluk(?:u|lar(?:i)?|a|lara)?|bozuklugu|"
+    r"yanlislik(?:i|lar(?:i)?|a|lara)?|yanlisligi|"
+    r"eksiklik(?:i|ler(?:i)?|e|lere)?|eksikligi|aksaklik(?:i|lar(?:i)?|a|lara)?|aksakligi)\s+"
+    r"(?:bulunmamaktadir|bulunmamistir|bulunmuyor|bulunamamistir|bulunamadi|"
+    r"tespit\s+edilmemistir|tespit\s+edilmedi|"
+    r"gorulmemistir|gorulmedi|gorulememistir|gorulemedi|"
+    r"rastlanmamistir|rastlanmadi|rastlanamamistir|rastlanamadi|"
+    r"saptanmamistir|saptanmadi|mevcut\s+degil(?:dir)?|yoktur|yok)\b"
+)
+
+
 def _sentence_indicates_missing_info(sent_norm: str) -> bool:
     if not sent_norm:
         return False
-    return any(phrase in sent_norm for phrase in _MISSING_INFO_PHRASES)
+    cleaned = _NO_ISSUE_FINDING_RE.sub(" ", sent_norm)
+    return any(phrase in cleaned for phrase in _MISSING_INFO_PHRASES)
 
 
 def answer_indicates_missing_info(text: str) -> bool:
@@ -6599,6 +6617,18 @@ def verify_question_grounding(
     q_unquoted_norm = _normalize_for_match(re.sub(r"['\"“”][^'\"“”]{1,200}['\"“”]", " ", raw_q))
     has_tool_evidence = bool(evidence_entries)
     exec_tool_set = {str(t).strip().lower() for t in (executed_tools or ())}
+    is_uploaded_doc_mode = bool(
+        exec_tool_set & {"edit_uploaded_workbook", "edit_uploaded_word"}
+    ) and not bool(
+        exec_tool_set
+        & {
+            "search_archive",
+            "read_archive_document",
+            "search_archive_tables",
+            "find_archive_documents",
+            "web_search",
+        }
+    )
     is_direct_non_factual = bool(
         not has_tool_evidence
         and not (exec_tool_set & {"search_archive", "read_archive_document", "web_search", "get_current_time"})
@@ -6684,7 +6714,7 @@ def verify_question_grounding(
                 and not bool(exec_tool_set & {"search_archive", "read_archive_document", "search_archive_tables"})
             )
         )
-        if is_mail_mode or is_vault_mode:
+        if is_mail_mode or is_vault_mode or is_uploaded_doc_mode:
             continue
         codes = _INTERNAL_REF_CODE_RE.findall(cl)
         has_archive_doc_cue = any(
@@ -6741,7 +6771,24 @@ def verify_question_grounding(
             k in cl_norm
             for k in ("acildi", "acilis", "kurulus", "kuruldu", "tarihce", "ne zaman yapildi", "hangi yil")
         )
-        wants_loc = any(k in cl_norm for k in ("nerede", "konum", "hangi ilce", "hangi il", "adres", "mahalle"))
+        _explicit_geo_loc_cues = ("konum", "hangi ilce", "hangi il", "adres", "mahalle")
+        _has_explicit_geo_loc = any(k in cl_norm for k in _explicit_geo_loc_cues)
+        _is_file_cell_formula_nerede = bool(
+            "nerede" in cl_norm
+            and not _has_explicit_geo_loc
+            and (
+                re.search(
+                    r"\b(?:formul\w*|hucre\w*|satir\w*|sutun\w*|sayfa\w*|sekme\w*|tablo\w*|"
+                    r"calisma\s+kitab\w*|workbook\w*|excel\w*|word\w*|dosya\w*|belge\w*|"
+                    r"hatasi|hatalari|hata|sorun\w*|eksik\w*|bozuk\w*|kod\w*|betik\w*|script\w*)\b",
+                    cl_norm,
+                )
+                or re.search(r"\b[a-z]{1,2}\d{1,6}(?:\s*:\s*[a-z]{1,2}\d{1,6})?\b", cl_norm)
+                or re.search(r"\.(?:xls|xlsx|xlsm|csv|docx|pdf|py)\b", cl_norm)
+                or bool(re.search(r"\b(?:formul\w*|hucre\w*|excel\w*|calisma\s+kitab\w*|\.(?:xls|xlsx|xlsm|docx))\b", q_unquoted_norm))
+            )
+        )
+        wants_loc = bool(_has_explicit_geo_loc or ("nerede" in cl_norm and not _is_file_cell_formula_nerede))
         has_factual_cue = bool(
             wants_opening
             or wants_loc
@@ -6757,6 +6804,20 @@ def verify_question_grounding(
                 "entity_tokens": ent_toks + [_normalize_for_match(c) for c in codes],
                 "field": "corporate",
             })
+            continue
+
+        _file_formula_generic_tokens = {
+            "formul", "formulu", "formuller", "formulleri", "hucre", "hucresi",
+            "satir", "satiri", "sutun", "sutunu", "sayfa", "sayfasi", "sayfasindaki",
+            "sekme", "tablo", "tablosu", "rapor", "raporu", "raporundaki",
+            "hata", "hatasi", "sorun", "calisma", "kitap", "kitabi", "kitabindaki",
+            "dosya", "dosyasi", "dosyadaki", "belge", "belgesi", "belgedeki",
+            "excel", "word",
+        }
+        _ent_is_only_file_formula_terms = bool(
+            ent_toks and all(t in _file_formula_generic_tokens for t in ent_toks)
+        )
+        if _is_file_cell_formula_nerede and not wants_opening and (not ent_lbl or _ent_is_only_file_formula_terms):
             continue
 
         if (ent_lbl and (has_factual_cue or has_tool_evidence)) or wants_opening or wants_loc:
@@ -7259,6 +7320,7 @@ def verify_question_grounding(
 
     is_non_archive_vault_or_mail = (
         knowledge_type in {"email", "vault"}
+        or is_uploaded_doc_mode
         or (
             bool(exec_tool_set & {"list_inbox_emails", "search_emails", "manage_mail_style", "search_password_vault"})
             and not bool(exec_tool_set & {"search_archive", "read_archive_document", "search_archive_tables"})

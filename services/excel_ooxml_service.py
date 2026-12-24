@@ -26,6 +26,79 @@ NS = {"s": SS_NS, "r": R_NS}
 
 _EXCEL_ERROR_TOKENS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#SPILL!", "#CALC!"}
 _CELL_COORD_RE = re.compile(r"^([A-Z]{1,3})(\d{1,7})$")
+_A1_CELL_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_.$])"
+    r"(?P<sheet>(?:'(?:[^']|'')+'!|[A-Za-z0-9_ÇĞİÖŞÜçğıöşü.]+!))?"
+    r"(?P<col>\$?[A-Za-z]{1,3})(?P<row>\$?\d{1,7})"
+    r"(?![A-Za-z0-9_(])"
+)
+
+
+def _a1_formula_to_r1c1(formula_txt: str, base_row: int, base_col: int) -> str:
+    """A1 biçimindeki Excel formülünü verilen hücre konumuna göre R1C1 biçimine çevirir."""
+    raw = str(formula_txt or "")
+    if not raw.startswith("=") or base_row < 1 or base_col < 1:
+        return ""
+
+    # Tırnak içi string sabitlerini ("..." ve kaçışlı "") dokunmadan koru
+    segments: list[tuple[bool, str]] = []
+    in_str = False
+    buf: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == '"':
+            if in_str and i + 1 < n and raw[i + 1] == '"':
+                buf.append('""')
+                i += 2
+                continue
+            if in_str:
+                buf.append('"')
+                segments.append((True, "".join(buf)))
+                buf = []
+                in_str = False
+            else:
+                if buf:
+                    segments.append((False, "".join(buf)))
+                    buf = []
+                buf.append('"')
+                in_str = True
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        segments.append((in_str, "".join(buf)))
+
+    def _repl(match: re.Match[str]) -> str:
+        sheet_prefix = match.group("sheet") or ""
+        col_tok = match.group("col")
+        row_tok = match.group("row")
+        col_abs = col_tok.startswith("$")
+        row_abs = row_tok.startswith("$")
+        col_letters = col_tok.lstrip("$").upper()
+        try:
+            col_idx = column_index_from_string(col_letters)
+            row_num = int(row_tok.lstrip("$"))
+        except Exception:
+            return match.group(0)
+        if col_idx < 1 or col_idx > 16384 or row_num < 1 or row_num > 1048576:
+            return match.group(0)
+        if row_abs:
+            r_part = f"R{row_num}"
+        else:
+            dr = row_num - base_row
+            r_part = "R" if dr == 0 else f"R[{dr}]"
+        if col_abs:
+            c_part = f"C{col_idx}"
+        else:
+            dc = col_idx - base_col
+            c_part = "C" if dc == 0 else f"C[{dc}]"
+        return f"{sheet_prefix}{r_part}{c_part}"
+
+    parts = [seg if is_lit else _A1_CELL_REF_RE.sub(_repl, seg) for is_lit, seg in segments]
+    return "".join(parts)
 
 
 def _safe_xml_parser() -> etree.XMLParser:
@@ -205,14 +278,16 @@ def _read_cell_payload(
 
     display = formula_txt if has_formula else text_val
     is_error = (c_type == "e") or (text_val.strip() in _EXCEL_ERROR_TOKENS)
+    col_idx = column_index_from_string(col_l)
+    r1c1_txt = _a1_formula_to_r1c1(formula_txt, row_n, col_idx) if has_formula else ""
     return {
         "cell": ref,
         "address": ref,
         "column": col_l,
-        "col_index": column_index_from_string(col_l),
+        "col_index": col_idx,
         "row": row_n,
         "formula": display,
-        "r1c1": "",
+        "r1c1": r1c1_txt,
         "has_formula": has_formula,
         "text": text_val,
         "value_str": text_val,
@@ -691,7 +766,7 @@ def edit_xlsx_ooxml(
                     "source_cell": src_addr,
                     "before_formula": before_payload["formula"],
                     "after_formula": after_payload["formula"],
-                    "after_r1c1": "",
+                    "after_r1c1": after_payload["r1c1"],
                     "after_text": after_payload["text"],
                     "after_value": after_payload["value_str"],
                     "number_format": after_payload["number_format"],

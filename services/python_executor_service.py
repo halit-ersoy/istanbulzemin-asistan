@@ -137,10 +137,148 @@ _OPTIONAL_DEP_ERR_RE = re.compile(
     r"Missing optional dependency\s+['\"]([A-Za-z0-9_.\-]+)['\"]"
 )
 _SAFE_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
+_RAW_TRACEBACK_RE = re.compile(r"Traceback\s*\(most recent call last\):?", re.IGNORECASE)
+_RAW_EXCEPTION_TOKEN_RE = re.compile(
+    r"\b(?:KeyError|NameError|SyntaxError|IndentationError|RuntimeError|TypeError|ValueError|"
+    r"AttributeError|IndexError|ZeroDivisionError|ImportError|ModuleNotFoundError|FileNotFoundError|"
+    r"OSError|ExecutionError|OutputValidationError|CancelledError|TimeoutError)\b\s*:?"
+)
+_INTERNAL_STEP_TOKEN_RE = re.compile(r"\b(?:script_execution|executor_exception|script_validation)\b")
+_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s'\"`<>|]+")
+_POSIX_SYS_PATH_RE = re.compile(r"/(?:Users|home|var|tmp|opt|etc|app|srv|mnt)/[^\s'\"`]+")
+_SCRIPT_NAME_RE = re.compile(r"\bagent_script\.py\b")
 
 
 class PythonExecutorService:
     """YZ'nin ürettiği Python kodunu izole görev klasöründe çalıştırır, hata türüne göre kurtarır ve doğrulanan çıktıları yayımlar."""
+
+    @staticmethod
+    def sanitize_user_error_text(text: str) -> str:
+        """Kullanıcıya gösterilecek hata/uyarı metninden ham iz, exception adı, iç adım adı ve sunucu yolunu temizler."""
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return "İşlem teknik bir hata nedeniyle tamamlanamadı."
+        cleaned = _RAW_TRACEBACK_RE.sub("", cleaned)
+        cleaned = _WINDOWS_PATH_RE.sub("[sunucu yolu]", cleaned)
+        cleaned = _POSIX_SYS_PATH_RE.sub("[sunucu yolu]", cleaned)
+        cleaned = _SCRIPT_NAME_RE.sub("betik", cleaned)
+        cleaned = _INTERNAL_STEP_TOKEN_RE.sub("hesaplama adımı", cleaned)
+        cleaned = _RAW_EXCEPTION_TOKEN_RE.sub("", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" :-–—\n\t")
+        return cleaned or "İşlem teknik bir hata nedeniyle tamamlanamadı."
+
+    @classmethod
+    def build_safe_user_failure_message(
+        cls,
+        *,
+        failed_step: str,
+        error_type: str = "",
+        technical_reason: str = "",
+        missing_module: Optional[str] = None,
+        package_name: Optional[str] = None,
+    ) -> str:
+        """Dahili teknik tanıdan kullanıcıya güvenli, anlaşılır Türkçe özet üretir."""
+        step = str(failed_step or "").strip()
+        tech = f"{error_type} {technical_reason}".strip()
+        tech_low = tech.lower()
+
+        if step == "script_validation":
+            return "Çalıştırılacak işlem içeriği boş veya geçersiz olduğu için yürütülmedi. Lütfen isteğinizi netleştirerek yeniden deneyin."
+        if error_type == "CancelledError" or "iptal" in tech_low:
+            return "İşlem kullanıcı isteğiyle iptal edildi; tamamlanmamış çıktılar yayımlanmadı."
+        if error_type == "TimeoutError" or "zaman aşımı" in tech_low or "timed_out" in tech_low:
+            return (
+                "Veri işleme veya belge oluşturma adımı süre sınırını aştığı için tamamlanamadı. "
+                "Dosya boyutunu veya kapsamı daraltarak yeniden deneyebilirsiniz."
+            )
+        if step in {"dependency_install", "dependency_resolution"}:
+            pkg = str(package_name or missing_module or "gerekli bileşen").strip()
+            msg = (
+                f"Gerekli yardımcı bileşen ({pkg}) izole ortama kurulamadığı için işlem tamamlanamadı "
+                f"(dependency_install). Yerleşik inceleme araçlarıyla devam edebilir veya daha sonra yeniden deneyebilirsiniz."
+            )
+            return cls.sanitize_user_error_text(msg)
+        if step == "local_import_resolution":
+            return (
+                "Yardımcı proje bileşeni yüklenemediği için işlem tamamlanamadı. "
+                "İsteği yeniden deneyebilir veya ekli dosya için yerleşik inceleme araçlarını kullanabilirsiniz."
+            )
+        if step == "output_validation":
+            return (
+                "Üretilen dosya yapısal veya biçimsel doğrulamadan geçemediği için yayımlanmadı. "
+                "İstenen çıktı biçimini ve içeriğini netleştirerek yeniden deneyebilirsiniz."
+            )
+        if step == "output_delivery":
+            return "Doğrulanan dosya teslim alanına aktarılırken bir sorun oluştu; lütfen işlemi yeniden deneyin."
+
+        if "keyerror" in tech_low or "indexerror" in tech_low:
+            return (
+                "Ekli dosya veya tablo verisi beklenmeyen bir alan ya da satır yapısıyla karşılaştığı için "
+                "otomatik analiz adımı tamamlanamadı. İlgili sayfa veya sütun adını belirterek yeniden deneyebilirsiniz."
+            )
+        if any(k in tech_low for k in ("xlrd", "biff", "ole2", "workbook", "openpyxl")):
+            return (
+                "Excel çalışma kitabı okunurken veya işlenirken beklenmeyen bir biçim sorunu oluştu. "
+                "Formül ve yapı incelemesi için yerleşik çalışma kitabı aracını kullanabilir veya işlemi yeniden deneyebilirsiniz."
+            )
+        if any(k in tech_low for k in ("syntaxerror", "indentationerror", "nameerror", "typeerror", "valueerror", "attributeerror")):
+            return (
+                "Otomatik hesaplama adımı beklenmeyen bir veri veya biçim uyuşmazlığı nedeniyle tamamlanamadı. "
+                "İsteğinizi daha net adımlarla yeniden deneyebilirsiniz."
+            )
+        return (
+            "Otomatik veri işleme adımı teknik bir hata nedeniyle tamamlanamadı; yarım kalan çıktılar yayımlanmadı. "
+            "Lütfen isteği yeniden deneyin."
+        )
+
+    @classmethod
+    def _build_failure_diagnosis(
+        cls,
+        *,
+        failed_step: str,
+        error_type: str,
+        technical_reason: str,
+        stderr: str = "",
+        missing_module: Optional[str] = None,
+        package_name: Optional[str] = None,
+        install_spec: Optional[str] = None,
+        is_local_module: Optional[bool] = None,
+        network_used: Optional[bool] = None,
+        recovery_attempts: Optional[list[dict[str, Any]]] = None,
+        user_message: Optional[str] = None,
+    ) -> dict[str, Any]:
+        safe_user_msg = cls.sanitize_user_error_text(
+            user_message
+            or cls.build_safe_user_failure_message(
+                failed_step=failed_step,
+                error_type=error_type,
+                technical_reason=technical_reason,
+                missing_module=missing_module,
+                package_name=package_name,
+            )
+        )
+        diag: dict[str, Any] = {
+            "failed_step": failed_step,
+            "error_type": error_type,
+            "reason": technical_reason,
+            "technical_reason": technical_reason,
+            "user_message": safe_user_msg,
+        }
+        if stderr:
+            diag["stderr"] = stderr[:2000]
+        if missing_module is not None:
+            diag["missing_module"] = missing_module
+        if package_name is not None:
+            diag["package_name"] = package_name
+        if install_spec is not None:
+            diag["install_spec"] = install_spec
+        if is_local_module is not None:
+            diag["is_local_module"] = is_local_module
+        if network_used is not None:
+            diag["network_used"] = network_used
+        if recovery_attempts is not None:
+            diag["recovery_attempts"] = list(recovery_attempts)
+        return diag
 
     def __init__(
         self,
@@ -1134,15 +1272,15 @@ class PythonExecutorService:
                 "created_outputs": [],
                 "created_files": [],
                 "rejected_outputs": [],
-                "warnings": ["Çalıştırılacak Python kodu boş."],
+                "warnings": ["Çalıştırılacak işlem içeriği boş veya geçersiz olduğu için yürütülmedi."],
                 "excel_reports": [],
                 "retry_blocked_on_partial": False,
                 "recovery_log": [],
-                "failure_diagnosis": {
-                    "failed_step": "script_validation",
-                    "error_type": "EmptyScriptError",
-                    "reason": "Çalıştırılacak Python kodu boş.",
-                },
+                "failure_diagnosis": self._build_failure_diagnosis(
+                    failed_step="script_validation",
+                    error_type="EmptyScriptError",
+                    technical_reason="Çalıştırılacak Python kodu boş.",
+                ),
             }
 
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -1211,13 +1349,21 @@ class PythonExecutorService:
                 # Hata türüne göre kurtarma analizi
                 parsed_err = self._parse_missing_import_error(stderr_txt)
                 if parsed_err is None or attempt_idx >= max_recovery_attempts:
-                    failure_diagnosis = {
-                        "failed_step": "script_execution",
-                        "error_type": (parsed_err or {}).get("error_type") or "RuntimeError",
-                        "missing_module": (parsed_err or {}).get("missing_module"),
-                        "reason": (stderr_txt.splitlines()[-1] if stderr_txt else f"Python işlemi hata koduyla sonlandı (returncode={returncode})."),
-                        "recovery_attempts": list(recovery_log),
-                    }
+                    last_line = stderr_txt.splitlines()[-1].strip() if stderr_txt.strip() else ""
+                    inferred_err_type = (parsed_err or {}).get("error_type")
+                    if not inferred_err_type and last_line:
+                        m_exc = re.match(r"^([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception))\b", last_line)
+                        if m_exc:
+                            inferred_err_type = m_exc.group(1)
+                    tech_reason = last_line or f"Python işlemi hata koduyla sonlandı (returncode={returncode})."
+                    failure_diagnosis = self._build_failure_diagnosis(
+                        failed_step="script_execution",
+                        error_type=inferred_err_type or "RuntimeError",
+                        missing_module=(parsed_err or {}).get("missing_module"),
+                        technical_reason=tech_reason,
+                        stderr=stderr_txt,
+                        recovery_attempts=list(recovery_log),
+                    )
                     break
 
                 err_type = str(parsed_err.get("error_type") or "ModuleNotFoundError")
@@ -1230,15 +1376,16 @@ class PythonExecutorService:
                 if self.is_local_project_module(target_mod):
                     fix_key = f"{target_mod}:{missing_sym or ''}"
                     if fix_key in tried_local_fixes:
-                        failure_diagnosis = {
-                            "failed_step": "local_import_resolution",
-                            "error_type": err_type,
-                            "missing_module": target_mod,
-                            "is_local_module": True,
-                            "network_used": False,
-                            "reason": f"Yerel proje modülü '{target_mod}' düzeltme denemesine rağmen çözülemedi.",
-                            "recovery_attempts": list(recovery_log),
-                        }
+                        failure_diagnosis = self._build_failure_diagnosis(
+                            failed_step="local_import_resolution",
+                            error_type=err_type,
+                            missing_module=target_mod,
+                            is_local_module=True,
+                            network_used=False,
+                            technical_reason=f"Yerel proje modülü '{target_mod}' düzeltme denemesine rağmen çözülemedi.",
+                            stderr=stderr_txt,
+                            recovery_attempts=list(recovery_log),
+                        )
                         break
                     tried_local_fixes.add(fix_key)
                     local_fix = self._attempt_local_import_recovery(
@@ -1258,15 +1405,16 @@ class PythonExecutorService:
                             "network_used": False,
                             "reason": local_fix.get("reason"),
                         })
-                        failure_diagnosis = {
-                            "failed_step": "local_import_resolution",
-                            "error_type": err_type,
-                            "missing_module": target_mod,
-                            "is_local_module": True,
-                            "network_used": False,
-                            "reason": str(local_fix.get("reason") or f"Yerel proje modülü '{target_mod}' bulunamadı."),
-                            "recovery_attempts": list(recovery_log),
-                        }
+                        failure_diagnosis = self._build_failure_diagnosis(
+                            failed_step="local_import_resolution",
+                            error_type=err_type,
+                            missing_module=target_mod,
+                            is_local_module=True,
+                            network_used=False,
+                            technical_reason=str(local_fix.get("reason") or f"Yerel proje modülü '{target_mod}' bulunamadı."),
+                            stderr=stderr_txt,
+                            recovery_attempts=list(recovery_log),
+                        )
                         break
 
                     # Başarılı yerel import düzeltmesi -> önceki kısmi dosyaları temizle ve aynı görevi yeniden dene
@@ -1290,14 +1438,15 @@ class PythonExecutorService:
                 # B) Gerçekten eksik üçüncü taraf (dış) paket -> Ana .venv'e dokunmadan izole sanal ortamda kur
                 root_import = target_mod.split(".")[0]
                 if not root_import or root_import in tried_ext_imports:
-                    failure_diagnosis = {
-                        "failed_step": "dependency_install",
-                        "error_type": err_type,
-                        "missing_module": target_mod,
-                        "is_local_module": False,
-                        "reason": f"Dış bağımlılık '{target_mod}' kurulduğu halde modül yüklenemedi.",
-                        "recovery_attempts": list(recovery_log),
-                    }
+                    failure_diagnosis = self._build_failure_diagnosis(
+                        failed_step="dependency_install",
+                        error_type=err_type,
+                        missing_module=target_mod,
+                        is_local_module=False,
+                        technical_reason=f"Dış bağımlılık '{target_mod}' kurulduğu halde modül yüklenemedi.",
+                        stderr=stderr_txt,
+                        recovery_attempts=list(recovery_log),
+                    )
                     break
                 tried_ext_imports.add(root_import)
 
@@ -1322,15 +1471,16 @@ class PythonExecutorService:
                             "is_local_module": False,
                             "reason": pkg_spec.get("reason"),
                         })
-                        failure_diagnosis = {
-                            "failed_step": "dependency_install",
-                            "error_type": err_type,
-                            "missing_module": root_import,
-                            "package_name": pkg_spec.get("package_name"),
-                            "is_local_module": False,
-                            "reason": str(pkg_spec.get("reason") or f"'{root_import}' paketi doğrulanamadı."),
-                            "recovery_attempts": list(recovery_log),
-                        }
+                        failure_diagnosis = self._build_failure_diagnosis(
+                            failed_step="dependency_install",
+                            error_type=err_type,
+                            missing_module=root_import,
+                            package_name=pkg_spec.get("package_name"),
+                            is_local_module=False,
+                            technical_reason=str(pkg_spec.get("reason") or f"'{root_import}' paketi doğrulanamadı."),
+                            stderr=stderr_txt,
+                            recovery_attempts=list(recovery_log),
+                        )
                         break
 
                     required_external_packages.append(str(pkg_spec["install_spec"]))
@@ -1354,16 +1504,17 @@ class PythonExecutorService:
                         "is_local_module": False,
                         "reason": venv_res.get("reason"),
                     })
-                    failure_diagnosis = {
-                        "failed_step": failed_step_name,
-                        "error_type": "PackageInstallError",
-                        "missing_module": root_import,
-                        "package_name": pkg_spec.get("package_name"),
-                        "install_spec": pkg_spec.get("install_spec"),
-                        "is_local_module": False,
-                        "reason": str(venv_res.get("reason") or f"'{pkg_spec.get('package_name')}' paketi kurulamadı."),
-                        "recovery_attempts": list(recovery_log),
-                    }
+                    failure_diagnosis = self._build_failure_diagnosis(
+                        failed_step=failed_step_name,
+                        error_type="PackageInstallError",
+                        missing_module=root_import,
+                        package_name=pkg_spec.get("package_name"),
+                        install_spec=pkg_spec.get("install_spec"),
+                        is_local_module=False,
+                        technical_reason=str(venv_res.get("reason") or f"'{pkg_spec.get('package_name')}' paketi kurulamadı."),
+                        stderr=stderr_txt,
+                        recovery_attempts=list(recovery_log),
+                    )
                     break
 
                 # Kurulum ve küçük import denemesi başarılı -> kısmi dosyaları temizle, izole ortamın Python'u ile yeniden dene
@@ -1396,15 +1547,22 @@ class PythonExecutorService:
                     ),
                 })
         except Exception as exc:
+            exc_diag = self._build_failure_diagnosis(
+                failed_step="executor_exception",
+                error_type=type(exc).__name__,
+                technical_reason=f"Python çalıştırma hatası: {type(exc).__name__}: {exc}",
+                recovery_attempts=recovery_log,
+            )
             manifest_path = self._write_manifest(run_dir, {
                 "task_id": resolved_task_id,
                 "status": "failed",
-                "error": f"Python çalıştırma hatası: {type(exc).__name__}: {exc}",
+                "error": exc_diag["technical_reason"],
                 "expected_outputs": list(expected_outputs or []),
                 "source_manifest": list(source_manifest or []),
                 "outputs": [],
                 "rejected_outputs": [],
                 "recovery_log": recovery_log,
+                "failure_diagnosis": exc_diag,
             })
             return {
                 "ok": False,
@@ -1414,22 +1572,17 @@ class PythonExecutorService:
                 "manifest_path": str(manifest_path),
                 "returncode": -1,
                 "stdout": "",
-                "stderr": f"Python çalıştırma hatası: {type(exc).__name__}: {exc}",
+                "stderr": exc_diag["technical_reason"],
                 "created_pdfs": [],
                 "created_outputs": [],
                 "created_files": [],
                 "rejected_outputs": [],
-                "warnings": [f"Python çalıştırma hatası: {type(exc).__name__}: {exc}"],
+                "warnings": [exc_diag["user_message"]],
                 "excel_reports": [],
                 "retry_blocked_on_partial": False,
                 "script_path": str(script_path),
                 "recovery_log": recovery_log,
-                "failure_diagnosis": {
-                    "failed_step": "executor_exception",
-                    "error_type": type(exc).__name__,
-                    "reason": f"Python çalıştırma hatası: {type(exc).__name__}: {exc}",
-                    "recovery_attempts": recovery_log,
-                },
+                "failure_diagnosis": exc_diag,
             }
 
         staged_candidates = self._collect_staged_candidates(run_dir)
@@ -1438,34 +1591,52 @@ class PythonExecutorService:
             fail_status = "cancelled" if cancelled else ("timed_out" if timed_out else "failed")
             if cancelled:
                 fail_msg = "Python görevi kullanıcı isteğiyle iptal edildi; kısmi dosyalar yayımlanmadı."
-                failure_diagnosis = {
-                    "failed_step": "script_execution",
-                    "error_type": "CancelledError",
-                    "reason": fail_msg,
-                    "recovery_attempts": recovery_log,
-                }
+                failure_diagnosis = self._build_failure_diagnosis(
+                    failed_step="script_execution",
+                    error_type="CancelledError",
+                    technical_reason=fail_msg,
+                    stderr=stderr_txt,
+                    recovery_attempts=recovery_log,
+                )
             elif timed_out:
                 fail_msg = f"Python kodu zaman aşımına uğradı ({self.timeout_sec:.0f} sn); kısmi dosyalar yayımlanmadı."
-                failure_diagnosis = {
-                    "failed_step": "script_execution",
-                    "error_type": "TimeoutError",
-                    "reason": fail_msg,
-                    "recovery_attempts": recovery_log,
-                }
+                failure_diagnosis = self._build_failure_diagnosis(
+                    failed_step="script_execution",
+                    error_type="TimeoutError",
+                    technical_reason=fail_msg,
+                    stderr=stderr_txt,
+                    recovery_attempts=recovery_log,
+                )
             elif failure_diagnosis is not None:
                 fail_msg = (
                     f"Python görevi '{failure_diagnosis.get('failed_step')}' adımında başarısız oldu "
                     f"({failure_diagnosis.get('error_type')}): {failure_diagnosis.get('reason')}"
                 )
+                if "user_message" not in failure_diagnosis:
+                    failure_diagnosis = self._build_failure_diagnosis(
+                        failed_step=str(failure_diagnosis.get("failed_step") or "script_execution"),
+                        error_type=str(failure_diagnosis.get("error_type") or "RuntimeError"),
+                        technical_reason=str(failure_diagnosis.get("reason") or fail_msg),
+                        stderr=stderr_txt,
+                        missing_module=failure_diagnosis.get("missing_module"),
+                        package_name=failure_diagnosis.get("package_name"),
+                        install_spec=failure_diagnosis.get("install_spec"),
+                        is_local_module=failure_diagnosis.get("is_local_module"),
+                        network_used=failure_diagnosis.get("network_used"),
+                        recovery_attempts=list(recovery_log),
+                    )
             else:
                 fail_msg = f"Python işlemi hata koduyla sonlandı (returncode={returncode}); kısmi dosyalar yayımlanmadı."
-                failure_diagnosis = {
-                    "failed_step": "script_execution",
-                    "error_type": "RuntimeError",
-                    "reason": (stderr_txt.splitlines()[-1] if stderr_txt else fail_msg),
-                    "recovery_attempts": recovery_log,
-                }
+                tech_line = stderr_txt.splitlines()[-1].strip() if stderr_txt.strip() else fail_msg
+                failure_diagnosis = self._build_failure_diagnosis(
+                    failed_step="script_execution",
+                    error_type="RuntimeError",
+                    technical_reason=tech_line,
+                    stderr=stderr_txt,
+                    recovery_attempts=recovery_log,
+                )
 
+            safe_user_warn = str(failure_diagnosis.get("user_message") or self.sanitize_user_error_text(fail_msg))
             diag_records = self._move_to_diagnostics(run_dir, staged_candidates)
             for rec in diag_records:
                 rec["reason"] = fail_msg
@@ -1497,7 +1668,7 @@ class PythonExecutorService:
                 "created_outputs": [],
                 "created_files": [],
                 "rejected_outputs": diag_records,
-                "warnings": [fail_msg],
+                "warnings": [safe_user_warn],
                 "excel_reports": [],
                 "retry_blocked_on_partial": bool(diag_records),
                 "script_path": str(script_path),
@@ -1641,12 +1812,14 @@ class PythonExecutorService:
                 for err in rej.get("errors") or []:
                     if err not in exec_warnings:
                         exec_warnings.append(err)
-            fail_diag = {
-                "failed_step": "output_validation",
-                "error_type": "OutputValidationError",
-                "reason": "; ".join(exec_warnings),
-                "recovery_attempts": recovery_log,
-            }
+            fail_diag = self._build_failure_diagnosis(
+                failed_step="output_validation",
+                error_type="OutputValidationError",
+                technical_reason="; ".join(exec_warnings),
+                stderr=stderr_txt,
+                recovery_attempts=recovery_log,
+            )
+            safe_exec_warnings = [self.sanitize_user_error_text(w) for w in exec_warnings if str(w).strip()] or [fail_diag["user_message"]]
             manifest_path = self._write_manifest(run_dir, {
                 "task_id": resolved_task_id,
                 "status": "validation_failed",
@@ -1674,7 +1847,7 @@ class PythonExecutorService:
                 "created_outputs": [],
                 "created_files": [],
                 "rejected_outputs": rejected_outputs,
-                "warnings": exec_warnings,
+                "warnings": safe_exec_warnings,
                 "excel_reports": excel_reports,
                 "retry_blocked_on_partial": False,
                 "script_path": str(script_path),
@@ -1718,12 +1891,14 @@ class PythonExecutorService:
                 "reason": err_msg,
                 "errors": [err_msg],
             })
-            fail_diag = {
-                "failed_step": "output_delivery",
-                "error_type": type(exc).__name__,
-                "reason": err_msg,
-                "recovery_attempts": recovery_log,
-            }
+            fail_diag = self._build_failure_diagnosis(
+                failed_step="output_delivery",
+                error_type=type(exc).__name__,
+                technical_reason=err_msg,
+                stderr=stderr_txt,
+                recovery_attempts=recovery_log,
+            )
+            safe_delivery_warnings = [fail_diag["user_message"]]
             manifest_path = self._write_manifest(run_dir, {
                 "task_id": resolved_task_id,
                 "status": "delivery_failed",
@@ -1752,7 +1927,7 @@ class PythonExecutorService:
                 "created_outputs": [],
                 "created_files": [],
                 "rejected_outputs": rejected_outputs,
-                "warnings": exec_warnings,
+                "warnings": safe_delivery_warnings,
                 "excel_reports": excel_reports,
                 "retry_blocked_on_partial": False,
                 "script_path": str(script_path),

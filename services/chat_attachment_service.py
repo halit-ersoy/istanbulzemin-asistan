@@ -6,6 +6,7 @@ from collections import OrderedDict
 import hashlib
 import json
 import mimetypes
+import os
 import re
 import struct
 import threading
@@ -25,6 +26,48 @@ from models.schemas import FileHealthStatus
 
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_STORED_TEXT_CHARS = 120_000
+
+RUNTIME_ATTACHMENT_MANIFEST_FIELDS: tuple[str, ...] = (
+    "attachment_id",
+    "file_name",
+    "extension",
+    "stored_path",
+    "path",
+    "file_path",
+    "sha256",
+    "size_bytes",
+)
+
+
+def build_runtime_attachment_manifest(attachments: Optional[Sequence[Any]]) -> list[dict[str, Any]]:
+    """run_python (IZ_ATTACHMENTS_JSON) için ek dosya manifestini tek merkezde normalize eder."""
+    manifest: list[dict[str, Any]] = []
+    for item in attachments or ():
+        if not isinstance(item, dict):
+            continue
+        raw_path = str(
+            item.get("stored_path") or item.get("path") or item.get("file_path") or ""
+        ).strip()
+        if not raw_path:
+            continue
+        abs_path = os.path.abspath(raw_path)
+        file_name = str(item.get("file_name") or Path(abs_path).name or "").strip()
+        ext = str(item.get("extension") or Path(file_name or abs_path).suffix or "").strip().lower()
+        if ext and not ext.startswith("."):
+            ext = f".{ext}"
+        manifest.append(
+            {
+                "attachment_id": str(item.get("attachment_id") or item.get("id") or ""),
+                "file_name": file_name,
+                "extension": ext,
+                "stored_path": abs_path,
+                "path": abs_path,
+                "file_path": abs_path,
+                "sha256": str(item.get("sha256") or ""),
+                "size_bytes": int(item.get("size_bytes") or 0),
+            }
+        )
+    return manifest
 
 _UNSAFE_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _PRINTABLE_STRINGS_RE = re.compile(rb"[\x20-\x7e]{6,}")
@@ -54,6 +97,13 @@ def sanitize_attachment_filename(raw_name: str) -> str:
 
 class ChatAttachmentService:
     """Kullanıcının sohbete eklediği veya sürükleyip bıraktığı her türlü dosyayı kaydeder ve içerik çıkarır."""
+
+    RUNTIME_ATTACHMENT_MANIFEST_FIELDS = RUNTIME_ATTACHMENT_MANIFEST_FIELDS
+
+    @staticmethod
+    def build_runtime_attachment_manifest(attachments: Optional[Sequence[Any]]) -> list[dict[str, Any]]:
+        """Çalışma zamanı (IZ_ATTACHMENTS_JSON) için normalize edilmiş ek dosya listesini döndürür."""
+        return build_runtime_attachment_manifest(attachments)
 
     def __init__(self, catalog: CatalogModel, upload_dir: Optional[Path] = None) -> None:
         self.catalog = catalog
@@ -356,7 +406,12 @@ class ChatAttachmentService:
 
             wb = xlrd.open_workbook(str(saved_path), on_demand=True)
             sheet_names = wb.sheet_names()
-            lines = [f"Excel (.xls) — {len(sheet_names)} sayfa: {', '.join(sheet_names)}"]
+            lines = [
+                f"Excel (.xls) — {len(sheet_names)} sayfa: {', '.join(sheet_names)}",
+                "Not: `xlrd` .xls hücre formüllerini okuyamaz (yalnızca önbelleğe alınmış değerleri gösterir). "
+                "Formül/hata incelemesi için `edit_uploaded_workbook(operation=\"inspect\")` kullanın; "
+                "veri toplama/özetleme döngülerinde dip toplam/ara toplam satırlarını hariç tutun.",
+            ]
             sheets_meta: list[dict[str, Any]] = []
             char_budget = 22_000
             for idx, sname in enumerate(sheet_names):
@@ -374,19 +429,53 @@ class ChatAttachmentService:
                         header_vals = vals
                     elif len(sample_rows) < sample_cap:
                         sample_rows.append(vals)
+
+                # Olası dip toplam / son dolu satır bilgisini tara (2 katına çıkma hatasını önlemek için)
+                last_non_empty_row: Optional[int] = None
+                footer_total_rows: list[dict[str, Any]] = []
+                tail_start = max(0, nrows - 15)
+                for r_tail in range(nrows - 1, tail_start - 1, -1):
+                    t_vals = [str(sh.cell_value(r_tail, c_i) or "").strip() for c_i in range(min(ncols, 16))]
+                    if not any(t_vals):
+                        continue
+                    if last_non_empty_row is None:
+                        last_non_empty_row = r_tail + 1
+                    joined_low = " ".join(t_vals).lower()
+                    has_total_kw = any(k in joined_low for k in ("toplam", "yekün", "yekun", "subtotal", "total"))
+                    first_empty_with_nums = (not t_vals[0]) and sum(1 for v in t_vals[1:] if v) >= 2
+                    if has_total_kw or (r_tail + 1 == last_non_empty_row and first_empty_with_nums):
+                        footer_total_rows.append({
+                            "row_1based": r_tail + 1,
+                            "row_0based": r_tail,
+                            "preview": " | ".join(v for v in t_vals if v)[:240],
+                        })
+                    if len(footer_total_rows) >= 3:
+                        break
+                footer_total_rows.reverse()
+
                 sheets_meta.append({
                     "name": sname,
                     "nrows": nrows,
                     "ncols": ncols,
+                    "last_non_empty_row": last_non_empty_row,
+                    "footer_total_rows": footer_total_rows,
                     "headers": header_vals,
                     "samples": sample_rows[:3],
                 })
                 if char_budget > 0:
-                    block_lines = [f"\n[Sayfa {idx + 1}/{len(sheet_names)}: {sname} | satır={nrows}, sütun={ncols}]"]
+                    last_row_part = f", son_dolu_satır={last_non_empty_row}" if last_non_empty_row else ""
+                    block_lines = [
+                        f"\n[Sayfa {idx + 1}/{len(sheet_names)}: {sname} | satır={nrows}, sütun={ncols}{last_row_part}]"
+                    ]
                     if header_vals:
                         block_lines.append("Başlıklar: " + " | ".join(header_vals))
                     for srow in sample_rows:
                         block_lines.append(" | ".join(srow))
+                    for ft in footer_total_rows:
+                        block_lines.append(
+                            f"Olası dip toplam / özet satırı (veri döngüsüne katmayın): "
+                            f"satır={ft['row_1based']} (0-tabanlı={ft['row_0based']}): {ft['preview']}"
+                        )
                     block = "\n".join(block_lines)
                     if len(block) <= char_budget or idx < 4:
                         lines.append(block[:char_budget])
@@ -400,7 +489,9 @@ class ChatAttachmentService:
             if ole_sheets:
                 summary_txt = (
                     f"Excel (.xls) — {len(ole_sheets)} sayfa: {', '.join(ole_sheets)}\n"
-                    "Not: Ayrıntılı hücre ve toplam analizi için `run_python` kullanabilirsiniz."
+                    "Not: `xlrd` .xls hücre formüllerini okuyamaz; formül/hata incelemesi için "
+                    "`edit_uploaded_workbook(operation=\"inspect\")`, değer/toplam analizi için "
+                    "dip toplam satırlarını hariç tutarak `run_python` kullanabilirsiniz."
                 )
                 sheets_meta = [{"name": s, "nrows": None, "ncols": None} for s in ole_sheets]
                 _store_cache("healthy", summary_txt, len(ole_sheets), sheets_meta)
