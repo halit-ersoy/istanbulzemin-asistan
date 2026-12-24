@@ -269,7 +269,8 @@ def build_coverage(
     evidence_char_count: int = 0,
     extra_coverage: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    archive_count = sum(1 for c in citations if c.get("source_type") not in {"web", "email", "vault"})
+    attached_count = sum(1 for c in citations if c.get("source_type") == "attached")
+    archive_count = sum(1 for c in citations if c.get("source_type") not in {"web", "email", "vault", "attached"})
     web_count = sum(1 for c in citations if c.get("source_type") == "web")
     email_count = sum(1 for c in citations if c.get("source_type") == "email")
     vault_count = sum(1 for c in citations if c.get("source_type") == "vault")
@@ -278,6 +279,7 @@ def build_coverage(
         "knowledge_type": knowledge_type,
         "sources_count": len(citations),
         "archive_sources_count": archive_count,
+        "attached_sources_count": attached_count,
         "web_sources_count": web_count,
         "email_sources_count": email_count,
         "vault_sources_count": vault_count,

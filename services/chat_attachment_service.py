@@ -114,6 +114,8 @@ class ChatAttachmentService:
         self._xls_cache_lock = threading.Lock()
         self._xls_memory_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._xls_cache_dir = self.upload_dir / "_xls_cache"
+        self._full_text_lock = threading.Lock()
+        self._full_text_cache: OrderedDict[str, str] = OrderedDict()
 
     @staticmethod
     def _resolve_upload_dir(catalog: CatalogModel) -> Path:
@@ -638,11 +640,18 @@ class ChatAttachmentService:
         health_status, extracted_text, page_or_sheet_count = self._extract_any_file(
             saved_path, data, safe_name, ext, sha256=sha256
         )
-        if len(extracted_text) > MAX_STORED_TEXT_CHARS:
+        raw_extracted_text = extracted_text or ""
+        total_extracted_chars = len(raw_extracted_text)
+        text_truncated = total_extracted_chars > MAX_STORED_TEXT_CHARS
+        if text_truncated:
+            stored_body = raw_extracted_text[:MAX_STORED_TEXT_CHARS].rstrip()
+            stored_chars = len(stored_body)
             extracted_text = (
-                extracted_text[:MAX_STORED_TEXT_CHARS].rstrip()
-                + f"\n\n[... İçerik uzunluğu nedeniyle ilk {MAX_STORED_TEXT_CHARS} karakter saklandı; tam dosya yolu: {saved_path}]"
+                stored_body
+                + f"\n\n[... İçerik uzunluğu nedeniyle ilk {MAX_STORED_TEXT_CHARS} karakter saklandı (toplam {total_extracted_chars} karakter); tam dosya yolu: {saved_path}]"
             )
+        else:
+            stored_chars = total_extracted_chars
         preview = self._build_preview(extracted_text, fallback=safe_name)
         created_at = datetime.now(timezone.utc).isoformat()
 
@@ -659,6 +668,9 @@ class ChatAttachmentService:
             extracted_text=extracted_text,
             preview=preview,
             page_or_sheet_count=page_or_sheet_count,
+            total_extracted_chars=total_extracted_chars,
+            stored_chars=stored_chars,
+            text_truncated=text_truncated,
             owner_user_id=owner_user_id,
             anon_token_hash=anon_token_hash,
             created_at=created_at,
@@ -669,6 +681,9 @@ class ChatAttachmentService:
     def to_public_dto(record: dict[str, Any]) -> dict[str, Any]:
         att_id = str(record.get("attachment_id") or record.get("id") or "")
         ext = str(record.get("extension") or Path(str(record.get("file_name") or "")).suffix.lower())
+        raw_ext_len = len(str(record.get("extracted_text") or ""))
+        stored_chars = int(record.get("stored_chars") or 0) or raw_ext_len
+        total_extracted_chars = int(record.get("total_extracted_chars") or 0) or stored_chars
         return {
             "attachment_id": att_id,
             "id": att_id,
@@ -682,7 +697,145 @@ class ChatAttachmentService:
             "preview": str(record.get("preview") or ""),
             "page_or_sheet_count": int(record.get("page_or_sheet_count") or 0),
             "has_text": bool(str(record.get("extracted_text") or "").strip()),
+            "total_extracted_chars": total_extracted_chars,
+            "stored_chars": stored_chars,
+            "text_truncated": bool(record.get("text_truncated")),
             "created_at": str(record.get("created_at") or ""),
+        }
+
+    def read_attachment_content(
+        self,
+        attachment: dict[str, Any],
+        *,
+        offset: int = 0,
+        limit: int = 36_000,
+        query: str = "",
+    ) -> dict[str, Any]:
+        """Ekli dosyanın tam metnini (gerekirse diskten yeniden ayrıştırarak) sayfa/ofset veya sorguyla okur."""
+        att_id = str(attachment.get("attachment_id") or attachment.get("id") or "").strip()
+        fname = str(attachment.get("file_name") or "ek_dosya").strip()
+        h_status = str(attachment.get("health_status") or "healthy").strip() or "healthy"
+        stored_text = str(attachment.get("extracted_text") or "")
+        stored_chars = int(attachment.get("stored_chars") or 0) or len(stored_text)
+        total_meta = int(attachment.get("total_extracted_chars") or 0) or len(stored_text)
+        text_truncated = bool(attachment.get("text_truncated")) or (total_meta > stored_chars)
+        raw_path = str(
+            attachment.get("stored_path") or attachment.get("path") or attachment.get("file_path") or ""
+        ).strip()
+
+        full_text = stored_text
+        if text_truncated and raw_path:
+            cache_key = f"{att_id}:{attachment.get('sha256') or ''}:{raw_path}"
+            cached_full: Optional[str] = None
+            with self._full_text_lock:
+                cached_full = self._full_text_cache.get(cache_key)
+                if cached_full is not None:
+                    self._full_text_cache.move_to_end(cache_key)
+            if cached_full is not None:
+                full_text = cached_full
+            else:
+                path_obj = Path(raw_path)
+                if path_obj.is_file():
+                    try:
+                        raw_bytes = path_obj.read_bytes()
+                        ext = str(attachment.get("extension") or path_obj.suffix or "").strip().lower()
+                        sha = str(attachment.get("sha256") or hashlib.sha256(raw_bytes).hexdigest())
+                        ext_h, ext_txt, _ = self._extract_any_file(
+                            path_obj, raw_bytes, fname, ext, sha256=sha
+                        )
+                        if ext_txt:
+                            full_text = ext_txt
+                            h_status = ext_h or h_status
+                            with self._full_text_lock:
+                                self._full_text_cache[cache_key] = full_text
+                                self._full_text_cache.move_to_end(cache_key)
+                                while len(self._full_text_cache) > 16:
+                                    self._full_text_cache.popitem(last=False)
+                    except Exception:
+                        pass
+        elif text_truncated and stored_chars > 0 and len(stored_text) > stored_chars:
+            full_text = stored_text[:stored_chars]
+
+        total_chars = max(len(full_text), total_meta if text_truncated and len(full_text) <= stored_chars else len(full_text))
+        eff_limit = max(200, min(60_000, int(limit or 36_000)))
+        eff_offset = max(0, int(offset or 0))
+        q_clean = str(query or "").strip()
+
+        if q_clean:
+            from models.catalog_model import normalize_turkish
+
+            q_norm = normalize_turkish(q_clean.lower())
+            q_terms = [t for t in re.findall(r"[a-z0-9]+", q_norm) if len(t) >= 2] or [q_norm]
+            windows: list[tuple[int, int, str]] = []
+            search_pos = 0
+            for ln in full_text.splitlines(keepends=True):
+                ln_start = search_pos
+                search_pos += len(ln)
+                ln_norm = normalize_turkish(ln.lower())
+                if any(t in ln_norm for t in q_terms):
+                    w_start = max(0, ln_start - 300)
+                    w_end = min(len(full_text), search_pos + 700)
+                    if windows and w_start <= windows[-1][1]:
+                        prev_s, prev_e, _ = windows[-1]
+                        new_s, new_e = prev_s, max(prev_e, w_end)
+                        windows[-1] = (new_s, new_e, full_text[new_s:new_e])
+                    else:
+                        windows.append((w_start, w_end, full_text[w_start:w_end]))
+            collected: list[str] = []
+            cov_ranges: list[list[int]] = []
+            used = 0
+            for w_s, w_e, w_txt in windows:
+                if used + len(w_txt) > eff_limit and collected:
+                    break
+                piece = w_txt[: max(0, eff_limit - used)]
+                if not piece:
+                    break
+                collected.append(f"[ofset {w_s}..{w_s + len(piece)}]\n{piece}")
+                cov_ranges.append([w_s, w_s + len(piece)])
+                used += len(piece)
+            out_txt = "\n\n---\n\n".join(collected) if collected else ""
+            c_start = cov_ranges[0][0] if cov_ranges else 0
+            c_end = cov_ranges[-1][1] if cov_ranges else 0
+            return {
+                "attachment_id": att_id,
+                "file_name": fname,
+                "health_status": h_status,
+                "total_chars": total_chars,
+                "char_start": c_start,
+                "char_end": c_end,
+                "text": out_txt,
+                "has_more": total_chars > 0 and (not cov_ranges or (cov_ranges[0][0] > 0 or cov_ranges[-1][1] < total_chars)),
+                "next_offset": None,
+                "covered_ranges": cov_ranges,
+            }
+
+        if eff_offset >= len(full_text):
+            return {
+                "attachment_id": att_id,
+                "file_name": fname,
+                "health_status": h_status,
+                "total_chars": total_chars,
+                "char_start": len(full_text),
+                "char_end": len(full_text),
+                "text": "",
+                "has_more": total_chars > len(full_text),
+                "next_offset": None,
+                "covered_ranges": [],
+            }
+        c_end = min(len(full_text), eff_offset + eff_limit)
+        slice_txt = full_text[eff_offset:c_end]
+        has_more = c_end < total_chars
+        return {
+            "attachment_id": att_id,
+            "file_name": fname,
+            "health_status": h_status,
+            "total_chars": total_chars,
+            "char_start": eff_offset,
+            "char_end": c_end,
+            "text": slice_txt,
+            "has_more": has_more,
+            "next_offset": c_end if has_more else None,
+            "covered_ranges": [[eff_offset, c_end]] if c_end > eff_offset else [],
         }
 
     def get_attachments(

@@ -30,6 +30,7 @@ from typing import Any, Callable, Iterator, Optional, Sequence
 
 from models.catalog_model import normalize_turkish
 from models.engine_model import EngineModel
+from models.ollama_model import OllamaModel
 from models.schemas import ConfidentialityLevel
 from services.answer_validation import (
     _GEOTECH_QUERY_CUE_RE,
@@ -172,6 +173,9 @@ def _filter_conflict_pool_by_domain(
     wants_geotech = bool(_GEOTECH_QUERY_CUE_RE.search(_fold_tr(question)))
     filtered: list[dict[str, Any]] = []
     for entry in pool:
+        if str(entry.get("source_type") or "").strip().lower() == "attached":
+            filtered.append(entry)
+            continue
         if _is_citation_or_evidence_domain_mismatched(entry, question=question):
             continue
         if not wants_geotech:
@@ -318,6 +322,199 @@ class GeneralAssistantService:
         self.market_data = MarketDataService()
         self._workbook_work_root = base_work / "wb_edits"
         self._workbook_post_save_verifier: Optional[Callable[[dict[str, Any]], list[str]]] = None
+        self._chat_attachment_reader: Optional[ChatAttachmentService] = None
+
+    def _get_chat_attachment_reader(self) -> ChatAttachmentService:
+        if self._chat_attachment_reader is None:
+            self._chat_attachment_reader = ChatAttachmentService(self.engine.catalog)
+        return self._chat_attachment_reader
+
+    def _resolve_attachment_prompt_budget(
+        self,
+        *,
+        model_num_ctx: Optional[int] = None,
+        provider_name: Optional[str] = None,
+        model_name: Optional[str] = None,
+        explicit_budget: Optional[int] = None,
+    ) -> int:
+        """Aktif modelin bağlam penceresine (num_ctx) göre ek metin karakter bütçesini ölçekler."""
+        if explicit_budget is not None:
+            return max(1_000, int(explicit_budget))
+        env_budget = os.getenv("ISTANBULZEMIN_ATTACHMENT_PROMPT_BUDGET", "").strip()
+        if env_budget:
+            try:
+                return max(1_000, int(env_budget))
+            except ValueError:
+                pass
+        eff_ctx: Optional[int] = None
+        if model_num_ctx is not None:
+            try:
+                if int(model_num_ctx) > 0:
+                    eff_ctx = int(model_num_ctx)
+            except (TypeError, ValueError):
+                eff_ctx = None
+        if eff_ctx is None:
+            prov = getattr(getattr(self, "engine", None), "provider", None)
+            p_name = str(provider_name or "").strip().lower()
+            m_name = str(model_name or "").strip()
+            if p_name == "cloud_gemini":
+                if not m_name and prov is not None:
+                    m_name = str(
+                        getattr(prov, "default_api_model", "")
+                        or getattr(prov, "gemini_model", "")
+                        or ""
+                    ).strip()
+                eff_ctx = 262_144 if m_name.lower().startswith("gemma-4-") else 1_000_000
+            else:
+                env_ctx = os.getenv("ISTANBULZEMIN_OLLAMA_NUM_CTX", "").strip()
+                if env_ctx:
+                    try:
+                        eff_ctx = max(2048, int(env_ctx))
+                    except ValueError:
+                        eff_ctx = None
+                if eff_ctx is None and m_name:
+                    eff_ctx = OllamaModel.infer_family_max_context(m_name)
+                elif eff_ctx is None and prov is not None and getattr(prov, "ollama_model", None):
+                    eff_ctx = OllamaModel.infer_family_max_context(str(prov.ollama_model))
+                elif eff_ctx is None and prov is not None and getattr(prov, "gemini_model", None):
+                    g_name = str(prov.gemini_model or "").strip().lower()
+                    eff_ctx = 262_144 if g_name.startswith("gemma-4-") else 1_000_000
+        if eff_ctx is None:
+            return 28_000
+        if eff_ctx >= 500_000:
+            return min(1_500_000, int(eff_ctx * 1.5))
+        if eff_ctx >= 32_768:
+            return max(28_000, int(eff_ctx * 1.2))
+        return max(4_000, int(eff_ctx * 1.2))
+
+    @staticmethod
+    def _allocate_attachment_budgets(lengths: list[int], total_budget: int) -> list[int]:
+        """Ek dosya uzunlukları arasında karakter bütçesini dengeli (water-filling) paylaştırır."""
+        n = len(lengths)
+        if n == 0:
+            return []
+        budget = max(0, int(total_budget))
+        if sum(lengths) <= budget:
+            return list(lengths)
+        allocs = [0] * n
+        remaining_budget = budget
+        ordered = sorted(range(n), key=lambda i: lengths[i])
+        for pos, idx in enumerate(ordered):
+            remaining_files = n - pos
+            fair_share = remaining_budget // remaining_files if remaining_files > 0 else 0
+            take = min(lengths[idx], fair_share)
+            allocs[idx] = take
+            remaining_budget = max(0, remaining_budget - take)
+        if remaining_budget > 0:
+            for idx in reversed(ordered):
+                room = lengths[idx] - allocs[idx]
+                if room > 0:
+                    add = min(room, remaining_budget)
+                    allocs[idx] += add
+                    remaining_budget -= add
+                    if remaining_budget <= 0:
+                        break
+        return allocs
+
+    @staticmethod
+    def _count_covered_pool_sources(
+        text: str,
+        pool: Sequence[dict[str, Any]],
+    ) -> tuple[int, list[str]]:
+        """Bir yanıtta çoklu kanıt havuzundaki kaç benzersiz kaynağın temsil edildiğini hesaplar."""
+        if not text or not pool:
+            return 0, []
+        norm_text = normalize_turkish(str(text).lower())
+        norm_text_compact = re.sub(r"(?<=\d)[.,](?=\d{3}\b)", "", norm_text)
+        raw_text_low = str(text).lower()
+
+        grouped: dict[str, dict[str, Any]] = {}
+        for idx, e in enumerate(pool):
+            if not isinstance(e, dict):
+                continue
+            stype = str(e.get("source_type") or "archive")
+            skey = (
+                f"{stype}:{e.get('attachment_id')}"
+                if e.get("attachment_id")
+                else (
+                    f"{stype}:{e.get('doc_id')}"
+                    if e.get("doc_id") is not None
+                    else f"{stype}:{e.get('file_name') or idx}"
+                )
+            )
+            bucket = grouped.setdefault(skey, {"file_names": set(), "texts": [], "entities": set()})
+            fn = str(e.get("file_name") or "").strip()
+            if fn:
+                bucket["file_names"].add(fn)
+            if e.get("entity"):
+                bucket["entities"].add(str(e["entity"]).strip())
+            body = str(e.get("text") or e.get("content") or e.get("snippet") or "").strip()
+            if body:
+                bucket["texts"].append(body[:6000])
+
+        num_freq: dict[str, int] = {}
+        doc_sigs: dict[str, dict[str, set[str]]] = {}
+        proper_re = re.compile(
+            r"\b([A-ZÇĞİÖŞÜ][a-zçğıöşüA-ZÇĞİÖŞÜ0-9_-]{1,}(?:\s+[A-ZÇĞİÖŞÜ][a-zçğıöşüA-ZÇĞİÖŞÜ0-9_-]{1,}){1,3})\b"
+        )
+        num_re = re.compile(r"\b\d{1,3}(?:\.\d{3})+,\d{2}\b|\b\d{4,}(?:[.,]\d{1,2})?\b|\b\d+,\d{2}\b")
+        generic_phrases = {
+            "ekli kullanici dosyasi", "turk lirasi", "genel toplam", "toplam prim",
+            "saglik sigortasi", "tamamlayici saglik", "yenileme garantisi", "ozel sartlar",
+        }
+        for skey, b in grouped.items():
+            fn_sigs: set[str] = set()
+            for fn in b["file_names"]:
+                fn_norm = normalize_turkish(fn.lower()).strip()
+                if fn_norm:
+                    fn_sigs.add(fn_norm)
+                stem = re.sub(r"\.[A-Za-z0-9]{1,6}$", "", fn_norm)
+                stem_clean = re.sub(r"[_\-]+", " ", stem).strip()
+                if len(stem_clean) >= 4 and re.search(r"[a-z]", stem_clean):
+                    fn_sigs.add(stem_clean)
+            phrase_sigs: set[str] = set()
+            for ent in b["entities"]:
+                en = normalize_turkish(ent.lower()).strip()
+                if len(en) >= 4:
+                    phrase_sigs.add(en)
+            joined = "\n".join(b["texts"])
+            for pm in proper_re.finditer(joined[:5000]):
+                pn = normalize_turkish(pm.group(1).lower()).strip()
+                if len(pn) >= 6 and pn not in generic_phrases and not any(
+                    stop in pn for stop in ("dosya", "uzanti", "boyut", "durum", "sayfa", "tarih")
+                ):
+                    phrase_sigs.add(pn)
+            cand_nums: set[str] = set()
+            for nm in num_re.finditer(joined[:6000]):
+                raw_n = nm.group(0).strip()
+                if len(raw_n) >= 4:
+                    cand_nums.add(raw_n.lower())
+            for cn in cand_nums:
+                num_freq[cn] = num_freq.get(cn, 0) + 1
+            doc_sigs[skey] = {"fnames": fn_sigs, "phrases": phrase_sigs, "nums": cand_nums}
+
+        covered_keys: list[str] = []
+        for skey, sigs in doc_sigs.items():
+            matched = False
+            for fn_s in sigs["fnames"]:
+                if fn_s in norm_text or fn_s in raw_text_low:
+                    matched = True
+                    break
+            if not matched:
+                for ph in sigs["phrases"]:
+                    if ph in norm_text:
+                        matched = True
+                        break
+            if not matched:
+                for cn in sigs["nums"]:
+                    if num_freq.get(cn, 99) <= 2:
+                        cn_compact = re.sub(r"(?<=\d)[.,](?=\d{3}\b)", "", cn)
+                        if cn in norm_text or cn_compact in norm_text_compact:
+                            matched = True
+                            break
+            if matched:
+                covered_keys.append(skey)
+        return len(covered_keys), covered_keys
 
     def _adapt_clock_provider(self, timezone_name: str) -> Optional[Callable[[], datetime]]:
         provider_fn = self.clock_provider
@@ -2150,6 +2347,11 @@ class GeneralAssistantService:
         allow_independent_pdf: bool = False,
         current_date: str = "",
         workbook_context_info: Optional[dict[str, Any]] = None,
+        model_num_ctx: Optional[int] = None,
+        provider_name: Optional[str] = None,
+        model_name: Optional[str] = None,
+        attachment_char_budget: Optional[int] = None,
+        attachment_coverage_out: Optional[dict[str, dict[str, Any]]] = None,
     ) -> str:
         """Seçili modele kullanıcının özgün mesajını, sohbet bağlamını ve yalnızca izin/uygunluk temelli araç sözleşmelerini iletir."""
         today_str = time.strftime("%d/%m/%Y")
@@ -2334,6 +2536,16 @@ class GeneralAssistantService:
                 'Birden fazla aday dosya veya belirsiz formül örüntüsü varsa kullanıcıya soru açar; ASLA sessizce `.xlsx` dönüşümü yapmaz ve arşivdeki aynı adlı dosyayı seçmez. '
                 'Çağrı: `{"tool": "edit_uploaded_workbook", "args": {"sheet_name": "Rapor", "operation": "extend_formulas", "target_range": "J4180:J4188", "source_row": 4179}}`'
             )
+        ctx_u_pre = dict(getattr(prepared_context, "context_used", None) or {}) if prepared_context is not None else {}
+        session_atts_pre = list(getattr(prepared_context, "session_attachments", None) or []) if prepared_context is not None else []
+        has_any_chat_att = bool(attachments or (session_atts_pre and not bool(ctx_u_pre.get("topic_shifted"))))
+        if has_any_chat_att:
+            tools_doc.append(
+                '- `read_chat_attachment` — Kullanıcının sohbete yüklediği ek dosyanın tam metnini veya belirli bir bölümünü/kelimesini ofsetle okur '
+                '(`attachment_id` veya `file_name`, `offset`: varsayılan 0, `limit`: en fazla 60000, `query`: isteğe bağlı arama kelimesi). '
+                'Bir ek dosya uzunluk nedeniyle kırpıldıysa (`... ilk X karakteri gösterildi/saklandı`) kalan içeriği mutlaka `read_chat_attachment` veya `IZ_ATTACHMENTS_JSON` üzerinden `run_python` ile oku. '
+                'Çağrı: `{"tool": "read_chat_attachment", "args": {"attachment_id": "...", "offset": 0, "limit": 36000}}`'
+            )
 
         rules_lines = [
             '- İlk adımda sorunun arşivdeki bir bilgiye ihtiyaç duyup duymadığına sen karar ver. '
@@ -2405,6 +2617,12 @@ class GeneralAssistantService:
                 '- Kullanıcı sohbete yüklenen `.xls`/`.xlsx`/`.xlsm` çalışma kitabını düzeltmek, formüllerini uzatmak, biçimini korumak veya dışarı aktarmak istediğinde SADECE `edit_uploaded_workbook` aracını yapılandırılmış değişiklik planıyla çağır (`run_python` ile yeni dosya veya `.xlsx` dönüşümü YAPMA). '
                 'Diğer ekli dosyalarda analiz gerekirse önce "EKLİ KULLANICI DOSYALARI" bölümünü incele.'
             )
+        if has_any_chat_att:
+            rules_lines.append(
+                '- EKLİ KULLANICI DOSYALARI kullanıcının bu turda yüklediği dosyalardır; `search_archive` çağrılmadan bunları kesinlikle kurum arşivi taraması veya arşiv kaydı olarak sunma ("Kurum arşivinde yapılan taramada..." gibi ifadeler kullanma). '
+                'Birden fazla ekli dosya varsa her dosyayı ayrı ayrı ele al, tüm kişi/aileleri, tutarları, toplamları, istisna/limitleri ve yenileme koşullarını eksiksiz özetle. '
+                'Sağlık durumu (`durum=...`) `healthy` dışında (`partial_ocr`, `empty`, `corrupted`, `binary`) olan ekler için dosya adını ve kısmi okuma/okunamama riskini açıkça belirt.'
+            )
         if has_wb_ctx:
             rules_lines.append(
                 '- Mevcut turda veya aktif oturumda ekli bir Excel çalışma kitabı (`.xls`/`.xlsx`/`.xlsm`) varken kullanıcı formül, hesaplama hatası veya içerik sorusu sorduğunda (düzenleme istemese bile), `search_archive` veya `run_python` çağırmadan ÖNCE `edit_uploaded_workbook` (`operation="inspect"`) ile gerçek formülleri ve hücreleri incele (`xlrd` `.xls` formüllerini okuyamaz; önizlemeyle yetinip "formül yok" deme). Ekli dosyayı incelemeden ilgisiz arşiv belgelerinden tahmini yanıt üretme.'
@@ -2462,6 +2680,7 @@ class GeneralAssistantService:
 
         ctx_u = dict(getattr(prepared_context, "context_used", None) or {}) if prepared_context is not None else {}
         topic_shifted = bool(ctx_u.get("topic_shifted"))
+        has_new_turn_attachments = bool(attachments)
         effective_conv = (
             list(prepared_context.sanitized_history)
             if prepared_context is not None and getattr(prepared_context, "sanitized_history", None)
@@ -2488,14 +2707,14 @@ class GeneralAssistantService:
             ref_msgs = list(getattr(prepared_context, "referenced_messages", None) or [])
             tgt_draft = getattr(prepared_context, "target_draft", None)
 
-            if not topic_shifted and getattr(prepared_context, "target_doc_ids", None):
+            if not topic_shifted and not has_new_turn_attachments and getattr(prepared_context, "target_doc_ids", None):
                 pairs = [
                     f"{fn} (doc_id={did})"
                     for did, fn in zip(prepared_context.target_doc_ids, prepared_context.target_file_names)
                 ]
                 ctx_lines.append("Hedef belgeler: " + ", ".join(pairs))
             eff_filters = dict(getattr(prepared_context, "active_filters", None) or ctx_u.get("active_filters") or {})
-            if not topic_shifted and eff_filters:
+            if not topic_shifted and not has_new_turn_attachments and eff_filters:
                 ctx_lines.append("Etkin filtreler: " + json.dumps(eff_filters, ensure_ascii=False))
                 f_hints = list(eff_filters.get("folder_hints") or [])
                 file_hints = list(eff_filters.get("file_hints") or [])
@@ -2541,12 +2760,12 @@ class GeneralAssistantService:
                         f"Aktif dava bağlamı: kişi={ac.get('person') or '-'}, "
                         f"mahkeme={ac.get('court') or '-'}, esas={ac.get('docket_no') or '-'}"
                     )
-                if not topic_shifted and sess_sum.get("read_documents"):
+                if not topic_shifted and not has_new_turn_attachments and sess_sum.get("read_documents"):
                     ctx_lines.append(
                         "ZATEN TAM OKUNMUŞ BELGELER (kanıtı koru; kapsamı yeterliyse baştan gereksiz yere yeniden `read_archive_document` ile okuma): "
                         + json.dumps(sess_sum["read_documents"], ensure_ascii=False)
                     )
-                if not topic_shifted and sess_sum.get("email_sources"):
+                if not topic_shifted and not has_new_turn_attachments and sess_sum.get("email_sources"):
                     ctx_lines.append(
                         "OTURUMDAKİ E-POSTA KAYNAKLARI (takip/karşılaştırma sorularında bu e-posta kaynağını bağlam al): "
                         + json.dumps(sess_sum["email_sources"], ensure_ascii=False)
@@ -2674,30 +2893,87 @@ class GeneralAssistantService:
 
         att_block = ""
         if prompt_attachments:
-            att_sections: list[str] = []
-            total_budget = 28_000
-            per_file_cap = max(4_000, total_budget // max(1, len(prompt_attachments)))
-            for idx, att in enumerate(prompt_attachments, start=1):
-                if not isinstance(att, dict):
-                    continue
-                fname = str(att.get("file_name") or f"ek_{idx}")
-                ext = str(att.get("extension") or "")
-                size_b = int(att.get("size_bytes") or 0)
-                status = str(att.get("health_status") or "healthy")
-                spath = str(att.get("stored_path") or att.get("path") or att.get("file_path") or "")
-                body = str(att.get("extracted_text") or att.get("preview") or "").strip()
-                take = min(len(body), per_file_cap, max(800, total_budget))
-                if take < len(body):
-                    snippet = body[:take].rstrip() + f"\n[... Dosyanın ilk {take} karakteri gösterildi; tam yol: {spath}]"
-                else:
-                    snippet = body
-                total_budget = max(0, total_budget - take)
-                att_sections.append(
-                    f"--- Ek {idx}: {fname} (uzantı={ext or '-'}, boyut={size_b} bayt, durum={status}, yol={spath}) ---\n"
-                    + (snippet or "[Metin içeriği çıkarılamadı]")
+            valid_atts = [att for att in prompt_attachments if isinstance(att, dict)]
+            if valid_atts:
+                total_budget = self._resolve_attachment_prompt_budget(
+                    model_num_ctx=model_num_ctx,
+                    provider_name=provider_name,
+                    model_name=model_name,
+                    explicit_budget=attachment_char_budget,
                 )
-            if att_sections:
-                att_block = "\n\nEKLİ KULLANICI DOSYALARI:\n" + "\n\n".join(att_sections) + "\n"
+                raw_bodies = [
+                    str(att.get("extracted_text") or att.get("preview") or "")
+                    for att in valid_atts
+                ]
+                bodies = [raw_b.strip() for raw_b in raw_bodies]
+                allocs = self._allocate_attachment_budgets([len(b) for b in bodies], total_budget)
+                att_sections: list[str] = []
+                any_truncated_in_prompt = False
+                for idx, (att, raw_body, body, take) in enumerate(zip(valid_atts, raw_bodies, bodies, allocs), start=1):
+                    att_id = str(att.get("attachment_id") or att.get("id") or att.get("file_name") or "").strip()
+                    fname = str(att.get("file_name") or f"ek_{idx}")
+                    ext = str(att.get("extension") or "")
+                    size_b = int(att.get("size_bytes") or 0)
+                    status = str(att.get("health_status") or "healthy")
+                    spath = str(att.get("stored_path") or att.get("path") or att.get("file_path") or "")
+                    text_trunc_storage = bool(att.get("text_truncated"))
+                    fallback_c = len(raw_body) if raw_body else len(body)
+                    stored_c = int(att.get("stored_chars") or 0) or fallback_c
+                    total_c = int(att.get("total_extracted_chars") or 0) or fallback_c
+                    if text_trunc_storage and total_c <= stored_c:
+                        total_c = stored_c + 1
+                    if take < len(body):
+                        any_truncated_in_prompt = True
+                        shown_c = min(take, stored_c if text_trunc_storage else len(body))
+                        snippet = body[:take].rstrip() + (
+                            f"\n[... Dosyanın ilk {take}/{total_c} karakteri gösterildi; "
+                            f"tamamı için `read_chat_attachment` (attachment_id='{att_id}', offset={shown_c}) "
+                            f"veya `run_python` (`IZ_ATTACHMENTS_JSON`, yol: {spath}) kullanın]"
+                        )
+                    else:
+                        if text_trunc_storage or stored_c < total_c or len(raw_body) < total_c:
+                            shown_c = min(stored_c, total_c) if text_trunc_storage else min(len(raw_body), total_c)
+                            any_truncated_in_prompt = True
+                        else:
+                            shown_c = total_c
+                        snippet = body
+
+                    if attachment_coverage_out is not None and att_id:
+                        cov_entry = attachment_coverage_out.setdefault(
+                            att_id,
+                            {
+                                "attachment_id": att_id,
+                                "file_name": fname,
+                                "total_chars": total_c,
+                                "stored_chars": stored_c,
+                                "text_truncated_at_storage": text_trunc_storage,
+                                "covered_ranges": [],
+                                "covered_chars": 0,
+                                "health_status": status,
+                            },
+                        )
+                        cov_entry["total_chars"] = max(int(cov_entry.get("total_chars") or 0), total_c)
+                        if shown_c > 0:
+                            cov_entry["covered_ranges"] = self._merge_char_ranges(
+                                list(cov_entry.get("covered_ranges") or []) + [[0, shown_c]]
+                            )
+                            cov_entry["covered_chars"] = sum(
+                                r[1] - r[0] for r in cov_entry["covered_ranges"]
+                            )
+
+                    att_sections.append(
+                        f"--- Ek {idx}: {fname} (attachment_id={att_id or '-'}, uzantı={ext or '-'}, boyut={size_b} bayt, "
+                        f"toplam_karakter={total_c}, durum={status}, yol={spath}) ---\n"
+                        + (snippet or "[Metin içeriği çıkarılamadı]")
+                    )
+                if att_sections:
+                    trunc_hint = (
+                        "\n[NOT: Yukarıdaki bazı ek dosyalar bağlam/depolama sınırı nedeniyle kırpılmıştır. "
+                        "Tam içerik gerekiyorsa `read_chat_attachment` veya `run_python` (`IZ_ATTACHMENTS_JSON`) ile okuyun.]\n"
+                        if any_truncated_in_prompt and not final_synthesis_only
+                        else ""
+                    )
+                    att_block = "\n\nEKLİ KULLANICI DOSYALARI:\n" + "\n\n".join(att_sections) + trunc_hint + "\n"
 
         ctx_block = ("\n\nOTURUM BAĞLAMI:\n" + "\n".join(ctx_lines) + "\n") if ctx_lines else ""
         hist_text = ("\n\n" + "\n\n".join(hist_blocks)) if hist_blocks else ""
@@ -3503,6 +3779,9 @@ class GeneralAssistantService:
                     "upload_order": int(raw.get("upload_order") or idx),
                     "created_at": str(raw.get("created_at") or ""),
                     "extracted_text": str(raw.get("extracted_text") or ""),
+                    "total_extracted_chars": int(raw.get("total_extracted_chars") or 0) or len(str(raw.get("extracted_text") or "")),
+                    "stored_chars": int(raw.get("stored_chars") or 0) or len(str(raw.get("extracted_text") or "")),
+                    "text_truncated": bool(raw.get("text_truncated")),
                 }
             )
         return out
@@ -7039,6 +7318,111 @@ class GeneralAssistantService:
             )
             return wb_txt, new_sources, wb_made
 
+        if tname == "read_chat_attachment":
+            req_att_id = str(args.get("attachment_id") or args.get("id") or "").strip()
+            req_fname = str(args.get("file_name") or "").strip()
+            if not req_att_id and not req_fname:
+                return "Hata: 'attachment_id' veya 'file_name' belirtilmelidir.", new_sources, False
+            cand_atts: list[dict[str, Any]] = []
+            if prepared_context is not None:
+                cand_atts.extend(
+                    a for a in (getattr(prepared_context, "_current_attachments", None) or ())
+                    if isinstance(a, dict)
+                )
+                cand_atts.extend(
+                    a for a in (getattr(prepared_context, "session_attachments", None) or ())
+                    if isinstance(a, dict)
+                )
+            if not cand_atts and self.engine.catalog is not None:
+                if req_att_id and hasattr(self.engine.catalog, "get_chat_attachments_by_ids"):
+                    try:
+                        cand_atts.extend(self.engine.catalog.get_chat_attachments_by_ids([req_att_id]) or [])
+                    except Exception:
+                        pass
+                if not cand_atts and session_id and hasattr(self.engine.catalog, "list_session_chat_attachments"):
+                    try:
+                        cand_atts.extend(self.engine.catalog.list_session_chat_attachments(session_id) or [])
+                    except Exception:
+                        pass
+            matched_att: Optional[dict[str, Any]] = None
+            req_fn_low = req_fname.lower()
+            for a in cand_atts:
+                aid_a = str(a.get("attachment_id") or a.get("id") or "").strip()
+                fn_a = str(a.get("file_name") or "").strip()
+                if req_att_id and aid_a == req_att_id:
+                    matched_att = a
+                    break
+                if req_fn_low and fn_a.lower() == req_fn_low:
+                    matched_att = a
+                    break
+            if matched_att is None and req_fn_low:
+                for a in cand_atts:
+                    fn_a = str(a.get("file_name") or "").strip().lower()
+                    if req_fn_low in fn_a:
+                        matched_att = a
+                        break
+            if matched_att is None:
+                return f"Hata: Ek dosya bulunamadı ({req_att_id or req_fname}).", new_sources, False
+            try:
+                req_offset = max(0, int(args.get("offset") or 0))
+            except (TypeError, ValueError):
+                req_offset = 0
+            try:
+                req_limit = max(200, min(60_000, int(args.get("limit") or 36_000)))
+            except (TypeError, ValueError):
+                req_limit = 36_000
+            req_query = str(args.get("query") or "").strip()
+            reader = self._get_chat_attachment_reader()
+            read_res = reader.read_attachment_content(
+                matched_att,
+                offset=req_offset,
+                limit=req_limit,
+                query=req_query,
+            )
+            r_aid = str(read_res.get("attachment_id") or req_att_id or "")
+            r_fn = str(read_res.get("file_name") or matched_att.get("file_name") or "ek_dosya")
+            r_txt = str(read_res.get("text") or "")
+            r_total = int(read_res.get("total_chars") or 0)
+            r_start = int(read_res.get("char_start") or 0)
+            r_end = int(read_res.get("char_end") or 0)
+            r_cov_ranges = list(read_res.get("covered_ranges") or [])
+            if evidence_entries is not None and r_txt:
+                evidence_entries.append(
+                    {
+                        "source_type": "attached",
+                        "attachment_id": r_aid,
+                        "file_name": r_fn,
+                        "file_path": str(matched_att.get("stored_path") or ""),
+                        "section_title": f"Ekli kullanıcı dosyası (ofset {r_start}..{r_end})",
+                        "char_start": r_start,
+                        "char_end": r_end,
+                        "total_chars": r_total,
+                        "text": f"Dosya: {r_fn} | Aralık: {r_start}..{r_end} / {r_total}\n{r_txt}",
+                        "snippet": r_txt[:400],
+                    }
+                )
+            if tool_meta_out is not None:
+                tool_meta_out.setdefault("attachment_reads", []).append(
+                    {
+                        "attachment_id": r_aid,
+                        "file_name": r_fn,
+                        "total_chars": r_total,
+                        "covered_ranges": r_cov_ranges,
+                        "health_status": read_res.get("health_status") or "healthy",
+                    }
+                )
+            next_off = read_res.get("next_offset")
+            more_hint = (
+                f" | kalan var: next_offset={next_off}"
+                if next_off is not None
+                else (" | tam dosya okundu" if not read_res.get("has_more") else " | ek eşleşmeler olabilir")
+            )
+            header = (
+                f"Ekli dosya: {r_fn} (attachment_id={r_aid}, durum={read_res.get('health_status')}, "
+                f"aralık={r_start}..{r_end}, toplam={r_total} karakter{more_hint})"
+            )
+            return f"{header}\n\n{r_txt or '[Belirtilen aralıkta veya sorguda metin bulunamadı]'}", new_sources, False
+
         if tname == "run_python":
             if prepared_context is not None and getattr(prepared_context, "_workbook_state", None):
                 wb_st = getattr(prepared_context, "_workbook_state", None)
@@ -7485,6 +7869,12 @@ class GeneralAssistantService:
             model_label = provider.cloud_model_label(external_choice) if is_external else provider.cloud_readiness()["model"]
         model_selected_provider = "cloud_api" if is_external else provider_name
         model_selected_name = model_label
+        observed_num_ctx: Optional[int] = None
+        active_model_name = (
+            (external_choice if external_choice and external_choice != "gemini" else getattr(provider, "gemini_model", ""))
+            if provider_name == "cloud_gemini"
+            else (clean_local_model or getattr(provider, "ollama_model", ""))
+        )
 
         # Açık UI görev devam ettirme (task_id üzerinden)
         if resume_task_id and self.engine.catalog.get_person_field_job(resume_task_id):
@@ -7775,6 +8165,31 @@ class GeneralAssistantService:
                         "snippet": (raw_txt or preview or fname)[:400],
                     }
                 )
+        attachment_coverage_tracker: dict[str, dict[str, Any]] = {}
+        for att in atts_to_register:
+            if not isinstance(att, dict):
+                continue
+            att_id_c = str(att.get("attachment_id") or att.get("id") or att.get("file_name") or "").strip()
+            if not att_id_c:
+                continue
+            fname_c = str(att.get("file_name") or "Ekli dosya").strip()
+            raw_body_c = str(att.get("extracted_text") or att.get("preview") or "")
+            text_trunc_c = bool(att.get("text_truncated"))
+            stored_c = int(att.get("stored_chars") or 0) or len(raw_body_c)
+            total_c = int(att.get("total_extracted_chars") or 0) or len(raw_body_c)
+            if text_trunc_c and total_c <= stored_c:
+                total_c = stored_c + 1
+            h_status_c = str(att.get("health_status") or "healthy").strip() or "healthy"
+            attachment_coverage_tracker[att_id_c] = {
+                "attachment_id": att_id_c,
+                "file_name": fname_c,
+                "total_chars": total_c,
+                "stored_chars": stored_c,
+                "text_truncated_at_storage": text_trunc_c,
+                "covered_ranges": [],
+                "covered_chars": 0,
+                "health_status": h_status_c,
+            }
         executed_scripts: list[dict[str, Any]] = []
         created_pdfs: list[dict[str, Any]] = []
         created_outputs: list[dict[str, Any]] = []
@@ -8289,6 +8704,10 @@ class GeneralAssistantService:
                     allow_mail_search=effective_allow_mail,
                     allow_vault_search=prompt_allow_vault,
                     vault_cloud_blocked=vault_cloud_blocked,
+                    model_num_ctx=observed_num_ctx,
+                    provider_name=provider_name,
+                    model_name=active_model_name,
+                    attachment_coverage_out=attachment_coverage_tracker,
                 )
                 last_prompt_chars = len(cont_prompt)
                 c_gkw, c_okw = _build_turn_kw(for_final_synth=True)
@@ -8664,6 +9083,10 @@ class GeneralAssistantService:
                     ),
                     current_date=pdf_current_date,
                     workbook_context_info=wb_state,
+                    model_num_ctx=observed_num_ctx,
+                    provider_name=provider_name,
+                    model_name=active_model_name,
+                    attachment_coverage_out=attachment_coverage_tracker,
                 )
             last_prompt_chars = len(prompt)
 
@@ -8749,6 +9172,10 @@ class GeneralAssistantService:
                         ev_type = ev.get("type")
                         if ev_type == "meta":
                             if ev.get("num_ctx"):
+                                try:
+                                    observed_num_ctx = int(ev["num_ctx"])
+                                except (TypeError, ValueError):
+                                    pass
                                 note = f"Otomatik bağlam penceresi: num_ctx={ev['num_ctx']}"
                                 if note not in notes:
                                     notes.append(note)
@@ -8908,6 +9335,10 @@ class GeneralAssistantService:
                             vault_cloud_blocked=vault_cloud_blocked,
                             current_date=pdf_current_date,
                             workbook_context_info=wb_state,
+                            model_num_ctx=observed_num_ctx,
+                            provider_name=provider_name,
+                            model_name=active_model_name,
+                            attachment_coverage_out=attachment_coverage_tracker,
                         )
                         last_prompt_chars = len(step_prompt)
                         notes.append(
@@ -8977,6 +9408,10 @@ class GeneralAssistantService:
                                 ),
                                 current_date=pdf_current_date,
                                 workbook_context_info=wb_state,
+                                model_num_ctx=observed_num_ctx,
+                                provider_name=provider_name,
+                                model_name=active_model_name,
+                                attachment_coverage_out=attachment_coverage_tracker,
                             )
                         last_prompt_chars = len(step_prompt)
                         notes.append(
@@ -9709,6 +10144,7 @@ class GeneralAssistantService:
                         "calculate_archive_table": "calculate",
                         "web_search": "search",
                         "read_archive_document": "read",
+                        "read_chat_attachment": "read",
                         "recall_session_history": "read",
                         "read_previous_output": "read",
                         "edit_session_draft": "produce",
@@ -9734,6 +10170,7 @@ class GeneralAssistantService:
                         "search_archive_tables": f"Tablolarda aranıyor: {str(args.get('query', ''))[:60]}…",
                         "calculate_archive_table": "Hesap tablonun dizinlenmiş hücreleri üzerinden yapılıyor…",
                         "read_archive_document": f"Arşiv belgesi okunuyor: {str(args.get('file_name') or args.get('doc_id') or '')[:50]}…",
+                        "read_chat_attachment": f"Ekli dosya okunuyor: {str(args.get('file_name') or args.get('attachment_id') or '')[:50]}…",
                         "recall_session_history": "Oturum geçmişi ve kayıtları inceleniyor…",
                         "read_previous_output": "Önceki belge örneği inceleniyor…",
                         "edit_session_draft": "Oturum taslağı / belgesi güncelleniyor…",
@@ -9749,7 +10186,7 @@ class GeneralAssistantService:
                     }
                     tool_phase = ("archive_search" if allow_archive_search and norm_tool in {
                         "find_archive_documents", "search_archive", "search_archive_tables",
-                    } else "document_read" if norm_tool == "read_previous_output" or (allow_archive_search and norm_tool == "read_archive_document") else None)
+                    } else "document_read" if norm_tool in {"read_previous_output", "read_chat_attachment"} or (allow_archive_search and norm_tool == "read_archive_document") else None)
                     yield {
                         "type": "status",
                         "stage": f"tool:{tool_name}",
@@ -9837,7 +10274,39 @@ class GeneralAssistantService:
                         except (TypeError, ValueError):
                             pass
                     if tool_phase == "document_read":
-                        inspected_doc_ids.update(s["doc_id"] for s in new_sources if s.get("char_end", 0) > s.get("char_start", 0))
+                        inspected_doc_ids.update(
+                            s["doc_id"]
+                            for s in new_sources
+                            if s.get("doc_id") is not None and s.get("char_end", 0) > s.get("char_start", 0)
+                        )
+                    for att_r in turn_tool_meta.get("attachment_reads") or []:
+                        if not isinstance(att_r, dict):
+                            continue
+                        r_aid = str(att_r.get("attachment_id") or "").strip()
+                        if not r_aid:
+                            continue
+                        cov_entry = attachment_coverage_tracker.setdefault(
+                            r_aid,
+                            {
+                                "attachment_id": r_aid,
+                                "file_name": str(att_r.get("file_name") or "Ekli dosya"),
+                                "total_chars": int(att_r.get("total_chars") or 0),
+                                "stored_chars": int(att_r.get("total_chars") or 0),
+                                "text_truncated_at_storage": False,
+                                "covered_ranges": [],
+                                "covered_chars": 0,
+                                "health_status": str(att_r.get("health_status") or "healthy"),
+                            },
+                        )
+                        cov_entry["total_chars"] = max(int(cov_entry.get("total_chars") or 0), int(att_r.get("total_chars") or 0))
+                        new_ranges = [list(r) for r in (att_r.get("covered_ranges") or []) if isinstance(r, (list, tuple)) and len(r) == 2]
+                        if new_ranges:
+                            cov_entry["covered_ranges"] = self._merge_char_ranges(
+                                list(cov_entry.get("covered_ranges") or []) + new_ranges
+                            )
+                            cov_entry["covered_chars"] = sum(
+                                r[1] - r[0] for r in cov_entry["covered_ranges"]
+                            )
                     previous_output_read |= bool(turn_tool_meta.get("previous_output_read"))
                     was_rejected = bool(turn_tool_meta.get("rejected_tool_calls"))
                     _first_rej_reason = ""
@@ -9865,6 +10334,7 @@ class GeneralAssistantService:
                             "find_archive_documents",
                             "search_archive_tables",
                             "read_archive_document",
+                            "read_chat_attachment",
                             "recall_session_history",
                         }:
                             standalone_lookup_or_clock_ran = True
@@ -10206,6 +10676,8 @@ class GeneralAssistantService:
                         elif norm_tool == "read_archive_document":
                             archive_tool_called = True
                             notes.append(f"YZ belge okudu: {args.get('doc_id') or args.get('file_name')}")
+                        elif norm_tool == "read_chat_attachment":
+                            notes.append(f"YZ ekli dosya okudu: {args.get('file_name') or args.get('attachment_id')}")
                         elif norm_tool == "calculate_archive_table" and len(calculations) > prev_calc_len:
                             archive_tool_called = True
                             notes.append("Dizinlenmiş tablo üzerinde hesap yapıldı.")
@@ -10279,6 +10751,14 @@ class GeneralAssistantService:
                             or (f"doc_id={args.get('doc_id')}" if args.get("doc_id") is not None else "belge")
                         )
                         _act_summary = f"Belge okundu: {str(_doc_lbl)[:54]}"
+                    elif norm_tool == "read_chat_attachment":
+                        _att_lbl = (
+                            (turn_tool_meta.get("attachment_reads") or [{}])[0].get("file_name")
+                            or args.get("file_name")
+                            or args.get("attachment_id")
+                            or "ek dosya"
+                        )
+                        _act_summary = f"Ekli dosya okundu: {str(_att_lbl)[:54]}"
                     elif norm_tool == "search_archive_tables":
                         _act_summary = f"Tablolarda arandı: \"{_q_snip}\"" if _q_snip else "Tablolarda arandı"
                     elif norm_tool == "calculate_archive_table":
@@ -10569,6 +11049,10 @@ class GeneralAssistantService:
                 allow_mail_search=effective_allow_mail,
                 allow_vault_search=prompt_allow_vault,
                 vault_cloud_blocked=vault_cloud_blocked,
+                model_num_ctx=observed_num_ctx,
+                provider_name=provider_name,
+                model_name=active_model_name,
+                attachment_coverage_out=attachment_coverage_tracker,
             )
             last_prompt_chars = len(synth_prompt)
             yield {
@@ -10755,7 +11239,11 @@ class GeneralAssistantService:
                     if w not in notes:
                         notes.append(w)
 
-        curated_evidence = self._curate_evidence_entries(evidence_entries, query=question, max_items=16) if evidence_entries else []
+        curated_evidence = self._curate_evidence_entries(
+            evidence_entries,
+            query=question,
+            max_items=max(16, len(atts_to_register) + 8),
+        ) if evidence_entries else []
         partial_timeout_recovery = False
         partial_findings_recovery = False
         partial_failure_kind = ""
@@ -10866,6 +11354,9 @@ class GeneralAssistantService:
                     allow_mail_search=effective_allow_mail,
                     allow_vault_search=effective_allow_vault and not fb_cloud,
                     vault_cloud_blocked=effective_allow_vault and fb_cloud,
+                    provider_name="cloud_gemini" if fb_cloud else "local_qwen3",
+                    model_name=str(fb_cand.get("model") or ""),
+                    attachment_coverage_out=attachment_coverage_tracker,
                 )
                 last_prompt_chars = len(fb_prompt)
                 yield {
@@ -11027,22 +11518,26 @@ class GeneralAssistantService:
         else:
             had_failed_python = bool(last_py_failed or (executed_scripts and not any_py_succeeded))
 
-        has_arch_ev = any(e.get("source_type") in {"archive", "attached"} for e in evidence_entries)
+        has_arch_ev = any(e.get("source_type") == "archive" for e in evidence_entries)
+        has_attached_ev = any(e.get("source_type") == "attached" for e in evidence_entries)
         has_web_ev = any(e.get("source_type") == "web" for e in evidence_entries)
         has_email_ev = any(e.get("source_type") == "email" for e in evidence_entries)
         has_vault_ev = any(e.get("source_type") == "vault" for e in evidence_entries)
-        if (has_arch_ev or has_web_ev or has_email_ev) and has_vault_ev:
+        non_vault_types = sum(
+            1 for flag in (has_arch_ev, has_attached_ev, has_web_ev, has_email_ev) if flag
+        )
+        if has_vault_ev and non_vault_types > 0:
             knowledge_type = "mixed"
         elif has_vault_ev:
             knowledge_type = "vault"
-        elif (has_arch_ev or has_web_ev) and has_email_ev:
+        elif non_vault_types > 1:
             knowledge_type = "mixed"
         elif has_email_ev:
             knowledge_type = "email"
-        elif has_arch_ev and has_web_ev:
-            knowledge_type = "mixed"
-        elif has_web_ev and not has_arch_ev:
+        elif has_web_ev:
             knowledge_type = "web"
+        elif has_attached_ev:
+            knowledge_type = "mixed" if archive_tool_called else "attached"
         elif has_arch_ev or (archive_tool_called and not web_tool_called):
             knowledge_type = "archive"
         elif vault_tool_called and not archive_tool_called and not web_tool_called and not mail_tool_called:
@@ -11055,6 +11550,45 @@ class GeneralAssistantService:
             knowledge_type = "general"
 
         doc_coverage_list: list[dict[str, Any]] = list(delegated_extra_doc_coverage)
+        active_wb_att_id = str(((wb_state or {}).get("active_attachment") or {}).get("attachment_id") or "")
+        active_word_att_id = str((word_state or {}).get("active_id") or "")
+        for att_cov in attachment_coverage_tracker.values():
+            aid_cov = str(att_cov.get("attachment_id") or "")
+            total_c = int(att_cov.get("total_chars") or 0)
+            cov_c = min(total_c, int(att_cov.get("covered_chars") or 0)) if total_c > 0 else 0
+            cov_ranges_c = list(att_cov.get("covered_ranges") or [])
+            if (workbook_edit_succeeded and aid_cov and aid_cov == active_wb_att_id) or (
+                bool(word_success) and aid_cov and aid_cov == active_word_att_id
+            ):
+                cov_c = total_c
+                cov_ranges_c = [[0, total_c]] if total_c > 0 else []
+                att_truncated = False
+            else:
+                att_truncated = bool(
+                    (total_c > 0 and cov_c < total_c)
+                    or (att_cov.get("text_truncated_at_storage") and (total_c == 0 or cov_c < total_c))
+                )
+            ratio = round(cov_c / total_c, 4) if total_c > 0 else (
+                0.0 if str(att_cov.get("health_status") or "healthy") != "healthy" else 1.0
+            )
+            doc_coverage_list.append(
+                {
+                    "attachment_id": aid_cov,
+                    "doc_id": None,
+                    "version_id": None,
+                    "file_name": att_cov.get("file_name") or "Ekli dosya",
+                    "total_chars": total_c,
+                    "covered_chars": cov_c,
+                    "covered_ranges": cov_ranges_c,
+                    "coverage_ratio": ratio,
+                    "truncated": att_truncated,
+                    "is_complete_document": bool(not att_truncated and (total_c == 0 or cov_c >= total_c)),
+                    "has_more": bool(att_truncated),
+                    "next_cursor": f"offset:{cov_c}" if att_truncated and cov_c < total_c else None,
+                    "health_status": att_cov.get("health_status") or "healthy",
+                    "source_kind": "chat_attachment",
+                }
+            )
         resumable_task: Optional[dict[str, Any]] = None
         for cov_item in doc_coverage_tracker.values():
             total_c = int(cov_item.get("total_chars") or 0)
@@ -11461,11 +11995,14 @@ class GeneralAssistantService:
                 ).strip()
                 return cleaned_out
 
+            conflict_narrowed_rejected = False
+
             def _silently_resolve_conflict_draft(
                 draft_text: str,
                 conflict_items: list[str],
                 unsupported_nums: list[str],
             ) -> Optional[str]:
+                nonlocal conflict_narrowed_rejected
                 if is_cancelled or _is_cancelled() or streamed_raw_tokens or not (draft_text or "").strip():
                     return None
                 pool = [e for e in (evidence_entries or []) if not e.get("is_delegated_summary")]
@@ -11476,37 +12013,98 @@ class GeneralAssistantService:
                 pool = _filter_conflict_pool_by_domain(pool, question=question)
                 if not pool:
                     return None
+
+                attached_pool = [e for e in pool if str(e.get("source_type") or "") == "attached"]
+                unique_pool_keys = {
+                    (
+                        str(e.get("source_type") or ""),
+                        str(e.get("attachment_id") or e.get("doc_id") or e.get("file_name") or ""),
+                    )
+                    for e in pool
+                }
+                is_multi_attachment = (
+                    len(clean_attachments) > 1
+                    or len(atts_to_register) > 1
+                    or len({str(e.get("attachment_id") or e.get("file_name") or "") for e in attached_pool}) > 1
+                )
+                norm_q_conflict = normalize_turkish((question or "").lower())
+                is_multi_doc_summary = is_multi_attachment or (
+                    len(unique_pool_keys) > 1
+                    and bool(
+                        re.search(
+                            r"\b(?:ozet\w*|karsilastir\w*|tum\w*|butun\w*|hepsi\w*|incele\w*|listele\w*|ekli\w*)\b",
+                            norm_q_conflict,
+                        )
+                    )
+                )
+
                 prioritized = _select_conflict_evidence_entries(
                     pool,
                     conflict_items,
                     unsupported_nums,
-                    max_items=4,
+                    max_items=len(pool) if is_multi_doc_summary else 4,
                     question=question,
                 )
                 seen_ids = {id(e) for e in prioritized}
                 for e in pool:
-                    if len(prioritized) >= 6:
+                    if not is_multi_doc_summary and len(prioritized) >= 6:
                         break
                     if id(e) not in seen_ids:
                         prioritized.append(e)
                         seen_ids.add(id(e))
+
                 ev_blocks: list[str] = []
-                for idx_e, e in enumerate(prioritized, start=1):
-                    fname = str(e.get("file_name") or e.get("title") or "Kaynak").strip()
-                    meta_parts: list[str] = []
-                    if e.get("page_number"):
-                        meta_parts.append(f"Sayfa {e['page_number']}")
-                    if e.get("document_date") or e.get("doc_date"):
-                        meta_parts.append(f"Tarih: {e.get('document_date') or e.get('doc_date')}")
-                    meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
-                    body_txt = re.sub(r"\s+", " ", str(e.get("text") or e.get("content") or e.get("snippet") or "")).strip()[:1200]
-                    if body_txt:
-                        ev_blocks.append(f"[{idx_e}] Dosya: {fname}{meta_str}\n{body_txt}")
+                if is_multi_doc_summary:
+                    raw_bodies = [
+                        re.sub(r"\s+", " ", str(e.get("text") or e.get("content") or e.get("snippet") or "")).strip()
+                        for e in prioritized
+                    ]
+                    ctx_budget = self._resolve_attachment_prompt_budget(
+                        model_num_ctx=observed_num_ctx,
+                        provider_name=provider_name,
+                        model_name=active_model_name,
+                    )
+                    ev_budget = max(16_000, ctx_budget - len(draft_text) - 4_000)
+                    ev_allocs = self._allocate_attachment_budgets([len(b) for b in raw_bodies], ev_budget)
+                    for idx_e, (e, body_raw, take_e) in enumerate(zip(prioritized, raw_bodies, ev_allocs), start=1):
+                        fname = str(e.get("file_name") or e.get("title") or "Kaynak").strip()
+                        meta_parts: list[str] = []
+                        if e.get("page_number"):
+                            meta_parts.append(f"Sayfa {e['page_number']}")
+                        if e.get("document_date") or e.get("doc_date"):
+                            meta_parts.append(f"Tarih: {e.get('document_date') or e.get('doc_date')}")
+                        meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+                        body_txt = body_raw[:take_e]
+                        if body_txt:
+                            ev_blocks.append(f"[{idx_e}] Dosya: {fname}{meta_str}\n{body_txt}")
+                else:
+                    for idx_e, e in enumerate(prioritized, start=1):
+                        fname = str(e.get("file_name") or e.get("title") or "Kaynak").strip()
+                        meta_parts = []
+                        if e.get("page_number"):
+                            meta_parts.append(f"Sayfa {e['page_number']}")
+                        if e.get("document_date") or e.get("doc_date"):
+                            meta_parts.append(f"Tarih: {e.get('document_date') or e.get('doc_date')}")
+                        meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+                        body_txt = re.sub(r"\s+", " ", str(e.get("text") or e.get("content") or e.get("snippet") or "")).strip()[:1200]
+                        if body_txt:
+                            ev_blocks.append(f"[{idx_e}] Dosya: {fname}{meta_str}\n{body_txt}")
                 if not ev_blocks:
                     return None
                 disc_lines = "\n".join(f"- {c}" for c in (conflict_items or [])[:6])
                 if unsupported_nums and not disc_lines:
                     disc_lines = f"- Kaynakta doğrulanamayan sayılar: {', '.join(unsupported_nums[:10])}"
+                rule_1_text = (
+                    "1. Bu çoklu belge/ek incelemesi veya özetidir: TÜM ekli belgeleri, kişileri/aileleri, tutarları, "
+                    "istisna/limit ve yenileme koşullarını, toplam değerleri ve belge sağlığı uyarılarını ayrı ayrı ve eksiksiz koruyarak "
+                    "yalnızca gerçekten çelişen veya dayanağı olmayan tekil ifadeleri/sayıları kanıtlara göre düzelt. "
+                    "Asla tek bir belgeyi veya aileyi seçip diğer ekleri/kayıtları eleme.\n"
+                    if is_multi_doc_summary
+                    else (
+                        "1. Kaynak belgeleri tarih, güncellik, resmî/doğrudan kayıt niteliği ve soruyla birebir ilgisine göre "
+                        "değerlendir; en uygun, en doğru ve en güvenilir tek sonucu seçerek yanıtı temiz Türkçe Markdown olarak yeniden yaz.\n"
+                    )
+                )
                 resolve_prompt = (
                     "[SİSTEM — SESSİZ KAYNAK DEĞERLENDİRME VE NİHAİ YANIT DÜZENLEME]\n"
                     "Kullanıcı Sorusu:\n"
@@ -11518,9 +12116,8 @@ class GeneralAssistantService:
                     "[ARAÇ SONUCU — DAYANAK BELGELER]\n"
                     + "\n\n".join(ev_blocks)
                     + "\n\nGÖREV VE KESİN KURALLAR:\n"
-                    "1. Kaynak belgeleri tarih, güncellik, resmî/doğrudan kayıt niteliği ve soruyla birebir ilgisine göre "
-                    "değerlendir; en uygun, en doğru ve en güvenilir tek sonucu seçerek yanıtı temiz Türkçe Markdown olarak yeniden yaz.\n"
-                    "2. Kullanıcıya ASLA kaynak çakışması, uyuşmazlık, doğrulama hatası veya tereddütten söz etme; kullanıcıya soru sorma.\n"
+                    + rule_1_text
+                    + "2. Kullanıcıya ASLA kaynak çakışması, uyuşmazlık, doğrulama hatası veya tereddütten söz etme; kullanıcıya soru sorma.\n"
                     "3. Belge adını yalnızca bulguyu veya çelişkiyi açıklamak için gerektiğinde ilgili cümlede belirt. "
                     "Kaynak listesi ekleme.\n"
                     "4. Yalnızca nihai yanıt metnini döndür (JSON araç çağrısı veya ```markdown bloğu kullanma).\n"
@@ -11576,6 +12173,25 @@ class GeneralAssistantService:
                         flags=re.DOTALL | re.IGNORECASE,
                     ).strip()
                 candidate = _strip_accidental_conflict_sections(candidate)
+                if candidate and is_multi_doc_summary:
+                    before_cov_cnt, before_cov_keys = self._count_covered_pool_sources(draft_text, pool)
+                    after_cov_cnt, after_cov_keys = self._count_covered_pool_sources(candidate, pool)
+                    if before_cov_cnt >= 2 and (
+                        after_cov_cnt < before_cov_cnt
+                        or not set(before_cov_keys).issubset(set(after_cov_keys))
+                    ):
+                        conflict_narrowed_rejected = True
+                        narrow_warn = (
+                            "Doğrulama katmanı yeniden yazımı çoklu ek/belge kapsamını daralttığı için "
+                            "ilk kapsam korundu ve yanıt kısmi olarak işaretlendi."
+                        )
+                        if narrow_warn not in warnings:
+                            warnings.append(narrow_warn)
+                        notes.append(
+                            f"Sessiz çakışma çözümleme kapsam daraltması engellendi "
+                            f"({before_cov_cnt} -> {after_cov_cnt} kaynak)."
+                        )
+                        return None
                 return candidate or None
 
             def _apply_delegated_person_attribution_rejection(attr_errs: list[str]) -> None:
@@ -11637,7 +12253,7 @@ class GeneralAssistantService:
                     else None
                 )
                 cov_ok = not (post_cov and post_cov.get("errors"))
-                if not recheck_attr and (recheck_rep is None or recheck_rep.verified) and cov_ok and not missing_evidence:
+                if not conflict_narrowed_rejected and not recheck_attr and (recheck_rep is None or recheck_rep.verified) and cov_ok and not missing_evidence:
                     verified = True
                     numeric_verified = True
                     semantic_verified = True
@@ -11955,7 +12571,7 @@ class GeneralAssistantService:
                     _archive_evs = [
                         e for e in evidence_entries
                         if isinstance(e, dict)
-                        and str(e.get("source_type") or "archive") not in {"web", "clock", "email", "vault"}
+                        and str(e.get("source_type") or "archive") not in {"web", "clock", "email", "vault", "attached"}
                     ]
                     if (
                         _archive_evs
@@ -12153,7 +12769,14 @@ class GeneralAssistantService:
                         final_answer_text = _strip_accidental_conflict_sections(final_answer_text)
                         numeric_verified = bool(report.numeric_verified)
                         semantic_verified = bool(report.semantic_verified)
-                        if report.verified and not missing_evidence:
+                        if conflict_narrowed_rejected:
+                            verified = False
+                            semantic_verified = False
+                            missing_evidence = True
+                            for rw in report.warnings:
+                                if rw not in warnings:
+                                    warnings.append(rw)
+                        elif report.verified and not missing_evidence:
                             verified = True
                             notes.append(
                                 "Doğrulama katmanı çakışma/fark tespit etti; sessiz çözümleme ile en uygun tutarlı sonuç sunuldu."
@@ -12534,6 +13157,128 @@ class GeneralAssistantService:
                 w_p = f"Kısmen okunan e-posta eki: {fn_p} ({rs_p})"
                 if w_p not in warnings:
                     warnings.append(w_p)
+        partial_chat_atts: list[dict[str, Any]] = []
+        unreadable_chat_atts: list[dict[str, Any]] = []
+        if (atts_to_register or attachment_coverage_tracker) and not is_cancelled and not needs_clarification and not model_failed:
+            health_source_atts = atts_to_register if atts_to_register else list(attachment_coverage_tracker.values())
+            for att_u in health_source_atts:
+                if not isinstance(att_u, dict):
+                    continue
+                h_st = str(att_u.get("health_status") or "healthy").strip().lower() or "healthy"
+                if h_st == "healthy":
+                    continue
+                att_id_u = str(att_u.get("attachment_id") or att_u.get("id") or att_u.get("file_name") or "").strip()
+                fn_u = str(att_u.get("file_name") or "ek").strip()
+                if h_st in {"empty", "corrupted", "binary", "unavailable", "skipped", "error"}:
+                    rs_u = (
+                        "dosya içeriği boş"
+                        if h_st == "empty"
+                        else (
+                            "dosya ayrıştırılamadı veya bozuk"
+                            if h_st == "corrupted"
+                            else (
+                                "ikili veya doğrudan metin katmanı olmayan dosya"
+                                if h_st == "binary"
+                                else f"okunamadı ({h_st})"
+                            )
+                        )
+                    )
+                    unreadable_chat_atts.append(
+                        {
+                            "attachment_id": att_id_u,
+                            "file_name": fn_u,
+                            "health_status": h_st,
+                            "reason": rs_u,
+                        }
+                    )
+                else:
+                    rs_u = (
+                        "kısmi OCR / boş veya okunamayan sayfa riski"
+                        if h_st == "partial_ocr"
+                        else f"belge sağlık durumu: {h_st}"
+                    )
+                    partial_chat_atts.append(
+                        {
+                            "attachment_id": att_id_u,
+                            "file_name": fn_u,
+                            "health_status": h_st,
+                            "reason": rs_u,
+                        }
+                    )
+            if unreadable_chat_atts:
+                extra_coverage["unreadable_attachments"] = unreadable_chat_atts
+                missing_evidence = True
+                verified = False
+                for um_c in unreadable_chat_atts:
+                    w_uc = f"Okunamayan ekli dosya ({um_c['health_status']}): {um_c['file_name']} ({um_c['reason']})"
+                    if w_uc not in warnings:
+                        warnings.append(w_uc)
+            if partial_chat_atts:
+                extra_coverage["partial_attachments"] = partial_chat_atts
+                for pm_c in partial_chat_atts:
+                    w_pc = f"Kısmi okunan ekli dosya ({pm_c['health_status']}): {pm_c['file_name']} ({pm_c['reason']})"
+                    if w_pc not in warnings:
+                        warnings.append(w_pc)
+            all_health_issues = [*unreadable_chat_atts, *partial_chat_atts]
+            if all_health_issues:
+                ans_low_health = (final_answer_text or "").lower()
+                missing_health_lines: list[str] = []
+                for h_item in all_health_issues:
+                    fn_h = h_item["file_name"]
+                    st_h = h_item["health_status"]
+                    rs_h = h_item["reason"]
+                    has_fn = fn_h.lower() in ans_low_health
+                    has_cue = any(
+                        cue in ans_low_health
+                        for cue in (st_h, "partial_ocr", "kısmi", "kismi", "boş sayfa", "bos sayfa", "okunamad", "bozuk", "ikili", "içerik boş", "icerik bos")
+                    )
+                    if not (has_fn and has_cue):
+                        missing_health_lines.append(f"- `{fn_h}` (`{st_h}`): {rs_h}")
+                if missing_health_lines:
+                    health_block = "\n\n> **Ek Belge Sağlık Uyarısı:**\n" + "\n".join(missing_health_lines)
+                    if final_answer_text:
+                        final_answer_text = f"{final_answer_text.rstrip()}{health_block}"
+                    else:
+                        final_answer_text = health_block.lstrip()
+                        health_block = final_answer_text
+                    if streamed_raw_tokens and not may_try_live_archive and not is_cancelled and not _is_cancelled():
+                        yield {"type": "token", "delta": health_block}
+        att_doc_cov_items = [dc for dc in doc_coverage_list if dc.get("source_kind") == "chat_attachment"]
+        truncated_att_items = [dc for dc in att_doc_cov_items if dc.get("truncated")]
+        input_truncated = bool(truncated_att_items)
+        if input_truncated and not is_cancelled and not needs_clarification and not model_failed:
+            verified = False
+            extra_coverage["attachment_truncation"] = truncated_att_items
+            trunc_parts = [
+                f"{dc['file_name']} (%{round(float(dc.get('coverage_ratio') or 0.0) * 100, 1)}, {dc.get('covered_chars', 0)}/{dc.get('total_chars', 0)} kr.)"
+                for dc in truncated_att_items
+            ]
+            trunc_warn = (
+                "Ekli dosya içeriği bağlam veya depolama sınırı nedeniyle kırpıldığı için tam okunamadı: "
+                + ", ".join(trunc_parts)
+                + "."
+            )
+            if trunc_warn not in warnings:
+                warnings.append(trunc_warn)
+            ans_low_trunc = (final_answer_text or "").lower()
+            missing_trunc_lines = [
+                f"- `{dc['file_name']}` (%{round(float(dc.get('coverage_ratio') or 0.0) * 100, 1)} — {dc.get('covered_chars', 0)}/{dc.get('total_chars', 0)} karakter)"
+                for dc in truncated_att_items
+                if dc["file_name"].lower() not in ans_low_trunc
+                or not any(k in ans_low_trunc for k in ("kırpıl", "kirpil", "kısmi", "kismi", "tamamı okunamad", "tamami okunamad"))
+            ]
+            if missing_trunc_lines:
+                trunc_block = (
+                    "\n\n> **Kırpılma Uyarısı:** Bağlam veya depolama sınırı nedeniyle aşağıdaki ek dosyaların yalnızca bir bölümü işlenebildi:\n"
+                    + "\n".join(missing_trunc_lines)
+                )
+                if final_answer_text:
+                    final_answer_text = f"{final_answer_text.rstrip()}{trunc_block}"
+                else:
+                    final_answer_text = trunc_block.lstrip()
+                    trunc_block = final_answer_text
+                if streamed_raw_tokens and not may_try_live_archive and not is_cancelled and not _is_cancelled():
+                    yield {"type": "token", "delta": trunc_block}
         extra_coverage["search_incomplete"] = final_search_incomplete
         if worksheet_fx is not None and clarification_requested:
             extra_coverage["text_clarification"] = True
@@ -12661,7 +13406,7 @@ class GeneralAssistantService:
             verified=verified,
             numeric_verified=numeric_verified,
             semantic_verified=semantic_verified,
-            truncated=stream_truncated,
+            truncated=stream_truncated or input_truncated,
             stream_error=stream_error,
             missing_evidence=missing_evidence,
             needs_clarification=needs_clarification,

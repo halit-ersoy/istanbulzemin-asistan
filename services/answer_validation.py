@@ -4435,7 +4435,7 @@ def detect_uncited_or_ungrounded_doc_claims(
     # Kısa ihale formunda geçmeyen ekstra saha/görev iddiaları (ör. kaynaksız "formen" notu)
     arch_evs = [
         e for e in (evidence_entries or ())
-        if isinstance(e, dict) and str(e.get("source_type") or "archive") not in {"web", "clock", "email", "vault"}
+        if isinstance(e, dict) and str(e.get("source_type") or "archive") not in {"web", "clock", "email", "vault", "attached"}
     ]
     if arch_evs and _has_only_short_tender_evidence(arch_evs) and _is_lawsuit_query_text(question):
         src_fold = _fold_tr(" ".join(str(e.get("text") or "") for e in arch_evs))
@@ -7842,6 +7842,24 @@ def derive_verified_evidence_calculations(
         if isinstance(c, dict) and c.get("verified", True) is not False
     }
 
+    count_unit_re = re.compile(
+        r"\b(\d+)\s*(?:kişi|kisi|sigortalı|sigortali|adet|çalışan|calisan|personel|aile|üye|uye)\b",
+        re.IGNORECASE,
+    )
+    ans_count_vals: list[tuple[Decimal, str]] = []
+    for e in evidence_entries:
+        if not isinstance(e, dict):
+            continue
+        e_txt = str(e.get("text") or e.get("content") or e.get("snippet") or "")
+        for cm in count_unit_re.finditer(e_txt):
+            c_raw = cm.group(1)
+            try:
+                c_dec = Decimal(c_raw)
+            except InvalidOperation:
+                continue
+            if c_dec > Decimal("0"):
+                ans_count_vals.append((c_dec, c_raw))
+
     for bad_tok in bad_nums:
         bad_canon = _canonical_num(bad_tok)
         if not bad_canon or bad_canon in already_results:
@@ -7850,7 +7868,37 @@ def derive_verified_evidence_calculations(
             target_dec = Decimal(bad_canon)
         except InvalidOperation:
             continue
+        has_count_unit_in_ans = bool(
+            re.search(
+                rf"\b{re.escape(bad_tok)}\s*(?:kişi|kisi|sigortalı|sigortali|adet|çalışan|calisan|personel|aile|üye|uye)\b",
+                answer,
+                re.IGNORECASE,
+            )
+        )
         if target_dec <= Decimal("20") and "." not in bad_canon:
+            if has_count_unit_in_ans and len(ans_count_vals) >= 2:
+                from itertools import combinations
+                c_pool = ans_count_vals[:16]
+                matched_count_ops: list[tuple[Decimal, str]] = []
+                for sz in range(2, min(9, len(c_pool) + 1)):
+                    for comb in combinations(c_pool, sz):
+                        if sum(item[0] for item in comb) == target_dec:
+                            matched_count_ops = list(comb)
+                            break
+                    if matched_count_ops:
+                        break
+                if matched_count_ops:
+                    expr_c = " + ".join(raw for _, raw in matched_count_ops)
+                    res_c = str(int(target_dec))
+                    derived.append({
+                        "operation": "SUM",
+                        "expression": expr_c,
+                        "result": res_c,
+                        "formatted_result": res_c,
+                        "unit": "kişi",
+                        "verified": True,
+                    })
+                    already_results.add(bad_canon)
             continue
 
         matched_op_kind: Optional[str] = None
@@ -7858,7 +7906,8 @@ def derive_verified_evidence_calculations(
 
         # 1) Öncelik: yanıtta doğrudan anılan kaynaklı sayılar arasında 2..5 öğeli toplam veya 2 öğeli fark
         pool = ans_grounded_ops if len(ans_grounded_ops) >= 2 else ev_ops
-        for search_pool in ([ans_grounded_ops, ev_ops] if len(ans_grounded_ops) >= 2 else [ev_ops]):
+        for raw_pool in ([ans_grounded_ops, ev_ops] if len(ans_grounded_ops) >= 2 else [ev_ops]):
+            search_pool = [(d, raw) for d, raw in raw_pool if d > Decimal("0")]
             n_p = len(search_pool)
             for i in range(n_p):
                 for j in range(i + 1, n_p):
@@ -7873,16 +7922,24 @@ def derive_verified_evidence_calculations(
                         break
                 if matched_ops:
                     break
-            if not matched_ops and 3 <= n_p <= 12:
+            if not matched_ops and n_p >= 3:
                 from itertools import combinations
-                for sz in range(3, min(6, n_p + 1)):
-                    for comb in combinations(search_pool, sz):
-                        if sum(item[0] for item in comb) == target_dec:
-                            matched_op_kind = "SUM"
-                            matched_ops = list(comb)
+                sub_pool = [(d, raw) for d, raw in search_pool if d < target_dec]
+                if len(sub_pool) > 12 and target_dec != target_dec.to_integral_value():
+                    frac_pool = [(d, raw) for d, raw in sub_pool if d != d.to_integral_value()]
+                    if len(frac_pool) >= 3:
+                        sub_pool = frac_pool
+                if len(sub_pool) > 16:
+                    sub_pool = sorted(sub_pool, key=lambda item: item[0], reverse=True)[:16]
+                if 3 <= len(sub_pool) <= 16:
+                    for sz in range(3, min(6, len(sub_pool) + 1)):
+                        for comb in combinations(sub_pool, sz):
+                            if sum(item[0] for item in comb) == target_dec:
+                                matched_op_kind = "SUM"
+                                matched_ops = list(comb)
+                                break
+                        if matched_ops:
                             break
-                    if matched_ops:
-                        break
             if matched_ops:
                 break
 
@@ -8195,10 +8252,14 @@ def prune_supporting_citations(
     if is_bulk_list_query:
         return deduplicate_citations_by_sha256([c for _, _, _, c in refined_entries])
 
+    non_att_max = max((sc for sc, _, _, c in refined_entries if not _is_active_attached(c)), default=0)
+    has_non_att = any(not _is_active_attached(c) for _, _, _, c in refined_entries)
+    ref_max = non_att_max if has_non_att else max((sc for sc, _, _, _ in refined_entries), default=0)
     max_score = max((sc for sc, _, _, _ in refined_entries), default=0)
     if max_score >= 2:
         # En az 2 ortak içerik tokeni (veya açık dosya/URL/sayı eşleşmesi) olanları koru; aktif ekli kaynakları silme
-        threshold = 2 if max_score < 6 else max(2, max_score // 3)
+        # ve aktif ekli kaynağın dosya adı (+10) puanı yüzünden gerçek arşiv/diğer kanıtları eşik altında bırakma
+        threshold = 2 if ref_max < 6 else max(2, ref_max // 3)
         filtered = [c for sc, _, _, c in refined_entries if sc >= threshold or _is_active_attached(c)]
         if filtered:
             return deduplicate_citations_by_sha256(filtered)

@@ -2699,7 +2699,7 @@ class PdfExportService:
         has_web_sources = any(s.get("source_type") == "web" for s in norm_sources)
         cov_ktype = str(coverage.get("knowledge_type") or "").strip().lower() if isinstance(coverage, dict) else ""
         has_real_verification_evidence = bool(
-            norm_sources or clean_calcs or cov_ktype in {"archive", "web", "mixed"}
+            norm_sources or clean_calcs or cov_ktype in {"archive", "attached", "web", "mixed"}
         )
 
         completed_label = (
@@ -2722,6 +2722,7 @@ class PdfExportService:
         if cov_ktype:
             ktype_map = {
                 "archive": "Arşiv Kanıtlı",
+                "attached": "Ekli Dosya Kanıtlı",
                 "general": "Genel Bilgi",
                 "web": "Web Kaynaklı",
                 "mixed": "Arşiv + Web",

@@ -4732,7 +4732,7 @@ function startNewChat({focus=true}={}){
   const rawExports=Array.isArray(fileExports)&&fileExports.length?fileExports:(pdfExport?[pdfExport]:[]);
   const readyExports=canExport?rawExports.filter(f=>f?.download_url&&f.validation?.valid!==false):[];
   const statusMap={completed:'Yanıt tamamlandı',partial:'Kısmi yanıt',failed:'Yanıt tamamlanamadı',cancelled:'İptal edildi',needs_clarification:'Açıklama gerekli'};
-  const scopeMap={archive:'Arşiv kaynaklı',general:'Genel bilgi',web:'Web kaynaklı',vault:'Şifre kasası',mixed:'Arşiv + Web'};
+  const scopeMap={archive:'Arşiv kaynaklı',attached:'Ekli dosya',general:'Genel bilgi',web:'Web kaynaklı',vault:'Şifre kasası',mixed:'Arşiv + Web'};
   const label=document.createElement('div');label.className='meta';
   const badges=document.createElement('span');badges.className='contract-badges';
   const stPill=document.createElement('span');stPill.className=`status-pill status-${statusMap[normStatus]?normStatus:'partial'}`;stPill.textContent=statusMap[normStatus]||normStatus;

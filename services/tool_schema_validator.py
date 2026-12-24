@@ -191,6 +191,21 @@ TOOL_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
         "required_any_of": ["doc_id", "id", "file_name"],
         "additionalProperties": False,
     },
+    "read_chat_attachment": {
+        "type": "object",
+        "description": "Sohbete eklenen bir dosyanın tam veya sonraki bölüm metnini okur.",
+        "properties": {
+            "attachment_id": {"type": "string", "minLength": 1},
+            "id": {"type": "string", "minLength": 1},
+            "file_name": {"type": "string", "minLength": 1},
+            "offset": {"type": "integer"},
+            "limit": {"type": "integer"},
+            "query": {"type": "string"},
+        },
+        "required": [],
+        "required_any_of": ["attachment_id", "id", "file_name"],
+        "additionalProperties": False,
+    },
     "calculate_archive_table": {
         "type": "object",
         "description": "Dizinlenmiş tablo sütunu üzerinde SUM/COUNT/AVG/MIN/MAX hesaplar.",

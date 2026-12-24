@@ -500,6 +500,9 @@ class CatalogModel:
                 extracted_text TEXT NOT NULL DEFAULT '',
                 preview TEXT NOT NULL DEFAULT '',
                 page_or_sheet_count INTEGER NOT NULL DEFAULT 0,
+                total_extracted_chars INTEGER NOT NULL DEFAULT 0,
+                stored_chars INTEGER NOT NULL DEFAULT 0,
+                text_truncated INTEGER NOT NULL DEFAULT 0,
                 owner_user_id TEXT,
                 anon_token_hash TEXT,
                 created_at TEXT NOT NULL
@@ -674,6 +677,9 @@ class CatalogModel:
                 extracted_text TEXT NOT NULL DEFAULT '',
                 preview TEXT NOT NULL DEFAULT '',
                 page_or_sheet_count INTEGER NOT NULL DEFAULT 0,
+                total_extracted_chars INTEGER NOT NULL DEFAULT 0,
+                stored_chars INTEGER NOT NULL DEFAULT 0,
+                text_truncated INTEGER NOT NULL DEFAULT 0,
                 owner_user_id TEXT,
                 anon_token_hash TEXT,
                 created_at TEXT NOT NULL
@@ -699,6 +705,9 @@ class CatalogModel:
         for col_name, col_def in (
             ("owner_user_id", "TEXT"),
             ("anon_token_hash", "TEXT"),
+            ("total_extracted_chars", "INTEGER NOT NULL DEFAULT 0"),
+            ("stored_chars", "INTEGER NOT NULL DEFAULT 0"),
+            ("text_truncated", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col_name not in att_cols:
                 self._conn.execute(f"ALTER TABLE chat_attachments ADD COLUMN {col_name} {col_def}")
@@ -6903,6 +6912,9 @@ class CatalogModel:
         extracted_text: str,
         preview: str,
         page_or_sheet_count: int = 0,
+        total_extracted_chars: Optional[int] = None,
+        stored_chars: Optional[int] = None,
+        text_truncated: Optional[bool] = None,
         owner_user_id: Optional[str] = None,
         anon_token_hash: Optional[str] = None,
         created_at: Optional[str] = None,
@@ -6922,6 +6934,9 @@ class CatalogModel:
                 extracted_text=extracted_text,
                 preview=preview,
                 page_or_sheet_count=page_or_sheet_count,
+                total_extracted_chars=total_extracted_chars,
+                stored_chars=stored_chars,
+                text_truncated=text_truncated,
                 owner_user_id=owner_user_id,
                 anon_token_hash=anon_token_hash,
                 created_at=created_at,
@@ -6930,6 +6945,10 @@ class CatalogModel:
         now = created_at or datetime.now(timezone.utc).isoformat()
         clean_id = (attachment_id or "").strip() or uuid.uuid4().hex
         clean_sid = (session_id or "").strip() or None
+        raw_txt = extracted_text or ""
+        eff_stored_chars = int(stored_chars) if stored_chars is not None else len(raw_txt)
+        eff_total_chars = int(total_extracted_chars) if total_extracted_chars is not None else eff_stored_chars
+        eff_truncated = bool(text_truncated) if text_truncated is not None else (eff_total_chars > eff_stored_chars)
         with self.atomic(label="save_chat_attachment"):
             retarget = self._resolve_active_catalog()
             if retarget is not self:
@@ -6941,8 +6960,9 @@ class CatalogModel:
                     INSERT OR REPLACE INTO chat_attachments (
                         id, session_id, file_name, stored_path, extension, mime_type,
                         size_bytes, sha256, health_status, extracted_text, preview,
-                        page_or_sheet_count, owner_user_id, anon_token_hash, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        page_or_sheet_count, total_extracted_chars, stored_chars, text_truncated,
+                        owner_user_id, anon_token_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         clean_id,
@@ -6954,9 +6974,12 @@ class CatalogModel:
                         int(size_bytes or 0),
                         sha256 or "",
                         health_status or "healthy",
-                        extracted_text or "",
+                        raw_txt,
                         preview or "",
                         int(page_or_sheet_count or 0),
+                        eff_total_chars,
+                        eff_stored_chars,
+                        1 if eff_truncated else 0,
                         uid,
                         anon,
                         now,
@@ -6976,6 +6999,9 @@ class CatalogModel:
                 extracted_text=extracted_text,
                 preview=preview,
                 page_or_sheet_count=page_or_sheet_count,
+                total_extracted_chars=eff_total_chars,
+                stored_chars=eff_stored_chars,
+                text_truncated=eff_truncated,
                 owner_user_id=uid,
                 anon_token_hash=anon,
                 created_at=now,
@@ -6991,9 +7017,12 @@ class CatalogModel:
             "size_bytes": int(size_bytes or 0),
             "sha256": sha256 or "",
             "health_status": health_status or "healthy",
-            "extracted_text": extracted_text or "",
+            "extracted_text": raw_txt,
             "preview": preview or "",
             "page_or_sheet_count": int(page_or_sheet_count or 0),
+            "total_extracted_chars": eff_total_chars,
+            "stored_chars": eff_stored_chars,
+            "text_truncated": eff_truncated,
             "owner_user_id": uid,
             "created_at": now,
         }
@@ -7038,6 +7067,10 @@ class CatalogModel:
                 raise PermissionError("Bu dosya ekine erişim yetkiniz yok.")
             d.pop("anon_token_hash", None)
             d["attachment_id"] = d["id"]
+            raw_ext_len = len(str(d.get("extracted_text") or ""))
+            d["stored_chars"] = int(d.get("stored_chars") or 0) or raw_ext_len
+            d["total_extracted_chars"] = int(d.get("total_extracted_chars") or 0) or d["stored_chars"]
+            d["text_truncated"] = bool(d.get("text_truncated"))
             by_id[str(d["id"])] = d
         return [by_id[i] for i in clean_ids if i in by_id]
 
@@ -7132,6 +7165,10 @@ class CatalogModel:
                 continue
             d.pop("anon_token_hash", None)
             d["attachment_id"] = d["id"]
+            raw_ext_len = len(str(d.get("extracted_text") or ""))
+            d["stored_chars"] = int(d.get("stored_chars") or 0) or raw_ext_len
+            d["total_extracted_chars"] = int(d.get("total_extracted_chars") or 0) or d["stored_chars"]
+            d["text_truncated"] = bool(d.get("text_truncated"))
             out.append(d)
         return out
 
