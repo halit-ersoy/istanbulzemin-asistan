@@ -60,17 +60,26 @@ from services.answer_validation import (
     answer_indicates_missing_info,
     build_verified_person_table_markdown,
     derive_verified_evidence_calculations,
+    detect_arithmetic_contradictions,
     detect_case_and_person_attribution_errors,
     detect_entity_amount_mismatches,
+    detect_financial_term_contradictions,
     detect_person_profile_attribution_errors,
     detect_person_request_coverage_issues,
     detect_person_row_attribution_errors,
     detect_procedural_completion_contradictions,
     detect_site_attribution_errors,
+    detect_statutory_citation_gaps,
     detect_uncited_or_ungrounded_doc_claims,
     prune_supporting_citations,
     verify_answer_claims,
     verify_question_grounding,
+)
+from services.financial_tax_calculator import (
+    extract_and_calculate_from_evidence,
+    format_decimal_tr,
+    parse_decimal_tr,
+    run_financial_tax_tool,
 )
 from services.archive_batch import submit_search_batch, prior_archive_evidence
 from services.archive_review_service import (
@@ -142,6 +151,241 @@ from services.workbook_edit_service import (
 
 logger = logging.getLogger(__name__)
 _INDEPENDENT_PDF_MAX_ATTEMPTS = 3
+
+
+_FINANCIAL_CALC_TURN_RE = re.compile(
+    r"\b(?:"
+    r"vergi\w*|gelir\s+vergisi|damga\s+vergisi|matrah\w*|istisna\w*|asgari\s+ucret\w*|"
+    r"stopaj\w*|tevkifat\w*|bsmv\w*|vinov\w*|iskonto\w*|erken\s+odeme\w*|dekont\w*|"
+    r"bordro\w*|dilim\w*|faiz\w*|anapara\w*"
+    r")\b"
+)
+
+
+def _is_financial_tax_calc_turn(
+    question: str,
+    answer_text: str,
+    evidence_entries: Sequence[dict[str, Any]],
+) -> bool:
+    """Vergi, bordro, istisna, stopaj, BSMV, VİNOV/iskonto veya dekont içeren sayısal turları tanır."""
+    q_ans_fold = _fold_tr(f"{question or ''} {answer_text or ''}")
+    if not _FINANCIAL_CALC_TURN_RE.search(q_ans_fold):
+        return False
+    return any(
+        isinstance(e, dict)
+        and str(e.get("source_type") or "archive").strip().lower() != "clock"
+        and bool(re.search(r"\d", str(e.get("text") or e.get("content") or e.get("snippet") or "")))
+        for e in (evidence_entries or ())
+    )
+
+
+def _has_verified_statutory_source(
+    evidence_entries: Sequence[dict[str, Any]],
+    citations: Optional[Sequence[dict[str, Any]]] = None,
+) -> bool:
+    for e in (evidence_entries or ()):
+        if (
+            isinstance(e, dict)
+            and str(e.get("source_type") or "archive").strip().lower() in {"web", "archive"}
+            and bool(str(e.get("text") or e.get("content") or e.get("snippet") or e.get("url") or "").strip())
+        ):
+            return True
+    for c in (citations or ()):
+        if isinstance(c, dict) and str(c.get("source_type") or "archive").strip().lower() in {"web", "archive"}:
+            return True
+    return False
+
+
+def _inspect_attachment_premise_mismatch(
+    question: str,
+    conversation_history: Optional[Sequence[dict[str, Any]]],
+    attachments: Sequence[dict[str, Any]],
+) -> Optional[str]:
+    """Takip sorularında ekli belgedeki gerçek terimlerle çelişen stopaj/maliyet öncülünü tespit eder."""
+    if not attachments:
+        return None
+    q_fold = _fold_tr(question or "")
+    hist_asst_fold = _fold_tr(
+        "\n".join(
+            str(m.get("content") or "")
+            for m in (conversation_history or ())
+            if isinstance(m, dict) and str(m.get("role") or "").lower() != "user"
+        )
+    )
+    asks_stopaj = ("stopaj" in q_fold or "tevkifat" in q_fold)
+    prior_wrong_premise = ("stopaj" in hist_asst_fold or "tevkifat" in hist_asst_fold or "erken odeme maliyeti" in hist_asst_fold)
+    if not (asks_stopaj or prior_wrong_premise):
+        return None
+
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        body_fold = re.sub(r"\s+", " ", _fold_tr(str(att.get("extracted_text") or att.get("preview") or "")))
+        if not body_fold:
+            continue
+        is_receipt = (
+            "iskonto edilen" in body_fold
+            and ("vergi dahil kesinti" in body_fold or "kesinti tutari" in body_fold)
+            and "net odenen" in body_fold
+            and ("faiz orani" in body_fold or "vade tarihi" in body_fold or "vinov" in body_fold)
+        )
+        if is_receipt and "stopaj" not in body_fold and "tevkifat" not in body_fold:
+            fname = str(att.get("file_name") or "ekli dekont").strip()
+            return (
+                f"[SİSTEM ÖNCÜL DENETİMİ — EKLİ BELGE DOĞRULAMASI ({fname})]: "
+                "Ekli dekontta 'stopaj' veya 'tevkifat' terimi KESİNLİKLE geçmemektedir. "
+                "'İskonto Edilen Tutar' erken ödenen/iskonto edilen anapara payıdır; "
+                "'Vergi Dahil Kesinti Tutarı' ise faiz + %5 BSMV kesintisidir. "
+                "Kullanıcı sorusu veya önceki asistan yanıtı stopaj öncülüne dayansa bile bunu açıkça düzelt: "
+                "kesintinin stopaj olmadığını (faiz + BSMV olduğunu) belirt, ilgisiz stopaj iade mevzuatı (1A dilekçesi, YMM sınırı) "
+                "AKTARMA ve doğru mevzuata (BSMV / ticari kazançta finansman gideri) yönlendir."
+            )
+    return None
+
+
+def _append_unique_calculations(
+    calculations: list[dict[str, Any]],
+    new_calcs: Sequence[dict[str, Any]],
+) -> None:
+    seen = {
+        (
+            str(c.get("operation") or ""),
+            str(c.get("expression") or ""),
+            str(c.get("result") or c.get("formatted_result") or ""),
+        )
+        for c in calculations
+        if isinstance(c, dict)
+    }
+    for nc in new_calcs or ():
+        if not isinstance(nc, dict):
+            continue
+        sig = (
+            str(nc.get("operation") or ""),
+            str(nc.get("expression") or ""),
+            str(nc.get("result") or nc.get("formatted_result") or ""),
+        )
+        if sig not in seen:
+            seen.add(sig)
+            calculations.append(dict(nc))
+
+
+def _enrich_attached_excel_citations(
+    sources: list[dict[str, Any]],
+    attachments: Sequence[dict[str, Any]],
+    answer_text: str,
+    question: str,
+) -> None:
+    """Ekli .xlsx/.xlsm atıflarını Sayfa/Hücre/Değer (ör. Sayfa1!M17) bilgisiyle zenginleştirir."""
+    if not sources:
+        return
+    att_by_id = {
+        str(a.get("attachment_id") or a.get("id") or "").strip(): a
+        for a in (attachments or ())
+        if isinstance(a, dict)
+    }
+    target_nums: set[str] = set()
+    for m in re.finditer(r"(?<!\w)\d+(?:[.,]\d+)+(?!\w)", f"{question or ''}\n{answer_text or ''}"):
+        try:
+            d = parse_decimal_tr(m.group(0))
+            if d > 0:
+                target_nums.add(str(d.quantize(parse_decimal_tr("0.01"))))
+        except Exception:
+            pass
+    q_ans_fold = _fold_tr(f"{question or ''} {answer_text or ''}")
+    wants_gv = "gelir vergi" in q_ans_fold
+    wants_dv = "damga vergi" in q_ans_fold
+
+    for src in sources:
+        if not isinstance(src, dict) or src.get("source_type") != "attached":
+            continue
+        if src.get("sheet_name") and src.get("cell_address"):
+            continue
+        aid = str(src.get("attachment_id") or "").strip()
+        att = att_by_id.get(aid) or {}
+        fpath = Path(str(src.get("file_path") or att.get("stored_path") or ""))
+        if not fpath.is_file() or fpath.suffix.lower() not in {".xlsx", ".xlsm"}:
+            continue
+        wb = None
+        try:
+            import openpyxl  # type: ignore
+
+            wb = openpyxl.load_workbook(str(fpath), data_only=True, read_only=True)
+            best_hit: Optional[tuple[int, str, str, str]] = None
+            for sname in wb.sheetnames:
+                ws = wb[sname]
+                rows = list(ws.iter_rows(values_only=False))
+                headers: list[str] = []
+                header_row_idx = -1
+                for hr_idx, hr in enumerate(rows[:40]):
+                    cand_h = [re.sub(r"\s+", " ", _fold_tr(str(c.value or "").strip())) for c in hr]
+                    if any(
+                        "gelir vergi" in h or "damga vergi" in h or "matrah" in h
+                        for h in cand_h
+                    ):
+                        headers = cand_h
+                        header_row_idx = hr_idx
+                        break
+                if not headers and rows:
+                    headers = [re.sub(r"\s+", " ", _fold_tr(str(c.value or "").strip())) for c in rows[0]]
+                    header_row_idx = 0
+                for r_idx, row in enumerate(rows):
+                    if r_idx <= header_row_idx and any(h for h in headers):
+                        continue
+                    row_period_match = any(
+                        (pv := _fold_tr(str(c.value or "").strip()))
+                        and re.fullmatch(r"202[4-9][/-](?:0[1-9]|1[0-2])", pv)
+                        and pv in q_ans_fold
+                        for c in row[:4]
+                    )
+                    for c_idx, cell in enumerate(row):
+                        val = cell.value
+                        if val is None or isinstance(val, (bool, str)):
+                            if isinstance(val, str):
+                                try:
+                                    d_val = parse_decimal_tr(val)
+                                except Exception:
+                                    continue
+                            else:
+                                continue
+                        else:
+                            try:
+                                d_val = parse_decimal_tr(val)
+                            except Exception:
+                                continue
+                        d_key = str(d_val.quantize(parse_decimal_tr("0.01")))
+                        if target_nums and d_key not in target_nums:
+                            continue
+                        coord = getattr(cell, "coordinate", None) or f"R{r_idx + 1}C{c_idx + 1}"
+                        col_hdr = headers[c_idx] if c_idx < len(headers) else ""
+                        score = 1
+                        if d_key in target_nums:
+                            score += 5
+                        if row_period_match:
+                            score += 4
+                        if wants_gv and "gelir vergi" in col_hdr and "matrah" not in col_hdr and "istisna" not in col_hdr and "kumulatif" not in col_hdr:
+                            score += 10
+                        elif wants_dv and "damga vergi" in col_hdr and "matrah" not in col_hdr and "istisna" not in col_hdr and "kumulatif" not in col_hdr:
+                            score += 8
+                        if best_hit is None or score > best_hit[0]:
+                            best_hit = (score, sname, coord, d_key)
+            if best_hit is not None:
+                _, sh_name, cell_addr, src_val = best_hit
+                src.setdefault("sheet_name", sh_name)
+                if not src.get("sheet_name"):
+                    src["sheet_name"] = sh_name
+                if not src.get("cell_address"):
+                    src["cell_address"] = cell_addr
+                if src.get("source_value") is None:
+                    src["source_value"] = src_val
+                src["section_title"] = f"{sh_name}!{cell_addr}"
+        except Exception:
+            pass
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
 
 
 def _clean_conflict_excerpt_text(raw_text: Any, limit: int = 220) -> str:
@@ -2435,6 +2679,12 @@ class GeneralAssistantService:
             'Döviz için base=USD, currency=TRY; metal için metal=gold|silver|platinum|palladium, '
             'currency=TRY, unit=g|toz. Bu veriler için önce internet araması yapma; veri tarihini belirt.'
         )
+        tools_doc.append(
+            '- `calculate_financial_tax` — Artan oranlı gelir/damga vergisi dilim+asgari ücret istisnası (`mode="income_tax"`) '
+            'veya banka erken ödeme/iskonto dekontu (`mode="discount_receipt"`, Anapara - Kesinti = Net Ödenen, Faiz + BSMV) hesabını Decimal hassasiyetle doğrular. '
+            'Çağrı: `{"tool": "calculate_financial_tax", "args": {"mode": "income_tax", "year": 2026, "tax_base": 297873.54, "reported_net_tax": 45863.38}}` '
+            'veya `{"tool": "calculate_financial_tax", "args": {"mode": "discount_receipt", "principal": 1000000, "deduction_total": 203350, "net_paid": 796650, "annual_rate": 42, "issue_date": "07.12.2026", "maturity_date": "21.05.2027"}}`'
+        )
         if allow_independent_pdf or getattr(prepared_context, "_previous_outputs", None):
             tools_doc.append(
                 '- `render_pdf` — HTML/CSS ile yeni bir PDF üretir. Okunmuş önceki bir belge, istenirse yerleşim referansı olabilir. '
@@ -2966,6 +3216,9 @@ class GeneralAssistantService:
                         f"toplam_karakter={total_c}, durum={status}, yol={spath}) ---\n"
                         + (snippet or "[Metin içeriği çıkarılamadı]")
                     )
+                premise_note = _inspect_attachment_premise_mismatch(question, conversation_history, valid_atts)
+                if premise_note:
+                    ctx_lines.append(premise_note)
                 if att_sections:
                     trunc_hint = (
                         "\n[NOT: Yukarıdaki bazı ek dosyalar bağlam/depolama sınırı nedeniyle kırpılmıştır. "
@@ -7261,6 +7514,17 @@ class GeneralAssistantService:
                 return "Piyasa verisi doğrulanamadı.", new_sources, False
             return quote.answer(), new_sources, False
 
+        if tname == "calculate_financial_tax":
+            try:
+                calc_payload = run_financial_tax_tool(args)
+            except ValueError as exc:
+                return f"Hesaplama hatası: {exc}", new_sources, False
+            except Exception as exc:
+                return f"Mali/vergi hesaplaması tamamlanamadı: {exc}", new_sources, False
+            if calculations is not None and isinstance(calc_payload.get("calculations"), list):
+                _append_unique_calculations(calculations, calc_payload["calculations"])
+            return json.dumps(calc_payload, ensure_ascii=False), new_sources, False
+
         if tname == "read_previous_output":
             candidates = getattr(prepared_context, "_previous_outputs", []) or []
             candidate = next((item for item in candidates if item["reference_id"] == args.get("reference_id")), None)
@@ -8114,13 +8378,49 @@ class GeneralAssistantService:
         workbook_edit_succeeded = False
         workbook_editor_unavailable = False
         workbook_failure_reasons: list[str] = []
+        worksheet_fx = self._workbook_currency_request(question, session_id, wb_state, clean_attachments)
+        market_request = parse_market_question(question) if not clean_attachments and not worksheet_fx else None
+        direct_market = worksheet_fx is not None or market_request is not None
         targeted_att_ids = set(str(x) for x in (ctx_used.get("target_attachment_ids") or []) if x)
         atts_to_register = clean_attachments
-        if not atts_to_register and session_attachments and not bool(ctx_used.get("topic_shifted")) and targeted_att_ids:
-            atts_to_register = [
-                a for a in session_attachments
-                if str(a.get("attachment_id") or a.get("id") or "") in targeted_att_ids
-            ]
+        if not atts_to_register and session_attachments and not bool(ctx_used.get("topic_shifted")) and not bool(ctx_used.get("is_clock_turn")):
+            if targeted_att_ids:
+                atts_to_register = [
+                    a for a in session_attachments
+                    if str(a.get("attachment_id") or a.get("id") or "") in targeted_att_ids
+                ]
+            elif (
+                not getattr(prepared_context, "target_doc_ids", None)
+                and not direct_market
+                and not explicit_example_pdf
+                and not self._is_simple_chat_query(
+                    question,
+                    attachments=clean_attachments,
+                    session_attachments=session_attachments,
+                    topic_shifted=bool(ctx_used.get("topic_shifted")),
+                    prepared_context=prepared_context,
+                )
+            ):
+                q_follow_fold = _fold_tr(question or "")
+                conv_follow_fold = _fold_tr(
+                    " ".join(str(m.get("content") or "") for m in (conversation_history or ())[-4:] if isinstance(m, dict))
+                )
+                if _FINANCIAL_CALC_TURN_RE.search(q_follow_fold) or _FINANCIAL_CALC_TURN_RE.search(conv_follow_fold):
+                    pref_aid = (
+                        str(((wb_state or {}).get("active_attachment") or {}).get("attachment_id") or "")
+                        or str((word_state or {}).get("active_id") or "")
+                        or str(session_attachments[-1].get("attachment_id") or session_attachments[-1].get("id") or "")
+                    )
+                    atts_to_register = [
+                        a for a in session_attachments
+                        if str(a.get("attachment_id") or a.get("id") or "") == pref_aid
+                    ] or [session_attachments[-1]]
+                    if isinstance(ctx_used, dict):
+                        ctx_used["target_attachment_ids"] = [
+                            str(a.get("attachment_id") or a.get("id") or "")
+                            for a in atts_to_register
+                            if (a.get("attachment_id") or a.get("id"))
+                        ]
         if atts_to_register:
             if clean_attachments:
                 notes.append(f"Kullanıcı tarafından eklenen {len(clean_attachments)} dosya bağlama eklendi.")
@@ -8134,6 +8434,18 @@ class GeneralAssistantService:
                 size_b = int(att.get("size_bytes") or 0)
                 sha = str(att.get("sha256") or "").strip()
                 raw_txt = str(att.get("extracted_text") or "").strip()
+                if not raw_txt and att_id and getattr(self.engine, "catalog", None) is not None and hasattr(self.engine.catalog, "get_chat_attachments_by_ids"):
+                    try:
+                        hydrated_rows = self.engine.catalog.get_chat_attachments_by_ids([att_id]) or []
+                        if hydrated_rows and isinstance(hydrated_rows[0], dict):
+                            raw_txt = str(hydrated_rows[0].get("extracted_text") or "").strip()
+                            if raw_txt:
+                                att["extracted_text"] = raw_txt
+                            if not sha and hydrated_rows[0].get("sha256"):
+                                sha = str(hydrated_rows[0]["sha256"]).strip()
+                                att["sha256"] = sha
+                    except Exception:
+                        pass
                 preview = str(att.get("preview") or "").strip()
                 ev_text = (
                     f"Dosya: {fname} | Uzantı: {ext or '-'} | Boyut: {size_b} bayt | SHA-256: {sha}\n"
@@ -8302,6 +8614,8 @@ class GeneralAssistantService:
         explicit_ui_file_request = bool(export_pdf or save_to_desktop)
         structured_expected_output: Optional[str] = "pdf" if explicit_ui_file_request or explicit_example_pdf else None
         nudged_for_file = False
+        nudged_for_financial_calc = False
+        pre_nudge_financial_draft = ""
         emitted_sources = False
         last_step_was_tool = False
         completed_tool_steps: set[str] = set(resumed_completed.keys())
@@ -8871,9 +9185,6 @@ class GeneralAssistantService:
         last_prompt_chars = 0
         pdf_current_date = get_current_time_info(DEFAULT_TIMEZONE)["date_dd_mm_yyyy"] if can_start_independent_pdf else ""
         step = 0
-        worksheet_fx = self._workbook_currency_request(question, session_id, wb_state, clean_attachments)
-        market_request = parse_market_question(question) if not clean_attachments and not worksheet_fx else None
-        direct_market = worksheet_fx is not None or market_request is not None
         market_error = ""
         market_success = ""
         if direct_market and not _is_cancelled():
@@ -10142,6 +10453,7 @@ class GeneralAssistantService:
                         "find_archive_documents": "search",
                         "search_archive_tables": "search",
                         "calculate_archive_table": "calculate",
+                        "calculate_financial_tax": "calculate",
                         "web_search": "search",
                         "read_archive_document": "read",
                         "read_chat_attachment": "read",
@@ -10169,6 +10481,7 @@ class GeneralAssistantService:
                         "find_archive_documents": f"Klasör ve belge adları taranıyor: {str(args.get('query', ''))[:60]}…",
                         "search_archive_tables": f"Tablolarda aranıyor: {str(args.get('query', ''))[:60]}…",
                         "calculate_archive_table": "Hesap tablonun dizinlenmiş hücreleri üzerinden yapılıyor…",
+                        "calculate_financial_tax": "Mali/vergi hesaplaması doğrulanıyor…",
                         "read_archive_document": f"Arşiv belgesi okunuyor: {str(args.get('file_name') or args.get('doc_id') or '')[:50]}…",
                         "read_chat_attachment": f"Ekli dosya okunuyor: {str(args.get('file_name') or args.get('attachment_id') or '')[:50]}…",
                         "recall_session_history": "Oturum geçmişi ve kayıtları inceleniyor…",
@@ -10617,7 +10930,7 @@ class GeneralAssistantService:
                                 },
                             )
                             completed_tool_steps.add(registry_step)
-                    elif norm_tool in {"web_search", *LOOKUP_TOOLS, "list_inbox_emails", "search_emails", "read_email", "manage_mail_style", "search_password_vault", "recall_session_history", "edit_session_draft"}:
+                    elif norm_tool in {"web_search", *LOOKUP_TOOLS, "list_inbox_emails", "search_emails", "read_email", "manage_mail_style", "search_password_vault", "recall_session_history", "edit_session_draft", "calculate_financial_tax"}:
                         if norm_tool == "web_search" and not was_rejected:
                             web_tool_called = True
                             _w_lbl = str(args.get("query") or args.get("q") or args.get("url") or args.get("target_url") or "")
@@ -10681,6 +10994,8 @@ class GeneralAssistantService:
                         elif norm_tool == "calculate_archive_table" and len(calculations) > prev_calc_len:
                             archive_tool_called = True
                             notes.append("Dizinlenmiş tablo üzerinde hesap yapıldı.")
+                        elif norm_tool == "calculate_financial_tax" and len(calculations) > prev_calc_len:
+                            notes.append("Mali/vergi hesaplama aracıyla Decimal doğrulama yapıldı.")
                         elif norm_tool == "recall_session_history":
                             if new_sources:
                                 archive_tool_called = True
@@ -11020,6 +11335,69 @@ class GeneralAssistantService:
                 else:
                     history.append({"role": "ASİSTAN TASLAK YANITI", "content": raw_turn})
                 continue
+
+            if (
+                final_answer_text
+                and not nudged_for_financial_calc
+                and not is_cancelled
+                and not clarification_requested
+                and not created_outputs
+                and not streaming_direct
+                and step < max_steps
+            ):
+                _is_fin_step = _is_financial_tax_calc_turn(question, final_answer_text, evidence_entries)
+                _arith_step = detect_arithmetic_contradictions(final_answer_text)
+                _fin_term_step = detect_financial_term_contradictions(final_answer_text, evidence_entries, question=question)
+                _any_calc_ran = any(
+                    t in {"run_python", "calculate_archive_table", "calculate_financial_tax"}
+                    for t in tool_meta_acc["executed_tools"]
+                ) or bool(calculations)
+                _fin_auto_step = (
+                    extract_and_calculate_from_evidence(
+                        question,
+                        evidence_entries,
+                        has_statutory_source=_has_verified_statutory_source(evidence_entries, sources),
+                    )
+                    if (_is_fin_step and evidence_entries)
+                    else None
+                )
+                _stat_gap_step = (
+                    detect_statutory_citation_gaps(final_answer_text, evidence_entries, citations=sources)
+                    if (allow_web_search and not web_tool_called)
+                    else []
+                )
+                _missing_calc_tool = bool(_is_fin_step and _fin_auto_step is not None and not _any_calc_ran)
+                if _arith_step or _fin_term_step or _missing_calc_tool or _stat_gap_step:
+                    nudged_for_financial_calc = True
+                    pre_nudge_financial_draft = final_answer_text
+                    if _fin_auto_step is not None and isinstance(_fin_auto_step.get("calculations"), list):
+                        _append_unique_calculations(calculations, _fin_auto_step["calculations"])
+                    nudge_reasons: list[str] = []
+                    if _arith_step:
+                        nudge_reasons.extend(_arith_step[:3])
+                    if _fin_term_step:
+                        nudge_reasons.extend(_fin_term_step[:3])
+                    if _missing_calc_tool and _fin_auto_step is not None:
+                        nudge_reasons.append(
+                            "Doğrulama kapısı deterministik hesaplama sonucu: " + _fin_auto_step["summary_text"]
+                        )
+                    if _stat_gap_step:
+                        nudge_reasons.append(
+                            "Yasal vergi dilimleri, asgari ücret istisna tutarları veya BSMV/vergi hükümleri için `web_search` veya arşiv kaynağıyla teyit yap."
+                        )
+                    history.append({"role": "ASİSTAN TASLAK YANITI", "content": raw_turn})
+                    history.append({
+                        "role": "SİSTEM",
+                        "content": (
+                            "[ZORUNLU MALİ/ARİTMETİK DOĞRULAMA KAPISI]\n"
+                            "Taslak yanıtında aşağıdaki hesaplama, terim veya mevzuat kaynağı eksiklikleri tespit edildi:\n- "
+                            + "\n- ".join(nudge_reasons)
+                            + "\n\nGerekirse `calculate_financial_tax` / `run_python` veya `web_search` aracını çağır, "
+                            "aksi halde tüm kalemleri (brüt, istisna/indirim, net, anapara ve faiz+BSMV ayrımı) aritmetik çelişkisiz şekilde düzelt."
+                        ),
+                    })
+                    final_answer_text = ""
+                    continue
             break
 
         if (
@@ -11619,6 +11997,9 @@ class GeneralAssistantService:
                     "next_cursor": summary_item["next_cursor"],
                 }
 
+        if not final_answer_text and pre_nudge_financial_draft and not is_cancelled:
+            final_answer_text = pre_nudge_financial_draft
+
         # Eğer devredilen alt servis çalıştıktan sonra model sentez adımı bütçe/tek-adım nedeniyle boş kaldıysa çıktıyı derle
         if not final_answer_text and delegated_explicit_cancelled is not None:
             final_answer_text = str(delegated_explicit_cancelled.get("answer_text") or "").strip()
@@ -11956,7 +12337,7 @@ class GeneralAssistantService:
                     for err_item in detect_person_profile_attribution_errors(ans_txt, evidence_entries):
                         if err_item not in errs:
                             errs.append(err_item)
-                    for err_item in detect_entity_amount_mismatches(ans_txt, evidence_entries):
+                    for err_item in detect_entity_amount_mismatches(ans_txt, evidence_entries, calculations=calculations):
                         if err_item not in errs:
                             errs.append(err_item)
                     for err_item in detect_case_and_person_attribution_errors(
@@ -11975,6 +12356,12 @@ class GeneralAssistantService:
                         if err_item not in errs:
                             errs.append(err_item)
                     for err_item in detect_procedural_completion_contradictions(ans_txt, evidence_entries):
+                        if err_item not in errs:
+                            errs.append(err_item)
+                    for err_item in detect_financial_term_contradictions(ans_txt, evidence_entries, question=question):
+                        if err_item not in errs:
+                            errs.append(err_item)
+                    for err_item in detect_statutory_citation_gaps(ans_txt, evidence_entries, citations=sources):
                         if err_item not in errs:
                             errs.append(err_item)
                 return errs
@@ -12557,6 +12944,24 @@ class GeneralAssistantService:
                     final_answer_text = sanitized_text
                     notes.append("Yanıttaki çelişkili veya doğrulanamayan konum iddiası çıkarılarak kaynakla desteklenen bilgiye veya kısmi uyarıya dönüldü.")
 
+                fin_auto_val: Optional[dict[str, Any]] = None
+                if (
+                    not delegated_person_records
+                    and knowledge_type != "general"
+                    and evidence_entries
+                    and not whole_abstained
+                    and not interactive_cards
+                    and not clarification_requested
+                    and _is_financial_tax_calc_turn(question, final_answer_text, evidence_entries)
+                ):
+                    fin_auto_val = extract_and_calculate_from_evidence(
+                        question,
+                        evidence_entries,
+                        has_statutory_source=_has_verified_statutory_source(evidence_entries, sources),
+                    )
+                    if fin_auto_val is not None and isinstance(fin_auto_val.get("calculations"), list):
+                        _append_unique_calculations(calculations, fin_auto_val["calculations"])
+
                 pre_attr_errors = (
                     _collect_attribution_errors(final_answer_text)
                     if not clarification_requested
@@ -12605,6 +13010,15 @@ class GeneralAssistantService:
                 ):
                     if cov_res and cov_res.get("omitted_missing_persons"):
                         _apply_omitted_genuinely_missing_note(cov_res)
+                    if fin_auto_val is None and _is_financial_tax_calc_turn(question, final_answer_text, evidence_entries):
+                        fin_auto_val = extract_and_calculate_from_evidence(
+                            question,
+                            evidence_entries,
+                            has_statutory_source=_has_verified_statutory_source(evidence_entries, sources),
+                        )
+                        if fin_auto_val is not None and isinstance(fin_auto_val.get("calculations"), list):
+                            _append_unique_calculations(calculations, fin_auto_val["calculations"])
+                    _enrich_attached_excel_citations(sources, atts_to_register, final_answer_text, question)
                     derived_calcs = derive_verified_evidence_calculations(
                         final_answer_text,
                         evidence_entries,
@@ -12654,7 +13068,7 @@ class GeneralAssistantService:
                     if not report.semantic_verified:
                         semantic_verified = False
 
-                    if not report.verified and not report.attribution_errors and not report.polarity_errors and not report.unsupported_numbers:
+                    if not report.verified and not report.attribution_errors and not report.polarity_errors and not report.unsupported_numbers and not getattr(report, "arithmetic_errors", None):
                         verified = False
                         missing_evidence = True
                         for rw in report.warnings:
@@ -12674,6 +13088,13 @@ class GeneralAssistantService:
                             output_data={"verified": False, "search_incomplete": run_search_incomplete},
                         )
                     elif report.verified:
+                        if (
+                            (fin_auto_val is not None or "calculate_financial_tax" in tool_meta_acc["executed_tools"])
+                            and isinstance(grounding_res, dict)
+                            and not grounding_res.get("applicable")
+                        ):
+                            grounding_res["applicable"] = True
+                            grounding_res["all_verified"] = True
                         self.task_registry.complete_step(
                             active_task_id,
                             "validate",
@@ -12715,11 +13136,19 @@ class GeneralAssistantService:
                             "validate",
                             output_data={"verified": False, "mail_ungrounded_claims": list(report.attribution_errors)},
                         )
-                    elif report.attribution_errors or report.polarity_errors or (report.unsupported_numbers and not grounding_res.get("missing_targets") and not grounding_res.get("unverified_targets")):
+                    elif report.attribution_errors or report.polarity_errors or getattr(report, "arithmetic_errors", None) or (report.unsupported_numbers and not grounding_res.get("missing_targets") and not grounding_res.get("unverified_targets")):
                         validation_rejected = False
                         abstained = False
                         needs_clarification = False
-                        conflict_items = list(report.attribution_errors) + list(report.polarity_errors)
+                        conflict_items = (
+                            list(getattr(report, "arithmetic_errors", None) or [])
+                            + list(report.attribution_errors)
+                            + list(report.polarity_errors)
+                        )
+                        if fin_auto_val is not None and fin_auto_val.get("summary_text"):
+                            conflict_items.append(
+                                f"Doğrulanmış hesap sonucu: {fin_auto_val['summary_text']}"
+                            )
                         if not conflict_items and report.unsupported_numbers:
                             conflict_items = [
                                 f"Kaynak kayıtlarında yer almayan sayısal değerler kullanıldı: {', '.join(report.unsupported_numbers[:12])}."
@@ -12753,12 +13182,14 @@ class GeneralAssistantService:
                                 recheck.semantic_verified = False
                                 recheck.verified = False
                             orig_err_count = (
-                                len(report.attribution_errors)
+                                len(getattr(report, "arithmetic_errors", None) or [])
+                                + len(report.attribution_errors)
                                 + len(report.polarity_errors)
                                 + len(report.unsupported_numbers)
                             )
                             new_err_count = (
-                                len(recheck.attribution_errors)
+                                len(getattr(recheck, "arithmetic_errors", None) or [])
+                                + len(recheck.attribution_errors)
                                 + len(recheck.polarity_errors)
                                 + len(recheck.unsupported_numbers)
                             )
@@ -12769,6 +13200,12 @@ class GeneralAssistantService:
                         final_answer_text = _strip_accidental_conflict_sections(final_answer_text)
                         numeric_verified = bool(report.numeric_verified)
                         semantic_verified = bool(report.semantic_verified)
+                        remaining_arith = list(getattr(report, "arithmetic_errors", None) or [])
+                        remaining_fin = detect_financial_term_contradictions(
+                            final_answer_text,
+                            evidence_entries,
+                            question=question,
+                        )
                         if conflict_narrowed_rejected:
                             verified = False
                             semantic_verified = False
@@ -12778,8 +13215,55 @@ class GeneralAssistantService:
                                     warnings.append(rw)
                         elif report.verified and not missing_evidence:
                             verified = True
+                            if (
+                                (fin_auto_val is not None or "calculate_financial_tax" in tool_meta_acc["executed_tools"])
+                                and isinstance(grounding_res, dict)
+                                and not grounding_res.get("applicable")
+                            ):
+                                grounding_res["applicable"] = True
+                                grounding_res["all_verified"] = True
                             notes.append(
                                 "Doğrulama katmanı çakışma/fark tespit etti; sessiz çözümleme ile en uygun tutarlı sonuç sunuldu."
+                            )
+                        elif remaining_arith or remaining_fin:
+                            verified = False
+                            validation_rejected = True
+                            if remaining_arith:
+                                numeric_verified = False
+                            if remaining_fin:
+                                semantic_verified = False
+                            for rw in report.warnings:
+                                if rw not in warnings:
+                                    warnings.append(rw)
+                            for re_item in (remaining_arith + remaining_fin):
+                                if re_item not in warnings:
+                                    warnings.append(re_item)
+                            rej_type_bullets: list[str] = []
+                            if remaining_arith:
+                                rej_type_bullets.append(
+                                    "- **Aritmetik tutarsızlık:** Taslakta yer alan dört işlem/yüzde eşitliği "
+                                    "deterministik hesaplanan değerle uyuşmadığı için reddedildi."
+                                )
+                            if remaining_fin:
+                                rej_type_bullets.append(
+                                    "- **Finansal terim / kesinti türü çelişkisi:** Taslaktaki vergi/kesinti veya "
+                                    "anapara nitelemesi ekli belgeyle çeliştiği için reddedildi."
+                                )
+                            err_bullets = "\n".join(rej_type_bullets)
+                            verified_calc_block = (
+                                f"\n\n### Doğrulanmış Hesaplama Özeti\n\n{fin_auto_val['summary_text']}\n"
+                                if (fin_auto_val is not None and fin_auto_val.get("summary_text"))
+                                else ""
+                            )
+                            final_answer_text = (
+                                "### Doğrulama Reddi — Aritmetik veya Finansal Terim Çelişkisi\n\n"
+                                "Üretilen taslak yanıt aşağıdaki matematiksel veya kavramsal çelişki türleri nedeniyle reddedildi:\n\n"
+                                f"{err_bullets}"
+                                f"{verified_calc_block}"
+                            ).strip()
+                            notes.append(
+                                "Doğrulama katmanı çözülemeyen aritmetik/finansal terim çelişkisi tespit ettiği için bozuk taslak reddedildi: "
+                                + "; ".join((remaining_arith + remaining_fin)[:6])
                             )
                         else:
                             verified = False
@@ -12860,6 +13344,7 @@ class GeneralAssistantService:
             if isinstance(doc_id, int) and isinstance(version_id, int):
                 reviewed_versions.setdefault(doc_id, set()).add(version_id)
         if sources and not is_cancelled and not model_failed:
+            _enrich_attached_excel_citations(sources, atts_to_register, final_answer_text, question)
             if partial_findings_recovery:
                 enriched_kept = enrich_citations(sources, self.engine.catalog)
                 if enriched_kept != sources:

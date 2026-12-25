@@ -243,6 +243,25 @@ _UNIT_NUMBER_RE = re.compile(
     r"(?<!\w)(\d+(?:[.,]\d+)*)\s*(?:tl|try|usd|eur|₺|\$|€|%|kg|gr|g|m|cm|mm|gun|gün|ay|yil|yıl|adet|porsiyon|saat)?(?!\w)",
     re.IGNORECASE,
 )
+_INLINE_ARITH_TERM_PAT = (
+    r"(?:%\s*)?\d+(?:[.,]\d+)*(?:\s*(?:tl|try|usd|eur|₺|\$|€|%|kg|gr|g|m|cm|mm|gun|gün|ay|yil|yıl|adet|porsiyon|saat))?"
+)
+_INLINE_ARITH_CHAIN_RE = re.compile(
+    rf"(?:\(\s*)*{_INLINE_ARITH_TERM_PAT}(?:\s*\))*"
+    rf"(?:\s*(?:[+\-−×·*÷/]|[=≈])\s*(?:\(\s*)*{_INLINE_ARITH_TERM_PAT}(?:\s*\))*)+",
+    re.IGNORECASE,
+)
+_FINANCIAL_FIELD_LABEL_RE = re.compile(
+    r"\b(?:"
+    r"tutar\w*|kesinti\w*|iskonto\w*|odenen\w*|odeme\w*|vergi\w*|matrah\w*|faiz\w*|oran\w*|"
+    r"toplam\w*|fark\w*|bakiye\w*|kalem\w*|dilim\w*|istisna\w*|net|brut|anapara\w*|"
+    r"borc\w*|alacak\w*|ucret\w*|maas\w*|sgk|prim\w*|bsmv|stopaj\w*|tevkifat\w*|kdv|"
+    r"fatura\w*|komisyon\w*|masraf\w*|dekont\w*|vinov\w*|sayfa\w*|satir\w*|sutun\w*|"
+    r"hakedis\w*|bedel\w*|fiyat\w*|miktar\w*|adet\w*|birim\w*|hesap\w*|donem\w*|"
+    r"kumulatif\w*|damga|gelir|kurumlar|vade|duzenlenme|tahsil\w*|mahsup\w*|iade\w*|"
+    r"dahil|haric|kalan|erken|maliyet\w*|gider\w*"
+    r")\b"
+)
 
 
 def _norm_entity_key(raw: str) -> str:
@@ -584,6 +603,11 @@ def detect_entity_amount_mismatches(
 
             # Locate all significant numbers in this unit with positions
             unit_for_nums = _strip_structural_ordinals_and_dates(_strip_written_dates(unit_masked))
+            arith_eq_spans: list[tuple[int, int]] = []
+            for eq_m in _INLINE_ARITH_CHAIN_RE.finditer(unit_for_nums):
+                eq_txt = eq_m.group(0)
+                if ("=" in eq_txt or "≈" in eq_txt) and any(op in eq_txt for op in ("+", "-", "−", "×", "·", "*", "÷", "/")):
+                    arith_eq_spans.append((eq_m.start(), eq_m.end()))
             is_legislation_context = bool(
                 re.search(r"\b(?:kanun\w*|mevzuat\w*|madde\w*|f[ıi]kra\w*|bent\w*|tebli[ğg]\w*|y[oö]netmelik\w*|genelge\w*|say[ıi]l[ıi])\b", folded_unit)
             )
@@ -627,6 +651,22 @@ def detect_entity_amount_mismatches(
                     continue
                 owner_docs = set().union(*(entity_docs.get(o, set()) for o in owners))
                 paired_docs = entity_docs.get(paired_ek, set())
+                # Açık dört işlem denkleminin operandı/sonucu olan sayıları aynı belgedeki farklı alan etiketleriyle uyuşmazlık sayma
+                if (
+                    any(eq_s <= nm.start(1) and nm.end(1) <= eq_e for eq_s, eq_e in arith_eq_spans)
+                    and (paired_docs & owner_docs)
+                ):
+                    paired_is_field_or_doc = (
+                        paired_ek in doc_level_keys
+                        or bool(_FINANCIAL_FIELD_LABEL_RE.search(_fold_tr(entity_labels.get(paired_ek, paired_ek))))
+                    )
+                    all_owners_field_or_doc = all(
+                        (o in doc_level_keys)
+                        or bool(_FINANCIAL_FIELD_LABEL_RE.search(_fold_tr(entity_labels.get(o, o))))
+                        for o in owners
+                    )
+                    if paired_is_field_or_doc and all_owners_field_or_doc:
+                        continue
                 # Birimsiz genel tam sayıları (ondalık/binlik ayraçlı tutar ve 11 haneli T.C. hariç)
                 # farklı belge veya mevzuat referanslarıyla tutar uyuşmazlığı sayma
                 if (
@@ -831,6 +871,7 @@ class ValidationReport:
     attribution_errors: list[str] = field(default_factory=list)
     polarity_errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    arithmetic_errors: list[str] = field(default_factory=list)
 
 
 def _split_evidence_name_tokens(person_name: str) -> list[str]:
@@ -3443,6 +3484,524 @@ def _has_unqualified_absolute_absence_claim(answer: str) -> bool:
     return False
 
 
+_ARITH_UNIT_WORDS_RE = re.compile(
+    r"^(?:TL|TRY|USD|EUR|GBP|CHF|gün|gun|ay|yıl|yil|saat|adet|kişi|kisi|kg|gr|kPa|MPa|m2|m3|m|₺|\$|€)$",
+    re.IGNORECASE,
+)
+_ARITH_ORDINAL_PREFIX_RE = re.compile(
+    r"\b\d{1,2}\.\s*(?:dilim(?:de|i|in|e)?|kademe(?:de|si)?|basamak|sat[ıi]r|madde)\b",
+    re.IGNORECASE,
+)
+_ARITH_TOKEN_RE = re.compile(
+    r"\s*(?:"
+    r"(\(|\))"
+    r"|([+\-−–×÷*/·])"
+    r"|(%\s*\d+(?:[.,]\d+)*|\d+(?:[.,]\d+)*(?:\s*%)?)"
+    r"|([A-Za-zÇĞİÖŞÜçğıöşü₺$€²³]+)"
+    r")"
+)
+
+
+def _parse_arith_decimal(token: str) -> tuple[Optional[Decimal], bool]:
+    """Aritmetik denklem içindeki Türkçe/uluslararası sayıyı veya yüzdeyi Decimal'e çevirir."""
+    raw = str(token or "").strip()
+    if not raw:
+        return None, False
+    is_pct = "%" in raw
+    cleaned = raw.replace("%", "").strip()
+    if not cleaned:
+        return None, is_pct
+    if re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3})+", cleaned):
+        cleaned = cleaned.replace(".", "")
+    elif re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+", cleaned):
+        cleaned = cleaned.replace(",", "")
+    elif "." in cleaned and "," in cleaned:
+        dec_mark = "." if cleaned.rfind(".") > cleaned.rfind(",") else ","
+        grp_mark = "," if dec_mark == "." else "."
+        cleaned = cleaned.replace(grp_mark, "").replace(dec_mark, ".")
+    else:
+        cleaned = cleaned.replace(",", ".")
+    try:
+        dec = Decimal(cleaned)
+    except InvalidOperation:
+        return None, is_pct
+    if is_pct:
+        return dec / Decimal("100"), True
+    return dec, False
+
+
+def _tokenize_arith_span(span: str, *, from_right: bool) -> Optional[list[tuple[str, Any, bool]]]:
+    """Bir eşittir/yaklaşık işaretinin sol veya sağ tarafındaki bitişik aritmetik tokenlarını ayrıştırır."""
+    text = span
+    tokens: list[tuple[str, Any, bool]] = []
+    if not from_right:
+        pos = 0
+        n = len(text)
+        while pos < n:
+            if text[pos].isspace():
+                pos += 1
+                continue
+            m = _ARITH_TOKEN_RE.match(text, pos)
+            if not m:
+                break
+            paren, op, num, word = m.groups()
+            pos = m.end()
+            if word is not None:
+                if _ARITH_UNIT_WORDS_RE.match(word):
+                    continue
+                break
+            if paren is not None:
+                if (
+                    paren == "("
+                    and tokens
+                    and (
+                        tokens[-1][0] == "NUM"
+                        or (tokens[-1][0] == "PAREN" and tokens[-1][1] == ")")
+                    )
+                ):
+                    break
+                tokens.append(("PAREN", paren, False))
+            elif op is not None:
+                norm_op = "*" if op in {"×", "·"} else ("/" if op == "÷" else ("-" if op in {"−", "–"} else op))
+                tokens.append(("OP", norm_op, False))
+            elif num is not None:
+                dec, is_pct = _parse_arith_decimal(num)
+                if dec is None:
+                    break
+                tokens.append(("NUM", dec, is_pct))
+        return tokens
+
+    # Sol taraf için tüm geçerli token dizilerini tarayıp `=` öncesi kesintisiz soneki seç
+    all_runs: list[list[tuple[str, Any, bool]]] = []
+    cur_run: list[tuple[str, Any, bool]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch.isspace():
+            pos += 1
+            continue
+        m = _ARITH_TOKEN_RE.match(text, pos)
+        if not m:
+            if cur_run:
+                cur_run = []
+            pos += 1
+            continue
+        paren, op, num, word = m.groups()
+        pos = m.end()
+        if word is not None:
+            if _ARITH_UNIT_WORDS_RE.match(word):
+                continue
+            cur_run = []
+            continue
+        if paren is not None:
+            cur_run.append(("PAREN", paren, False))
+        elif op is not None:
+            norm_op = "*" if op in {"×", "·"} else ("/" if op == "÷" else ("-" if op in {"−", "–"} else op))
+            cur_run.append(("OP", norm_op, False))
+        elif num is not None:
+            dec, is_pct = _parse_arith_decimal(num)
+            if dec is None:
+                cur_run = []
+                continue
+            cur_run.append(("NUM", dec, is_pct))
+        all_runs.append(list(cur_run))
+
+    # Yalnızca doğrudan `=` öncesine kadar devam eden son token dizisini döndür
+    tail = text.rstrip()
+    if not tail or not cur_run:
+        return None
+    # Son karakterin `)` / sayı / yüzde / izin verilen birim olması gerekir
+    last_m = re.search(r"(\S+)\s*$", tail)
+    if not last_m:
+        return None
+    last_tok = last_m.group(1)
+    if not (
+        last_tok.endswith(")")
+        or re.search(r"\d%?$|\d$", last_tok)
+        or _ARITH_UNIT_WORDS_RE.match(last_tok)
+    ):
+        return None
+    return cur_run
+
+
+def _eval_arith_tokens(tokens: Sequence[tuple[str, Any, bool]]) -> Optional[Decimal]:
+    """Güvenli özyinelemeli inişli (recursive-descent) Decimal aritmetik değerlendirici."""
+    if not tokens:
+        return None
+    idx = 0
+    n = len(tokens)
+
+    def _parse_expr() -> Optional[Decimal]:
+        nonlocal idx
+        val = _parse_term()
+        if val is None:
+            return None
+        while idx < n and tokens[idx][0] == "OP" and tokens[idx][1] in {"+", "-"}:
+            op = tokens[idx][1]
+            idx += 1
+            rhs = _parse_term()
+            if rhs is None:
+                return None
+            val = (val + rhs) if op == "+" else (val - rhs)
+        return val
+
+    def _parse_term() -> Optional[Decimal]:
+        nonlocal idx
+        val = _parse_factor()
+        if val is None:
+            return None
+        while idx < n and tokens[idx][0] == "OP" and tokens[idx][1] in {"*", "/"}:
+            op = tokens[idx][1]
+            idx += 1
+            rhs = _parse_factor()
+            if rhs is None:
+                return None
+            if op == "*":
+                val = val * rhs
+            else:
+                if rhs == Decimal("0"):
+                    return None
+                val = val / rhs
+        return val
+
+    def _parse_factor() -> Optional[Decimal]:
+        nonlocal idx
+        if idx >= n:
+            return None
+        kind, val, _ = tokens[idx]
+        if kind == "OP" and val in {"+", "-"}:
+            idx += 1
+            inner = _parse_factor()
+            if inner is None:
+                return None
+            return -inner if val == "-" else inner
+        if kind == "NUM":
+            idx += 1
+            return val
+        if kind == "PAREN" and val == "(":
+            idx += 1
+            inner = _parse_expr()
+            if inner is None or idx >= n or tokens[idx][0] != "PAREN" or tokens[idx][1] != ")":
+                return None
+            idx += 1
+            return inner
+        return None
+
+    res = _parse_expr()
+    if res is None or idx != n:
+        return None
+    return res
+
+
+def detect_arithmetic_contradictions(
+    answer: str,
+    tolerance: Decimal = Decimal("0.02"),
+) -> list[str]:
+    """Yanıt metnindeki açık dört işlem ve yüzde denklemlerini (`=`, `≈`) Decimal ile denetler."""
+    if not answer or not answer.strip():
+        return []
+
+    cleaned_body = _strip_markdown_sources_footer(answer)
+    errors: list[str] = []
+    seen: set[str] = set()
+
+    for raw_line in cleaned_body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # LaTeX matematik ve sarmalayıcılarını `=`/`≈` kontrolünden önce normalleştir
+        line = re.sub(r"\\(?:approx|simeq)\b", " ≈ ", line)
+        line = re.sub(r"\\(?:times|cdot)\b", " × ", line)
+        line = re.sub(r"\\div\b", " ÷ ", line)
+        line = line.replace(r"\%", "%").replace("{,}", ",").replace("{.}", ".")
+        for _ in range(3):
+            line = re.sub(
+                r"\\(?:text|mathbf|mathrm|textbf|mathit|operatorname)\s*\{([^{}]*)\}",
+                r" \1 ",
+                line,
+            )
+        line = re.sub(r"\\(?:left|right)\s*([()\[\]])", r"\1", line)
+        line = re.sub(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"(\1 ÷ \2)", line)
+        line = line.replace(r"\\", "; ")
+        line = re.sub(r"\\[,;!]", " ", line)
+        line = line.replace("$$", " ").replace("$", " ")
+        if "=" not in line and "≈" not in line:
+            continue
+        if re.fullmatch(r"[\s|:-]+", line):
+            continue
+        # Başlık/madde numarası ve Markdown biçimleme ayraçlarını temizle
+        line = re.sub(r"^(?:[-*•]\s+|#{1,6}\s+|\d+[.)]\s+)", "", line)
+        line = line.replace("**", " ").replace("__", " ").replace("`", " ")
+        line = _ARITH_ORDINAL_PREFIX_RE.sub(" ", line)
+        # Tarihleri, atıf indekslerini ve markdown link hedeflerini maskele
+        line = re.sub(r"\]\([^)]+\)", "] ", line)
+        line = re.sub(r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*\]", " ", line)
+        line = re.sub(r"\b\d{1,2}[./]\d{1,2}[./]\d{4}\b", " ", line)
+        line = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", line)
+
+        eq_matches = list(re.finditer(r"[=≈]", line))
+        if not eq_matches:
+            continue
+
+        for m_idx, eq_m in enumerate(eq_matches):
+            eq_pos = eq_m.start()
+            eq_sym = eq_m.group(0)
+            left_bound = eq_matches[m_idx - 1].end() if m_idx > 0 else 0
+            right_bound = eq_matches[m_idx + 1].start() if m_idx + 1 < len(eq_matches) else len(line)
+
+            left_raw = line[left_bound:eq_pos]
+            right_raw = line[eq_pos + 1 : right_bound]
+            # Tablo hücresi veya noktalı virgül sınırını aşma
+            if "|" in left_raw:
+                left_raw = left_raw.rsplit("|", 1)[-1]
+            if ";" in left_raw:
+                left_raw = left_raw.rsplit(";", 1)[-1]
+            if "|" in right_raw:
+                right_raw = right_raw.split("|", 1)[0]
+            if ";" in right_raw:
+                right_raw = right_raw.split(";", 1)[0]
+
+            # Dönem (2026/01) veya yıl aralığı (2025-2026) ifadelerini yanlış pozitiften koru
+            if re.fullmatch(r"\s*(?:19|20)\d{2}\s*/\s*(?:0[1-9]|1[0-2])\s*", left_raw):
+                continue
+            if re.fullmatch(r"\s*(?:19|20)\d{2}\s*[-–]\s*(?:19|20)\d{2}\s*", left_raw):
+                continue
+
+            lhs_tokens = _tokenize_arith_span(left_raw, from_right=True)
+            rhs_tokens = _tokenize_arith_span(right_raw, from_right=False)
+            if not lhs_tokens or not rhs_tokens:
+                continue
+
+            # Parantez içindeki denklemlerde (`(a + b ≈ c)`) kalan eşleşmemiş dış parantezleri temizle
+            while lhs_tokens and lhs_tokens[0][0] == "PAREN" and lhs_tokens[0][1] == "(":
+                depth = 0
+                closed = False
+                for tok in lhs_tokens:
+                    if tok[0] == "PAREN":
+                        depth += 1 if tok[1] == "(" else -1
+                        if depth == 0:
+                            closed = True
+                            break
+                if closed:
+                    break
+                lhs_tokens.pop(0)
+            while rhs_tokens and rhs_tokens[-1][0] == "PAREN" and rhs_tokens[-1][1] == "(":
+                rhs_tokens.pop()
+            while rhs_tokens and rhs_tokens[-1][0] == "PAREN" and rhs_tokens[-1][1] == ")":
+                depth = 0
+                opened = False
+                for tok in reversed(rhs_tokens):
+                    if tok[0] == "PAREN":
+                        depth += 1 if tok[1] == ")" else -1
+                        if depth == 0:
+                            opened = True
+                            break
+                if opened:
+                    break
+                rhs_tokens.pop()
+            if not lhs_tokens or not rhs_tokens:
+                continue
+
+            # En az bir ikili işlem operatörü içermeyen (ör. yalnızca tek sayı içeren) sol tarafları atla
+            has_binary_op = any(
+                lhs_tokens[i][0] == "OP"
+                and i > 0
+                and lhs_tokens[i - 1][0] in {"NUM", "PAREN"}
+                for i in range(len(lhs_tokens))
+            )
+            if not has_binary_op:
+                continue
+
+            lhs_val = _eval_arith_tokens(lhs_tokens)
+            rhs_val = _eval_arith_tokens(rhs_tokens)
+            if lhs_val is None or rhs_val is None:
+                continue
+
+            rhs_is_pct_only = (len(rhs_tokens) == 1 and rhs_tokens[0][2] is True)
+            eff_tol = Decimal("0.0002") if rhs_is_pct_only else tolerance
+            diff = abs(lhs_val - rhs_val)
+            if diff > eff_tol:
+                calc_str = f"{lhs_val.quantize(Decimal('0.01'))}"
+                rhs_str = right_raw.strip().splitlines()[0][:60].strip()
+                lhs_str = left_raw.strip().splitlines()[-1][-80:].strip()
+                msg = (
+                    f"Aritmetik çelişki: '{lhs_str} {eq_sym} {rhs_str}' ifadesinde "
+                    f"hesaplanan değer {calc_str} iken farklı sonuç yazılmıştır (fark: {diff.quantize(Decimal('0.01'))})."
+                )
+                if msg not in seen:
+                    seen.add(msg)
+                    errors.append(msg)
+
+    return errors
+
+
+_DISCOUNT_RECEIPT_STOPAJ_NEG_RE = re.compile(
+    r"\b(?:"
+    r"(?:stopaj|tevkifat)\w*(?:\s*(?:\([^)]+\)|veya|ya\s+da|kesinti\w*|tutar\w*|vergi\w*|iade\w*)){0,4}\s+"
+    r"(?:yok\w*|bulunmam\w*|icermem\w*|icermez\w*|degil\w*|olmadig\w*|olmayip|uygulanmam\w*|uygulanmaz\w*|"
+    r"kesilmem\w*|kesilmez\w*|yapilmam\w*|yapilmaz\w*|yer\s+almam\w*|gecmem\w*|gecmez\w*|"
+    r"nitelig\w*\s+(?:tasimam\w*|olma\w*|degil\w*)|soz\s+konusu\s+degil\w*|alinamaz|mumkun\s+degil\w*)|"
+    r"(?:yok|degil|bulunmamaktadir|icermemektedir|yer\s+almamaktadir)\s*[:.]?\s*(?:stopaj|tevkifat)|"
+    r"kesinti\w*\s+(?:bir\s+)?(?:stopaj|tevkifat)\s+degil"
+    r")\b"
+)
+
+
+def detect_financial_term_contradictions(
+    answer: str,
+    evidence_entries: Sequence[dict[str, Any]],
+    *,
+    question: str = "",
+) -> list[str]:
+    """Banka iskonto/erken ödeme dekontundaki anapara ve faiz+BSMV kesintisinin yanlış stopaj/maliyet yorumunu yakalar."""
+    if not answer or not answer.strip() or not evidence_entries:
+        return []
+
+    doc_texts = [
+        str(e.get("text") or e.get("content") or e.get("snippet") or "")
+        for e in evidence_entries
+        if isinstance(e, dict) and str(e.get("source_type") or "archive").strip().lower() not in {"web", "clock"}
+    ]
+    if not doc_texts:
+        return []
+    ev_fold = re.sub(r"\s+", " ", _fold_tr("\n".join(doc_texts)))
+
+    is_discount_receipt = (
+        "iskonto edilen" in ev_fold
+        and ("vergi dahil kesinti" in ev_fold or "kesinti tutari" in ev_fold)
+        and "net odenen" in ev_fold
+        and ("faiz orani" in ev_fold or "vade tarihi" in ev_fold or "vinov" in ev_fold)
+    )
+    if not is_discount_receipt:
+        return []
+    if "stopaj" in ev_fold or "tevkifat" in ev_fold:
+        return []
+
+    # Anapara - Kesinti = Net Ödenen dengesi sağlanıyorsa kesin iskonto dekontudur
+    num_pat = r"(?:(?:tl|try)\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:,\d{1,2})?)"
+    m_p = re.search(rf"iskonto\s+edilen\s+tutar(?:\s*\([^)]*\))?\s*[:|]?\s*{num_pat}", ev_fold)
+    m_d = re.search(rf"(?:vergi\s+dahil\s+kesinti\s+tutari|kesinti\s+tutari)(?:\s*\([^)]*\))?\s*[:|]?\s*{num_pat}", ev_fold)
+    m_n = re.search(rf"net\s+odenen\s+tutar(?:\s*\([^)]*\))?\s*[:|]?\s*{num_pat}", ev_fold)
+    if m_p and m_d and m_n:
+        p_dec, _ = _parse_arith_decimal(m_p.group(1))
+        d_dec, _ = _parse_arith_decimal(m_d.group(1))
+        n_dec, _ = _parse_arith_decimal(m_n.group(1))
+        if p_dec is not None and d_dec is not None and n_dec is not None:
+            if abs((p_dec - d_dec) - n_dec) > Decimal("0.02"):
+                return []
+
+    ans_clean = _strip_markdown_sources_footer(answer)
+    sentences = [s.strip() for s in re.split(r"[\r\n]+|(?<=[.!?])\s+", ans_clean) if s.strip()]
+    errors: list[str] = []
+    seen: set[str] = set()
+
+    principal_tokens = []
+    if m_p:
+        principal_tokens.append(m_p.group(1))
+        p_canon = _canonical_num(m_p.group(1))
+        if p_canon:
+            principal_tokens.append(p_canon)
+            if p_canon.isdigit() and len(p_canon) >= 4:
+                principal_tokens.append(f"{int(p_canon):,}".replace(",", "."))
+
+    for sent in sentences:
+        sf = _fold_tr(sent)
+        if not sf:
+            continue
+        has_stopaj_neg = bool(_DISCOUNT_RECEIPT_STOPAJ_NEG_RE.search(sf))
+        if not has_stopaj_neg and re.search(r"\b(?:stopaj\w*|tevkifat\w*|1a\s+dilekce\w*|ymm\s+(?:sinir\w*|rapor\w*))\b", sf):
+            msg = (
+                "Finansal terim çelişkisi: Ekli iskonto/erken ödeme dekontunda 'stopaj' veya 'tevkifat' yer almadığı "
+                "ve kesinti tutarı faiz + BSMV olduğu halde yanıt kesintiyi stopaj olarak nitelendirdi veya ilgisiz stopaj iade mevzuatı sundu."
+            )
+            if msg not in seen:
+                seen.add(msg)
+                errors.append(msg)
+
+        # İskonto edilen anapara payının erken ödeme maliyeti/faizi olarak sunulmasını yakala
+        if "anapara" not in sf and not re.search(r"\b(?:uzerinden|icin|hesap|×|\*)\b", sf):
+            has_prin_ref = "iskonto edilen tutar" in sf or any(pt in sf for pt in principal_tokens)
+            if has_prin_ref and re.search(
+                r"\b(?:erken\s+odeme\s+(?:maliyet\w*|faiz\w*)|faiz\s+maliyet\w*|toplam\s+maliyet\w*|maliyetidir|faizidir)\b",
+                sf,
+            ):
+                msg = (
+                    "Finansal terim çelişkisi: İskonto edilen tutar erken ödenen/iskonto edilen anapara payı olduğu halde "
+                    "yanıt bunu faiz veya erken ödeme maliyeti olarak nitelendirdi."
+                )
+                if msg not in seen:
+                    seen.add(msg)
+                    errors.append(msg)
+
+    return errors
+
+
+_STATUTORY_CLAIM_RE = re.compile(
+    r"\b(?:"
+    r"asgari\s+ucret\s+(?:gelir\s+vergisi|gv|damga\s+vergisi|dv)?\s*istisna\w*|"
+    r"202[4-9]\s+(?:yili\s+)?(?:gelir\s+vergisi\s+)?tarife\w*|"
+    r"202[4-9]\s+(?:yili\s+)?vergi\s+dilim\w*|"
+    r"(?:1\.|birinci|2\.|ikinci)\s*(?:gelir\s+vergisi\s+)?dilim\w*|"
+    r"gider\s+vergileri\s+kanunu|6802\s+sayili|"
+    r"193\s+sayili\s+gelir\s+vergisi|"
+    r"finansman\s+gideri\s+olarak\s+(?:yazil\w*|indiril\w*|dikkate)|"
+    r"stopaj\s+iade\w*\s+(?:mevzuat\w*|dilekce\w*|sinir\w*|alinabilir)|"
+    r"1a\s+dilekce\w*"
+    r")\b"
+)
+_STATUTORY_CAVEAT_RE = re.compile(
+    r"\b(?:"
+    r"resmi\s+mevzuat\s+kaynag\w*\s+(?:ile|yla)?\s*(?:teyit|dogrulan)\w*\s*(?:edilmedi|edilemedi|edilmemistir)|"
+    r"tablo\s+farkindan\s+turetil\w*|farktan\s+turetil\w*|"
+    r"mevzuat\s+kaynagiyla\s+teyit\s+edilmelidir|"
+    r"resmi\s+kaynakla\s+dogrulanmamistir"
+    r")\b"
+)
+
+
+def detect_statutory_citation_gaps(
+    answer: str,
+    evidence_entries: Sequence[dict[str, Any]],
+    *,
+    citations: Optional[Sequence[dict[str, Any]]] = None,
+) -> list[str]:
+    """Yasal vergi tarifesi, asgari ücret istisnası veya BSMV/vergi mevzuatı iddialarında web/arşiv kaynağı varlığını denetler."""
+    if not answer or not answer.strip() or not evidence_entries:
+        return []
+
+    has_statutory_ev = any(
+        isinstance(e, dict)
+        and str(e.get("source_type") or "archive").strip().lower() in {"web", "archive"}
+        and bool(str(e.get("text") or e.get("content") or e.get("snippet") or e.get("url") or "").strip())
+        for e in evidence_entries
+    )
+    if not has_statutory_ev and citations:
+        has_statutory_ev = any(
+            isinstance(c, dict)
+            and str(c.get("source_type") or "archive").strip().lower() in {"web", "archive"}
+            for c in citations
+        )
+    if has_statutory_ev:
+        return []
+
+    ans_fold = _fold_tr(_strip_markdown_sources_footer(answer))
+    if not _STATUTORY_CLAIM_RE.search(ans_fold):
+        return []
+
+    # Yalnızca ekli belgeye (attached) dayanıp hiçbir web/arşiv mevzuat kaynağına bağlanmadan kesin yasal tutar/hüküm sunuluyorsa reddet
+    if _STATUTORY_CAVEAT_RE.search(ans_fold) and not re.search(
+        r"\b(?:193\s+sayili|6802\s+sayili|gider\s+vergileri\s+kanunu|asgari\s+ucret\s+istisnasi\s+tutari?\s*(?:olan|:)?\s*\d)\b",
+        ans_fold,
+    ):
+        return []
+
+    return [
+        "Mevzuat kaynaklandırma eksikliği: Yasal vergi tarifesi, asgari ücret GV/DV istisna tutarı veya BSMV/vergi mevzuatı "
+        "hükümleri için doğrulanmış bir web veya arşiv mevzuat kaynağı `citations` listesinde yer almıyor."
+    ]
+
+
 def _is_archive_only_off_topic_or_short(
     question: str,
     evidence_entries: Sequence[dict[str, Any]],
@@ -3503,6 +4062,7 @@ def verify_answer_claims(
         )
 
     bad_nums = unsupported_numbers(answer, source_blob, calculations=calculations)
+    arith_errs = detect_arithmetic_contradictions(answer)
     attr_errs = detect_entity_amount_mismatches(answer, evidence_entries, calculations=calculations)
     attr_errs.extend(detect_person_profile_attribution_errors(answer, evidence_entries))
     attr_errs.extend(
@@ -3536,6 +4096,20 @@ def verify_answer_claims(
             knowledge_type=knowledge_type,
         )
     )
+    attr_errs.extend(
+        detect_financial_term_contradictions(
+            answer,
+            evidence_entries,
+            question=question,
+        )
+    )
+    attr_errs.extend(
+        detect_statutory_citation_gaps(
+            answer,
+            evidence_entries,
+            citations=citations,
+        )
+    )
     if question:
         attr_errs.extend(detect_contradicted_missing_info_claims(answer, evidence_entries, question))
     attr_errs = list(dict.fromkeys(attr_errs))
@@ -3547,6 +4121,7 @@ def verify_answer_claims(
     warnings: list[str] = []
     if bad_nums:
         warnings.append(f"Kaynakta veya doğrulanmış hesaplamalarda bulunmayan sayısal değerler tespit edildi: {', '.join(bad_nums)}.")
+    warnings.extend(arith_errs)
     warnings.extend(attr_errs)
     warnings.extend(pol_errs)
 
@@ -3562,7 +4137,7 @@ def verify_answer_claims(
         if scope_warn not in warnings:
             warnings.append(scope_warn)
 
-    num_ok = not bad_nums
+    num_ok = (not bad_nums) and (not arith_errs)
     sem_ok = (not attr_errs) and (not pol_errs) and (not scope_incomplete_blocked)
     return ValidationReport(
         verified=num_ok and sem_ok,
@@ -3572,6 +4147,7 @@ def verify_answer_claims(
         attribution_errors=attr_errs,
         polarity_errors=pol_errs,
         warnings=warnings,
+        arithmetic_errors=arith_errs,
     )
 
 
@@ -8242,7 +8818,13 @@ def prune_supporting_citations(
                 continue
             if is_amount_query and content_score == 0 and doc_best_content.get(did_val, 0) >= 4:
                 continue
-        if is_amount_query and is_empty_frag and len(scored_entries) > 1 and any(not ef for _, _, ef, _ in scored_entries):
+        if (
+            not _is_active_attached(c)
+            and is_amount_query
+            and is_empty_frag
+            and len(scored_entries) > 1
+            and any(not ef for _, _, ef, _ in scored_entries)
+        ):
             continue
         refined_entries.append((score, content_score, is_empty_frag, c))
 
