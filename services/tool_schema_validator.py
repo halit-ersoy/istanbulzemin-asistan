@@ -119,7 +119,7 @@ TOOL_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "description": "E-posta yazım profili ve örneklerini görüntüler veya günceller.",
         "properties": {
-            "action": {"type": "string", "enum": ["inspect", "instruct"]},
+            "action": {"type": "string", "enum": ["inspect", "instruct"], "case_insensitive": True},
             "instruction": {"type": "string"},
             "account": {"type": "string"},
             "account_id": {"type": "string"},
@@ -409,7 +409,7 @@ TOOL_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
         "description": "Yüklü .docx kopyasını OOXML üzerinden inceler veya düzenler.",
         "properties": {
             "attachment_id": {"type": "string"},
-            "operation": {"type": "string", "enum": list(_WORD_OPERATIONS)},
+            "operation": {"type": "string", "enum": list(_WORD_OPERATIONS), "case_insensitive": True},
             "query": {"type": "string"},
             "offset": {"type": "integer"},
             "limit": {"type": "integer"},
@@ -449,7 +449,7 @@ TOOL_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
             "attachment_id": {"type": "string"},
             "sheet_name": {"type": "string"},
             "sheet": {"type": "string"},
-            "operation": {"type": "string", "enum": list(_WORKBOOK_OPERATIONS)},
+            "operation": {"type": "string", "enum": list(_WORKBOOK_OPERATIONS), "case_insensitive": True},
             "target_range": {"type": "string"},
             "source_row": {"type": "integer"},
             "source_range": {"type": "string"},
@@ -610,7 +610,7 @@ def validate_tool_call(tool_name: str, args: Any) -> dict[str, Any]:
                     f"'{norm_name}.{key}' dizisinin öğeleri '{it}' tipinde olmalıdır (hatalı indeksler: {bad_items[:5]})."
                 )
 
-    if norm_name == "edit_uploaded_word" and args.get("operation") == "apply_plan":
+    if norm_name == "edit_uploaded_word" and str(args.get("operation") or "").strip().lower() == "apply_plan":
         ops = args.get("operations")
         if not (isinstance(ops, list) and ops and all(isinstance(item, dict) for item in ops)):
             errors.append("'edit_uploaded_word' ile 'operation=apply_plan' için boş olmayan bir 'operations' nesne listesi zorunludur.")

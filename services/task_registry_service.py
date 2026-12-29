@@ -33,7 +33,7 @@ STEP_STATUSES = {"pending", "running", "completed", "skipped", "failed", "cancel
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _parse_iso(ts: Optional[str]) -> Optional[float]:
@@ -308,20 +308,30 @@ class TaskRegistryService:
         metrics: Optional[dict[str, Any]] = None,
         source_versions: Optional[Sequence[dict[str, Any]]] = None,
         duration_ms: Optional[float] = None,
+        accumulate_duration: bool = False,
     ) -> None:
         now = _utc_now()
         with self.catalog.atomic():
             self._ensure_step_row(task_id, step_name)
             row = self.catalog._conn.execute(
-                "SELECT started_at FROM task_steps WHERE task_id = ? AND step_name = ?",
+                "SELECT started_at, duration_ms FROM task_steps WHERE task_id = ? AND step_name = ?",
                 (task_id, step_name),
             ).fetchone()
-            eff_dur = duration_ms
-            if eff_dur is None and row and row["started_at"]:
+            existing_dur = float(row["duration_ms"]) if (row and row["duration_ms"] is not None) else None
+            eff_dur: Optional[float] = None
+            if duration_ms is not None:
+                step_dur = max(0.0, round(float(duration_ms), 2))
+                if accumulate_duration and existing_dur is not None:
+                    eff_dur = round(existing_dur + step_dur, 2)
+                else:
+                    eff_dur = step_dur
+            elif row and row["started_at"]:
                 t0 = _parse_iso(row["started_at"])
                 t1 = _parse_iso(now)
                 if t0 is not None and t1 is not None:
                     eff_dur = max(0.0, round((t1 - t0) * 1000.0, 2))
+                    if accumulate_duration and existing_dur is not None:
+                        eff_dur = max(round(existing_dur, 2), eff_dur)
             self.catalog._conn.execute(
                 """
                 UPDATE task_steps
@@ -386,21 +396,32 @@ class TaskRegistryService:
         output_data: Optional[dict[str, Any]] = None,
         metrics: Optional[dict[str, Any]] = None,
         cancelled: bool = False,
+        duration_ms: Optional[float] = None,
+        accumulate_duration: bool = False,
     ) -> None:
         now = _utc_now()
         step_status = "cancelled" if cancelled else "failed"
         with self.catalog.atomic():
             self._ensure_step_row(task_id, step_name)
             row = self.catalog._conn.execute(
-                "SELECT started_at FROM task_steps WHERE task_id = ? AND step_name = ?",
+                "SELECT started_at, duration_ms FROM task_steps WHERE task_id = ? AND step_name = ?",
                 (task_id, step_name),
             ).fetchone()
-            eff_dur = None
-            if row and row["started_at"]:
+            existing_dur = float(row["duration_ms"]) if (row and row["duration_ms"] is not None) else None
+            eff_dur: Optional[float] = None
+            if duration_ms is not None:
+                step_dur = max(0.0, round(float(duration_ms), 2))
+                if accumulate_duration and existing_dur is not None:
+                    eff_dur = round(existing_dur + step_dur, 2)
+                else:
+                    eff_dur = step_dur
+            elif row and row["started_at"]:
                 t0 = _parse_iso(row["started_at"])
                 t1 = _parse_iso(now)
                 if t0 is not None and t1 is not None:
                     eff_dur = max(0.0, round((t1 - t0) * 1000.0, 2))
+                    if accumulate_duration and existing_dur is not None:
+                        eff_dur = max(round(existing_dur, 2), eff_dur)
             self.catalog._conn.execute(
                 """
                 UPDATE task_steps
@@ -684,7 +705,7 @@ class TaskRegistryService:
             }
 
         row = self.catalog._conn.execute(
-            "SELECT task_type, status, metrics_json FROM task_runs WHERE task_id = ?",
+            "SELECT task_type, status, metrics_json, started_at, finished_at, updated_at FROM task_runs WHERE task_id = ?",
             (task_id,),
         ).fetchone()
         if row is None:
@@ -704,7 +725,34 @@ class TaskRegistryService:
         total_n = len(active_steps)
         done_n = len(done_steps)
         progress_pct = round((done_n / total_n) * 100.0, 1) if total_n > 0 else 0.0
-        elapsed_ms = round(sum(float(s["duration_ms"] or 0.0) for s in steps if s["duration_ms"] is not None), 2)
+
+        try:
+            run_metrics = json.loads(row["metrics_json"] or "{}") if row["metrics_json"] else {}
+        except (TypeError, ValueError):
+            run_metrics = {}
+        measured_run_ms: Optional[float] = None
+        if isinstance(run_metrics, dict) and run_metrics.get("elapsed_ms") is not None:
+            try:
+                val = float(run_metrics["elapsed_ms"])
+                if val > 0.0:
+                    measured_run_ms = round(val, 2)
+            except (TypeError, ValueError):
+                measured_run_ms = None
+
+        if measured_run_ms is not None:
+            elapsed_ms = measured_run_ms
+        else:
+            step_sum_ms = round(sum(float(s["duration_ms"] or 0.0) for s in steps if s["duration_ms"] is not None), 2)
+            wall_ms = 0.0
+            t_start = _parse_iso(row["started_at"])
+            t_end = _parse_iso(row["finished_at"])
+            if t_end is None and row["status"] in {"pending", "running"}:
+                t_end = _parse_iso(_utc_now())
+            elif t_end is None:
+                t_end = _parse_iso(row["updated_at"])
+            if t_start is not None and t_end is not None:
+                wall_ms = max(0.0, round((t_end - t_start) * 1000.0, 2))
+            elapsed_ms = round(max(step_sum_ms, wall_ms), 2)
 
         if row["status"] in {"completed", "failed", "cancelled"} and done_n == total_n:
             return {

@@ -125,7 +125,12 @@ from services.person_field_table_service import (
 from services.market_data_service import MarketDataService, parse_market_question
 from services.previous_document_service import previous_document_candidates, read_previous_document
 from services.python_executor_service import PythonExecutorService
-from services.response_contract import enrich_citations, finalize_contract_fields, resolve_response_tier
+from services.response_contract import (
+    enrich_citations,
+    finalize_contract_fields,
+    resolve_response_tier,
+    sync_contract_task_progress,
+)
 from services.task_registry_service import TaskRegistryService
 from services.tool_schema_validator import TOOL_JSON_SCHEMAS, normalize_tool_name, validate_tool_call
 from services.web_search_service import WebSearchService
@@ -2126,6 +2131,29 @@ class GeneralAssistantService:
                 return "docx"
         return None
 
+    @staticmethod
+    def _sanitize_activity_note(raw_note: Optional[str]) -> Optional[str]:
+        txt = str(raw_note or "").strip()
+        if not txt:
+            return None
+        tag_cut = re.search(r"<\s*/?\s*(?:run_python|tool_call|think)\b", txt, flags=re.IGNORECASE)
+        if tag_cut:
+            txt = txt[: tag_cut.start()].strip()
+        txt = re.sub(r"</?(?:run_python|tool_call|think)\b[^>]*>", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"```[a-zA-Z0-9_-]*", "", txt).strip(" \t\r\n:-")
+        if not txt or len(txt) < 6 or len(txt) > 280:
+            return None
+        if txt.startswith(("{", "[", "\"", "'")):
+            return None
+        first_line = txt.splitlines()[0].strip()
+        if re.match(r"^(?:import\s+\w|from\s+\w+\s+import|def\s+\w+\s*\(|class\s+\w+|return\b|print\s*\()", first_line):
+            return None
+        if any(tok in txt for tok in ('{"tool"', '{"name"', "```", "=>", "= {", "= [")):
+            return None
+        if re.search(r"^[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:[\{\[\(]|['\"])", first_line):
+            return None
+        return txt[:280]
+
     @classmethod
     def _extract_tool_calls(cls, text: str) -> dict[str, Any]:
         """Tekli veya çoklu araç çağrısı, alt hedefler (`subgoals`), durum bildirimi (`status_note`) veya `final_answer` JSON'unu ayrıştırır."""
@@ -2143,15 +2171,14 @@ class GeneralAssistantService:
         def _extract_note_from_obj(obj: dict[str, Any]) -> Optional[str]:
             for key in ("status_note", "narration", "progress_note", "progress"):
                 val = obj.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()[:280]
+                if isinstance(val, str):
+                    cleaned_val = cls._sanitize_activity_note(val)
+                    if cleaned_val:
+                        return cleaned_val
             return None
 
         def _extract_leading_prose(prefix: str) -> Optional[str]:
-            cleaned = re.sub(r"```[a-zA-Z0-9_-]*", "", prefix or "").strip(" \t\r\n:-")
-            if cleaned and 6 <= len(cleaned) <= 280 and not cleaned.startswith("{") and not cleaned.startswith("["):
-                return cleaned
-            return None
+            return cls._sanitize_activity_note(prefix)
 
         # Birden fazla <tool_call>...</tool_call> bloğu varsa sırayla topla
         tc_first = re.search(r"<tool_call>", raw, flags=re.IGNORECASE)
@@ -2170,6 +2197,31 @@ class GeneralAssistantService:
                 "action": "tool_calls",
                 "expect_file": None,
                 "status_note": status_note,
+            }
+
+        # <run_python> bloğu JSON `{`/`[` karakterlerinden önce geliyorsa JSON taramasından önce algıla
+        py_match = re.search(r"<run_python\b[^>]*>", raw, flags=re.IGNORECASE)
+        json_starts = [idx for idx in (raw.find("{"), raw.find("[")) if idx != -1]
+        earliest_json = min(json_starts) if json_starts else len(raw)
+        if py_match and py_match.start() < earliest_json:
+            lead_note = _extract_leading_prose(raw[: py_match.start()])
+            single_py = cls._extract_tool_call(raw)
+            if single_py is not None:
+                return {
+                    "tool_calls": [single_py],
+                    "final_answer": None,
+                    "subgoals": [],
+                    "action": "tool_call",
+                    "expect_file": None,
+                    "status_note": lead_note,
+                }
+            return {
+                "tool_calls": [],
+                "final_answer": None,
+                "subgoals": [],
+                "action": None,
+                "expect_file": None,
+                "status_note": lead_note,
             }
 
         candidates: list[str] = []
@@ -4598,7 +4650,7 @@ class GeneralAssistantService:
         context = word_state.get("context") or {}
         same_source = context.get("active_attachment_id") == requested
         original_plan = list((context.get("plan") or {}).get("operations") or []) if same_source else []
-        operation = str(args.get("operation") or "")
+        operation = str(args.get("operation") or "").strip().lower()
         try:
             source_sha = compute_file_sha256(source)
             if any(expected and expected != source_sha for expected in (
@@ -5428,7 +5480,14 @@ class GeneralAssistantService:
 
         def local_read():
             if search_future is not None:
-                return search_future.result()
+                fut_val = search_future.result()
+                if tool_meta_out is not None:
+                    tool_meta_out["_parallel_read_done_t"] = time.perf_counter()
+                if isinstance(fut_val, dict) and "result" in fut_val and "call_elapsed_ms" in fut_val:
+                    if tool_meta_out is not None:
+                        tool_meta_out["_parallel_call_elapsed_ms"] = float(fut_val["call_elapsed_ms"])
+                    return fut_val["result"]
+                return fut_val
             return self._fetch_local_search(tname, args, question, prepared_context, archive_top_k, archive_budget)
 
         if tname in {"open_web_page", "read_web_page", "fetch_web_page", "browse_url"}:
@@ -8722,9 +8781,15 @@ class GeneralAssistantService:
             duration_ms: Optional[float] = None,
             sub_timings: Optional[dict[str, Any]] = None,
         ) -> dict[str, Any]:
+            clean_text = str(text or "").strip()
+            if kind == "note":
+                sanitized = self._sanitize_activity_note(clean_text)
+                if not sanitized:
+                    return {}
+                clean_text = sanitized
             entry: dict[str, Any] = {
                 "kind": kind,
-                "text": str(text or "").strip(),
+                "text": clean_text,
                 "step": int(step_no),
                 "elapsed_ms": round((time.perf_counter() - run_started_t) * 1000.0, 1),
             }
@@ -9326,6 +9391,7 @@ class GeneralAssistantService:
                     if word_pdf_sources else "Bu sohbette doğrulanmış bir Word çıktısı bulunamadı. Önce bir Word dosyası hazırla veya düzenle."
                 )
             else:
+                _wpdf_started_t = time.perf_counter()
                 self.task_registry.start_step(active_task_id, "produce", input_data={"tool_name": "convert_word_to_pdf"})
                 yield {"type": "status", "stage": "tool:convert_word_to_pdf", "phase": "produce",
                        "task_id": active_task_id, "message": "Word dosyası PDF’ye dönüştürülüyor…"}
@@ -9341,7 +9407,13 @@ class GeneralAssistantService:
                         created_pdfs.append(pdf)
                         word_success = f"Word dosyasını PDF’ye dönüştürdüm. [{pdf['file_name']}]({pdf['download_url']})"
                         final_answer_text = word_success
-                        self.task_registry.complete_step(active_task_id, "produce", output_data={"created_outputs": [pdf]})
+                        self.task_registry.complete_step(
+                            active_task_id,
+                            "produce",
+                            output_data={"created_outputs": [pdf]},
+                            duration_ms=round((time.perf_counter() - _wpdf_started_t) * 1000.0, 2),
+                            accumulate_duration=True,
+                        )
                 except (ValueError, RuntimeError) as exc:
                     word_error = str(exc)
                 except Exception:
@@ -9349,7 +9421,13 @@ class GeneralAssistantService:
                     word_error = "Word dosyası PDF’ye dönüştürülemedi veya sonuç doğrulanamadı."
                 if word_error:
                     final_answer_text = word_error
-                    self.task_registry.fail_step(active_task_id, "produce", word_error)
+                    self.task_registry.fail_step(
+                        active_task_id,
+                        "produce",
+                        word_error,
+                        duration_ms=round((time.perf_counter() - _wpdf_started_t) * 1000.0, 2),
+                        accumulate_duration=True,
+                    )
         simple_chat_fast_path = self._is_simple_chat_query(
             question,
             attachments=clean_attachments,
@@ -9842,7 +9920,7 @@ class GeneralAssistantService:
                 for sg in parsed_turn["subgoals"]:
                     if sg not in model_subgoals:
                         model_subgoals.append(sg)
-            turn_status_note = str(parsed_turn.get("status_note") or "").strip()
+            turn_status_note = self._sanitize_activity_note(parsed_turn.get("status_note")) or ""
             if turn_status_note:
                 _record_activity("note", turn_status_note, step_no=step)
                 yield {
@@ -10102,6 +10180,8 @@ class GeneralAssistantService:
                         self.task_registry.complete_step(
                             active_task_id, "read", output_data={"archive_review": review_coverage},
                             source_versions=review_sources,
+                            duration_ms=round((time.monotonic() - review_started) * 1000.0, 2),
+                            accumulate_duration=True,
                         )
                         completed_tool_steps.add("read")
                         if review_sources:
@@ -10495,13 +10575,17 @@ class GeneralAssistantService:
                         continue
 
                     # 5. Standart ve oturum araçları (`_run_tool`)
+                    _doc_op = str(args.get("operation") or "").strip().lower()
+                    _mail_action = str(args.get("action") or "").strip().lower() or (
+                        "instruct" if str(args.get("instruction") or "").strip() else "inspect"
+                    )
                     registry_step = {
                         "get_current_time": "read",
                         "search_password_vault": "search",
                         "list_inbox_emails": "read",
                         "search_emails": "search",
                         "read_email": "read",
-                        "manage_mail_style": "read" if str(args.get("action") or "").lower() == "inspect" else "produce",
+                        "manage_mail_style": "read" if _mail_action == "inspect" else "produce",
                         "search_archive": "search",
                         "find_archive_documents": "search",
                         "search_archive_tables": "search",
@@ -10513,8 +10597,8 @@ class GeneralAssistantService:
                         "recall_session_history": "read",
                         "read_previous_output": "read",
                         "edit_session_draft": "produce",
-                        "edit_uploaded_word": "produce",
-                        "edit_uploaded_workbook": "produce",
+                        "edit_uploaded_word": "read" if _doc_op in {"inspect", "validate", "compare"} else "produce",
+                        "edit_uploaded_workbook": "read" if _doc_op in {"inspect", "validate", "compare"} else "produce",
                         "run_python": "produce",
                     }.get(norm_tool)
 
@@ -10524,7 +10608,11 @@ class GeneralAssistantService:
                         "list_inbox_emails": "E-posta gelen kutusu okunuyor…",
                         "search_emails": f"E-postalarda aranıyor: {str(args.get('query') or args.get('sender') or '')[:60]}…",
                         "read_email": f"E-posta tam gövde ve ekleri okunuyor (id={args.get('email_message_id')})…",
-                        "manage_mail_style": "E-posta yazım karakteri ve örnekleri işleniyor…",
+                        "manage_mail_style": (
+                            "E-posta yazım karakteri ve örnekleri inceleniyor…"
+                            if _mail_action == "inspect"
+                            else "E-posta yazım karakteri ve örnekleri güncelleniyor…"
+                        ),
                         "web_search": (
                             f"Web sayfası okunuyor: {str(args.get('url') or args.get('target_url') or '')[:60]}…"
                             if (args.get("url") or args.get("target_url")) and not (args.get("query") or args.get("q"))
@@ -10542,12 +10630,18 @@ class GeneralAssistantService:
                         "edit_session_draft": "Oturum taslağı / belgesi güncelleniyor…",
                         "edit_uploaded_word": (
                             "Word belgesinin başlık ve yapısı inceleniyor…"
-                            if str(args.get("operation") or "") == "inspect"
+                            if _doc_op == "inspect"
                             else "Word belgesi OOXML üzerinden doğrulanıyor…"
-                            if str(args.get("operation") or "") in {"validate", "compare"}
+                            if _doc_op in {"validate", "compare"}
                             else "Yüklü Word belgesi OOXML ile düzenleniyor…"
                         ),
-                        "edit_uploaded_workbook": "Yüklü çalışma kitabı kopya üzerinde düzenleniyor ve doğrulanıyor…",
+                        "edit_uploaded_workbook": (
+                            "Yüklü çalışma kitabının yapısı ve formülleri inceleniyor…"
+                            if _doc_op == "inspect"
+                            else "Yüklü çalışma kitabı kopya üzerinde doğrulanıyor…"
+                            if _doc_op in {"validate", "compare"}
+                            else "Yüklü çalışma kitabı kopya üzerinde düzenleniyor ve doğrulanıyor…"
+                        ),
                         "run_python": "YZ'nin yazdığı Python kodu çalıştırılıyor…",
                     }
                     tool_phase = ("archive_search" if allow_archive_search and norm_tool in {
@@ -10625,9 +10719,17 @@ class GeneralAssistantService:
                                 seen_sha256_docs=seen_sha256_docs,
                                 seen_sha256_chunks=seen_sha256_chunks,
                             )
-                        _tool_raw_ms = (time.perf_counter() - tool_started_t) * 1000.0
+                        _loop_end_t = time.perf_counter()
+                        if "_parallel_call_elapsed_ms" in turn_tool_meta:
+                            _read_done_t = float(turn_tool_meta.pop("_parallel_read_done_t", _loop_end_t) or _loop_end_t)
+                            _call_ms = float(turn_tool_meta.pop("_parallel_call_elapsed_ms", 0.0) or 0.0)
+                            _post_read_ms = max(0.0, (_loop_end_t - _read_done_t) * 1000.0)
+                            _tool_raw_ms = _call_ms + _post_read_ms
+                        else:
+                            turn_tool_meta.pop("_parallel_read_done_t", None)
+                            _tool_raw_ms = (_loop_end_t - tool_started_t) * 1000.0
                         if tool_phase:
-                            timings._add(tool_phase, _tool_raw_ms)
+                            timings.add(tool_phase, _tool_raw_ms)
 
                     _step_vault_secrets = turn_tool_meta.pop("_vault_secrets", None) or []
                     for _vs in _step_vault_secrets:
@@ -10764,7 +10866,14 @@ class GeneralAssistantService:
                                 if _w_cnt > 0
                                 else "Word belgesi düzenlendi ve doğrulandı"
                             )
-                            _record_activity("action", _w_sum, step_no=step, tool=norm_tool, status="ok")
+                            _record_activity(
+                                "action",
+                                _w_sum,
+                                step_no=step,
+                                tool=norm_tool,
+                                status="ok",
+                                duration_ms=round(_tool_raw_ms, 2),
+                            )
                             yield {
                                 "type": "tool_result",
                                 "task_id": active_task_id,
@@ -10772,10 +10881,16 @@ class GeneralAssistantService:
                                 "tool": norm_tool,
                                 "status": "ok",
                                 "summary": _w_sum,
-                                "elapsed_ms": round((time.perf_counter() - tool_started_t) * 1000.0, 1),
+                                "elapsed_ms": round(_tool_raw_ms, 2),
                                 "phase_timings_ms": timings.snapshot(),
                             }
-                            self.task_registry.complete_step(active_task_id, "produce", output_data={"created_outputs": list(created_outputs)})
+                            self.task_registry.complete_step(
+                                active_task_id,
+                                "produce",
+                                output_data={"created_outputs": list(created_outputs)},
+                                duration_ms=round(_tool_raw_ms, 2),
+                                accumulate_duration=True,
+                            )
                             should_break_loop = True
                             break
                     if norm_tool == "edit_uploaded_workbook":
@@ -10805,7 +10920,14 @@ class GeneralAssistantService:
                                         delegated_interactive_cards.append(wb_card)
                                 except Exception:
                                     pass
-                            _record_activity("action", "Çalışma kitabı düzenlemesi için netleştirme istendi", step_no=step, tool=norm_tool, status="ok")
+                            _record_activity(
+                                "action",
+                                "Çalışma kitabı düzenlemesi için netleştirme istendi",
+                                step_no=step,
+                                tool=norm_tool,
+                                status="ok",
+                                duration_ms=round(_tool_raw_ms, 2),
+                            )
                             yield {
                                 "type": "tool_result",
                                 "task_id": active_task_id,
@@ -10813,6 +10935,7 @@ class GeneralAssistantService:
                                 "tool": norm_tool,
                                 "status": "ok",
                                 "summary": "Netleştirme sorusu hazırlandı",
+                                "elapsed_ms": round(_tool_raw_ms, 2),
                                 "phase_timings_ms": timings.snapshot(),
                             }
                             history.append({"role": f"ARAÇ SONUCU ({tool_name})", "content": result_text})
@@ -10829,7 +10952,13 @@ class GeneralAssistantService:
                             fail_rsn = str(turn_tool_meta.get("workbook_failure_reason") or "Çalışma kitabı doğrulanamadı.")
                             if fail_rsn not in workbook_failure_reasons:
                                 workbook_failure_reasons.append(fail_rsn)
-                            self.task_registry.fail_step(active_task_id, "produce", fail_rsn[:400])
+                            self.task_registry.fail_step(
+                                active_task_id,
+                                registry_step or "produce",
+                                fail_rsn[:400],
+                                duration_ms=round(_tool_raw_ms, 2),
+                                accumulate_duration=True,
+                            )
                         elif turn_tool_meta.get("workbook_edit_success"):
                             workbook_edit_succeeded = True
                             wb_state = self._resolve_session_workbook_state(
@@ -10845,6 +10974,8 @@ class GeneralAssistantService:
                                 active_task_id,
                                 "produce",
                                 output_data={"created_outputs": list(created_outputs)},
+                                duration_ms=round(_tool_raw_ms, 2),
+                                accumulate_duration=True,
                             )
                             completed_tool_steps.add("produce")
                     if norm_tool == "run_python" and not independent_pdf:
@@ -10929,6 +11060,8 @@ class GeneralAssistantService:
                                 "produce",
                                 "Python üretimi kullanıcı isteğiyle iptal edildi.",
                                 cancelled=True,
+                                duration_ms=round(_tool_raw_ms, 2),
+                                accumulate_duration=True,
                             )
                             should_break_loop = True
                             break
@@ -10939,6 +11072,8 @@ class GeneralAssistantService:
                                     active_task_id,
                                     "calculate",
                                     output_data={"calculations": calculations[prev_calc_len:]},
+                                    duration_ms=0.0,
+                                    accumulate_duration=True,
                                 )
                                 completed_tool_steps.add("calculate")
                             self.task_registry.complete_step(
@@ -10950,6 +11085,8 @@ class GeneralAssistantService:
                                     "manifest_path": last_exec.get("manifest_path"),
                                 },
                                 source_versions=new_sources or sources,
+                                duration_ms=round(_tool_raw_ms, 2),
+                                accumulate_duration=True,
                             )
                             completed_tool_steps.add("produce")
                         else:
@@ -10966,6 +11103,8 @@ class GeneralAssistantService:
                                 "produce",
                                 PythonExecutorService.sanitize_user_error_text(safe_step_err)[:400],
                                 output_data={"rejected_outputs": rej_list},
+                                duration_ms=round(_tool_raw_ms, 2),
+                                accumulate_duration=True,
                             )
                     elif norm_tool == "get_current_time":
                         clk_meta = turn_tool_meta.get("clock_info")
@@ -10981,8 +11120,42 @@ class GeneralAssistantService:
                                     "tool_sig": tool_sig,
                                     "clock_info": clk_meta,
                                 },
+                                duration_ms=round(_tool_raw_ms, 2),
+                                accumulate_duration=True,
                             )
                             completed_tool_steps.add(registry_step)
+                    elif norm_tool in {"edit_uploaded_word", "edit_uploaded_workbook"} and registry_step == "read":
+                        if (
+                            turn_tool_meta.get("word_edit_error")
+                            or turn_tool_meta.get("workbook_edit_failed")
+                            or turn_tool_meta.get("workbook_inspect_unavailable")
+                        ):
+                            _insp_err = str(
+                                turn_tool_meta.get("word_edit_error")
+                                or turn_tool_meta.get("workbook_failure_reason")
+                                or "Belge incelemesi tamamlanamadı."
+                            )
+                            self.task_registry.fail_step(
+                                active_task_id,
+                                "read",
+                                _insp_err[:400],
+                                duration_ms=round(_tool_raw_ms, 2),
+                                accumulate_duration=True,
+                            )
+                        else:
+                            self.task_registry.complete_step(
+                                active_task_id,
+                                "read",
+                                output_data={
+                                    "tool_name": norm_tool,
+                                    "operation": _doc_op,
+                                    "sources": list(new_sources),
+                                },
+                                source_versions=new_sources,
+                                duration_ms=round(_tool_raw_ms, 2),
+                                accumulate_duration=True,
+                            )
+                            completed_tool_steps.add("read")
                     elif norm_tool in {"web_search", *LOOKUP_TOOLS, "list_inbox_emails", "search_emails", "read_email", "manage_mail_style", "search_password_vault", "recall_session_history", "edit_session_draft", "calculate_financial_tax"}:
                         if norm_tool == "web_search" and not was_rejected:
                             web_tool_called = True
@@ -11011,7 +11184,11 @@ class GeneralAssistantService:
                                 mail_search_same_set_streak = 0
                                 notes.append(f"YZ E-posta Asistanı tam ileti ve eklerini okudu (id={args.get('email_message_id')}).")
                             elif norm_tool == "manage_mail_style":
-                                notes.append("YZ E-posta yazım karakteri ve örnek profilini işledi.")
+                                notes.append(
+                                    "YZ E-posta yazım karakteri ve örnek profilini inceledi."
+                                    if _mail_action == "inspect"
+                                    else "YZ E-posta yazım karakteri ve örnek profilini işledi."
+                                )
                             else:
                                 cur_mail_ids = tuple(sorted(set(int(x) for x in (turn_tool_meta.get("mail_message_ids") or []))))
                                 if cur_mail_ids:
@@ -11074,6 +11251,8 @@ class GeneralAssistantService:
                                     "vault_tool_called": vault_tool_called,
                                 },
                                 source_versions=new_sources,
+                                duration_ms=round(_tool_raw_ms, 2),
+                                accumulate_duration=True,
                             )
                             completed_tool_steps.add(registry_step)
 
@@ -11101,7 +11280,11 @@ class GeneralAssistantService:
                     elif norm_tool == "read_email":
                         _act_summary = f"E-posta tam gövde/ek okundu (id={args.get('email_message_id')})"
                     elif norm_tool == "manage_mail_style":
-                        _act_summary = "E-posta yazım karakteri ve örnek profili işlendi"
+                        _act_summary = (
+                            "E-posta yazım karakteri ve örnek profili incelendi"
+                            if _mail_action == "inspect"
+                            else "E-posta yazım karakteri ve örnek profili işlendi"
+                        )
                     elif norm_tool == "search_emails":
                         _mcnt = int(turn_tool_meta.get("mail_count") or 0)
                         _mq = str(args.get("query") or args.get("q") or args.get("sender") or "").strip()[:48]
@@ -11165,14 +11348,12 @@ class GeneralAssistantService:
                     elif norm_tool == "edit_uploaded_word":
                         _w_op = str(args.get("operation") or "").strip().lower()
                         if turn_tool_meta.get("word_edit_error"):
-                            _act_summary = f"Word düzenlemesi başarısız: {str(turn_tool_meta['word_edit_error'])[:60]}"
-                        elif turn_tool_meta.get("word_edit_success"):
-                            _w_cnt = int(turn_tool_meta.get("word_edit_count") or 0)
-                            _act_summary = (
-                                f"Word belgesi düzenlendi ve doğrulandı ({_w_cnt} değişiklik)"
-                                if _w_cnt > 0
-                                else "Word belgesi düzenlendi ve doğrulandı"
-                            )
+                            if _w_op == "inspect":
+                                _act_summary = f"Word incelemesi başarısız: {str(turn_tool_meta['word_edit_error'])[:60]}"
+                            elif _w_op in {"validate", "compare"}:
+                                _act_summary = f"Word doğrulaması başarısız: {str(turn_tool_meta['word_edit_error'])[:60]}"
+                            else:
+                                _act_summary = f"Word düzenlemesi başarısız: {str(turn_tool_meta['word_edit_error'])[:60]}"
                         elif _w_op == "inspect":
                             _w_view = str(args.get("view") or "").strip().lower()
                             _w_off = int(args.get("offset") or 0)
@@ -11190,18 +11371,43 @@ class GeneralAssistantService:
                                 _act_summary = "Word belgesinin yapısı incelendi"
                         elif _w_op in {"validate", "compare"}:
                             _act_summary = "Word belgesi OOXML bütünlüğü doğrulandı"
+                        elif turn_tool_meta.get("word_edit_success"):
+                            _w_cnt = int(turn_tool_meta.get("word_edit_count") or 0)
+                            _act_summary = (
+                                f"Word belgesi düzenlendi ve doğrulandı ({_w_cnt} değişiklik)"
+                                if _w_cnt > 0
+                                else "Word belgesi düzenlendi ve doğrulandı"
+                            )
                         elif _w_op == "export_copy":
                             _act_summary = "Düzenlenen Word kopyası hazırlandı"
                         else:
                             _act_summary = "Word belgesi işlendi"
                     elif norm_tool == "edit_uploaded_workbook":
-                        _act_summary = (
-                            "Çalışma kitabı doğrulaması başarısız"
-                            if turn_tool_meta.get("workbook_edit_failed")
-                            else "Yüklü çalışma kitabı düzenlendi ve doğrulandı"
-                            if turn_tool_meta.get("workbook_edit_success")
-                            else "Yüklü çalışma kitabı incelendi"
-                        )
+                        _wb_op = str(args.get("operation") or "").strip().lower()
+                        if _wb_op == "inspect":
+                            _act_summary = (
+                                "Yüklü çalışma kitabı incelenemedi"
+                                if (
+                                    turn_tool_meta.get("workbook_edit_failed")
+                                    or turn_tool_meta.get("workbook_inspect_unavailable")
+                                    or turn_tool_meta.get("workbook_failure_reason")
+                                )
+                                else "Yüklü çalışma kitabı incelendi"
+                            )
+                        elif _wb_op in {"validate", "compare"}:
+                            _act_summary = (
+                                "Çalışma kitabı doğrulaması başarısız"
+                                if turn_tool_meta.get("workbook_edit_failed")
+                                else "Yüklü çalışma kitabı doğrulandı"
+                            )
+                        else:
+                            _act_summary = (
+                                "Çalışma kitabı doğrulaması başarısız"
+                                if turn_tool_meta.get("workbook_edit_failed")
+                                else "Yüklü çalışma kitabı düzenlendi ve doğrulandı"
+                                if turn_tool_meta.get("workbook_edit_success")
+                                else "Yüklü çalışma kitabı incelendi"
+                            )
                     else:
                         _act_summary = f"Araç tamamlandı: {norm_tool}"
                     _act_status = (
@@ -11209,6 +11415,7 @@ class GeneralAssistantService:
                             "error" if (
                                 (norm_tool == "run_python" and not (executed_scripts and executed_scripts[-1].get("ok")))
                                 or turn_tool_meta.get("workbook_edit_failed")
+                                or turn_tool_meta.get("workbook_inspect_unavailable")
                                 or bool(turn_tool_meta.get("word_edit_error"))
                             ) else "ok"
                         )
@@ -12130,6 +12337,11 @@ class GeneralAssistantService:
             or any(dr.get("tool") in {"prepare_official_document", "edit_session_draft"} for dr in delegated_results)
         )
 
+        _validate_started_t = time.perf_counter()
+
+        def _validate_dur_ms() -> float:
+            return round((time.perf_counter() - _validate_started_t) * 1000.0, 2)
+
         self.task_registry.start_step(active_task_id, "validate")
         if is_cancelled:
             verified = False
@@ -12138,26 +12350,52 @@ class GeneralAssistantService:
                 warnings.append("Görev kullanıcı isteğiyle iptal edildi.")
             if not final_answer_text:
                 final_answer_text = "Görev kullanıcı isteğiyle iptal edildi; tamamlanmamış kısmi çıktılar yayımlanmadı."
-            self.task_registry.fail_step(active_task_id, "validate", "Görev iptal edildi.", cancelled=True)
+            self.task_registry.fail_step(
+                active_task_id,
+                "validate",
+                "Görev iptal edildi.",
+                cancelled=True,
+                duration_ms=_validate_dur_ms(),
+            )
         elif market_success:
             verified = True
             final_answer_text = market_success
-            self.task_registry.complete_step(active_task_id, "validate", output_data={"verified": True})
+            self.task_registry.complete_step(
+                active_task_id,
+                "validate",
+                output_data={"verified": True},
+                duration_ms=_validate_dur_ms(),
+            )
         elif market_error:
             verified = False
             is_fallback = stream_error = True
             validation_rejected = worksheet_fx is not None
             final_answer_text = market_error
-            self.task_registry.fail_step(active_task_id, "validate", market_error)
+            self.task_registry.fail_step(
+                active_task_id,
+                "validate",
+                market_error,
+                duration_ms=_validate_dur_ms(),
+            )
         elif word_success:
             verified = True
             final_answer_text = word_success
-            self.task_registry.complete_step(active_task_id, "validate", output_data={"verified": True, "word_edit_verified": True})
+            self.task_registry.complete_step(
+                active_task_id,
+                "validate",
+                output_data={"verified": True, "word_edit_verified": True},
+                duration_ms=_validate_dur_ms(),
+            )
         elif (word_error or word_edit_turn) and not clarification_requested:
             verified = False
             is_fallback = validation_rejected = stream_error = True
             final_answer_text = word_error or "Word dosyasında doğrulanmış bir düzenleme tamamlanamadı."
-            self.task_registry.fail_step(active_task_id, "validate", final_answer_text)
+            self.task_registry.fail_step(
+                active_task_id,
+                "validate",
+                final_answer_text,
+                duration_ms=_validate_dur_ms(),
+            )
         elif workbook_edit_failed:
             created_outputs.clear()
             created_pdfs.clear()
@@ -12181,7 +12419,7 @@ class GeneralAssistantService:
                 streamed_raw_tokens = True
             elif err_kind_lbl not in final_answer_text:
                 final_answer_text = f"{final_answer_text.rstrip()}\n\n{failure_report_md}"
-            self.task_registry.fail_step(active_task_id, "validate", fail_rsn[:400])
+            self.task_registry.fail_step(active_task_id, "validate", fail_rsn[:400], duration_ms=_validate_dur_ms())
         elif had_failed_python and not created_outputs:
             verified = False
             is_fallback = True
@@ -12245,7 +12483,7 @@ class GeneralAssistantService:
                 streamed_raw_tokens = True
             elif user_msg not in final_answer_text and "İşlem Tamamlanamadı" not in final_answer_text:
                 final_answer_text = f"{final_answer_text.rstrip()}\n\n{failure_report_md}"
-            self.task_registry.fail_step(active_task_id, "validate", user_msg[:400])
+            self.task_registry.fail_step(active_task_id, "validate", user_msg[:400], duration_ms=_validate_dur_ms())
         elif (
             final_answer_text
             and not created_outputs
@@ -12276,7 +12514,7 @@ class GeneralAssistantService:
             if warn_msg not in warnings:
                 warnings.append(warn_msg)
             final_answer_text = reject_msg
-            self.task_registry.fail_step(active_task_id, "validate", warn_msg)
+            self.task_registry.fail_step(active_task_id, "validate", warn_msg, duration_ms=_validate_dur_ms())
         elif workbook_edit_succeeded and not archive_tool_called:
             verified = True
             numeric_verified = True
@@ -12299,6 +12537,7 @@ class GeneralAssistantService:
                 active_task_id,
                 "validate",
                 output_data={"verified": True, "workbook_edit_verified": True},
+                duration_ms=_validate_dur_ms(),
             )
         elif not final_answer_text:
             if created_outputs:
@@ -12311,7 +12550,7 @@ class GeneralAssistantService:
                 )
                 yield {"type": "token", "delta": final_answer_text}
                 streamed_raw_tokens = True
-                self.task_registry.complete_step(active_task_id, "validate", output_data={"verified": True, "file_created": True})
+                self.task_registry.complete_step(active_task_id, "validate", output_data={"verified": True, "file_created": True}, duration_ms=_validate_dur_ms())
             elif budget_exceeded and evidence_entries:
                 is_fallback = True
                 verified = False
@@ -12331,7 +12570,7 @@ class GeneralAssistantService:
                 )
                 yield {"type": "token", "delta": final_answer_text}
                 streamed_raw_tokens = True
-                self.task_registry.complete_step(active_task_id, "validate", output_data={"verified": False, "budget_exceeded": True})
+                self.task_registry.complete_step(active_task_id, "validate", output_data={"verified": False, "budget_exceeded": True}, duration_ms=_validate_dur_ms())
             else:
                 # Model başarısız / erişilemez / boş yanıt: sessiz yedek model veya örtülü arşiv/web araması YOK!
                 model_failed = True
@@ -12346,7 +12585,7 @@ class GeneralAssistantService:
                 )
                 yield {"type": "token", "delta": final_answer_text}
                 streamed_raw_tokens = True
-                self.task_registry.fail_step(active_task_id, "validate", err_detail[:400])
+                self.task_registry.fail_step(active_task_id, "validate", err_detail[:400], duration_ms=_validate_dur_ms())
         elif partial_findings_recovery:
             verified = False
             is_fallback = False
@@ -12369,6 +12608,7 @@ class GeneralAssistantService:
                 active_task_id,
                 "validate",
                 output_data=validate_out,
+                duration_ms=_validate_dur_ms(),
             )
         else:
             yield {"type": "status", "stage": "validate", "phase": "verification", "task_id": active_task_id,
@@ -12714,6 +12954,7 @@ class GeneralAssistantService:
                         "needs_clarification": False,
                         "silently_resolved_conflicts": attr_errs,
                     },
+                    duration_ms=_validate_dur_ms(),
                 )
 
             def _check_delegated_person_coverage() -> Optional[dict[str, Any]]:
@@ -12785,6 +13026,7 @@ class GeneralAssistantService:
                         "missing_evidence": True,
                         "coverage_errors": cov_errs,
                     },
+                    duration_ms=_validate_dur_ms(),
                 )
 
             def _apply_omitted_genuinely_missing_note(cov_res: dict[str, Any]) -> None:
@@ -12805,6 +13047,7 @@ class GeneralAssistantService:
             if independent_pdf and created_pdfs:
                 self.task_registry.complete_step(
                     active_task_id, "validate", output_data={"verified": verified, "pdf_layout_checked": True},
+                    duration_ms=_validate_dur_ms(),
                 )
             elif delegated_results and not standalone_lookup_or_clock_ran:
                 # Devredilen alt servis çıktılarında da nihai model metnindeki her kişi–alan–değer bağını ve istek kapsamını doğrula
@@ -12850,6 +13093,7 @@ class GeneralAssistantService:
                             "needs_clarification": needs_clarification,
                             "delegated_only": True,
                         },
+                        duration_ms=_validate_dur_ms(),
                     )
             else:
                 # Model bir yanıt üretti -> alt hedef / olay kanıtı & sayısal/atıf doğrulama
@@ -13139,6 +13383,7 @@ class GeneralAssistantService:
                             active_task_id,
                             "validate",
                             output_data={"verified": False, "search_incomplete": run_search_incomplete},
+                            duration_ms=_validate_dur_ms(),
                         )
                     elif report.verified:
                         if (
@@ -13152,6 +13397,7 @@ class GeneralAssistantService:
                             active_task_id,
                             "validate",
                             output_data={"verified": verified, "numeric_verified": numeric_verified, "semantic_verified": semantic_verified},
+                            duration_ms=_validate_dur_ms(),
                         )
                     elif not report.attribution_errors and not report.polarity_errors and is_hybrid_doc_request:
                         if report.unsupported_numbers:
@@ -13167,6 +13413,7 @@ class GeneralAssistantService:
                                 "hybrid_document_allowed": True,
                                 "external_standard_numbers": list(report.unsupported_numbers),
                             },
+                            duration_ms=_validate_dur_ms(),
                         )
                     elif (
                         knowledge_type in {"email", "mixed"}
@@ -13188,6 +13435,7 @@ class GeneralAssistantService:
                             active_task_id,
                             "validate",
                             output_data={"verified": False, "mail_ungrounded_claims": list(report.attribution_errors)},
+                            duration_ms=_validate_dur_ms(),
                         )
                     elif report.attribution_errors or report.polarity_errors or getattr(report, "arithmetic_errors", None) or (report.unsupported_numbers and not grounding_res.get("missing_targets") and not grounding_res.get("unverified_targets")):
                         validation_rejected = False
@@ -13336,12 +13584,14 @@ class GeneralAssistantService:
                                 "needs_clarification": False,
                                 "silently_resolved_conflicts": conflict_items,
                             },
+                            duration_ms=_validate_dur_ms(),
                         )
                     else:
                         self.task_registry.complete_step(
                             active_task_id,
                             "validate",
                             output_data={"verified": verified, "grounding_check": grounding_res},
+                            duration_ms=_validate_dur_ms(),
                         )
                 elif pre_attr_errors and not interactive_cards and not clarification_requested:
                     _apply_delegated_person_attribution_rejection(pre_attr_errors)
@@ -13356,6 +13606,7 @@ class GeneralAssistantService:
                             "needs_clarification": needs_clarification,
                             "grounding_check": grounding_res,
                         },
+                        duration_ms=_validate_dur_ms(),
                     )
 
             generation_during_validation = timings.snapshot().get("answer_generation", 0) - generation_before_validation
@@ -13468,6 +13719,7 @@ class GeneralAssistantService:
             and not needs_clarification
             and not interactive_cards
         ):
+            _fb_pdf_started_t = time.perf_counter()
             try:
                 self.task_registry.start_step(active_task_id, "produce", input_data={"tool_name": "pdf_export_fallback"})
                 fb_prefs = selected_doc_prefs
@@ -13510,11 +13762,23 @@ class GeneralAssistantService:
                 if isinstance(pdf_info, dict):
                     created_outputs.append(pdf_info)
                 notes.append("Yedek PDF dönüştürücü ile PDF hazırlandı.")
-                self.task_registry.complete_step(active_task_id, "produce", output_data={"created_outputs": [pdf_info]})
+                self.task_registry.complete_step(
+                    active_task_id,
+                    "produce",
+                    output_data={"created_outputs": [pdf_info]},
+                    duration_ms=round((time.perf_counter() - _fb_pdf_started_t) * 1000.0, 2),
+                    accumulate_duration=True,
+                )
                 completed_tool_steps.add("produce")
             except Exception as exc:
                 notes.append(f"PDF oluşturulamadı: {exc}")
-                self.task_registry.fail_step(active_task_id, "produce", f"PDF oluşturulamadı: {exc}")
+                self.task_registry.fail_step(
+                    active_task_id,
+                    "produce",
+                    f"PDF oluşturulamadı: {exc}",
+                    duration_ms=round((time.perf_counter() - _fb_pdf_started_t) * 1000.0, 2),
+                    accumulate_duration=True,
+                )
 
         if pdf_expected and not abstained and not model_failed and not is_vault_response:
             pdf_valid_on_disk = False
@@ -14087,12 +14351,14 @@ class GeneralAssistantService:
                                    for doc_id, versions in reviewed_versions.items() if len(versions) > 1][:8],
             }
 
+        _publish_started_t = time.perf_counter()
         self.task_registry.start_step(active_task_id, "publish")
         if contract["status"] in {"completed", "partial", "needs_clarification"}:
             self.task_registry.complete_step(
                 active_task_id,
                 "publish",
                 output_data={"status": contract["status"], "file_exports": contract["file_exports"]},
+                duration_ms=round((time.perf_counter() - _publish_started_t) * 1000.0, 2),
             )
             for opt_step in ("search", "read", "calculate", "produce"):
                 self.task_registry.skip_step(active_task_id, opt_step, reason="Bu görevde gerekmedi.")
@@ -14102,6 +14368,7 @@ class GeneralAssistantService:
                 "publish",
                 "; ".join(contract["warnings"]) or f"Görev durumu: {contract['status']}",
                 cancelled=is_cancelled,
+                duration_ms=round((time.perf_counter() - _publish_started_t) * 1000.0, 2),
             )
 
         elapsed_ms = round((time.perf_counter() - run_started_t) * 1000.0, 2)
@@ -14140,8 +14407,11 @@ class GeneralAssistantService:
             model_name=model_label,
         )
         progress_snapshot = self.task_registry.estimate_progress(active_task_id)
-        contract["coverage"]["task_id"] = active_task_id
-        contract["coverage"]["task_progress"] = progress_snapshot
+        sync_contract_task_progress(
+            contract,
+            task_id=active_task_id,
+            task_progress=progress_snapshot,
+        )
         contract["coverage"]["elapsed_ms"] = elapsed_ms
         contract["coverage"]["phase_timings_ms"] = timings.snapshot()
         if activity_log:

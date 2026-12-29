@@ -20,6 +20,11 @@ class PhaseTimings:
     def _add(self, phase, elapsed_ms):
         self._totals[phase] = self._totals.get(phase, 0) + elapsed_ms
 
+    def add(self, phase, elapsed_ms):
+        """Belirtilen faza doğrudan ölçülmüş milisaniye süresini ekler."""
+        if phase and elapsed_ms is not None:
+            self._add(phase, max(0.0, float(elapsed_ms)))
+
     def call(self, phase, function, *args, **kwargs):
         with self.measure(phase):
             return function(*args, **kwargs)

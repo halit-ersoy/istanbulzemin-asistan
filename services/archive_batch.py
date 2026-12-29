@@ -48,7 +48,10 @@ def submit_search_batch(calls, start, seen, budget, top_k, fetch, question, cont
     def read(name, args):
         if (cancel is not None and cancel.is_set()) or time.monotonic() >= snapshot.deadline:
             raise TimeoutError("Arşiv araması durduruldu")
-        return fetch(name, args, question, context, top_k, snapshot, parallel=True)
+        started = time.perf_counter()
+        result = fetch(name, args, question, context, top_k, snapshot, parallel=True)
+        call_elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return {"result": result, "call_elapsed_ms": call_elapsed_ms}
 
     return {idx: _POOL.submit(read, name, args) for idx, name, args in batch}
 

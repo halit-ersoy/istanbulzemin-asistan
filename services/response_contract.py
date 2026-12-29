@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional, Sequence
 
 from services.answer_validation import deduplicate_citations_by_sha256
@@ -324,6 +325,121 @@ def resolve_response_status(
     return STATUS_COMPLETED
 
 
+def _simplify_table_row(line: str) -> str:
+    cells = [c.strip() for c in line.strip().strip("|").split("|")]
+    cells = [c for c in cells if c]
+    if not cells:
+        return ""
+    if len(cells) == 2:
+        return f"{cells[0]}: {cells[1]}"
+    return " · ".join(cells)
+
+
+def _extract_short_answer(answer_text: str, max_chars: int = 320) -> str:
+    """Yanıt metninden iki nokta girişi, başlık, liste ve tabloları koruyarak kısa özet çıkarır."""
+    clean_answer = (answer_text or "").strip()
+    if not clean_answer:
+        return ""
+
+    def _is_table_sep(ln: str) -> bool:
+        return bool(re.fullmatch(r"[\s|:\-]+", ln)) and "-" in ln
+
+    def _is_list_item(ln: str) -> bool:
+        return bool(re.match(r"^(?:[-*•]+|\d+[.)])\s+", ln))
+
+    def _ends_with_colon(ln: str) -> bool:
+        plain = re.sub(r"[*_`]+$", "", ln.strip()).rstrip()
+        return plain.endswith(":")
+
+    def _is_short_label(ln: str) -> bool:
+        plain = re.sub(r"[*_`#]+", "", ln).strip()
+        if not plain or len(plain) > 48:
+            return False
+        return plain[-1] not in ".!?…"
+
+    parts: list[str] = []
+    headings_fallback: list[str] = []
+    collecting = False
+    list_mode = False
+    table_mode = False
+
+    for raw_line in clean_answer.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            if parts and not collecting and not table_mode and not list_mode:
+                break
+            if parts and (list_mode or table_mode):
+                break
+            continue
+
+        if stripped in {"---", "***", "___"} or _is_table_sep(stripped):
+            continue
+
+        if stripped.startswith("#"):
+            heading_txt = stripped.lstrip("#").strip()
+            if heading_txt:
+                headings_fallback.append(heading_txt)
+            if parts and not collecting:
+                break
+            continue
+
+        if stripped.startswith(">"):
+            stripped = stripped.lstrip(">").strip()
+            if not stripped:
+                continue
+
+        is_tbl = stripped.startswith("|") or ("|" in stripped and stripped.count("|") >= 2)
+        if is_tbl:
+            row_txt = _simplify_table_row(stripped)
+            if not row_txt:
+                continue
+            parts.append(row_txt)
+            table_mode = True
+            collecting = True
+        elif _is_list_item(stripped):
+            parts.append(stripped)
+            list_mode = True
+            collecting = True
+        else:
+            if parts and not collecting:
+                break
+            parts.append(stripped)
+            if len(parts) == 1:
+                if _ends_with_colon(stripped) or _is_short_label(stripped):
+                    collecting = True
+                else:
+                    break
+            else:
+                if _ends_with_colon(stripped):
+                    collecting = True
+                elif not list_mode and not table_mode:
+                    collecting = False
+                    break
+
+        sep = "; " if table_mode else " "
+        if len(sep.join(parts)) >= max_chars:
+            break
+
+    if not parts:
+        first_para = " — ".join(headings_fallback) if headings_fallback else clean_answer
+    elif table_mode:
+        if len(parts) >= 2 and _ends_with_colon(parts[0]):
+            first_para = f"{parts[0]} {'; '.join(parts[1:])}"
+        else:
+            first_para = "; ".join(parts)
+    else:
+        first_para = " ".join(parts)
+
+    if len(first_para) <= max_chars:
+        return first_para
+    cut_limit = max(1, max_chars - 3)
+    cut = first_para[:cut_limit].rstrip()
+    last_space = cut.rfind(" ")
+    if last_space >= cut_limit // 2:
+        cut = cut[:last_space].rstrip(" ,;:-")
+    return cut + "..."
+
+
 def build_structured_chat_sections(
     *,
     answer_text: str,
@@ -345,16 +461,7 @@ def build_structured_chat_sections(
     6. technical_details — İsteğe bağlı açılan teknik yürütme alanı
     """
     clean_answer = (answer_text or "").strip()
-    first_para = ""
-    for line in clean_answer.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or stripped.startswith("|"):
-            continue
-        first_para = stripped
-        break
-    if not first_para:
-        first_para = clean_answer[:240]
-    short_answer = first_para[:320] + ("..." if len(first_para) > 320 else "")
+    short_answer = _extract_short_answer(clean_answer)
 
     evidence_items: list[dict[str, Any]] = []
     for c in citations:
@@ -566,3 +673,29 @@ def finalize_contract_fields(
         "warnings": clean_warnings,
         "file_exports": clean_exports,
     }
+
+
+def sync_contract_task_progress(
+    contract: dict[str, Any],
+    *,
+    task_id: Optional[str],
+    task_progress: Optional[dict[str, Any]],
+) -> None:
+    """Sözleşme `coverage` ve `response_sections.technical_details` görev ilerleme alanlarını senkronize eder."""
+    if not isinstance(contract, dict):
+        return
+    cov = contract.get("coverage")
+    if not isinstance(cov, dict):
+        return
+    if task_id is not None:
+        cov["task_id"] = task_id
+    if task_progress is not None:
+        cov["task_progress"] = task_progress
+    sections = cov.get("response_sections")
+    if isinstance(sections, dict):
+        tech = sections.get("technical_details")
+        if not isinstance(tech, dict):
+            tech = {"collapsible": True}
+            sections["technical_details"] = tech
+        tech["task_id"] = cov.get("task_id")
+        tech["task_progress"] = cov.get("task_progress")
