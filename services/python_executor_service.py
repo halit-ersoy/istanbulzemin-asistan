@@ -29,18 +29,57 @@ import urllib.request
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from services.atomic_file_delivery import atomic_deliver_file, atomic_reserve_destination
+from services.chat_attachment_service import build_runtime_attachment_manifest
 from services.output_validator import compute_file_sha256, validate_output_file
 from services.pdf_export_service import resolve_user_desktop_dir, sanitize_pdf_filename
 
 _IGNORED_INTERNAL_NAMES = {
     "agent_script.py",
+    "_sandbox_runner.py",
+    "_sandbox_policy.json",
     "manifest.json",
     "_stdout.log",
     "_stderr.log",
 }
+
+_IGNORED_INTERNAL_DIRS = {
+    "__pycache__",
+    "diagnostics",
+    "inputs",
+    "tmp",
+}
+
+_ALLOWED_EXTRA_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "IZ_ATTACHMENTS_JSON",
+        "IZ_USER_REQUEST",
+        "IZ_PDF_DOCUMENT_TYPE",
+    }
+)
+
+_ALLOWED_SANDBOX_SERVICE_MODULES: tuple[str, ...] = (
+    "services.pdf_export_service",
+    "services.excel_formatter",
+    "services.word_edit_service",
+    "services.excel_ooxml_service",
+    "services.workbook_edit_service",
+    "services.output_validator",
+    "services.report_manifest",
+    "services.atomic_file_delivery",
+    "services.office_desktop",
+)
+
+_BLOCKED_ROOT_PACKAGES: tuple[str, ...] = (
+    "models",
+    "viewmodels",
+    "views",
+    "workers",
+    "scripts",
+    "main",
+)
 
 _LOCAL_PROJECT_PREFIXES: tuple[str, ...] = (
     "services",
@@ -144,13 +183,115 @@ _RAW_EXCEPTION_TOKEN_RE = re.compile(
     r"OSError|ExecutionError|OutputValidationError|CancelledError|TimeoutError)\b\s*:?"
 )
 _INTERNAL_STEP_TOKEN_RE = re.compile(r"\b(?:script_execution|executor_exception|script_validation)\b")
-_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s'\"`<>|]+")
-_POSIX_SYS_PATH_RE = re.compile(r"/(?:Users|home|var|tmp|opt|etc|app|srv|mnt)/[^\s'\"`]+")
+_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s'\"`<>|\r\n]+")
+_POSIX_SYS_PATH_RE = re.compile(r"/(?:Users|home|var|tmp|opt|etc|app|srv|mnt)/[^\s'\"`\r\n]+")
 _SCRIPT_NAME_RE = re.compile(r"\bagent_script\.py\b")
+_ENV_DUMP_SECRET_RE = re.compile(
+    r"(?im)^[^\S\r\n]*(?:ISTANBULZEMIN_[A-Z0-9_]*|IZ_DB_PATH|"
+    r"(?:GEMINI|OPENAI|ANTHROPIC|AZURE|AWS|GCP|API|SECRET|TOKEN|PASSWORD|PASSWD|AUTH|PRIVATE|CREDENTIAL)[A-Z0-9_]*)"
+    r"\s*[:=]\s*[^\r\n]*$"
+)
+_ENV_DUMP_SYS_RE = re.compile(
+    r"(?im)^[^\S\r\n]*(?:PSMODULEPATH|USERPROFILE|APPDATA|LOCALAPPDATA|ALLUSERSPROFILE|PROGRAMDATA|"
+    r"HOMEDRIVE|HOMEPATH|WINDIR|SYSTEMROOT|COMSPEC|USERNAME|COMPUTERNAME|PYTHONPATH|PATH)\s*[:=]\s*[^\r\n]*$"
+)
+_ENV_INLINE_PAIR_RE = re.compile(
+    r"""(['"]?)(?:ISTANBULZEMIN_[A-Z0-9_]*|IZ_DB_PATH|PSMODULEPATH|USERPROFILE|APPDATA|LOCALAPPDATA|"""
+    r"""GEMINI_[A-Z0-9_]*|(?:API|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)\1\s*[:=]\s*(['"]?)[^'"\r\n,}]+\2""",
+    re.IGNORECASE,
+)
+_OS_ENVIRON_REPR_RE = re.compile(r"environ\s*\(\s*\{.*?\}\s*\)", re.DOTALL)
 
 
 class PythonExecutorService:
     """YZ'nin ürettiği Python kodunu izole görev klasöründe çalıştırır, hata türüne göre kurtarır ve doğrulanan çıktıları yayımlar."""
+
+    @staticmethod
+    def sanitize_runtime_output(
+        text: str,
+        *,
+        sensitive_paths: Sequence[Any] = (),
+        run_dir: Optional[Path] = None,
+    ) -> str:
+        """stdout/stderr kayıtlarından sunucu kök/veritabanı/profil yollarını ve ortam değişkeni dökümlerini temizler."""
+        cleaned = str(text or "")
+        if not cleaned.strip():
+            return cleaned.strip()
+
+        cleaned = _OS_ENVIRON_REPR_RE.sub("[ortam değişkeni dökümü engellendi]", cleaned)
+        cleaned = _ENV_DUMP_SECRET_RE.sub("[gizli ortam değişkeni]", cleaned)
+        cleaned = _ENV_DUMP_SYS_RE.sub("[sistem ortam değişkeni]", cleaned)
+        cleaned = _ENV_INLINE_PAIR_RE.sub("[gizli ortam değişkeni]", cleaned)
+
+        if run_dir is not None:
+            for variant in {str(run_dir), str(run_dir.resolve()), str(run_dir.resolve()).replace("\\", "/")}:
+                if len(variant) >= 3:
+                    cleaned = re.sub(re.escape(variant), "[görev dizini]", cleaned, flags=re.IGNORECASE)
+
+        path_variants: list[str] = []
+        for raw_p in sensitive_paths:
+            p_str = str(raw_p or "").strip()
+            if len(p_str) < 3:
+                continue
+            path_variants.append(p_str)
+            path_variants.append(p_str.replace("\\", "/"))
+            path_variants.append(p_str.replace("/", "\\"))
+        for variant in sorted(set(path_variants), key=len, reverse=True):
+            cleaned = re.sub(re.escape(variant), "[sunucu yolu]", cleaned, flags=re.IGNORECASE)
+
+        cleaned = _WINDOWS_PATH_RE.sub("[sunucu yolu]", cleaned)
+        cleaned = _POSIX_SYS_PATH_RE.sub("[sunucu yolu]", cleaned)
+        return cleaned.strip()
+
+    @staticmethod
+    def is_calculation_output_safe(
+        code: str,
+        stdout: str,
+        *,
+        ok: bool,
+        returncode: int,
+        security_violation: bool = False,
+        created_outputs: Sequence[Any] = (),
+    ) -> bool:
+        """Güvenlik ihlaliyle sonlanan veya hesaplama niteliği taşımayan keşif/hata çıktılarının calculations kaydını engeller."""
+        if not ok or returncode != 0 or security_violation:
+            return False
+        clean_out = str(stdout or "").strip()
+        if not clean_out:
+            return False
+        lower_out = clean_out.lower()
+        for bad_marker in (
+            "traceback (most recent call last)",
+            "permissionerror",
+            "güvenlik kısıtı",
+            "[ortam değişkeni dökümü engellendi]",
+        ):
+            if bad_marker in lower_out:
+                return False
+
+        stripped_tokens = re.sub(
+            r"\[(?:sunucu yolu|görev dizini|gizli ortam değişkeni|sistem ortam değişkeni)\]",
+            "",
+            clean_out,
+        )
+        if not re.sub(r"[\s:=\-_,.;{}\[\]()\"']+", "", stripped_tokens):
+            return False
+
+        has_discovery_call = bool(
+            re.search(
+                r"\b(?:os\.environ|os\.walk|os\.listdir|os\.scandir|glob\.glob)\b",
+                str(code or ""),
+            )
+        )
+        if has_discovery_call and not created_outputs:
+            has_redaction = any(
+                tag in clean_out
+                for tag in ("[sunucu yolu]", "[gizli ortam değişkeni]", "[sistem ortam değişkeni]")
+            )
+            has_numeric_calc = bool(re.search(r"\d+(?:[.,]\d+)?", stripped_tokens))
+            if has_redaction or not has_numeric_calc:
+                return False
+        return True
 
     @staticmethod
     def sanitize_user_error_text(text: str) -> str:
@@ -184,6 +325,11 @@ class PythonExecutorService:
 
         if step == "script_validation":
             return "Çalıştırılacak işlem içeriği boş veya geçersiz olduğu için yürütülmedi. Lütfen isteğinizi netleştirerek yeniden deneyin."
+        if step == "sandbox_security":
+            return (
+                "Güvenlik kısıtı nedeniyle görev dizini dışındaki dosya sistemine, sistem ortamına "
+                "veya alt süreç/ağ erişimine izin verilmedi."
+            )
         if error_type == "CancelledError" or "iptal" in tech_low:
             return "İşlem kullanıcı isteğiyle iptal edildi; tamamlanmamış çıktılar yayımlanmadı."
         if error_type == "TimeoutError" or "zaman aşımı" in tech_low or "timed_out" in tech_low:
@@ -321,17 +467,25 @@ class PythonExecutorService:
         return root_pkg in _LOCAL_PROJECT_PREFIXES or root_pkg.lower().startswith("istanbulzemin")
 
     def _discover_local_package_modules(self, pkg_root: str) -> list[str]:
+        if pkg_root in _BLOCKED_ROOT_PACKAGES:
+            return []
         pkg_dir = self._project_root / pkg_root
         if not pkg_dir.exists() or not pkg_dir.is_dir():
             return []
+        allowed_set = set(_ALLOWED_SANDBOX_SERVICE_MODULES)
         found: list[str] = []
         for py_file in sorted(pkg_dir.glob("*.py")):
             if py_file.stem == "__init__":
                 continue
-            found.append(f"{pkg_root}.{py_file.stem}")
+            mod_name = f"{pkg_root}.{py_file.stem}"
+            if pkg_root == "services" and mod_name not in allowed_set:
+                continue
+            found.append(mod_name)
         return found
 
     def _inspect_local_module_exports(self, module_name: str) -> list[str]:
+        if module_name not in _ALLOWED_SANDBOX_SERVICE_MODULES:
+            return []
         parts = (module_name or "").strip().split(".")
         if len(parts) < 2:
             return []
@@ -356,8 +510,14 @@ class PythonExecutorService:
         clean = (missing_module or "").strip()
         if not clean:
             return None
+        root_pkg = clean.split(".")[0]
+        if root_pkg in _BLOCKED_ROOT_PACKAGES:
+            return None
+        allowed_set = set(_ALLOWED_SANDBOX_SERVICE_MODULES)
         if clean in _LOCAL_MODULE_ALIAS_MAP:
             cand = _LOCAL_MODULE_ALIAS_MAP[clean]
+            if cand not in allowed_set:
+                return None
             cand_path = self._project_root.joinpath(*cand.split(".")).with_suffix(".py")
             if cand_path.exists():
                 return cand
@@ -605,6 +765,44 @@ class PythonExecutorService:
             return cand_posix
         return venv_dir / "Scripts" / "python.exe"
 
+    def _build_sanitized_venv_env(
+        self,
+        venv_dir: Path,
+        *,
+        extra_pythonpath: Sequence[Path] = (),
+    ) -> dict[str, str]:
+        """Venv/pip/smoke alt süreçleri için ana sürecin gizli değişkenlerini sızdırmayan asgari ortam sözlüğü kurar."""
+        tmp_dir = (venv_dir / "tmp").resolve()
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        env: dict[str, str] = {
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONNOUSERSITE": "1",
+            "VIRTUAL_ENV": str(venv_dir),
+            "TEMP": str(tmp_dir),
+            "TMP": str(tmp_dir),
+            "PIP_NO_INPUT": "1",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        }
+        if os.name == "nt":
+            sys_root = os.environ.get("SYSTEMROOT") or os.environ.get("SystemRoot") or ""
+            if sys_root:
+                env["SYSTEMROOT"] = sys_root
+            main_py_dir = str(Path(sys.executable).resolve().parent)
+            venv_scripts = str((venv_dir / "Scripts").resolve())
+            path_parts = [venv_scripts, main_py_dir]
+            if sys_root:
+                path_parts.append(os.path.join(sys_root, "System32"))
+            env["PATH"] = os.pathsep.join(path_parts)
+        else:
+            venv_bin = str((venv_dir / "bin").resolve())
+            main_py_dir = str(Path(sys.executable).resolve().parent)
+            env["PATH"] = os.pathsep.join([venv_bin, main_py_dir, "/usr/bin", "/bin"])
+        pp_items = [str(p) for p in extra_pythonpath if p]
+        if pp_items:
+            env["PYTHONPATH"] = os.pathsep.join(pp_items)
+        return env
+
     def _find_existing_isolated_venv_for_import(
         self,
         import_name: str,
@@ -658,15 +856,14 @@ class PythonExecutorService:
                 for n in sp_names
             ):
                 continue
-            smoke_env = os.environ.copy()
-            smoke_env["VIRTUAL_ENV"] = str(venv_dir)
-            smoke_env["PYTHONUTF8"] = "1"
-            pp_parts = [str(venv_site_packages)]
-            if main_site_packages.exists():
-                pp_parts.append(str(main_site_packages.resolve()))
-            if smoke_env.get("PYTHONPATH", "").strip():
-                pp_parts.append(smoke_env["PYTHONPATH"].strip())
-            smoke_env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+            smoke_env = self._build_sanitized_venv_env(
+                venv_dir,
+                extra_pythonpath=(
+                    [venv_site_packages, main_site_packages.resolve()]
+                    if main_site_packages.exists()
+                    else [venv_site_packages]
+                ),
+            )
             try:
                 pre_smoke = subprocess.run(
                     [str(venv_python), "-c", f"import {root_import}"],
@@ -722,6 +919,7 @@ class PythonExecutorService:
                     [str(main_python), "-m", "venv", "--system-site-packages", str(venv_dir)],
                     capture_output=True,
                     text=True,
+                    env=self._build_sanitized_venv_env(venv_dir),
                     timeout=min(45.0, max(15.0, self.install_timeout_sec)),
                     check=False,
                 )
@@ -777,16 +975,14 @@ class PythonExecutorService:
             except Exception:
                 pass
 
-        smoke_base_env = os.environ.copy()
-        smoke_base_env["VIRTUAL_ENV"] = str(venv_dir)
-        smoke_base_env["PYTHONUTF8"] = "1"
-        existing_base_pp = smoke_base_env.get("PYTHONPATH", "").strip()
-        base_pp_parts = [str(venv_site_packages)]
-        if main_site_packages.exists():
-            base_pp_parts.append(str(main_site_packages.resolve()))
-        if existing_base_pp:
-            base_pp_parts.append(existing_base_pp)
-        smoke_base_env["PYTHONPATH"] = os.pathsep.join(base_pp_parts)
+        smoke_base_env = self._build_sanitized_venv_env(
+            venv_dir,
+            extra_pythonpath=(
+                [venv_site_packages, main_site_packages.resolve()]
+                if main_site_packages.exists()
+                else [venv_site_packages]
+            ),
+        )
 
         # Eğer bu yeniden kullanılabilir sanal ortamda modül zaten kuruluysa doğrudan küçük import denemesi yap
         pre_smoke = subprocess.run(
@@ -830,9 +1026,7 @@ class PythonExecutorService:
             pip_cmd.append("--no-index")
         pip_cmd.append(install_spec)
 
-        pip_env = os.environ.copy()
-        pip_env["VIRTUAL_ENV"] = str(venv_dir)
-        pip_env["PYTHONUTF8"] = "1"
+        pip_env = self._build_sanitized_venv_env(venv_dir)
 
         try:
             pip_proc = subprocess.run(
@@ -887,11 +1081,7 @@ class PythonExecutorService:
             }
 
         # 3. Küçük import doğrulama denemesi (smoke test)
-        smoke_env = pip_env.copy()
-        existing_pp = smoke_env.get("PYTHONPATH", "").strip()
-        smoke_env["PYTHONPATH"] = (
-            f"{venv_site_packages}{os.pathsep}{existing_pp}" if existing_pp else str(venv_site_packages)
-        )
+        smoke_env = self._build_sanitized_venv_env(venv_dir, extra_pythonpath=[venv_site_packages])
         try:
             smoke_proc = subprocess.run(
                 [str(venv_python), "-c", f"import {root_import}"],
@@ -991,7 +1181,7 @@ class PythonExecutorService:
             rel_parts = path.resolve().relative_to(run_dir.resolve()).parts
         except ValueError:
             return True
-        if any(part in {"__pycache__", "diagnostics"} for part in rel_parts):
+        if any(part in _IGNORED_INTERNAL_DIRS for part in rel_parts):
             return True
         return False
 
@@ -1179,6 +1369,877 @@ class PythonExecutorService:
                 return False
         return True
 
+    @staticmethod
+    def _is_windows_venv_launcher(python_exe: Optional[str] = None) -> bool:
+        """Windows sanal ortam başlatıcısının (venvlauncher.exe) gerçek python.exe alt süreci başlatıp başlatmayacağını belirler."""
+        if os.name != "nt":
+            return False
+        if python_exe:
+            try:
+                raw_path = Path(os.path.abspath(python_exe))
+                resolved_path = Path(python_exe).resolve()
+                for cand in (raw_path, resolved_path):
+                    if (cand.parent.parent / "pyvenv.cfg").is_file() or (cand.parent / "pyvenv.cfg").is_file():
+                        return True
+                if os.path.normcase(str(resolved_path)) == os.path.normcase(str(Path(sys.executable).resolve())):
+                    return sys.prefix != sys.base_prefix
+                return False
+            except Exception:
+                return sys.prefix != sys.base_prefix
+        return sys.prefix != sys.base_prefix
+
+    @classmethod
+    def _create_windows_sandbox_job(
+        cls,
+        memory_limit_bytes: int = 1024 * 1024 * 1024,
+        *,
+        python_exe: Optional[str] = None,
+        active_process_limit: Optional[int] = None,
+    ) -> Optional[int]:
+        """Windows katmanında alt süreç sayısı (ActiveProcessLimit=1 veya venv başlatıcısı için 2), bellek ve yaşam döngüsü sınırı uygular."""
+        if os.name != "nt":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _LARGE_INTEGER(ctypes.Structure):
+                _fields_ = [("QuadPart", ctypes.c_int64)]
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", _LARGE_INTEGER),
+                    ("PerJobUserTimeLimit", _LARGE_INTEGER),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            class _JOBOBJECT_BASIC_UI_RESTRICTIONS(ctypes.Structure):
+                _fields_ = [("UIRestrictionsClass", wintypes.DWORD)]
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            kernel32.SetInformationJobObject.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            job_handle = kernel32.CreateJobObjectW(None, None)
+            if not job_handle:
+                return None
+
+            resolved_process_limit = (
+                max(1, int(active_process_limit))
+                if active_process_limit is not None
+                else (2 if cls._is_windows_venv_launcher(python_exe) else 1)
+            )
+            ext_info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            # KILL_ON_JOB_CLOSE (0x2000) | ACTIVE_PROCESS (0x8) | PROCESS_MEMORY (0x100)
+            ext_info.BasicLimitInformation.LimitFlags = 0x2000 | 0x8 | 0x100
+            ext_info.BasicLimitInformation.ActiveProcessLimit = resolved_process_limit
+            ext_info.ProcessMemoryLimit = int(memory_limit_bytes)
+            ok = kernel32.SetInformationJobObject(
+                job_handle,
+                9,
+                ctypes.byref(ext_info),
+                ctypes.sizeof(ext_info),
+            )
+            if not ok:
+                ext_info.BasicLimitInformation.LimitFlags = 0x2000 | 0x8
+                ext_info.ProcessMemoryLimit = 0
+                kernel32.SetInformationJobObject(
+                    job_handle,
+                    9,
+                    ctypes.byref(ext_info),
+                    ctypes.sizeof(ext_info),
+                )
+
+            ui_info = _JOBOBJECT_BASIC_UI_RESTRICTIONS()
+            ui_info.UIRestrictionsClass = 0x000000FF
+            kernel32.SetInformationJobObject(
+                job_handle,
+                4,
+                ctypes.byref(ui_info),
+                ctypes.sizeof(ui_info),
+            )
+            return int(job_handle)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _assign_windows_job_object(job_handle: Optional[int], proc: subprocess.Popen[Any]) -> bool:
+        if os.name != "nt" or not job_handle:
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+            return bool(kernel32.AssignProcessToJobObject(wintypes.HANDLE(job_handle), wintypes.HANDLE(int(proc._handle))))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _close_windows_handle(handle: Optional[int]) -> None:
+        if os.name != "nt" or not handle:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            kernel32.CloseHandle(wintypes.HANDLE(handle))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _posix_sandbox_preexec() -> None:
+        """POSIX ortamında bellek, core-dump ve yeni oturum yalıtımı uygular."""
+        try:
+            os.setsid()
+        except Exception:
+            pass
+        try:
+            import resource
+
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            mem_bytes = 1024 * 1024 * 1024
+            soft_as, hard_as = resource.getrlimit(resource.RLIMIT_AS)
+            if hard_as == resource.RLIM_INFINITY or hard_as >= mem_bytes:
+                resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, hard_as))
+        except Exception:
+            pass
+
+    def _build_sanitized_env(
+        self,
+        *,
+        task_id: str,
+        outputs_dir: Path,
+        export_staging: Path,
+        desktop_staging: Path,
+        inputs_dir: Path,
+        tmp_dir: Path,
+        extra_env: Optional[dict[str, str]] = None,
+        staged_attachments_json: Optional[str] = None,
+    ) -> dict[str, str]:
+        """Alt süreç için yalnızca asgari beyaz liste değişkenlerini içeren temiz bir ortam sözlüğü oluşturur."""
+        env: dict[str, str] = {
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONNOUSERSITE": "1",
+            "TEMP": str(tmp_dir),
+            "TMP": str(tmp_dir),
+            "IZ_TASK_ID": task_id,
+            "IZ_TASK_DIR": str(outputs_dir),
+            "IZ_OUTPUT_DIR": str(outputs_dir),
+            "IZ_EXPORT_DIR": str(export_staging),
+            "IZ_DESKTOP_DIR": str(desktop_staging),
+            "IZ_INPUT_DIR": str(inputs_dir),
+        }
+        if os.name == "nt":
+            sys_root = os.environ.get("SYSTEMROOT") or os.environ.get("SystemRoot") or ""
+            if sys_root:
+                env["SYSTEMROOT"] = sys_root
+        if extra_env:
+            for k, v in extra_env.items():
+                ks = str(k)
+                if ks in _ALLOWED_EXTRA_ENV_KEYS and ks != "IZ_ATTACHMENTS_JSON" and v is not None:
+                    env[ks] = str(v)
+        if staged_attachments_json:
+            env["IZ_ATTACHMENTS_JSON"] = staged_attachments_json
+        return env
+
+    def _stage_runtime_inputs(
+        self,
+        *,
+        inputs_dir: Path,
+        attachments: Optional[Sequence[Any]] = None,
+        extra_env: Optional[dict[str, str]] = None,
+    ) -> Optional[str]:
+        """Yetkili ek dosyaları görev içi `inputs/` klasörüne salt-okunur kopyalar ve görev içi IZ_ATTACHMENTS_JSON üretir."""
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+        raw_items: list[dict[str, Any]] = []
+        if attachments:
+            raw_items.extend(dict(a) for a in attachments if isinstance(a, dict))
+        elif extra_env and extra_env.get("IZ_ATTACHMENTS_JSON"):
+            try:
+                parsed = json.loads(str(extra_env["IZ_ATTACHMENTS_JSON"]))
+                if isinstance(parsed, list):
+                    raw_items.extend(dict(a) for a in parsed if isinstance(a, dict))
+            except Exception:
+                raw_items = []
+        if not raw_items:
+            return None
+        staged_manifest = build_runtime_attachment_manifest(
+            raw_items,
+            input_dir=inputs_dir,
+            read_only=True,
+        )
+        if not staged_manifest:
+            return None
+        return json.dumps(staged_manifest, ensure_ascii=False)
+
+    def _write_sandbox_runner(
+        self,
+        *,
+        run_dir: Path,
+        script_path: Path,
+        inputs_dir: Path,
+        outputs_dir: Path,
+        export_staging: Path,
+        desktop_staging: Path,
+        tmp_dir: Path,
+        extra_site_dirs: Sequence[Path] = (),
+        active_python_exe: Optional[str] = None,
+    ) -> Path:
+        """Görev dizini ve salt-okunur Python kütüphaneleriyle sınırlı, audit-hook ve import-guard korumalı başlatıcı yazar."""
+        services_dir = (self._project_root / "services").resolve()
+        allowed_service_files: dict[str, str] = {}
+        allowed_set = set(_ALLOWED_SANDBOX_SERVICE_MODULES)
+        blocked_service_modules: list[str] = []
+
+        for mod_name in _ALLOWED_SANDBOX_SERVICE_MODULES:
+            rel_py = self._project_root.joinpath(*mod_name.split(".")).with_suffix(".py")
+            if rel_py.is_file():
+                allowed_service_files[mod_name] = str(rel_py.resolve())
+
+        if services_dir.is_dir():
+            for py_f in sorted(services_dir.glob("*.py")):
+                if py_f.stem == "__init__":
+                    continue
+                full_mod = f"services.{py_f.stem}"
+                if full_mod not in allowed_set:
+                    blocked_service_modules.append(full_mod)
+
+        readonly_roots: list[str] = []
+        for cand_p in (
+            sys.prefix,
+            sys.base_prefix,
+            sys.exec_prefix,
+            sys.base_exec_prefix,
+        ):
+            if cand_p:
+                readonly_roots.append(str(Path(cand_p).resolve()))
+        if active_python_exe:
+            py_parent = Path(active_python_exe).resolve().parent
+            if py_parent.name.lower() in {"scripts", "bin"}:
+                readonly_roots.append(str(py_parent.parent.resolve()))
+            else:
+                readonly_roots.append(str(py_parent))
+        for sd in extra_site_dirs:
+            if sd:
+                readonly_roots.append(str(Path(sd).resolve()))
+        for font_cand in (
+            Path("C:/Windows/Fonts"),
+            Path("/usr/share/fonts"),
+            Path("/usr/local/share/fonts"),
+        ):
+            if font_cand.exists():
+                readonly_roots.append(str(font_cand.resolve()))
+
+        launcher_path = (run_dir / "_sandbox_runner.py").resolve()
+        policy_cfg = {
+            "run_dir": str(run_dir.resolve()),
+            "inputs_dir": str(inputs_dir.resolve()),
+            "writable_dirs": [
+                str(outputs_dir.resolve()),
+                str(export_staging.resolve()),
+                str(desktop_staging.resolve()),
+                str(tmp_dir.resolve()),
+                str(run_dir.resolve()),
+            ],
+            "protected_files": [
+                str(launcher_path),
+                str((run_dir / "_sandbox_policy.json").resolve()),
+                str(script_path.resolve()),
+                str((run_dir / "manifest.json").resolve()),
+                str((run_dir / "_stdout.log").resolve()),
+                str((run_dir / "_stderr.log").resolve()),
+            ],
+            "readonly_roots": sorted(set(readonly_roots)),
+            "allowed_service_files": allowed_service_files,
+            "blocked_service_modules": sorted(set(blocked_service_modules)),
+            "blocked_root_pkgs": list(_BLOCKED_ROOT_PACKAGES),
+            "extra_site_dirs": [str(Path(p).resolve()) for p in extra_site_dirs if p],
+            "project_root": str(self._project_root.resolve()),
+            "script_path": str(script_path.resolve()),
+        }
+        policy_literal = repr(json.dumps(policy_cfg, ensure_ascii=False))
+
+        runner_source = (
+            "from __future__ import annotations\n\n"
+            "def _iz_sandbox_bootstrap():\n"
+            "    import builtins as _builtins\n"
+            "    import glob as _glob\n"
+            "    import importlib.abc as _imp_abc\n"
+            "    import importlib.machinery as _imp_machinery\n"
+            "    import importlib.util as _imp_util\n"
+            "    import json as _json\n"
+            "    import os as _os\n"
+            "    import pathlib as _pathlib\n"
+            "    import shutil as _shutil\n"
+            "    import site as _site\n"
+            "    import sys as _sys\n"
+            "    import threading as _threading\n"
+            "    import uuid as _uuid  # noqa: F401\n\n"
+            f"    _cfg = _json.loads({policy_literal})\n"
+            "    _tls = _threading.local()\n"
+            "    _runner_file_nc = _os.path.normcase(_os.path.realpath(__file__))\n"
+            "    _stdlib_dir = _os.path.realpath(_os.path.dirname(_os.__file__))\n"
+            "    _ctypes_stdlib_dir = _os.path.realpath(_os.path.join(_stdlib_dir, 'ctypes'))\n"
+            "    _importlib_stdlib_dir = _os.path.realpath(_os.path.join(_stdlib_dir, 'importlib'))\n"
+            "    _run_dir = _os.path.realpath(_cfg['run_dir'])\n"
+            "    _inputs_dir = _os.path.realpath(_cfg['inputs_dir'])\n"
+            "    _writable_dirs = [_os.path.realpath(p) for p in _cfg['writable_dirs']]\n"
+            "    _writable_roots_nc = {_os.path.normcase(p) for p in _writable_dirs} | {_os.path.normcase(_inputs_dir)}\n"
+            "    _protected_files = {_os.path.normcase(_os.path.realpath(p)) for p in _cfg['protected_files']}\n"
+            "    _readonly_roots = [_os.path.realpath(p) for p in _cfg['readonly_roots']]\n"
+            "    for _sp_item in list(_site.getsitepackages() if hasattr(_site, 'getsitepackages') else []):\n"
+            "        if _sp_item:\n"
+            "            _readonly_roots.append(_os.path.realpath(_sp_item))\n"
+            "    _allowed_service_files = {k: _os.path.realpath(v) for k, v in _cfg['allowed_service_files'].items()}\n"
+            "    _allowed_service_file_set = {_os.path.normcase(v) for v in _allowed_service_files.values()}\n"
+            "    _blocked_service_modules = set(_cfg['blocked_service_modules'])\n"
+            "    _blocked_root_pkgs = set(_cfg['blocked_root_pkgs'])\n"
+            "    _extra_site_dirs = [_os.path.realpath(p) for p in _cfg.get('extra_site_dirs', [])]\n"
+            "    _project_root_nc = _os.path.normcase(_os.path.realpath(_cfg['project_root']))\n"
+            "    _script_path = _os.path.realpath(_cfg['script_path'])\n\n"
+            "    def _is_within(target_path: str, root_path: str) -> bool:\n"
+            "        try:\n"
+            "            _t = _os.path.normcase(_os.path.realpath(target_path))\n"
+            "            _r = _os.path.normcase(_os.path.realpath(root_path))\n"
+            "            return _os.path.commonpath([_t, _r]) == _r\n"
+            "        except ValueError:\n"
+            "            return False\n\n"
+            "    _clean_sys_path = []\n"
+            "    for _sp in _sys.path:\n"
+            "        if not _sp:\n"
+            "            continue\n"
+            "        try:\n"
+            "            _sp_nc = _os.path.normcase(_os.path.realpath(_sp))\n"
+            "        except Exception:\n"
+            "            continue\n"
+            "        if _sp_nc == _project_root_nc:\n"
+            "            continue\n"
+            "        _clean_sys_path.append(_sp)\n"
+            "    if _run_dir not in _clean_sys_path:\n"
+            "        _clean_sys_path.insert(0, _run_dir)\n"
+            "    _sys.path[:] = _clean_sys_path\n"
+            "    for _sd in _extra_site_dirs:\n"
+            "        if _os.path.isdir(_sd):\n"
+            "            _site.addsitedir(_sd)\n"
+            "            if _os.path.realpath(_sd) not in _readonly_roots:\n"
+            "                _readonly_roots.append(_os.path.realpath(_sd))\n"
+            "    for _sp_after in list(_sys.path):\n"
+            "        if not _sp_after:\n"
+            "            continue\n"
+            "        try:\n"
+            "            _sp_after_rp = _os.path.realpath(_sp_after)\n"
+            "            if _os.path.normcase(_sp_after_rp) != _project_root_nc and _sp_after_rp not in _readonly_roots:\n"
+            "                _readonly_roots.append(_sp_after_rp)\n"
+            "        except Exception:\n"
+            "            pass\n\n"
+            "    _prefix_roots_nc = {\n"
+            "        _os.path.normcase(_os.path.realpath(_p))\n"
+            "        for _p in (\n"
+            "            getattr(_sys, 'prefix', ''),\n"
+            "            getattr(_sys, 'base_prefix', ''),\n"
+            "            getattr(_sys, 'exec_prefix', ''),\n"
+            "            getattr(_sys, 'base_exec_prefix', ''),\n"
+            "            _stdlib_dir,\n"
+            "        )\n"
+            "        if _p\n"
+            "    }\n"
+            "    _site_pkg_dirs = []\n"
+            "    _seen_sp_nc = set()\n"
+            "    _trusted_system_lib_dirs = []\n"
+            "    if _os.name == 'nt':\n"
+            "        _sys_root_env = _os.environ.get('SYSTEMROOT') or _os.environ.get('SystemRoot') or ''\n"
+            "        if _sys_root_env:\n"
+            "            for _sub in ('System32', 'SysWOW64', 'System', 'WinSxS'):\n"
+            "                _trusted_system_lib_dirs.append(_os.path.realpath(_os.path.join(_sys_root_env, _sub)))\n"
+            "    else:\n"
+            "        for _sys_lib_p in ('/lib', '/lib64', '/usr/lib', '/usr/lib64', '/usr/local/lib', '/opt/homebrew/lib'):\n"
+            "            _trusted_system_lib_dirs.append(_os.path.realpath(_sys_lib_p))\n"
+            "    def _add_site_pkg_dir(raw_dir: str) -> None:\n"
+            "        if not raw_dir:\n"
+            "            return\n"
+            "        try:\n"
+            "            _rp = _os.path.realpath(raw_dir)\n"
+            "        except Exception:\n"
+            "            return\n"
+            "        _nc = _os.path.normcase(_rp)\n"
+            "        if _nc == _project_root_nc or _nc == _os.path.normcase(_run_dir) or _is_within(_rp, _run_dir):\n"
+            "            return\n"
+            "        if _nc in _prefix_roots_nc or _is_within(_stdlib_dir, _rp):\n"
+            "            return\n"
+            "        if _nc not in _seen_sp_nc:\n"
+            "            _seen_sp_nc.add(_nc)\n"
+            "            _site_pkg_dirs.append(_rp)\n"
+            "    for _sd in _extra_site_dirs:\n"
+            "        _add_site_pkg_dir(_sd)\n"
+            "    for _sp_item in list(_site.getsitepackages() if hasattr(_site, 'getsitepackages') else []):\n"
+            "        if _sp_item and _os.path.basename(_os.path.normpath(_sp_item)).lower() in ('site-packages', 'dist-packages'):\n"
+            "            _add_site_pkg_dir(_sp_item)\n"
+            "    for _sp_after in list(_sys.path):\n"
+            "        if _sp_after and _os.path.isdir(_sp_after):\n"
+            "            _add_site_pkg_dir(_sp_after)\n\n"
+            "    def _classify_ctypes_caller() -> tuple[bool, bool]:\n"
+            "        _prev = getattr(_tls, 'resolving', False)\n"
+            "        _tls.resolving = True\n"
+            "        try:\n"
+            "            try:\n"
+            "                _frame = _sys._getframe(1)\n"
+            "            except Exception:\n"
+            "                return False, False\n"
+            "            while _frame is not None:\n"
+            "                _fn = _frame.f_code.co_filename or ''\n"
+            "                if not _fn:\n"
+            "                    _frame = _frame.f_back\n"
+            "                    continue\n"
+            "                if _fn.startswith('<frozen importlib'):\n"
+            "                    _frame = _frame.f_back\n"
+            "                    continue\n"
+            "                if _fn.startswith('<'):\n"
+            "                    return False, False\n"
+            "                try:\n"
+            "                    _rp = _os.path.realpath(_fn)\n"
+            "                except Exception:\n"
+            "                    return False, False\n"
+            "                _rp_nc = _os.path.normcase(_rp)\n"
+            "                if _rp_nc == _runner_file_nc:\n"
+            "                    _frame = _frame.f_back\n"
+            "                    continue\n"
+            "                if _is_within(_rp, _importlib_stdlib_dir) or _is_within(_rp, _ctypes_stdlib_dir):\n"
+            "                    _frame = _frame.f_back\n"
+            "                    continue\n"
+            "                if _is_within(_rp, _run_dir):\n"
+            "                    return False, False\n"
+            "                if _rp_nc in _allowed_service_file_set:\n"
+            "                    return True, True\n"
+            "                for _sp_dir in _site_pkg_dirs:\n"
+            "                    if _is_within(_rp, _sp_dir):\n"
+            "                        return True, False\n"
+            "                return False, False\n"
+            "            return False, False\n"
+            "        finally:\n"
+            "            _tls.resolving = _prev\n\n"
+            "    class _ServicesPkgLoader(_imp_abc.Loader):\n"
+            "        def create_module(self, spec):\n"
+            "            return None\n"
+            "        def exec_module(self, module):\n"
+            "            module.__path__ = []\n"
+            "            module.__package__ = 'services'\n\n"
+            "    class _SandboxImportFinder(_imp_abc.MetaPathFinder):\n"
+            "        def find_spec(self, fullname, path, target=None):\n"
+            "            if fullname in ('ctypes', '_ctypes') or fullname.startswith('ctypes.'):\n"
+            "                _trusted, _ = _classify_ctypes_caller()\n"
+            "                if not _trusted:\n"
+            "                    raise PermissionError('Güvenlik kısıtı: ctypes modülü sandbox içinde yasaklanmıştır.')\n"
+            "                return None\n"
+            "            _root = fullname.split('.')[0]\n"
+            "            if _root in _blocked_root_pkgs:\n"
+            "                raise PermissionError(f\"Güvenlik kısıtı: '{fullname}' dahili proje modülü sandbox içinde içe aktarılamaz.\")\n"
+            "            if fullname == 'services':\n"
+            "                return _imp_machinery.ModuleSpec('services', _ServicesPkgLoader(), is_package=True)\n"
+            "            if fullname.startswith('services.'):\n"
+            "                if fullname in _allowed_service_files:\n"
+            "                    return _imp_util.spec_from_file_location(fullname, _allowed_service_files[fullname])\n"
+            "                if fullname in _blocked_service_modules:\n"
+            "                    raise PermissionError(f\"Güvenlik kısıtı: '{fullname}' dahili servis modülü sandbox içinde içe aktarılamaz.\")\n"
+            "                raise ModuleNotFoundError(f\"No module named '{fullname}'\", name=fullname)\n"
+            "            return None\n\n"
+            "    _sys.meta_path.insert(0, _SandboxImportFinder())\n\n"
+            "    _orig_import = _builtins.__import__\n"
+            "    _orig_getcwd = _os.getcwd\n"
+            "    _orig_stat = _os.stat\n"
+            "    _orig_lstat = _os.lstat\n"
+            "    _orig_listdir = _os.listdir\n"
+            "    _orig_scandir = _os.scandir\n"
+            "    _orig_walk = _os.walk\n"
+            "    _orig_chdir = _os.chdir\n"
+            "    _orig_remove = _os.remove\n"
+            "    _orig_unlink = _os.unlink\n"
+            "    _orig_rmdir = _os.rmdir\n"
+            "    _orig_rename = _os.rename\n"
+            "    _orig_replace = _os.replace\n"
+            "    _orig_mkdir = _os.mkdir\n"
+            "    _orig_makedirs = _os.makedirs\n"
+            "    _orig_system = _os.system\n"
+            "    _orig_glob = _glob.glob\n"
+            "    _orig_iglob = _glob.iglob\n"
+            "    _orig_path_glob = _pathlib.Path.glob\n"
+            "    _orig_path_rglob = _pathlib.Path.rglob\n\n"
+            "    def _resolve_candidate(raw_path) -> str:\n"
+            "        if isinstance(raw_path, bytes):\n"
+            "            raw_path = raw_path.decode('utf-8', errors='surrogateescape')\n"
+            "        elif isinstance(raw_path, _os.PathLike):\n"
+            "            raw_path = _os.fspath(raw_path)\n"
+            "            if isinstance(raw_path, bytes):\n"
+            "                raw_path = raw_path.decode('utf-8', errors='surrogateescape')\n"
+            "        if raw_path is None or raw_path == '':\n"
+            "            _joined = _orig_getcwd()\n"
+            "        elif not _os.path.isabs(raw_path):\n"
+            "            _joined = _os.path.join(_orig_getcwd(), raw_path)\n"
+            "        else:\n"
+            "            _joined = raw_path\n"
+            "        _prev = getattr(_tls, 'resolving', False)\n"
+            "        _tls.resolving = True\n"
+            "        try:\n"
+            "            return _os.path.realpath(_joined)\n"
+            "        finally:\n"
+            "            _tls.resolving = _prev\n\n"
+            "    def _is_read_allowed(resolved_path: str) -> bool:\n"
+            "        if _is_within(resolved_path, _run_dir):\n"
+            "            return True\n"
+            "        _nc = _os.path.normcase(resolved_path)\n"
+            "        if _nc in _allowed_service_file_set:\n"
+            "            return True\n"
+            "        for _rr in _readonly_roots:\n"
+            "            if _is_within(resolved_path, _rr):\n"
+            "                return True\n"
+            "        return False\n\n"
+            "    def _is_write_allowed(resolved_path: str) -> bool:\n"
+            "        _nc = _os.path.normcase(resolved_path)\n"
+            "        if _nc in _protected_files:\n"
+            "            return False\n"
+            "        if _is_within(resolved_path, _inputs_dir):\n"
+            "            return False\n"
+            "        for _wd in _writable_dirs:\n"
+            "            if _is_within(resolved_path, _wd):\n"
+            "                return True\n"
+            "        return False\n\n"
+            "    def _is_destructive_allowed(resolved_path: str) -> bool:\n"
+            "        if not _is_write_allowed(resolved_path):\n"
+            "            return False\n"
+            "        return _os.path.normcase(resolved_path) not in _writable_roots_nc\n\n"
+            "    def _extract_glob_anchor(pattern, base_dir=None) -> str:\n"
+            "        _pat = _os.fspath(pattern) if isinstance(pattern, _os.PathLike) else pattern\n"
+            "        if isinstance(_pat, bytes):\n"
+            "            _pat = _pat.decode('utf-8', errors='surrogateescape')\n"
+            "        _pat_s = str(_pat or '')\n"
+            "        _cut = len(_pat_s)\n"
+            "        for _ch in ('*', '?', '['):\n"
+            "            _idx = _pat_s.find(_ch)\n"
+            "            if _idx != -1 and _idx < _cut:\n"
+            "                _cut = _idx\n"
+            "        _prefix = _pat_s[:_cut]\n"
+            "        if base_dir is not None and not _os.path.isabs(_prefix):\n"
+            "            _base = _os.fspath(base_dir)\n"
+            "            if not _prefix:\n"
+            "                return _resolve_candidate(_base)\n"
+            "            _prefix_dir = _prefix if _prefix.endswith(('/', '\\\\')) else (_os.path.dirname(_prefix) or '')\n"
+            "            return _resolve_candidate(_os.path.join(_base, _prefix_dir) if _prefix_dir else _base)\n"
+            "        if not _prefix:\n"
+            "            return _resolve_candidate('.')\n"
+            "        if _prefix.endswith(('/', '\\\\')):\n"
+            "            return _resolve_candidate(_prefix)\n"
+            "        _parent = _os.path.dirname(_prefix)\n"
+            "        return _resolve_candidate(_parent if _parent else '.')\n\n"
+            "    def _check_read(raw_path, op_name: str) -> str:\n"
+            "        if isinstance(raw_path, int):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: dosya tanıtıcısı ile {op_name} engellendi.')\n"
+            "        _rp = _resolve_candidate(raw_path)\n"
+            "        if not _is_read_allowed(_rp):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: görev dizini dışına erişim ({op_name}) reddedildi: {raw_path}')\n"
+            "        return _rp\n\n"
+            "    def _check_write(raw_path, op_name: str) -> str:\n"
+            "        if isinstance(raw_path, int):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: dosya tanıtıcısı ile {op_name} engellendi.')\n"
+            "        _rp = _resolve_candidate(raw_path)\n"
+            "        if not _is_write_allowed(_rp):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: görev dizini dışına veya salt-okunur alana yazma ({op_name}) reddedildi: {raw_path}')\n"
+            "        return _rp\n\n"
+            "    def _check_destructive(raw_path, op_name: str) -> str:\n"
+            "        if isinstance(raw_path, int):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: dosya tanıtıcısı ile {op_name} engellendi.')\n"
+            "        _rp = _resolve_candidate(raw_path)\n"
+            "        if not _is_destructive_allowed(_rp):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: korumalı veya görev dizini dışı öğeye işlem ({op_name}) reddedildi: {raw_path}')\n"
+            "        return _rp\n\n"
+            "    def _is_allowed_trusted_dlopen_target(target) -> bool:\n"
+            "        if target is None:\n"
+            "            return True\n"
+            "        if isinstance(target, bytes):\n"
+            "            target = target.decode('utf-8', errors='surrogateescape')\n"
+            "        if not isinstance(target, str):\n"
+            "            return False\n"
+            "        _t = target.strip()\n"
+            "        if not _t:\n"
+            "            return True\n"
+            "        if '/' in _t or '\\\\' in _t or ':' in _t or _t.startswith('.'):\n"
+            "            _rp = _resolve_candidate(_t)\n"
+            "            if _is_within(_rp, _run_dir):\n"
+            "                return False\n"
+            "            for _rr in _readonly_roots:\n"
+            "                if _is_within(_rp, _rr):\n"
+            "                    return True\n"
+            "            for _sp_dir in _site_pkg_dirs:\n"
+            "                if _is_within(_rp, _sp_dir):\n"
+            "                    return True\n"
+            "            for _sys_dir in _trusted_system_lib_dirs:\n"
+            "                if _is_within(_rp, _sys_dir):\n"
+            "                    return True\n"
+            "            return False\n"
+            "        _prev = getattr(_tls, 'resolving', False)\n"
+            "        _tls.resolving = True\n"
+            "        try:\n"
+            "            for _base_d in (_run_dir, _orig_getcwd()):\n"
+            "                for _cand_name in (_t, f'{_t}.dll'):\n"
+            "                    if _os.path.isfile(_os.path.join(_base_d, _cand_name)):\n"
+            "                        return False\n"
+            "        finally:\n"
+            "            _tls.resolving = _prev\n"
+            "        return True\n\n"
+            "    def _audit_hook(event: str, args: tuple):\n"
+            "        if event == 'open':\n"
+            "            _p_or_fd = args[0]\n"
+            "            if isinstance(_p_or_fd, int):\n"
+            "                return\n"
+            "            _mode = args[1] if len(args) > 1 else None\n"
+            "            _flags = args[2] if len(args) > 2 else None\n"
+            "            _is_write = False\n"
+            "            if isinstance(_mode, str):\n"
+            "                _is_write = any(_c in _mode for _c in ('w', 'a', 'x', '+'))\n"
+            "            elif isinstance(_flags, int):\n"
+            "                _w_mask = (\n"
+            "                    _os.O_WRONLY\n"
+            "                    | _os.O_RDWR\n"
+            "                    | getattr(_os, 'O_CREAT', 0)\n"
+            "                    | getattr(_os, 'O_TRUNC', 0)\n"
+            "                    | getattr(_os, 'O_APPEND', 0)\n"
+            "                )\n"
+            "                _is_write = bool(_flags & _w_mask)\n"
+            "            if _is_write:\n"
+            "                _check_write(_p_or_fd, 'open')\n"
+            "            else:\n"
+            "                _check_read(_p_or_fd, 'open')\n"
+            "            return\n\n"
+            "        if event in ('os.listdir', 'os.scandir'):\n"
+            "            _check_read(args[0], event)\n"
+            "            return\n"
+            "        if event == 'os.chdir':\n"
+            "            _rp = _resolve_candidate(args[0])\n"
+            "            if not _is_within(_rp, _run_dir):\n"
+            "                raise PermissionError(f'Güvenlik kısıtı: görev dizini dışına os.chdir reddedildi: {args[0]}')\n"
+            "            return\n"
+            "        if event in ('os.mkdir', 'os.makedirs'):\n"
+            "            _check_write(args[0], event)\n"
+            "            return\n"
+            "        if event in ('os.remove', 'os.unlink', 'os.rmdir', 'os.chmod', 'os.chown', 'os.truncate'):\n"
+            "            if not isinstance(args[0], int):\n"
+            "                _check_destructive(args[0], event)\n"
+            "            return\n"
+            "        if event in ('os.rename', 'os.replace', 'os.symlink', 'os.link'):\n"
+            "            if event in ('os.rename', 'os.replace'):\n"
+            "                _check_destructive(args[0], event)\n"
+            "            else:\n"
+            "                _check_read(args[0], event)\n"
+            "            _check_write(args[1], event)\n"
+            "            return\n"
+            "        if event in ('shutil.copyfile', 'shutil.copymode', 'shutil.copystat', 'shutil.copytree'):\n"
+            "            _check_read(args[0], event)\n"
+            "            _check_write(args[1], event)\n"
+            "            return\n"
+            "        if event == 'shutil.move':\n"
+            "            _check_destructive(args[0], event)\n"
+            "            _check_write(args[1], event)\n"
+            "            return\n"
+            "        if event in ('shutil.rmtree', 'shutil.chown'):\n"
+            "            _check_destructive(args[0], event)\n"
+            "            return\n"
+            "        if event == 'shutil.make_archive':\n"
+            "            _check_write(args[0], event)\n"
+            "            if len(args) > 2 and args[2]:\n"
+            "                _check_read(args[2], event)\n"
+            "            return\n"
+            "        if event == 'shutil.unpack_archive':\n"
+            "            _check_read(args[0], event)\n"
+            "            if len(args) > 1 and args[1]:\n"
+            "                _check_write(args[1], event)\n"
+            "            return\n"
+            "        if event in ('glob.glob', 'pathlib.Path.glob', 'pathlib.Path.rglob'):\n"
+            "            _base = _extract_glob_anchor(args[0])\n"
+            "            if not _is_read_allowed(_base):\n"
+            "                raise PermissionError(f'Güvenlik kısıtı: görev dizini dışına glob erişimi ({event}) reddedildi: {args[0]}')\n"
+            "            return\n"
+            "        if event in (\n"
+            "            'subprocess.Popen', 'os.system', 'os.spawn', 'os.exec',\n"
+            "            'os.posix_spawn', 'os.fork', 'os.forkpty', '_winapi.CreateProcess',\n"
+            "            'pty.spawn', 'webbrowser.open',\n"
+            "        ):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: alt süreç/komut çalıştırma ({event}) sandbox içinde yasaklanmıştır.')\n"
+            "        if event.startswith(('socket.', 'urllib.', 'http.client.', 'ftplib.', 'smtplib.', 'poplib.', 'imaplib.', 'telnetlib.')):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: ağ erişimi ({event}) sandbox içinde yasaklanmıştır.')\n"
+            "        if event.startswith('winreg.'):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: sistem/yerel kütüphane erişimi ({event}) sandbox içinde yasaklanmıştır.')\n"
+            "        if event.startswith('ctypes.'):\n"
+            "            _caller_trusted, _caller_is_allowed_service = _classify_ctypes_caller()\n"
+            "            if not _caller_trusted:\n"
+            "                raise PermissionError(f'Güvenlik kısıtı: sistem/yerel kütüphane erişimi ({event}) sandbox içinde yasaklanmıştır.')\n"
+            "            if not _caller_is_allowed_service:\n"
+            "                if event in (\n"
+            "                    'ctypes.call_commethod',\n"
+            "                    'ctypes.string_at',\n"
+            "                    'ctypes.wstring_at',\n"
+            "                    'ctypes.cdata',\n"
+            "                ):\n"
+            "                    raise PermissionError(f'Güvenlik kısıtı: sistem/yerel kütüphane erişimi ({event}) sandbox içinde yasaklanmıştır.')\n"
+            "                if event == 'ctypes.dlopen':\n"
+            "                    _dl_target = args[0] if args else None\n"
+            "                    if not _is_allowed_trusted_dlopen_target(_dl_target):\n"
+            "                        raise PermissionError(f'Güvenlik kısıtı: sistem/yerel kütüphane erişimi ({event}) sandbox içinde yasaklanmıştır.')\n"
+            "            return\n\n"
+            "    def _guarded_stat(path, *args, **kwargs):\n"
+            "        if not getattr(_tls, 'resolving', False) and not isinstance(path, int):\n"
+            "            _check_read(path, 'os.stat')\n"
+            "        return _orig_stat(path, *args, **kwargs)\n\n"
+            "    def _guarded_lstat(path, *args, **kwargs):\n"
+            "        if not getattr(_tls, 'resolving', False) and not isinstance(path, int):\n"
+            "            _check_read(path, 'os.lstat')\n"
+            "        return _orig_lstat(path, *args, **kwargs)\n\n"
+            "    def _guarded_walk(top, topdown=True, onerror=None, followlinks=False):\n"
+            "        _check_read(top, 'os.walk')\n"
+            "        return _orig_walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks)\n\n"
+            "    def _guarded_listdir(path='.'):\n"
+            "        _check_read(path, 'os.listdir')\n"
+            "        return _orig_listdir(path)\n\n"
+            "    def _guarded_scandir(path='.'):\n"
+            "        _check_read(path, 'os.scandir')\n"
+            "        return _orig_scandir(path)\n\n"
+            "    def _guarded_chdir(path):\n"
+            "        _rp = _resolve_candidate(path)\n"
+            "        if not _is_within(_rp, _run_dir):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: görev dizini dışına os.chdir reddedildi: {path}')\n"
+            "        return _orig_chdir(path)\n\n"
+            "    def _guarded_remove(path, *args, **kwargs):\n"
+            "        _check_destructive(path, 'os.remove')\n"
+            "        return _orig_remove(path, *args, **kwargs)\n\n"
+            "    def _guarded_unlink(path, *args, **kwargs):\n"
+            "        _check_destructive(path, 'os.unlink')\n"
+            "        return _orig_unlink(path, *args, **kwargs)\n\n"
+            "    def _guarded_rmdir(path, *args, **kwargs):\n"
+            "        _check_destructive(path, 'os.rmdir')\n"
+            "        return _orig_rmdir(path, *args, **kwargs)\n\n"
+            "    def _guarded_rename(src, dst, *args, **kwargs):\n"
+            "        _check_destructive(src, 'os.rename')\n"
+            "        _check_write(dst, 'os.rename')\n"
+            "        return _orig_rename(src, dst, *args, **kwargs)\n\n"
+            "    def _guarded_replace(src, dst, *args, **kwargs):\n"
+            "        _check_destructive(src, 'os.replace')\n"
+            "        _check_write(dst, 'os.replace')\n"
+            "        return _orig_replace(src, dst, *args, **kwargs)\n\n"
+            "    def _guarded_mkdir(path, *args, **kwargs):\n"
+            "        _check_write(path, 'os.mkdir')\n"
+            "        return _orig_mkdir(path, *args, **kwargs)\n\n"
+            "    def _guarded_makedirs(name, *args, **kwargs):\n"
+            "        _check_write(name, 'os.makedirs')\n"
+            "        return _orig_makedirs(name, *args, **kwargs)\n\n"
+            "    def _guarded_system(command):\n"
+            "        raise PermissionError('Güvenlik kısıtı: os.system sandbox içinde yasaklanmıştır.')\n\n"
+            "    def _guarded_glob(pathname, *args, **kwargs):\n"
+            "        if kwargs.get('dir_fd') is not None:\n"
+            "            raise PermissionError('Güvenlik kısıtı: dir_fd ile glob.glob engellendi.')\n"
+            "        _base = _extract_glob_anchor(pathname, base_dir=kwargs.get('root_dir'))\n"
+            "        if not _is_read_allowed(_base):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: görev dizini dışına glob.glob reddedildi: {pathname}')\n"
+            "        return _orig_glob(pathname, *args, **kwargs)\n\n"
+            "    def _guarded_iglob(pathname, *args, **kwargs):\n"
+            "        if kwargs.get('dir_fd') is not None:\n"
+            "            raise PermissionError('Güvenlik kısıtı: dir_fd ile glob.iglob engellendi.')\n"
+            "        _base = _extract_glob_anchor(pathname, base_dir=kwargs.get('root_dir'))\n"
+            "        if not _is_read_allowed(_base):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: görev dizini dışına glob.iglob reddedildi: {pathname}')\n"
+            "        return _orig_iglob(pathname, *args, **kwargs)\n\n"
+            "    def _guarded_path_glob(self, pattern, *args, **kwargs):\n"
+            "        _base = _extract_glob_anchor(pattern, base_dir=self)\n"
+            "        if not _is_read_allowed(_base):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: görev dizini dışına Path.glob reddedildi: {self}')\n"
+            "        return _orig_path_glob(self, pattern, *args, **kwargs)\n\n"
+            "    def _guarded_path_rglob(self, pattern, *args, **kwargs):\n"
+            "        _base = _extract_glob_anchor(pattern, base_dir=self)\n"
+            "        if not _is_read_allowed(_base):\n"
+            "            raise PermissionError(f'Güvenlik kısıtı: görev dizini dışına Path.rglob reddedildi: {self}')\n"
+            "        return _orig_path_rglob(self, pattern, *args, **kwargs)\n\n"
+            "    def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):\n"
+            "        if level == 0 and isinstance(name, str) and (name in ('ctypes', '_ctypes') or name.startswith('ctypes.')):\n"
+            "            _trusted, _ = _classify_ctypes_caller()\n"
+            "            if not _trusted:\n"
+            "                raise PermissionError('Güvenlik kısıtı: ctypes modülü sandbox içinde yasaklanmıştır.')\n"
+            "        return _orig_import(name, globals, locals, fromlist, level)\n\n"
+            "    _builtins.__import__ = _guarded_import\n"
+            "    _os.stat = _guarded_stat\n"
+            "    _os.lstat = _guarded_lstat\n"
+            "    _os.walk = _guarded_walk\n"
+            "    _os.listdir = _guarded_listdir\n"
+            "    _os.scandir = _guarded_scandir\n"
+            "    _os.chdir = _guarded_chdir\n"
+            "    _os.remove = _guarded_remove\n"
+            "    _os.unlink = _guarded_unlink\n"
+            "    _os.rmdir = _guarded_rmdir\n"
+            "    _os.rename = _guarded_rename\n"
+            "    _os.replace = _guarded_replace\n"
+            "    _os.mkdir = _guarded_mkdir\n"
+            "    _os.makedirs = _guarded_makedirs\n"
+            "    _os.system = _guarded_system\n"
+            "    _glob.glob = _guarded_glob\n"
+            "    _glob.iglob = _guarded_iglob\n"
+            "    _pathlib.Path.glob = _guarded_path_glob\n"
+            "    _pathlib.Path.rglob = _guarded_path_rglob\n"
+            "    _sys.addaudithook(_audit_hook)\n\n"
+            "    _sys.argv = [_script_path]\n"
+            "    with open(_script_path, 'r', encoding='utf-8') as _sf:\n"
+            "        _src = _sf.read()\n"
+            "    _compiled = compile(_src, _script_path, 'exec')\n"
+            "    _globals = {\n"
+            "        '__name__': '__main__',\n"
+            "        '__file__': _script_path,\n"
+            "        '__package__': None,\n"
+            "        '__cached__': None,\n"
+            "    }\n"
+            "    return _compiled, _globals\n\n\n"
+            "_iz_compiled, _iz_globals = _iz_sandbox_bootstrap()\n"
+            "del _iz_sandbox_bootstrap\n"
+            "exec(_iz_compiled, _iz_globals)\n"
+        )
+        launcher_path.write_text(runner_source, encoding="utf-8")
+        return launcher_path
+
     def _run_script_attempt(
         self,
         *,
@@ -1189,45 +2250,57 @@ class PythonExecutorService:
         stdout_log: Path,
         stderr_log: Path,
         cancel_event: Optional[threading.Event],
+        launcher_path: Optional[Path] = None,
     ) -> dict[str, Any]:
         timed_out = False
         cancelled = False
         returncode = -1
-        with open(stdout_log, "wb") as out_f, open(stderr_log, "wb") as err_f:
-            proc = subprocess.Popen(
-                [python_exe, str(script_path)],
-                cwd=str(run_dir),
-                env=env,
-                stdout=out_f,
-                stderr=err_f,
-            )
-            started = time.monotonic()
-            while True:
-                rc = proc.poll()
-                if rc is not None:
-                    returncode = rc
-                    break
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=1.5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-                    returncode = -1
-                    break
-                if (time.monotonic() - started) >= self.timeout_sec:
-                    timed_out = True
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=1.5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-                    returncode = -1
-                    break
-                time.sleep(0.03)
+        entry_path = launcher_path if launcher_path is not None else script_path
+        job_handle = self._create_windows_sandbox_job(python_exe=python_exe) if os.name == "nt" else None
+        popen_kwargs: dict[str, Any] = {}
+        if os.name != "nt":
+            popen_kwargs["preexec_fn"] = self._posix_sandbox_preexec
+        try:
+            with open(stdout_log, "wb") as out_f, open(stderr_log, "wb") as err_f:
+                proc = subprocess.Popen(
+                    [python_exe, str(entry_path)],
+                    cwd=str(run_dir),
+                    env=env,
+                    stdout=out_f,
+                    stderr=err_f,
+                    **popen_kwargs,
+                )
+                if job_handle is not None:
+                    self._assign_windows_job_object(job_handle, proc)
+                started = time.monotonic()
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        returncode = rc
+                        break
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=1.5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        returncode = -1
+                        break
+                    if (time.monotonic() - started) >= self.timeout_sec:
+                        timed_out = True
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=1.5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        returncode = -1
+                        break
+                    time.sleep(0.03)
+        finally:
+            self._close_windows_handle(job_handle)
         stdout_txt = stdout_log.read_text(encoding="utf-8", errors="replace").strip() if stdout_log.exists() else ""
         stderr_txt = stderr_log.read_text(encoding="utf-8", errors="replace").strip() if stderr_log.exists() else ""
         return {
@@ -1250,6 +2323,7 @@ class PythonExecutorService:
         source_manifest: Optional[list[dict[str, Any]]] = None,
         cancel_event: Optional[threading.Event] = None,
         validate_pdf_layout: bool = False,
+        attachments: Optional[Sequence[Any]] = None,
     ) -> dict[str, Any]:
         """Verilen Python kodunu izole görev klasöründe çalıştırır, hata türüne göre kurtarır, çıktıları doğrular ve yayımlar."""
         clean_code = (code or "").strip()
@@ -1258,6 +2332,8 @@ class PythonExecutorService:
         outputs_dir = (run_dir / "outputs").resolve()
         desktop_staging = (run_dir / "desktop_staging").resolve()
         export_staging = (run_dir / "export_staging").resolve()
+        inputs_dir = (run_dir / "inputs").resolve()
+        tmp_dir = (run_dir / "tmp").resolve()
 
         if not clean_code:
             return {
@@ -1276,6 +2352,7 @@ class PythonExecutorService:
                 "excel_reports": [],
                 "retry_blocked_on_partial": False,
                 "recovery_log": [],
+                "security_violation": False,
                 "failure_diagnosis": self._build_failure_diagnosis(
                     failed_step="script_validation",
                     error_type="EmptyScriptError",
@@ -1287,38 +2364,50 @@ class PythonExecutorService:
         outputs_dir.mkdir(parents=True, exist_ok=True)
         desktop_staging.mkdir(parents=True, exist_ok=True)
         export_staging.mkdir(parents=True, exist_ok=True)
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
         self.export_dir.mkdir(parents=True, exist_ok=True)
 
         active_code = clean_code
         script_path = run_dir / "agent_script.py"
         script_path.write_text(active_code, encoding="utf-8")
 
-        env = os.environ.copy()
-        env["PYTHONUTF8"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
-        project_root = str(self._project_root)
-        existing_pp = env.get("PYTHONPATH", "").strip()
-        env["PYTHONPATH"] = f"{project_root}{os.pathsep}{existing_pp}" if existing_pp else project_root
-        env["IZ_TASK_ID"] = resolved_task_id
-        env["IZ_TASK_DIR"] = str(outputs_dir)
-        env["IZ_OUTPUT_DIR"] = str(outputs_dir)
-        env["IZ_EXPORT_DIR"] = str(export_staging)
-        env["IZ_DESKTOP_DIR"] = str(desktop_staging)
-        if extra_env:
-            for k, v in extra_env.items():
-                env[str(k)] = str(v)
+        staged_attachments_json = self._stage_runtime_inputs(
+            inputs_dir=inputs_dir,
+            attachments=attachments,
+            extra_env=extra_env,
+        )
+        env = self._build_sanitized_env(
+            task_id=resolved_task_id,
+            outputs_dir=outputs_dir,
+            export_staging=export_staging,
+            desktop_staging=desktop_staging,
+            inputs_dir=inputs_dir,
+            tmp_dir=tmp_dir,
+            extra_env=extra_env,
+            staged_attachments_json=staged_attachments_json,
+        )
 
         stdout_log = run_dir / "_stdout.log"
         stderr_log = run_dir / "_stderr.log"
 
         active_python_exe = sys.executable
         active_venv_dir: Optional[str] = None
+        extra_site_dirs: list[Path] = []
         required_external_packages: list[str] = []
         recovery_log: list[dict[str, Any]] = []
         failure_diagnosis: Optional[dict[str, Any]] = None
         tried_local_fixes: set[str] = set()
         tried_ext_imports: set[str] = set()
         max_recovery_attempts = 3
+        security_violation = False
+        sensitive_paths = (
+            self._project_root,
+            self.export_dir,
+            self.desktop_dir,
+            self.work_root,
+            self.venv_root,
+        )
 
         timed_out = False
         cancelled = False
@@ -1328,6 +2417,17 @@ class PythonExecutorService:
 
         try:
             for attempt_idx in range(max_recovery_attempts + 1):
+                launcher_path = self._write_sandbox_runner(
+                    run_dir=run_dir,
+                    script_path=script_path,
+                    inputs_dir=inputs_dir,
+                    outputs_dir=outputs_dir,
+                    export_staging=export_staging,
+                    desktop_staging=desktop_staging,
+                    tmp_dir=tmp_dir,
+                    extra_site_dirs=extra_site_dirs,
+                    active_python_exe=active_python_exe,
+                )
                 attempt_res = self._run_script_attempt(
                     python_exe=active_python_exe,
                     script_path=script_path,
@@ -1336,18 +2436,43 @@ class PythonExecutorService:
                     stdout_log=stdout_log,
                     stderr_log=stderr_log,
                     cancel_event=cancel_event,
+                    launcher_path=launcher_path,
                 )
                 returncode = attempt_res["returncode"]
                 timed_out = attempt_res["timed_out"]
                 cancelled = attempt_res["cancelled"]
-                stdout_txt = attempt_res["stdout"]
-                stderr_txt = attempt_res["stderr"]
+                raw_stdout_txt = attempt_res["stdout"]
+                raw_stderr_txt = attempt_res["stderr"]
+                stdout_txt = self.sanitize_runtime_output(
+                    raw_stdout_txt,
+                    sensitive_paths=sensitive_paths,
+                    run_dir=run_dir,
+                )
+                stderr_txt = self.sanitize_runtime_output(
+                    raw_stderr_txt,
+                    sensitive_paths=sensitive_paths,
+                    run_dir=run_dir,
+                )
 
                 if cancelled or timed_out or returncode == 0:
                     break
 
+                if "Güvenlik kısıtı:" in raw_stderr_txt or (
+                    "PermissionError" in raw_stderr_txt and "sandbox" in raw_stderr_txt.lower()
+                ):
+                    security_violation = True
+                    last_sec_line = stderr_txt.splitlines()[-1].strip() if stderr_txt.strip() else "Güvenlik kısıtı ihlali."
+                    failure_diagnosis = self._build_failure_diagnosis(
+                        failed_step="sandbox_security",
+                        error_type="PermissionError",
+                        technical_reason=last_sec_line,
+                        stderr=stderr_txt,
+                        recovery_attempts=list(recovery_log),
+                    )
+                    break
+
                 # Hata türüne göre kurtarma analizi
-                parsed_err = self._parse_missing_import_error(stderr_txt)
+                parsed_err = self._parse_missing_import_error(raw_stderr_txt)
                 if parsed_err is None or attempt_idx >= max_recovery_attempts:
                     last_line = stderr_txt.splitlines()[-1].strip() if stderr_txt.strip() else ""
                     inferred_err_type = (parsed_err or {}).get("error_type")
@@ -1522,10 +2647,9 @@ class PythonExecutorService:
                 active_python_exe = str(venv_res["venv_python"])
                 active_venv_dir = str(venv_res["venv_dir"])
                 if venv_res.get("venv_site_packages"):
-                    cur_pp = env.get("PYTHONPATH", "").strip()
-                    v_sp = str(venv_res["venv_site_packages"])
-                    if v_sp not in cur_pp.split(os.pathsep):
-                        env["PYTHONPATH"] = f"{v_sp}{os.pathsep}{cur_pp}" if cur_pp else v_sp
+                    v_sp_path = Path(str(venv_res["venv_site_packages"])).resolve()
+                    if v_sp_path not in extra_site_dirs:
+                        extra_site_dirs.append(v_sp_path)
                 recovery_log.append({
                     "step": "external_dependency_install",
                     "status": "recovered",
@@ -1583,6 +2707,7 @@ class PythonExecutorService:
                 "script_path": str(script_path),
                 "recovery_log": recovery_log,
                 "failure_diagnosis": exc_diag,
+                "security_violation": security_violation,
             }
 
         staged_candidates = self._collect_staged_candidates(run_dir)
@@ -1654,6 +2779,7 @@ class PythonExecutorService:
                 "recovery_log": recovery_log,
                 "failure_diagnosis": failure_diagnosis,
                 "isolated_venv": active_venv_dir,
+                "security_violation": security_violation,
             })
             return {
                 "ok": False,
@@ -1675,6 +2801,7 @@ class PythonExecutorService:
                 "recovery_log": recovery_log,
                 "failure_diagnosis": failure_diagnosis,
                 "isolated_venv": active_venv_dir,
+                "security_violation": security_violation,
             }
 
         # returncode == 0 -> Önce staging içinde içerik/SHA-256 bazlı tekilleştirme ve niyet tespiti
@@ -1975,4 +3102,5 @@ class PythonExecutorService:
             "recovery_log": recovery_log,
             "failure_diagnosis": None,
             "isolated_venv": active_venv_dir,
+            "security_violation": False,
         }

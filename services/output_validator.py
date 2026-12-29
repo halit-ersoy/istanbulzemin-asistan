@@ -18,7 +18,17 @@ from typing import Any, Optional
 import openpyxl
 import pymupdf
 
-from models.catalog_model import normalize_turkish
+try:
+    from models.catalog_model import normalize_turkish
+except (ImportError, PermissionError):
+    _FALLBACK_TURKISH_CHAR_MAP = str.maketrans(
+        "çğıöşüÇĞİÖŞÜâîûÂÎÛ",
+        "cgiosuCGIOSUaiuAIU",
+    )
+
+    def normalize_turkish(text: str) -> str:
+        """Sandbox ortamında models.* kapalıyken Türkçe karakterleri ASCII karşılıklarıyla normalize eder."""
+        return text.translate(_FALLBACK_TURKISH_CHAR_MAP).replace("\u0307", "").lower()
 
 
 def compute_file_sha256(file_path: Path) -> str:

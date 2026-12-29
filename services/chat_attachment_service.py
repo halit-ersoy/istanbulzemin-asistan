@@ -8,6 +8,8 @@ import json
 import mimetypes
 import os
 import re
+import shutil
+import stat
 import struct
 import threading
 import uuid
@@ -39,32 +41,104 @@ RUNTIME_ATTACHMENT_MANIFEST_FIELDS: tuple[str, ...] = (
 )
 
 
-def build_runtime_attachment_manifest(attachments: Optional[Sequence[Any]]) -> list[dict[str, Any]]:
+def resolve_staged_attachment_names(attachments: Optional[Sequence[Any]]) -> list[str]:
+    """Görev içi `inputs/` klasörü için ek dosya adlarını deterministik ve çakışma-güvenli biçimde üretir."""
+    used_names: set[str] = set()
+    names: list[str] = []
+    for idx, item in enumerate(attachments or (), start=1):
+        if not isinstance(item, dict):
+            names.append(f"ek_{idx}.bin")
+            continue
+        raw_path = str(
+            item.get("stored_path") or item.get("path") or item.get("file_path") or ""
+        ).strip()
+        raw_name = str(item.get("file_name") or (Path(raw_path).name if raw_path else "") or f"ek_{idx}.bin").strip()
+        base_safe = sanitize_attachment_filename(raw_name)
+        candidate = base_safe
+        if candidate.casefold() in used_names:
+            stem = Path(base_safe).stem or f"ek_{idx}"
+            suffix = Path(base_safe).suffix
+            candidate = sanitize_attachment_filename(f"{stem}_{idx}{suffix}")
+        used_names.add(candidate.casefold())
+        names.append(candidate)
+    return names
+
+
+def _copy_file_readonly(src: Path, dest: Path, *, read_only: bool = True) -> None:
+    """Ekli dosyayı görev içi inputs/ altına güvenli ve salt-okunur biçimde kopyalar."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        try:
+            os.chmod(dest, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+    if src.resolve() != dest.resolve():
+        shutil.copy2(src, dest)
+    if read_only:
+        try:
+            os.chmod(dest, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+        except OSError:
+            try:
+                os.chmod(dest, stat.S_IREAD)
+            except OSError:
+                pass
+
+
+def build_runtime_attachment_manifest(
+    attachments: Optional[Sequence[Any]],
+    *,
+    input_dir: Optional[Path] = None,
+    read_only: bool = True,
+) -> list[dict[str, Any]]:
     """run_python (IZ_ATTACHMENTS_JSON) için ek dosya manifestini tek merkezde normalize eder."""
     manifest: list[dict[str, Any]] = []
-    for item in attachments or ():
+    staged_names = resolve_staged_attachment_names(attachments) if input_dir is not None else []
+    if input_dir is not None:
+        input_dir.mkdir(parents=True, exist_ok=True)
+
+    for idx, item in enumerate(attachments or ()):
         if not isinstance(item, dict):
             continue
         raw_path = str(
             item.get("stored_path") or item.get("path") or item.get("file_path") or ""
         ).strip()
-        if not raw_path:
+        if not raw_path and input_dir is None:
             continue
-        abs_path = os.path.abspath(raw_path)
-        file_name = str(item.get("file_name") or Path(abs_path).name or "").strip()
-        ext = str(item.get("extension") or Path(file_name or abs_path).suffix or "").strip().lower()
+
+        file_name = str(item.get("file_name") or (Path(raw_path).name if raw_path else "") or "").strip()
+        ext = str(item.get("extension") or Path(file_name or raw_path).suffix or "").strip().lower()
         if ext and not ext.startswith("."):
             ext = f".{ext}"
+
+        if input_dir is not None:
+            safe_name = staged_names[idx] if idx < len(staged_names) else sanitize_attachment_filename(file_name)
+            staged_path = (input_dir / safe_name).resolve()
+            if raw_path:
+                src_path = Path(raw_path).resolve()
+                if src_path.is_file():
+                    _copy_file_readonly(src_path, staged_path, read_only=read_only)
+            if not file_name:
+                file_name = safe_name
+            if not ext:
+                ext = staged_path.suffix.lower()
+            effective_path = str(staged_path)
+            size_val = int(item.get("size_bytes") or (staged_path.stat().st_size if staged_path.is_file() else 0))
+        else:
+            effective_path = os.path.abspath(raw_path)
+            if not file_name:
+                file_name = Path(effective_path).name
+            size_val = int(item.get("size_bytes") or 0)
+
         manifest.append(
             {
                 "attachment_id": str(item.get("attachment_id") or item.get("id") or ""),
                 "file_name": file_name,
                 "extension": ext,
-                "stored_path": abs_path,
-                "path": abs_path,
-                "file_path": abs_path,
+                "stored_path": effective_path,
+                "path": effective_path,
+                "file_path": effective_path,
                 "sha256": str(item.get("sha256") or ""),
-                "size_bytes": int(item.get("size_bytes") or 0),
+                "size_bytes": size_val,
             }
         )
     return manifest
@@ -101,9 +175,14 @@ class ChatAttachmentService:
     RUNTIME_ATTACHMENT_MANIFEST_FIELDS = RUNTIME_ATTACHMENT_MANIFEST_FIELDS
 
     @staticmethod
-    def build_runtime_attachment_manifest(attachments: Optional[Sequence[Any]]) -> list[dict[str, Any]]:
+    def build_runtime_attachment_manifest(
+        attachments: Optional[Sequence[Any]],
+        *,
+        input_dir: Optional[Path] = None,
+        read_only: bool = True,
+    ) -> list[dict[str, Any]]:
         """Çalışma zamanı (IZ_ATTACHMENTS_JSON) için normalize edilmiş ek dosya listesini döndürür."""
-        return build_runtime_attachment_manifest(attachments)
+        return build_runtime_attachment_manifest(attachments, input_dir=input_dir, read_only=read_only)
 
     def __init__(self, catalog: CatalogModel, upload_dir: Optional[Path] = None) -> None:
         self.catalog = catalog
@@ -648,7 +727,7 @@ class ChatAttachmentService:
             stored_chars = len(stored_body)
             extracted_text = (
                 stored_body
-                + f"\n\n[... İçerik uzunluğu nedeniyle ilk {MAX_STORED_TEXT_CHARS} karakter saklandı (toplam {total_extracted_chars} karakter); tam dosya yolu: {saved_path}]"
+                + f"\n\n[... İçerik uzunluğu nedeniyle ilk {MAX_STORED_TEXT_CHARS} karakter saklandı (toplam {total_extracted_chars} karakter); tam içerik için `read_chat_attachment` veya `run_python` (`IZ_ATTACHMENTS_JSON` / `inputs/{safe_name}`) kullanın.]"
             )
         else:
             stored_chars = total_extracted_chars

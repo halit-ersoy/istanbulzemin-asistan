@@ -87,7 +87,7 @@ from services.archive_review_service import (
     format_quote, review_scope, stream_review,
 )
 from services.bulk_research_service import BulkResearchService, is_bulk_research_request
-from services.chat_attachment_service import ChatAttachmentService
+from services.chat_attachment_service import ChatAttachmentService, resolve_staged_attachment_names
 from services.chat_title_service import ChatTitleService
 from services.live_archive_search import read_locations, recovery_prompt, search_candidates, validate_recovery
 from services.clock_service import DEFAULT_TIMEZONE, get_current_time_info, resolve_timezone
@@ -2700,7 +2700,7 @@ class GeneralAssistantService:
         if getattr(self, "python_executor", None) is not None:
             att_fields_doc = ", ".join(f"`{f}`" for f in ChatAttachmentService.RUNTIME_ATTACHMENT_MANIFEST_FIELDS)
             tools_doc.append(
-                f'- `run_python` — Matematiksel hesaplama veya `.xlsx`, `.pdf`, `.docx`, `.csv` dosyası üretimi/işlemesi için izole ortamda Python çalıştırır (`IZ_TASK_DIR`, `IZ_DESKTOP_DIR`, `IZ_EXPORT_DIR`, ekli dosyalar için salt-okunur `IZ_ATTACHMENTS_JSON` — her öğede {att_fields_doc} alanları vardır ve `stored_path`, `path`, `file_path` aynı mutlak yolu taşır). '
+                f'- `run_python` — Matematiksel hesaplama veya `.xlsx`, `.pdf`, `.docx`, `.csv` dosyası üretimi/işlemesi için izole ortamda Python çalıştırır (`IZ_TASK_DIR`, `IZ_DESKTOP_DIR`, `IZ_EXPORT_DIR`, ekli dosyalar için salt-okunur `IZ_INPUT_DIR` ve `IZ_ATTACHMENTS_JSON` — her öğede {att_fields_doc} alanları vardır ve `stored_path`, `path`, `file_path` görev içi `inputs/` altındaki aynı salt-okunur mutlak yolu taşır). '
                 'Ekli dosya analizi + yeni özet dosya (`.xlsx`/`.pdf`) üretimi istendiğinde gereksiz keşif turları açmadan tek veya en fazla iki betikte özet istatistikleri `print(...)` ile yazdırıp çıktı dosyasını `IZ_TASK_DIR` içine kaydet (`.xls` değer okuması için `xlrd` / `pandas.read_excel(..., engine="xlrd")` veya HTML ise `pandas.read_html`). '
                 'ÖNEMLİ `.xls` KURALI: `xlrd` `.xls` hücre formüllerini okuyamaz (yalnızca önbelleğe alınmış değerleri okur); `.xls` formül/hata incelemesi için `run_python` yerine mutlaka `edit_uploaded_workbook(operation="inspect")` kullan. '
                 'Veri toplama/özetleme döngülerinde dip toplam ve ara toplam satırlarını (`TOPLAM`, `GENEL TOPLAM`, boş tarih+açıklama içeren son özet satırı vb.) veri satırı olarak döngüye KATMA; hesaplanan sütun toplamlarını tablonun üst/dip toplam satırıyla çapraz doğrula. '
@@ -3157,6 +3157,7 @@ class GeneralAssistantService:
                 ]
                 bodies = [raw_b.strip() for raw_b in raw_bodies]
                 allocs = self._allocate_attachment_budgets([len(b) for b in bodies], total_budget)
+                staged_rel_names = resolve_staged_attachment_names(valid_atts)
                 att_sections: list[str] = []
                 any_truncated_in_prompt = False
                 for idx, (att, raw_body, body, take) in enumerate(zip(valid_atts, raw_bodies, bodies, allocs), start=1):
@@ -3165,7 +3166,8 @@ class GeneralAssistantService:
                     ext = str(att.get("extension") or "")
                     size_b = int(att.get("size_bytes") or 0)
                     status = str(att.get("health_status") or "healthy")
-                    spath = str(att.get("stored_path") or att.get("path") or att.get("file_path") or "")
+                    safe_rel_name = staged_rel_names[idx - 1] if idx - 1 < len(staged_rel_names) else fname
+                    task_input_rel = f"inputs/{safe_rel_name}"
                     text_trunc_storage = bool(att.get("text_truncated"))
                     fallback_c = len(raw_body) if raw_body else len(body)
                     stored_c = int(att.get("stored_chars") or 0) or fallback_c
@@ -3178,7 +3180,7 @@ class GeneralAssistantService:
                         snippet = body[:take].rstrip() + (
                             f"\n[... Dosyanın ilk {take}/{total_c} karakteri gösterildi; "
                             f"tamamı için `read_chat_attachment` (attachment_id='{att_id}', offset={shown_c}) "
-                            f"veya `run_python` (`IZ_ATTACHMENTS_JSON`, yol: {spath}) kullanın]"
+                            f"veya `run_python` (`IZ_ATTACHMENTS_JSON`, görev içi yol: {task_input_rel}) kullanın]"
                         )
                     else:
                         if text_trunc_storage or stored_c < total_c or len(raw_body) < total_c:
@@ -3213,7 +3215,7 @@ class GeneralAssistantService:
 
                     att_sections.append(
                         f"--- Ek {idx}: {fname} (attachment_id={att_id or '-'}, uzantı={ext or '-'}, boyut={size_b} bayt, "
-                        f"toplam_karakter={total_c}, durum={status}, yol={spath}) ---\n"
+                        f"toplam_karakter={total_c}, durum={status}, yol={task_input_rel}) ---\n"
                         + (snippet or "[Metin içeriği çıkarılamadı]")
                     )
                 premise_note = _inspect_attachment_premise_mismatch(question, conversation_history, valid_atts)
@@ -4024,7 +4026,7 @@ class GeneralAssistantService:
                     "file_name": fname,
                     "extension": ext,
                     "sha256": str(raw.get("sha256") or ""),
-                    "stored_path": str(raw.get("stored_path") or ""),
+                    "stored_path": str(raw.get("stored_path") or raw.get("path") or raw.get("file_path") or ""),
                     "preview": str(raw.get("preview") or ""),
                     "health_status": str(raw.get("health_status") or "healthy"),
                     "size_bytes": int(raw.get("size_bytes") or 0),
@@ -7725,20 +7727,24 @@ class GeneralAssistantService:
                 return "Hata: 'code' parametresi boş.", new_sources, False
             db_path = getattr(self.engine.catalog, "db_path", ":memory:")
             extra_env: dict[str, str] = {}
-            if not independent_pdf and db_path and str(db_path) != ":memory:":
-                extra_env["IZ_DB_PATH"] = str(db_path)
             if question:
                 extra_env["IZ_USER_REQUEST"] = str(question)[:1500]
                 extra_env["IZ_PDF_DOCUMENT_TYPE"] = str(detect_pdf_layout_preferences(question)["document_type"])
-            curr_atts = getattr(prepared_context, "_current_attachments", None) or []
-            if not curr_atts and prepared_context is not None:
-                _ctx_u_py = dict(getattr(prepared_context, "context_used", None) or {})
-                if not _ctx_u_py.get("topic_shifted"):
-                    curr_atts = list(getattr(prepared_context, "session_attachments", None) or [])
-            if curr_atts:
-                att_manifest = ChatAttachmentService.build_runtime_attachment_manifest(curr_atts)
-                if att_manifest:
-                    extra_env["IZ_ATTACHMENTS_JSON"] = json.dumps(att_manifest, ensure_ascii=False)
+            curr_atts = list(getattr(prepared_context, "_current_attachments", None) or [])
+            _ctx_u_py = dict(getattr(prepared_context, "context_used", None) or {}) if prepared_context is not None else {}
+            if not curr_atts and prepared_context is not None and not _ctx_u_py.get("topic_shifted"):
+                curr_atts = list(getattr(prepared_context, "session_attachments", None) or [])
+            if (
+                not curr_atts
+                and session_id
+                and not _ctx_u_py.get("topic_shifted")
+                and getattr(self.engine, "catalog", None) is not None
+                and hasattr(self.engine.catalog, "list_session_chat_attachments")
+            ):
+                try:
+                    curr_atts = list(self.engine.catalog.list_session_chat_attachments(session_id) or [])
+                except Exception:
+                    curr_atts = []
 
             raw_expected = args.get("expected_outputs") or args.get("output_spec") or args.get("outputs")
             expected_outputs = raw_expected if isinstance(raw_expected, list) else None
@@ -7772,6 +7778,13 @@ class GeneralAssistantService:
                 "save_to_desktop": wants_desktop,
                 "source_manifest": source_manifest,
             }
+            if curr_atts:
+                if self._accepts_kwarg(self.python_executor.execute, "attachments"):
+                    py_kw["attachments"] = curr_atts
+                else:
+                    att_manifest = ChatAttachmentService.build_runtime_attachment_manifest(curr_atts)
+                    if att_manifest:
+                        extra_env["IZ_ATTACHMENTS_JSON"] = json.dumps(att_manifest, ensure_ascii=False)
             if cancel_event is not None and self._accepts_kwarg(self.python_executor.execute, "cancel_event"):
                 py_kw["cancel_event"] = cancel_event
             if independent_pdf:
@@ -7782,6 +7795,38 @@ class GeneralAssistantService:
             exec_warnings = list(res.get("warnings") or [])
             rec_log = list(res.get("recovery_log") or [])
             f_diag = res.get("failure_diagnosis")
+
+            sensitive_out_paths: list[Any] = [
+                Path(__file__).resolve().parents[1],
+                getattr(self.python_executor, "export_dir", ""),
+                getattr(self.python_executor, "desktop_dir", ""),
+                getattr(self.python_executor, "work_root", ""),
+                getattr(self.python_executor, "venv_root", ""),
+            ]
+            if db_path and str(db_path) != ":memory:":
+                sensitive_out_paths.append(str(db_path))
+                sensitive_out_paths.append(str(Path(str(db_path)).resolve().parent))
+                sensitive_out_paths.append(str(Path(str(db_path)).resolve().parent / "chat_uploads"))
+            for _att_item in curr_atts:
+                if isinstance(_att_item, dict):
+                    _sp_raw = str(_att_item.get("stored_path") or _att_item.get("path") or _att_item.get("file_path") or "").strip()
+                    if _sp_raw:
+                        sensitive_out_paths.append(_sp_raw)
+                        sensitive_out_paths.append(str(Path(_sp_raw).resolve().parent))
+
+            task_dir_raw = str(res.get("task_dir") or "").strip()
+            run_dir_obj = Path(task_dir_raw) if task_dir_raw else None
+            clean_stdout = PythonExecutorService.sanitize_runtime_output(
+                str(res.get("stdout") or ""),
+                sensitive_paths=sensitive_out_paths,
+                run_dir=run_dir_obj,
+            )
+            clean_stderr = PythonExecutorService.sanitize_runtime_output(
+                str(res.get("stderr") or ""),
+                sensitive_paths=sensitive_out_paths,
+                run_dir=run_dir_obj,
+            )
+            security_violation = bool(res.get("security_violation"))
             executed_scripts.append(
                 {
                     "code": res.get("effective_code") or code,
@@ -7791,8 +7836,8 @@ class GeneralAssistantService:
                     "task_id": res.get("task_id"),
                     "manifest_path": res.get("manifest_path"),
                     "returncode": res["returncode"],
-                    "stdout": res["stdout"],
-                    "stderr": res["stderr"],
+                    "stdout": clean_stdout,
+                    "stderr": clean_stderr,
                     "created_pdfs": res["created_pdfs"] if res.get("ok") else [],
                     "created_outputs": outs,
                     "rejected_outputs": rejected,
@@ -7801,13 +7846,21 @@ class GeneralAssistantService:
                     "recovery_log": rec_log,
                     "failure_diagnosis": f_diag,
                     "isolated_venv": res.get("isolated_venv"),
+                    "security_violation": security_violation,
                 }
             )
-            if calculations is not None and res["ok"] and res.get("stdout"):
+            if calculations is not None and PythonExecutorService.is_calculation_output_safe(
+                code,
+                clean_stdout,
+                ok=bool(res.get("ok")),
+                returncode=int(res.get("returncode", -1)),
+                security_violation=security_violation,
+                created_outputs=outs,
+            ):
                 calculations.append({
                     "operation": "PYTHON_EXEC",
                     "expression": "run_python",
-                    "result": str(res["stdout"])[:500],
+                    "result": clean_stdout[:500],
                     "verified": True,
                 })
             if res.get("ok") and res["created_pdfs"]:
@@ -7831,13 +7884,13 @@ class GeneralAssistantService:
                     f"- Eksik Modül/Paket: {f_diag.get('package_name') or f_diag.get('missing_module') or '-'}\n"
                     f"- Neden: {f_diag.get('reason')}"
                 )
-            if res["stdout"]:
-                raw_stdout = str(res["stdout"])
+            if clean_stdout:
+                raw_stdout = clean_stdout
                 if len(raw_stdout) > 14000:
                     raw_stdout = raw_stdout[:10500] + "\n... [çıktı kırpıldı] ...\n" + raw_stdout[-3000:]
                 summary_parts.append(f"stdout:\n{raw_stdout}")
-            if res["stderr"]:
-                summary_parts.append(f"stderr:\n{res['stderr']}")
+            if clean_stderr:
+                summary_parts.append(f"stderr:\n{clean_stderr}")
             if exec_warnings:
                 summary_parts.append("Uyarılar:\n" + "\n".join(f"- {w}" for w in exec_warnings))
             if independent_pdf and "STOR_DONE" in str(res.get("stderr") or ""):

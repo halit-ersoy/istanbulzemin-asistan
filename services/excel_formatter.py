@@ -38,7 +38,17 @@ from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.worksheet.formula import ArrayFormula
 from openpyxl.worksheet.worksheet import Worksheet
 
-from models.catalog_model import normalize_turkish
+try:
+    from models.catalog_model import normalize_turkish
+except (ImportError, PermissionError):
+    _FALLBACK_TURKISH_CHAR_MAP = str.maketrans(
+        "çğıöşüÇĞİÖŞÜâîûÂÎÛ",
+        "cgiosuCGIOSUaiuAIU",
+    )
+
+    def normalize_turkish(text: str) -> str:
+        """Sandbox ortamında models.* kapalıyken Türkçe karakterleri ASCII karşılıklarıyla normalize eder."""
+        return text.translate(_FALLBACK_TURKISH_CHAR_MAP).replace("\u0307", "").lower()
 
 # Kurumsal renk paleti
 HEADER_FILL = PatternFill(fill_type="solid", fgColor="1E4D40")
